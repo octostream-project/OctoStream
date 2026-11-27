@@ -863,6 +863,73 @@ export default function Sports() {
     return srcs
   }
 
+  // FCTV primero dentro de cada tier: es la fuente reproducible con
+  // garantías (relay nativo); DLive queda como respaldo — su CDN exige
+  // pasar un Turnstile que solo completa en WebViews de Chrome stock.
+  // Dentro de cada proveedor, castellano/latino primero — el autoplay
+  // arranca en el idioma del usuario cuando el canal lo declara.
+  const isDliveSrc = (s) => s._fctvItem?.pluginId === DLIVE_PLUGIN
+  const langRank = (s) => s.lang === 'Esp' ? 0 : s.lang === 'Lat' ? 1 : !s.lang ? 2 : 3
+  const esFirst = (list) => [...list].sort((a, b) => langRank(a) - langRank(b))
+  const orderStreams = (list) => [
+    ...esFirst(list.filter(s => !isDliveSrc(s) && s.streamType !== 'embed')),
+    ...esFirst(list.filter(s => isDliveSrc(s) && s.streamType !== 'embed')),
+    ...esFirst(list.filter(s => !isDliveSrc(s) && s.streamType === 'embed')),
+    ...esFirst(list.filter(s => isDliveSrc(s) && s.streamType === 'embed')),
+  ]
+
+  // Streams ya probados por partido: al volver a pulsar tras un fallo, el
+  // autoplay salta al siguiente canal sin obligar al usuario a abrir la
+  // lista — zapping autocurativo.
+  const triedStreamsRef = useRef(new Map()) // itemId → Set de urls
+
+  // Enlaces resueltos del partido en reproducción: alimentan el panel de
+  // canales del player (zapping nativo) y la lista simplificada.
+  const [channelList, setChannelList] = useState(null) // { item, streams }
+  const channelListRef = useRef(null)
+  channelListRef.current = channelList
+
+  // Una fila por canal: los duplicados técnicos (backup "(alt)", "· Web 1/2/3",
+  // embed+directo del mismo canal) se colapsan en la primera aparición — el
+  // orden ya pone la mejor variante de cada canal primero.
+  const channelBaseName = (n) => String(n || '')
+    .replace(/\s*·\s*web\s*\d+.*$/i, '')
+    .replace(/\s*\(alt\)\s*$/i, '')
+    .replace(/\s*·\s*página.*$/i, '')
+    .trim()
+  const channelRowsOf = (streams) => {
+    const seen = new Set()
+    const rows = []
+    for (const s of streams || []) {
+      const key = `${channelBaseName(s.name)}|${isDliveSrc(s) ? 'dlive' : 'fctv'}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      rows.push(s)
+    }
+    return rows
+  }
+
+  // Zapping nativo: el OSD del player muestra el panel "Canales" y emite el
+  // zap con índice/nombre. Los streams deportivos son embeds/relay — un zap
+  // necesita la cadena completa de resolución (no vale switchChannel de URL
+  // simple), así que se reinicia la reproducción con el stream elegido.
+  const handleZapChannel = (event) => {
+    const cl = channelListRef.current
+    if (!cl?.streams?.length) return
+    const rows = channelRowsOf(cl.streams)
+    let target = rows[event.index]
+    const nameOf = (r) => channelBaseName(r.name) || r.name
+    if (target && event.name && nameOf(target) !== event.name) {
+      const byName = rows.find(r => nameOf(r) === event.name)
+      if (byName) target = byName
+    }
+    if (!target) return
+    const item = cl.item
+    if (!triedStreamsRef.current.has(item.id)) triedStreamsRef.current.set(item.id, new Set())
+    triedStreamsRef.current.get(item.id).add(target.url)
+    setPlaying({ stream: target, item: target._fctvItem || item, startedAt: Date.now() })
+  }
+
   const handlePlay = async (item) => {
     // Ignorar el click residual del OK que abrió la liga o del Back que
     // cerró el picker anterior (keyup tras refocus).
@@ -876,28 +943,37 @@ export default function Sports() {
     playAbortRef.current = ctrl
     const requestId = ++playRequestRef.current
 
-    // Picker abierto de inmediato: los enlaces aparecen según resuelve cada
-    // fuente (FCTV, DLive…), como en la ficha de pelis/series.
-    pickerOpenedAtRef.current = Date.now()
-    lastPickerItemRef.current = item.id
+    const srcs = sourcesOf(item)
+    const expectDlive = srcs.some(s => s.pluginId === DLIVE_PLUGIN)
     const acc = []
-    // DLive primero dentro de cada tier: sus canales (watchlivelive/HLS y
-    // players propios) son la fuente principal de streams deportivos;
-    // los embeds FCTV quedan como respaldo debajo.
-    const isDliveSrc = (s) => s._fctvItem?.pluginId === DLIVE_PLUGIN
-    const order = (list) => [
-      ...list.filter(s => isDliveSrc(s) && s.streamType !== 'embed'),
-      ...list.filter(s => !isDliveSrc(s) && s.streamType !== 'embed'),
-      ...list.filter(s => isDliveSrc(s) && s.streamType === 'embed'),
-      ...list.filter(s => !isDliveSrc(s) && s.streamType === 'embed'),
-    ]
+    let started = false
+    const startPlayback = (stream) => {
+      started = true
+      if (!triedStreamsRef.current.has(item.id)) triedStreamsRef.current.set(item.id, new Set())
+      triedStreamsRef.current.get(item.id).add(stream.url)
+      // Marca items resuelven el partido FCTV equivalente: reproducir con
+      // los metadatos del item real para que el historial quede consistente.
+      setPlaying({ stream, item: stream._fctvItem || item, startedAt: Date.now() })
+    }
+    // Autoplay en cuanto hay una buena opción: si el partido tiene fuente
+    // DLive se espera a su lote (es la prioritaria); en cuanto llega —o
+    // cuando ya terminaron todas las fuentes— arranca el mejor canal sin
+    // enseñar ninguna lista intermedia.
+    const tryAutoplay = (allDone) => {
+      if (started || requestId !== playRequestRef.current || ctrl.signal.aborted) return
+      const ordered = orderStreams(acc)
+      if (!ordered.length) return
+      if (!allDone && expectDlive && !ordered.some(isDliveSrc)) return
+      const tried = triedStreamsRef.current.get(item.id)
+      const pick = (tried && ordered.find(s => !tried.has(s.url))) || ordered[0]
+      startPlayback(pick)
+    }
     const flush = () => {
       if (requestId !== playRequestRef.current || ctrl.signal.aborted) return
-      setStreamPicker({ item, streams: order(acc), loading: true })
+      setChannelList({ item, streams: orderStreams(acc) })
+      tryAutoplay(false)
     }
     try {
-      flush()
-      const srcs = sourcesOf(item)
       await Promise.all(srcs.map(src =>
         pluginManager.getStreams(src.type, src.id, src.name, ctrl.signal)
           .catch(() => [])
@@ -933,16 +1009,12 @@ export default function Sports() {
             flush()
           })))
       if (requestId !== playRequestRef.current || ctrl.signal.aborted) return
-      const final = order(acc)
-      if (final.length) {
-        setStreamPicker({ item, streams: final, loading: false })
-      } else {
-        setStreamPicker(null)
-        setError(t('sports.no_stream'))
-      }
+      const final = orderStreams(acc)
+      setChannelList(final.length ? { item, streams: final } : null)
+      tryAutoplay(true)
+      if (!final.length) setError(t('sports.no_stream'))
     } catch (e) {
       if (!ctrl.signal.aborted && requestId === playRequestRef.current) {
-        setStreamPicker(null)
         setError(t('sports.load_error') + ': ' + (e?.message || 'error'))
       }
     } finally {
@@ -954,9 +1026,9 @@ export default function Sports() {
     // Click residual del OK que abrió el picker (keyup tras refocus).
     if (Date.now() - pickerOpenedAtRef.current < 400) return
     setStreamPicker(null)
-    // Marca items resuelven el partido FCTV equivalente: reproducir con los
-    // metadatos del item real para que el historial quede consistente.
-    setPlaying({ stream, item: stream._fctvItem || item })
+    if (!triedStreamsRef.current.has(item.id)) triedStreamsRef.current.set(item.id, new Set())
+    triedStreamsRef.current.get(item.id).add(stream.url)
+    setPlaying({ stream, item: stream._fctvItem || item, startedAt: Date.now() })
   }
 
   // Ligas Marca → mismo formato de grupo que las ligas FCTV, con _round por
@@ -1041,6 +1113,7 @@ export default function Sports() {
           if (d) {
             claimedFctv.add(d.id)
             item._dliveItem = d
+            if (d._isLive) item._isLive = true
             if (d._justFinished) item._justFinished = true
             for (const side of ['_home', '_away']) {
               if (item[side] && !item[side].logo && d[side]?.logo) item[side].logo = d[side].logo
@@ -1063,7 +1136,16 @@ export default function Sports() {
       // parpadea y vaciaba jornadas enteras.
       const hasResult = (i) => i._score?.home != null && i._score?.away != null
       const nowMovable = Date.now()
-      const movable = (i) => (i._isLive || i._justFinished) && !hasResult(i)
+      // Mismo criterio de "en juego" que el badge de la tarjeta: flag del
+      // proveedor o saque dentro de la ventana de +-20 min. Un marcador en
+      // vivo NO es un resultado final — hasResult solo excluye finalizados
+      // (flag caida), no partidos en juego con score (antes un 1-0 en juego
+      // mostraba el badge EN DIRECTO pero nunca salia a la seccion).
+      const inPlayWindow = (i) => i._matchDate
+        && i._matchDate - nowMovable <= LIVE_EARLY_MS
+        && i._matchDate - nowMovable > -LIVE_EARLY_MS
+      const movable = (i) => (i._isLive || i._justFinished || inPlayWindow(i))
+        && (i._isLive || !hasResult(i))
         && (!i._matchDate || i._matchDate <= nowMovable + LIVE_EARLY_MS)
       const liveItems = dedupeMatches([
         ...jornadas.flatMap(j => j.items).filter(movable),
@@ -1245,20 +1327,55 @@ export default function Sports() {
 
   return (
     <div className="p-4 lg:p-6">
-      {playing && (
-        <VideoPlayer
-          mode="live"
-          stream={playing.stream}
-          title={playing.item.title || playing.item.name}
-          meta={{ id: playing.item.id, type: 'live', name: playing.item.name, poster: playing.item.poster || '' }}
-          onClose={() => {
-            playRequestRef.current++
-            playAbortRef.current?.abort()
-            // Los deportes en directo no se guardan en historial: no son
-            // reanudables y ensucian "Continuar viendo".
-            setPlaying(null)
+      {playing && (() => {
+        // Panel de canales en el OSD nativo: una entrada por canal real
+        // (sin duplicados técnicos). El zap reinicia la reproducción con
+        // el stream elegido — handleZapChannel.
+        const rows = channelList?.streams?.length > 1 ? channelRowsOf(channelList.streams) : null
+        return (
+          <VideoPlayer
+            mode="live"
+            stream={playing.stream}
+            title={playing.item.title || playing.item.name}
+            meta={{ id: playing.item.id, type: 'live', name: playing.item.name, poster: playing.item.poster || '' }}
+            channels={rows ? rows.map(r => ({ name: channelBaseName(r.name) || r.name })) : null}
+            onZapChannel={handleZapChannel}
+            onClose={() => {
+              playRequestRef.current++
+              playAbortRef.current?.abort()
+              // Los deportes en directo no se guardan en historial: no son
+              // reanudables y ensucian "Continuar viendo".
+              setPlaying(null)
+              // Zap en dos toques: al salir del player la lista de canales
+              // se abre sola si el partido tiene mas de uno — elegir otro
+              // canal carga directo. (Durante la reproduccion nativa ningun
+              // boton HTML puede pintarse encima del video.)
+              const cl = channelListRef.current
+              if (cl?.streams?.length > 1) {
+                pickerOpenedAtRef.current = Date.now()
+                lastPickerItemRef.current = cl.item.id
+                setStreamPicker({ item: cl.item, streams: cl.streams, loading: false })
+              }
+            }}
+          />
+        )
+      })()}
+
+      {!playing && channelList?.streams?.length > 1 && (
+        <button
+          type="button"
+          tabIndex={0}
+          data-tv-card
+          onClick={() => {
+            pickerOpenedAtRef.current = Date.now()
+            lastPickerItemRef.current = channelList.item.id
+            setStreamPicker({ item: channelList.item, streams: channelList.streams, loading: false })
           }}
-        />
+          className="fixed bottom-5 right-5 z-[60] inline-flex items-center gap-2 px-4 py-2.5 rounded-full bg-dark-800/90 border border-dark-600 text-sm font-medium text-white shadow-xl backdrop-blur-sm hover:bg-dark-700 transition-colors"
+        >
+          <Radio size={16} className="text-primary-400" />
+          Canales
+        </button>
       )}
 
       <div className="space-y-6">
@@ -1496,22 +1613,34 @@ export default function Sports() {
                   Buscando enlaces…
                 </div>
               )}
-              {streamPicker.streams.map((s, i) => (
-                <button
-                  key={i}
-                  type="button"
-                  tabIndex={0}
-                  data-tv-card
-                  onClick={() => playStream(s, streamPicker.item)}
-                  className="w-full flex items-center gap-3 px-4 py-3 rounded-lg bg-dark-800 hover:bg-dark-700 text-left transition-colors"
-                >
-                  <Play size={16} className="text-primary-400 flex-shrink-0" />
-                  <div className="flex-1 min-w-0">
-                    <span className="block text-sm font-medium text-white truncate">{s.name}</span>
-                    <span className="block text-xs text-dark-400 truncate">{s.title}{s.streamType ? ` · ${s.streamType}` : ''}{s.quality ? ` · ${s.quality}` : ''}</span>
-                  </div>
-                </button>
-              ))}
+              {(() => {
+                const baseName = channelBaseName
+                return channelRowsOf(streamPicker.streams).map((s, i) => {
+                  const current = playing?.stream?.url === s.url
+                  const provider = isDliveSrc(s) ? 'DLive' : 'FCTV'
+                  const quality = s.quality && !/^(auto|live)$/i.test(s.quality) ? s.quality : null
+                  return (
+                    <button
+                      key={i}
+                      type="button"
+                      tabIndex={0}
+                      data-tv-card
+                      onClick={() => playStream(s, streamPicker.item)}
+                      className={`w-full flex items-center gap-3 px-4 py-3 rounded-lg text-left transition-colors ${
+                        current ? 'bg-primary-600/30 border border-primary-500/50' : 'bg-dark-800 hover:bg-dark-700'
+                      }`}
+                    >
+                      <Play size={16} className={`flex-shrink-0 ${current ? 'text-primary-300' : 'text-primary-400'}`} />
+                      <div className="flex-1 min-w-0">
+                        <span className="block text-sm font-medium text-white truncate">{baseName(s.name) || s.name}</span>
+                        <span className="block text-xs text-dark-400 truncate">
+                          {provider}{quality ? ` · ${quality}` : ''}{current ? ' · reproduciendo' : ''}
+                        </span>
+                      </div>
+                    </button>
+                  )
+                })
+              })()}
               {streamPicker.loading && streamPicker.streams.length > 0 && (
                 <div className="flex items-center justify-center gap-2 py-1 text-xs text-dark-500">
                   <OctoLoader size={14} className="text-primary-400" />

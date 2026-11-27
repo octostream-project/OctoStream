@@ -20,6 +20,6 @@
     }
   },
   "android": {
-    "loggingBehavior": "none"
+    "loggingBehavior": "production"
   }
 }

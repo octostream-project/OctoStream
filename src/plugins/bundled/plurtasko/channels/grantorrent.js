@@ -13,6 +13,8 @@ import { extractQualityFromText } from '../meta.js'
 // aparcados (parklogic) entre migraciones — el canal está en
 // DEAD_CHANNEL_IDS mientras no haya ninguno vivo.
 const HOSTS = [
+  // Alfa (26-11-2026): grantorrent.zip vivo; todos los .lol/.wf en su black_list.
+  'https://grantorrent.zip/',
   'https://www3.grantorrent.lol/',
   'https://www2.grantorrent.lol/',
   'https://www1.grantorrent.lol/',

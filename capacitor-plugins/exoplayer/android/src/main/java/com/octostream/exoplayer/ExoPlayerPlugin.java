@@ -559,6 +559,7 @@ public class ExoPlayerPlugin extends Plugin {
         String embedTitle = call.getString("title", "");
         String embedRefererArg = call.getString("referer");
         final boolean playbackMode = call.getBoolean("playback", false);
+        final boolean noPromote = call.getBoolean("noPromote", false);
         Long wu = call.getLong("waitUntil", 0L);
         final long waitUntilMs = wu != null ? wu : 0L;
 
@@ -621,7 +622,7 @@ public class ExoPlayerPlugin extends Plugin {
                     ? lastVoeMirrorUrl : url;
                 mainHandler.post(() -> {
                     try {
-                        showEmbedWebView(call, wvUrl, embedTitle, embedRefererArg, false, waitUntilMs);
+                        showEmbedWebView(call, wvUrl, embedTitle, embedRefererArg, false, waitUntilMs, false);
                     } catch (Exception e) {
                         Log.e(TAG, "Error showing embed WebView", e);
                         call.reject("Failed to show embed: " + e.getMessage());
@@ -633,7 +634,7 @@ public class ExoPlayerPlugin extends Plugin {
 
         mainHandler.post(() -> {
             try {
-                showEmbedWebView(call, url, embedTitle, embedRefererArg, playbackMode, waitUntilMs);
+                showEmbedWebView(call, url, embedTitle, embedRefererArg, playbackMode, waitUntilMs, noPromote);
             } catch (Exception e) {
                 Log.e(TAG, "Error showing embed WebView", e);
                 call.reject("Failed to show embed: " + e.getMessage());
@@ -1306,6 +1307,93 @@ public class ExoPlayerPlugin extends Plugin {
             + "}"
             + "tickPb();"
             + "})();", null);
+    }
+
+    // Documento de player en iframe cross-origin (dembed/daddy y similares):
+    // el autoplay de evaluateJavascript solo corre en el main frame y no
+    // alcanza al player real — se sirve el documento por la red nativa con
+    // los headers del request original (cookies incluidas) y el script de
+    // arranque inyectado dentro. Se fuerza Accept-Encoding identity para
+    // poder modificar el HTML y se eliminan las cabeceras CSP (bloquearían
+    // el inline script; son restrictivas, quitarlas nunca rompe nada).
+    private static boolean isPlayerishDocument(String u) {
+        if (u == null) return false;
+        String path = android.net.Uri.parse(u).getPath();
+        if (path == null || path.isEmpty() || "/".equals(path)) return true;
+        if (path.matches("(?i).*\\.(php|html?|aspx?|jsp)$")) return true;
+        String last = path.substring(path.lastIndexOf('/') + 1);
+        return !last.contains(".");
+    }
+
+    private static final String INJECTED_AUTOPLAY_JS =
+        "<script>(function(){"
+        + "if(window.__pb)return;window.__pb=1;"
+        + "var sels=['.jw-icon-playback','.vjs-big-play-button','#play','.play','button.play',"
+        + "'[id*=playbtn]','[class*=playbtn]','button[class*=play]','a[class*=play]',"
+        + "'.plyr__control--overlaid','.plyr__control','[class*=play-button]'];"
+        + "var n=0;"
+        + "function tickPb(){"
+        + "  try{if(window.jwplayer){var jp=jwplayer();if(jp.getState&&jp.getState()!=='playing')jp.play(true);}}catch(e){}"
+        + "  var v=document.querySelector('video');"
+        + "  if(v&&v.paused){try{v.muted=true;var pr=v.play();if(pr&&pr.catch)pr.catch(function(){});}catch(e){}}"
+        + "  for(var i=0;i<sels.length;i++){"
+        + "    var els=document.querySelectorAll(sels[i]);"
+        + "    for(var j=0;j<els.length;j++){var b=els[j];var r=b.getBoundingClientRect();"
+        + "      if(r.width>0&&r.height>0){try{b.click();}catch(e){}}}"
+        + "  }"
+        + "  if(++n<80)setTimeout(tickPb,1500);"
+        + "}"
+        + "tickPb();"
+        + "})();</scr" + "ipt>";
+
+    private WebResourceResponse serveInjectedDocument(String u, java.util.Map<String, String> reqHeaders) {
+        java.net.HttpURLConnection conn = null;
+        try {
+            conn = (java.net.HttpURLConnection) new java.net.URL(u).openConnection();
+            conn.setConnectTimeout(10000);
+            conn.setReadTimeout(15000);
+            conn.setInstanceFollowRedirects(true);
+            if (reqHeaders != null) {
+                for (java.util.Map.Entry<String, String> e : reqHeaders.entrySet()) {
+                    String k = e.getKey();
+                    if (k == null) continue;
+                    String kl = k.toLowerCase(java.util.Locale.ROOT);
+                    // No reenviar encoding (forzamos identity para poder
+                    // modificar) ni cabeceras hop-by-hop/invalidas.
+                    if (kl.equals("accept-encoding") || kl.equals("host")
+                            || kl.equals("connection") || kl.startsWith(":")) continue;
+                    conn.setRequestProperty(k, e.getValue());
+                }
+            }
+            conn.setRequestProperty("Accept-Encoding", "identity");
+            if (conn.getResponseCode() != 200) return null;
+            String ct = conn.getContentType();
+            if (ct == null || !ct.toLowerCase(java.util.Locale.ROOT).contains("text/html")) return null;
+            java.io.InputStream in = conn.getInputStream();
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = in.read(buf)) > 0 && bos.size() < 1024 * 1024) bos.write(buf, 0, n);
+            String html = new String(bos.toByteArray(), "utf-8");
+            // CSP por meta tag tambien bloquearia el inline: fuera.
+            html = html.replaceAll("(?i)<meta[^>]+http-equiv=[\"']?content-security-policy[\"']?[^>]*>", "");
+            int idx = html.toLowerCase(java.util.Locale.ROOT).indexOf("</body>");
+            if (idx >= 0) html = html.substring(0, idx) + INJECTED_AUTOPLAY_JS + html.substring(idx);
+            else html = html + INJECTED_AUTOPLAY_JS;
+            byte[] body = html.getBytes("utf-8");
+            java.util.Map<String, String> respHeaders = new java.util.HashMap<>();
+            respHeaders.put("Access-Control-Allow-Origin", "*");
+            WebResourceResponse resp = new WebResourceResponse("text/html", "utf-8",
+                    200, "OK", respHeaders,
+                    new java.io.ByteArrayInputStream(body));
+            Log.d(TAG, "injected autoplay into player doc: " + hostOf(u));
+            return resp;
+        } catch (Exception e) {
+            Log.d(TAG, "serveInjectedDocument skip: " + e.getMessage());
+            return null;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
     }
 
     // Inyecta clicks automáticos en botones de play, detectores de <video> y un
@@ -2023,7 +2111,7 @@ public class ExoPlayerPlugin extends Plugin {
         }
     }
 
-    private void showEmbedWebView(PluginCall call, String url, String embedTitle, String embedRefererArg, boolean playbackMode, long waitUntilMs) {
+    private void showEmbedWebView(PluginCall call, String url, String embedTitle, String embedRefererArg, boolean playbackMode, long waitUntilMs, boolean noPromote) {
         Log.d(TAG, "showEmbedWebView host=" + hostOf(url) + " playback=" + playbackMode);
         Context context = getContext();
         final boolean[] resolved = {false};
@@ -2485,6 +2573,14 @@ public class ExoPlayerPlugin extends Plugin {
                         WebResourceResponse p = proxyEmbedGet(u, embedRefererArg, request.getRequestHeaders());
                         if (p != null) return p;
                     }
+                    // Player en iframe cross-origin: el autoplay del main
+                    // frame no lo alcanza — servir el documento con el script
+                    // de arranque inyectado dentro (dembed/daddy y afines).
+                    if (!request.isForMainFrame() && "GET".equalsIgnoreCase(request.getMethod())
+                            && isPlayerishDocument(u) && !isMediaRequest(u)) {
+                        WebResourceResponse inj = serveInjectedDocument(u, request.getRequestHeaders());
+                        if (inj != null) return inj;
+                    }
                     // La petición de media la hace el propio player de la
                     // página — se deja pasar y marca que el vídeo arrancó.
                     // La URL del main frame no cuenta: streamtape usa
@@ -2497,7 +2593,7 @@ public class ExoPlayerPlugin extends Plugin {
                         // sonda): una vez por URL — si ExoPlayer falla y el
                         // usuario reabre el embed, la misma URL no vuelve a
                         // promoverse (evita el bucle embed→player→embed).
-                        if (isPromotableMedia(u) && !resolved[0] && playbackPromoted.add(u)) {
+                        if (!noPromote && isPromotableMedia(u) && !resolved[0] && playbackPromoted.add(u)) {
                             java.util.Map<String, String> rh = request.getRequestHeaders();
                             if (rh != null) promoHeaders.putAll(rh);
                             String st0 = getStreamType(u);
@@ -2512,7 +2608,7 @@ public class ExoPlayerPlugin extends Plugin {
                     // procesándose"), el playlist llega tarde — cuando el
                     // iframe lo pida, promover a ExoPlayer con los headers
                     // del propio request (Referer del iframe incluido).
-                    if (!request.isForMainFrame() && "GET".equalsIgnoreCase(request.getMethod())) {
+                    if (!noPromote && !request.isForMainFrame() && "GET".equalsIgnoreCase(request.getMethod())) {
                         probePlaylist(u, request.getRequestHeaders(), promoHeaders, null,
                             (hit, st) -> mainHandler.post(() -> {
                                 if (!resolved[0]) videoBridge.promoteEmbedToPlayer(hit, st, promoHeaders);
@@ -3305,6 +3401,11 @@ public class ExoPlayerPlugin extends Plugin {
                 // las líneas se reescriben al relay igual que en serve().
                 if (serveTokenPlaylist(sock, target)) return;
             }
+            // Vía nativa genérica para todo lo demás: el relay-WebView es
+            // vulnerable a CORS/mixed-content (FCTV segmentos llanos) — si
+            // el CDN exige fingerprint de navegador, serveNativeTarget
+            // devuelve false rápido y se usa el WebView como siempre.
+            if (serveNativeTarget(sock, target)) return;
             final String reqId = java.util.UUID.randomUUID().toString();
             relaySinks.put(reqId, sock.getOutputStream());
             final String reqIdF = reqId;
@@ -3553,6 +3654,51 @@ public class ExoPlayerPlugin extends Plugin {
             }
         }
         return false;
+    }
+
+    // Sirve cualquier target del relay por petición Java nativa cuando es
+    // posible: el relay-WebView muere con TypeError Failed to fetch en CDNs
+    // que no devuelven ACAO (CORS) o cuando el segmento es http:// y la
+    // página relay es https:// (mixed content) — el caso típico son los
+    // segmentos llanos FCTV servidos por el propio host del playlist, que
+    // no llevan punteros _ctump y caían al relay-WebView con 502 seguro.
+    // Si el CDN exige fingerprint de navegador devuelve false y el flujo
+    // cae al relay-WebView como antes.
+    private boolean serveNativeTarget(java.net.Socket sock, String target) {
+        java.net.HttpURLConnection conn = null;
+        try {
+            conn = (java.net.HttpURLConnection) new java.net.URL(target).openConnection();
+            conn.setConnectTimeout(8000);
+            conn.setReadTimeout(25000);
+            conn.setRequestProperty("User-Agent", RELAY_FETCH_UA);
+            if (relayReferer != null) conn.setRequestProperty("Referer", relayReferer);
+            int code = conn.getResponseCode();
+            if (code != 200) {
+                Log.d(TAG, "native relay skip: http " + code + " " + hostOf(target));
+                return false;
+            }
+            java.io.InputStream in = conn.getInputStream();
+            java.io.OutputStream out = sock.getOutputStream();
+            String mime = conn.getContentType();
+            if (mime == null || mime.isEmpty()) mime = "video/mp2t";
+            int clen = conn.getContentLength();
+            String hdr = "HTTP/1.1 200 OK\r\nContent-Type: " + mime
+                    + (clen > 0 ? "\r\nContent-Length: " + clen : "")
+                    + "\r\nConnection: close\r\n\r\n";
+            out.write(hdr.getBytes("ISO-8859-1"));
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            out.flush();
+            out.close();
+            Log.d(TAG, "native relay served: " + hostOf(target));
+            return true;
+        } catch (Exception e) {
+            Log.d(TAG, "native relay skip: " + e.getMessage());
+            return false;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
     }
 
     // Sirve el playlist firmado /token-… por petición Java y reescribe las

@@ -77,16 +77,16 @@ const CHANNELS = [hdfull, animeflvone, animeyt, monoschinos, pelispedia, pelispl
 // - grantorrent: .zip/.foo/.mov/.net/.one sin DNS; los .lol/.wf actuales
 //   son dominios aparcados (parklogic).
 // RepelisHD se reactivó migrando a CineHDPlus (cinehdplus.work + playlatinsrc).
-const DEAD_CHANNEL_IDS = new Set(['gnulatv', 'doramaexpress', 'entrepeliculasyseries', 'pelisgratishd', 'pelisplushd', 'grantorrent',
+const DEAD_CHANNEL_IDS = new Set(['gnulatv', 'doramaexpress', 'entrepeliculasyseries', 'pelisgratishd', 'pelisplushd',
   // sololatino: ficha/búsqueda/episodios OK pero sus players son embed69 por
   // episodio (tt{id}-SxE) y el token api/player-url exige CSRF — 0 streams.
   'sololatino',
   // Auditoría nov/2026 (3 fichas por canal):
   // - pelispedia: catálogo y búsqueda timeout >25s — sitio caído/colgado.
   // - bloghorror: mismo timeout en catálogo y búsqueda — sitio caído.
-  // - repelishd: cinehdplus.work responde (catálogo/búsqueda OK) pero devuelve
-  //   0 streams en las 3 fichas — entradas vacías.
-  'pelispedia', 'bloghorror', 'repelishd'])
+  // grantorrent y repelishd re-habilitados (27-11-2026): Alfa confirma dominios
+  // vivos grantorrent.zip y cinehdplus.surf — la auditoría desde el Pixel decide.
+  'pelispedia', 'bloghorror'])
 
 // Canales torrent: se desactivan con el ajuste "Búsquedas torrent" de
 // Settings (octostream_torrent_search). Apagado = no se consultan los sitios
@@ -1024,10 +1024,29 @@ async function resolveStreams(streams, onBatch, context = {}) {
     return []
   }
 
+  // Timeout por embed: un host muerto que no resetea la conexión (o un
+  // resolver que itera mirrors caídos) colgaba resolveOne para siempre y el
+  // timeout por canal descartaba TODOS los streams del canal — incluidos los
+  // ya resueltos. Al expirar, el embed se emite sin resolver: el WebView de
+  // reproducción aún puede abrirlo (es el fallback natural).
+  const RESOLVE_ONE_TIMEOUT_MS = 6000
+  const resolveOneWithTimeout = (s) => Promise.race([
+    resolveOne(s),
+    new Promise(res => setTimeout(() => {
+      logWarn(`[Plurtasko] resolveOne timeout (${hostOf(s.url || '')}) — emitido como embed sin resolver`)
+      const embedHost = (() => { try { return new URL(s.url).origin } catch { return '' } })()
+      const headers = {
+        'User-Agent': 'Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
+        ...(embedHost ? { Referer: embedHost + '/', Origin: embedHost } : {}),
+      }
+      res([{ ...s, streamType: 'embed', originalUrl: s.url, headers }])
+    }, RESOLVE_ONE_TIMEOUT_MS))
+  ])
+
   // Process embeds in parallel batches, emitting as they arrive
   for (let i = 0; i < embedStreams.length; i += CONCURRENCY) {
     const batch = embedStreams.slice(i, i + CONCURRENCY)
-    const batchResults = await Promise.all(batch.map(s => resolveOne(s)))
+    const batchResults = await Promise.all(batch.map(s => resolveOneWithTimeout(s)))
     for (const results of batchResults) {
       expanded.push(...results)
     }
@@ -1196,7 +1215,7 @@ export const plurtaskoFactory = (config) => {
 
         // Buscar en todos los canales en paralelo y emitir streams progresivamente
         let allStreams = []
-        const channelPromises = candidates.map(async ch => {
+        const runStreamChannel = async (ch) => {
           try {
             // Intentar búsqueda con el nombre localizado
             let items = await ch.search({ query: name, type, originalName })
@@ -1529,7 +1548,22 @@ export const plurtaskoFactory = (config) => {
             noteChannelError(ch.id)
             logWarn(`[Plurtasko] Channel ${ch.id} failed:`, String(e?.message || e))
           }
-        })
+        }
+
+        // Timeout por canal: un canal colgado (reintentos, host muerto que no
+        // resetea, CF interminable) no puede comerse el presupuesto de 15s del
+        // PluginManager y arrastrar a TODOS los demás canales — antes un solo
+        // canal lento dejaba la búsqueda entera sin enlaces.
+        const CHANNEL_STREAMS_TIMEOUT_MS = 10000
+        const channelPromises = candidates.map(ch =>
+          Promise.race([
+            runStreamChannel(ch),
+            new Promise(res => setTimeout(() => {
+              console.warn(`[Plurtasko] Channel ${ch.id} timeout (${CHANNEL_STREAMS_TIMEOUT_MS}ms) — canal descartado`)
+              res()
+            }, CHANNEL_STREAMS_TIMEOUT_MS))
+          ])
+        )
 
         // Torrentio ES: providers españoles (MejorTorrent, Wolfmax4k,
         // Cinecalidad) por IMDb ID — la API no busca por nombre, así que

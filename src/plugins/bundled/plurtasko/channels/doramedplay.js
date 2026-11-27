@@ -4,7 +4,7 @@ import { httpGetText } from '../../../../utils/httpClient.js'
 import { findSingleMatch, findMultipleMatches, normalizeServer } from '../scraper.js'
 import { detectLangFromText } from '../meta.js'
 
-const HOST = 'https://doramedplay.com/'
+const HOST = 'https://doramedplay.net/'
 const DESKTOP_HEADERS = {
   'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/137.0.0.0 Safari/537.36',
 }

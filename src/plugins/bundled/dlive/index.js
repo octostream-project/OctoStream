@@ -175,25 +175,11 @@ function toItem(e, catId) {
 
 // ─── Stream resolution ───────────────────────────────────────────────────────
 
-// El player real vive en dembed.st/premiumtv/daddy.php?id=N — watch.php y
-// stream-N.php son solo wrappers de anuncios que lo iframean en cadena (el
-// WebView acababa mostrando publicidad y el vídeo nacía en un iframe de
-// tercer nivel, fuera del alcance del resolver). El host del player es el
-// mismo para todos los canales; se extrae de una página stream-N y se
-// cachea para resistir rotaciones de dominio.
-let playerBaseCache = null // { ts, base } — base = "https://host/premiumtv/daddy.php"
-async function resolvePlayerBase(base, signal) {
-  if (playerBaseCache && Date.now() - playerBaseCache.ts < BASE_TTL) return playerBaseCache.base
-  try {
-    const html = await httpGetText(`${base}/stream/stream-1.php`, UA, shortSignal(signal, 8000))
-    const m = String(html || '').match(/<iframe[^>]*src="(https?:\/\/[^/]+\/[^"?]*daddy\.php)\?id=\d+"/)
-    if (m) {
-      playerBaseCache = { ts: Date.now(), base: m[1] }
-      return m[1]
-    }
-  } catch { /* fallthrough — se usa el fallback stream-N */ }
-  return null
-}
+// El player real (dembed…/premiumtv/daddy.php) exige estar DENTRO de un
+// iframe: cargado como documento top-level muestra "this player only works
+// when embedded" y no reproduce. Los enlaces van por tanto a stream-N.php
+// (el embedder legítimo — un solo wrapper de anuncios en vez de los dos de
+// watch.php), nunca directos a daddy.php.
 
 // watchlivelive.php expone el m3u8 firmado en el iframe (sin JS) → HLS directo.
 // watch.php / watchextra / stream-N son players ofuscados → embed (la app los
@@ -204,13 +190,6 @@ async function resolveEventStreams(item, signal) {
   // (admin/delta/foxtrot… Stream) se ocultan cuando hay al menos un canal
   // nombrado — usableLinks los conserva solo si TODOS lo son.
   const links = usableLinks(item._links)
-  // Base del player real (dembed…/daddy.php): una sola sonda por tanda —
-  // watch.php?id=N se enlaza directo al documento del player, saltando los
-  // dos wrappers de anuncios que impedían la resolución en el WebView.
-  const hasWatchLinks = links.some(l => /watch\.php\?id=\d+/.test(l.url))
-  const playerBase = hasWatchLinks && baseCache?.base
-    ? await resolvePlayerBase(baseCache.base, signal).catch(() => null)
-    : null
   // Los jobs corren en paralelo pero el resultado se coloca en el índice
   // original: sortLinks ya puso los canales con nombre real antes que los
   // códigos genéricos de respaldo (admin/delta/foxtrot…) — si se empujara al
@@ -250,13 +229,10 @@ async function resolveEventStreams(item, signal) {
     // Player web (ofuscado) o watchlivelive no resuelto → embed fallback.
     // Los players sirven el m3u8 firmado con Turnstile SOLO a su propio
     // documento — la URL extraída da 403 en ExoPlayer, así que van directo
-    // al WebView playback (relay a través del documento).
-    // watch.php?id=N → daddy.php?id=N directo cuando conocemos el host del
-    // player; si no, al menos al stream-N.php (un wrapper menos).
-    const idM = link.url.match(/watch\.php\?id=(\d+)/)
-    const playerUrl = playerBase && idM
-      ? `${playerBase}?id=${idM[1]}`
-      : rewriteToPlayer(link.url)
+    // al WebView playback (relay a través del documento). watch.php?id=N →
+    // stream-N.php: el embedder legítimo del player (daddy.php cargado
+    // directo se niega — exige estar en iframe).
+    const playerUrl = rewriteToPlayer(link.url)
     const wvPlayback = /watch\.php|\/stream\/|watchextra|watchplus|\/plus\b|daddy\.php|premiumtv/i.test(playerUrl)
     // Códigos genéricos de respaldo (isGenericLabel) sin nombre real: el
     // proveedor ya no da el canal, así que se numeran en vez de mostrar la
@@ -272,6 +248,7 @@ async function resolveEventStreams(item, signal) {
       isLive: true,
       _noCache: true,
       _wvPlayback: wvPlayback || undefined,
+      _wvOnly: wvPlayback || undefined,
     }
   })
   await Promise.all(jobs)
