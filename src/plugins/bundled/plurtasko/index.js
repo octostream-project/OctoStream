@@ -1523,6 +1523,72 @@ export const plurtaskoFactory = (config) => {
             }
             console.log(`[Plurtasko] Channel ${ch.id}: ${rawStreams?.length || 0} streams for "${name}"${season ? ` S${season}E${episode || ''}` : ''}`)
 
+            // Variantes de idioma del mismo anime: monoschinos y otros indexan
+            // "Naruto" (sub) y "Naruto Latino" / "Naruto Castellano" como
+            // entradas separadas, y el matching por título solo elige UNA —
+            // casi siempre la sub exacta — así el latino/castellano nunca se
+            // resolvía aunque existiera en la web. Resolver también las
+            // variantes del mismo título base y etiquetar sus streams con el
+            // idioma de la variante cuando no traen uno propio.
+            if (items.length > 1 &&
+                (isEpisodicType(type) || type === CONTENT_TYPES.MOVIE)) {
+              try {
+                const stripLangSuffix = s => (s || '').toLowerCase()
+                  .replace(/\(?\s*(?:audio\s*)?(?:latino|castellano|español|espanol|spanish|subtitulad[oa]s?|sub)\s*\)?/gi, ' ')
+                  .replace(/[^a-z0-9]+/g, ' ')
+                  .replace(/\s+/g, ' ').trim()
+                const langVariantOf = s => {
+                  const l = ` ${(s || '').toLowerCase()} `
+                  if (/castellano|español|espanol/.test(l)) return 'Esp'
+                  if (/latino/.test(l)) return 'Lat'
+                  return ''
+                }
+                const baseKey = stripLangSuffix(match.name) || stripLangSuffix(match.title)
+                if (baseKey && baseKey.length > 2) {
+                  const variants = items
+                    .filter(it => it !== match && !idRejected.has(it) &&
+                      langVariantOf(it.name) && stripLangSuffix(it.name) === baseKey)
+                    .slice(0, 2)
+                  for (const variant of variants) {
+                    try {
+                      let vStreams = null
+                      const vMeta = ch.getMeta ? await ch.getMeta({ id: variant.id, type }) : null
+                      const vEps = vMeta?.episodes || []
+                      let vEp = null
+                      if (vEps.length) {
+                        if (season != null) {
+                          let absEp = episode || 1
+                          if (seasonsList && season > 1) {
+                            for (const s of seasonsList) {
+                              if (s.seasonNumber < season) absEp += (s.episodeCount || 0)
+                            }
+                          }
+                          vEp = vEps.find(e => e.episode === absEp) || vEps.find(e => e.episode === episode)
+                        }
+                        if (!vEp) vEp = vEps[0]
+                      }
+                      if (vEp?.id) {
+                        vStreams = await ch.getStreams({ type, id: vEp.id, debridEnabled })
+                      } else {
+                        vStreams = await ch.getStreams({ type, id: variant.id, season, episode, debridEnabled })
+                      }
+                      if (vStreams?.length) {
+                        const vLang = langVariantOf(variant.name)
+                        for (const st of vStreams) {
+                          if (vLang && !st.lang) {
+                            st.lang = vLang
+                            if (st.name && !st.name.includes(`(${vLang})`)) st.name = `${st.name} (${vLang})`
+                          }
+                        }
+                        rawStreams = (rawStreams || []).concat(vStreams)
+                        console.log(`[Plurtasko] Channel ${ch.id}: ${vStreams.length} streams from lang variant "${variant.name}"`)
+                      }
+                    } catch { /* una variante rota no afecta al match principal */ }
+                  }
+                }
+              } catch { /* ignorado */ }
+            }
+
             if (!rawStreams || rawStreams.length === 0) return
 
             // Etiquetar cada stream con el id del canal de origen (interno, no visible)
