@@ -440,7 +440,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
           setResolvingEmbed(true)
           lastPlayAt = Date.now()
           setPlaybackStateListener(onEmbedState) // stopPlayback() lo limpia
-          return playEmbed(stream.url, title || '', embedReferer, true, embedWaitUntil).then(result => {
+          return playEmbed(stream.url, title || '', embedReferer, true, embedWaitUntil, stream._wvOnly).then(result => {
             if (embedCancelled) return
             setResolvingEmbed(false)
             if (result?.status === 'closed') {
@@ -524,6 +524,10 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
         // extraída da 403 en ExoPlayer directo — ir directo al relay local
         // (ExoPlayer + WebView-origin fetch) y solo si falla, al WebView.
         if (stream._wvPlayback) {
+          if (stream._wvOnly) {
+            openWebViewPlayback()
+            return () => { embedCancelled = true; setPlaybackStateListener(null); setPlayerOpen(false); stopPlayback().catch(() => {}) }
+          }
           queueMicrotask(() => { if (!embedCancelled) setResolvingEmbed(true) })
           resolveEmbed(stream.url, 15000, embedReferer).then(res => {
             if (embedCancelled) return

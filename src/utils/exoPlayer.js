@@ -499,7 +499,7 @@ export async function isDesktopPlayerAvailable() {
  * @param {string} title - Title for the player
  * @returns {Promise<{status: string, url?: string, streamType?: string}>}
  */
-export async function playEmbed(url, title = '', referer = '', playback = false, waitUntil = 0) {
+export async function playEmbed(url, title = '', referer = '', playback = false, waitUntil = 0, noPromote = false) {
   if (!isAndroidNative()) {
     // Electron: ventana BrowserWindow propia (electron/embed.cjs) — misma
     // superficie: playback:true reproduce dentro de la ventana hasta que el
@@ -524,6 +524,7 @@ export async function playEmbed(url, title = '', referer = '', playback = false,
     referer: safeRef || undefined,
     playback: playback === true,
     waitUntil: waitUntil || 0,
+    noPromote: noPromote === true,
   })
 }
 

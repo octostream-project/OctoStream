@@ -12,7 +12,7 @@ import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, postJson, decodeEntities, absoluteUrl } from '../http.js'
 import { findSingleMatch, findMultipleMatches, normalizeServer, detectServerFromUrl } from '../scraper.js'
 
-const HOST = 'https://cinehdplus.work/'
+const HOST = 'https://cinehdplus.surf/'
 const PLAYER = 'https://playlatinsrc.co'
 
 const VERSION_LANG = { castellano: 'ESP', latino: 'LAT', subtitulado: 'VOSE' }

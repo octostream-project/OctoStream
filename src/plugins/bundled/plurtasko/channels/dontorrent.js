@@ -15,7 +15,8 @@ import { extractQualityFromText, detectLangFromText } from '../meta.js'
 // its numeric id rotates over time; the official dontorrent.* domain rotates
 // TLDs weekly (supply → cloud → dad → city…).
 const HOSTS = [
-  'https://dontorrent.meme/',
+  // Alfa (26-11-2026): dontorrent.shopping es el vivo; .meme está en su black_list.
+  'https://dontorrent.shopping/',
   'https://4144-don.mirror.pm/',
   'https://dontorrent.city/',
   'https://dontorrent.supply/',

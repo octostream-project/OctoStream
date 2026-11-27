@@ -39,16 +39,15 @@ const HDFULL_HEADERS = {
   'Accept-Language': 'es-ES,es;q=0.9,en;q=0.8',
 }
 
-// Try multiple domains since HDFull changes frequently
+// Try multiple domains since HDFull changes frequently.
+// Orden vivo según Alfa (26-11-2026): love, today, org, www3.one, sbs —
+// el resto (one, new.one, buzz) están en su black_list.
 const DOMAINS = [
-  'https://hdfull.today/',
   'https://hdfull.love/',
-  'https://hdfull.sbs/',
-  'https://www3.hdfull.one/',
-  'https://hdfull.buzz/',
+  'https://hdfull.today/',
   'https://hdfull.org/',
-  'https://hdfull.one/',
-  'https://new.hdfull.one/',
+  'https://www3.hdfull.one/',
+  'https://hdfull.sbs/',
 ]
 
 // Recuerda el último dominio vivo entre sesiones (rota de TLD constante —
@@ -484,6 +483,9 @@ export const hdfull = {
     }
     const url = absoluteUrl(path, activeDomain)
     const html = await fetchHdfull(url, activeDomain)
+    // Diagnóstico temporal en warn (console.log se elimina en producción):
+    // sin esto los fallos de extracción son invisibles en logcat.
+    console.warn(`[HDFull diag] getStreams url=${url} html=${html ? html.length : 0}`)
     if (!html) return []
 
     // Get decryption key from jquery.hdfull.view.min.js (Balandro pattern).
@@ -530,7 +532,7 @@ export const hdfull = {
       const decrypted = obfs(decoded, 126 - key)
       const data = JSON.parse(decrypted)
 
-      console.log(`[HDFull] Decrypted ${data.length} streams`)
+      console.warn(`[HDFull diag] key=${key} decrypted=${Array.isArray(data) ? data.length : 'no-array'} firstKeys=${Array.isArray(data) && data[0] ? Object.keys(data[0]).join(',') : '-'}`)
 
       for (const match of data) {
         if (!match.provider || !PROVIDERS[match.provider]) continue
@@ -560,6 +562,7 @@ export const hdfull = {
       console.warn('[HDFull] Decryption failed:', e?.message || e)
     }
 
+    console.warn(`[HDFull diag] streams finales=${streams.length}`)
     return streams
   },
 
