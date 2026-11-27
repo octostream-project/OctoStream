@@ -163,23 +163,36 @@ export const animegratis = {
     return eps
   },
 
-  async getStreams({ id }) {
+  async getStreams({ id, episode }) {
     let url = id.replace(/^animegratis:/, '')
     let html = await fetchHtml(url)
     if (!html) return []
 
-    // Si la id es la ficha del anime (película o episodio 1 implícito),
-    // seguir al primer episodio — las películas también cuelgan de episodio-1.
+    // Si la id es la ficha del anime, construir la URL del episodio pedido
+    // directamente por convención (/anime/<slug>/episodio-N) — si no, el
+    // episodio 1. Las películas también cuelgan de episodio-1.
     if (!/episodio-\d+/.test(url)) {
-      const ep1 = findSingleMatch(html, 'href="(/anime/[a-z0-9-]+/episodio-1)"')
-      if (!ep1) return []
-      url = absoluteUrl(ep1, HOST)
+      const slug = (url.match(/\/anime\/([a-z0-9-]+?)(?:-anime)?\/?$/) || [])[1]
+      if (!slug) return []
+      const n = Number(episode) > 0 ? Number(episode) : 1
+      url = `${HOST}anime/${slug}/episodio-${n}`
       html = await fetchHtml(url)
-      if (!html) return []
+      if (!html || !html.includes('player-ui-data')) {
+        // Fallback: enlazar desde la ficha por si el slug difiere
+        const base = await fetchHtml(id.replace(/^animegratis:/, ''))
+        const epHref = base && findSingleMatch(base, `href="(/anime/[a-z0-9-]+/episodio-${n})"`)
+        if (!epHref) return []
+        url = absoluteUrl(epHref, HOST)
+        html = await fetchHtml(url)
+        if (!html) return []
+      }
     }
 
     const m = html.match(/<script id="player-ui-data" type="application\/json">([\s\S]*?)<\/script>/)
-    if (!m) return []
+    if (!m) {
+      console.warn(`[AnimeGratis diag] sin player-ui-data en ${url} html=${html.length}`)
+      return []
+    }
     let data = null
     try { data = JSON.parse(m[1]) } catch { return [] }
     if (!data?.groups) return []
@@ -204,6 +217,7 @@ export const animegratis = {
     // Ordenar grupos: castellano → latino → sub
     const langKeys = Object.keys(data.groups).sort((a, b) =>
       (GROUP_ORDER[a] ?? 9) - (GROUP_ORDER[b] ?? 9))
+    console.warn(`[AnimeGratis diag] ${url} grupos=${langKeys.join(',')}`)
 
     for (const langKey of langKeys) {
       const lang = LANG_BY_GROUP[langKey] || ''
@@ -217,6 +231,7 @@ export const animegratis = {
       }
     }
 
+    console.warn(`[AnimeGratis diag] streams finales=${streams.length} url=${url}`)
     return streams
   },
 }

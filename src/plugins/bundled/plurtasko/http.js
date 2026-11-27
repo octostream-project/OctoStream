@@ -106,6 +106,20 @@ async function fetchViaPublicProxies(url, signal) {
   }
 }
 
+// Jina y proxies públicos en carrera: los resultados vacíos se tratan como
+// derrota para que el primer contenido válido gane sin esperar al lento.
+async function raceJinaAndProxies(url, signal) {
+  const need = async (p) => { const r = await p; if (!r) throw new Error('empty'); return r }
+  try {
+    return await Promise.any([
+      need(fetchViaJina(url, signal)),
+      need(fetchViaPublicProxies(url, signal)),
+    ])
+  } catch {
+    return ''
+  }
+}
+
 // When a judicial/ISP block is detected (LaLiga/Telefónica interception page,
 // connection hijack, timeout), prefer the WARP tunnel over public proxies:
 // once connected, the app-wide HTTP proxy routes retries through Cloudflare.
@@ -347,10 +361,11 @@ async function fetchHtmlInner(url, signal, extraHeaders) {
     // Don't mark as down: Cloudflare challenges are intermittent, not downtime.
     if (status === 'cloudflare' || status === 'ratelimit') {
       console.log(`[Plurtasko] ${hostOf(url)} → ${status}, trying public proxies...`)
-      // Jina is the reliable fallback for Cloudflare pages: public CORS
-      // proxies often hang or return another challenge page. Try it first so
-      // provider parsers can receive the converted page without waiting.
-      const proxied = await fetchViaJina(url, signal) || await fetchViaPublicProxies(url, signal)
+      // Jina y los proxies públicos en paralelo: jina convierte bien las
+      // páginas Cloudflare pero puede tardar 8-20s y solo eso ya revienta el
+      // presupuesto de 10s del canal (animegratis). Los proxies suelen
+      // responder en 1-3s cuando funcionan — el primero válido gana.
+      const proxied = await raceJinaAndProxies(url, signal)
       if (proxied) return proxied
       // Proxy also failed — return empty but DON'T mark as down
       // (Cloudflare may let the next request through)
@@ -382,7 +397,7 @@ async function fetchHtmlInner(url, signal, extraHeaders) {
 
     if (status === 'cloudflare' || status === 'ratelimit') {
       console.log(`[Plurtasko] ${hostOf(url)} → ${status} (${e?.message || e}), trying Jina...`)
-      const proxied = await fetchViaJina(url, signal) || await fetchViaPublicProxies(url, signal)
+      const proxied = await raceJinaAndProxies(url, signal)
       if (proxied) return proxied
       return ''
     }
