@@ -61,7 +61,12 @@ export const animegratis = {
     const text = await fetchHtml(url)
     if (!text) return []
     let data = null
-    try { data = JSON.parse(text) } catch { return [] }
+    // Si el HTML vino del scrape WebView, la respuesta JSON llega envuelta
+    // en <html><body><pre>…</pre> — extraer del primer { al último }.
+    const jsonStart = text.indexOf('{')
+    const jsonEnd = text.lastIndexOf('}')
+    const jsonText = jsonStart >= 0 && jsonEnd > jsonStart ? text.slice(jsonStart, jsonEnd + 1) : text
+    try { data = JSON.parse(jsonText) } catch { return [] }
     const list = Array.isArray(data?.animes) ? data.animes : []
     const items = []
     for (const it of list) {

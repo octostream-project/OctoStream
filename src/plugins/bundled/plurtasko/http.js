@@ -120,6 +120,74 @@ async function raceJinaAndProxies(url, signal) {
   }
 }
 
+// Scraping vía WebView oculto (Android nativo): la pila TLS es la de un
+// navegador real y los challenges gestionados de Cloudflare se resuelven
+// solos — única vía fiable para webs como animegratis, cuyas páginas HTML
+// no pasan ni directo (403/challenge) ni por proxies públicos (bloqueadas)
+// ni por jina (markdown sin los scripts de players). Un solo WebView en
+// nativo: serializar aquí en JS con una cadena de promesas.
+let wvScraperChain = Promise.resolve()
+function enqueueWebViewScrape(task) {
+  const p = wvScraperChain.then(task, task)
+  wvScraperChain = p.catch(() => {})
+  return p
+}
+
+// Hosts cuyo scrape terminó en challenge insalvable: cache negativo de 5 min
+// para no envenenar la cola serializada con reintentos condenados.
+const wvChallengedHosts = new Map()
+const WV_CHALLENGE_CACHE_MS = 5 * 60 * 1000
+
+async function fetchViaWebView(url, timeoutMs = 12000, state = null) {
+  if (!isAndroidNative()) return ''
+  let host = ''
+  try { host = new URL(url).hostname } catch { return '' }
+  const challengedAt = wvChallengedHosts.get(host)
+  if (challengedAt && Date.now() - challengedAt < WV_CHALLENGE_CACHE_MS) return ''
+  try {
+    console.warn(`[Plurtasko] WebView scrape start: ${hostOf(url)}`)
+    const { default: WebViewScraper } = await import('@optopus/webview-scraper')
+    const res = await enqueueWebViewScrape(() => {
+      // La carrera pudo ganarla un proxy mientras esperaba en cola — no
+      // ocupar el WebView con un scrape que ya nadie necesita.
+      if (state && !state.active) return { html: '', challenged: false, skipped: true }
+      return WebViewScraper.fetchHtml({ url, timeoutMs })
+    })
+    const html = res?.html || ''
+    if (res?.challenged) wvChallengedHosts.set(host, Date.now())
+    // Aceptar por tamaño + flag de challenge del lado nativo: classifyResponse
+    // descarta páginas REALES ya pasadas porque CF inyecta scripts con
+    // strings tipo cf-chl en el HTML final (latanime 83KB daba falso thin).
+    if (html.length > 2000 && !res?.challenged) {
+      console.warn(`[Plurtasko] WebView scrape OK: ${hostOf(url)} len=${html.length}`)
+      return html
+    }
+    if (!res?.skipped) {
+      console.warn(`[Plurtasko] WebView scrape thin: ${hostOf(url)} len=${html.length} challenged=${res?.challenged}`)
+    }
+  } catch (err) {
+    console.warn(`[Plurtasko] WebView scrape fail: ${hostOf(url)} — ${err?.message || err}`)
+  }
+  return ''
+}
+
+// WebView y jina+proxies en carrera: el primero con HTML válido gana. El
+// state compartido desactiva la tarea encolada si los proxies ganan antes
+// de que el WebView (serializado) llegue a ejecutarla.
+async function raceWebViewAndProxies(url, signal) {
+  const need = async (p) => { const r = await p; if (!r) throw new Error('empty'); return r }
+  const state = { active: true }
+  const wvPromise = fetchViaWebView(url, 12000, state).finally(() => { state.active = false })
+  try {
+    return await Promise.any([
+      need(wvPromise),
+      need(raceJinaAndProxies(url, signal)),
+    ])
+  } catch {
+    return ''
+  }
+}
+
 // When a judicial/ISP block is detected (LaLiga/Telefónica interception page,
 // connection hijack, timeout), prefer the WARP tunnel over public proxies:
 // once connected, the app-wide HTTP proxy routes retries through Cloudflare.
@@ -309,6 +377,15 @@ export async function fetchHtml(url, signal, extraHeaders) {
   return promise
 }
 
+// Hosts que van WebView-first: su Cloudflare rechaza al cliente nativo de
+// TODAS las formas observadas (403, body-challenge con 200, timeouts) y los
+// proxies públicos/jina también fallan o devuelven markdown inútil — el
+// fetch directo solo malgasta segundos del presupuesto del canal. En el
+// WebView el challenge se resuelve una vez y la cookie cf_clearance queda
+// en el jar del WebView, así que las páginas siguientes del mismo host
+// cargan ya sin challenge (~1-2s).
+const WEBVIEW_FIRST_HOSTS = new Set(['animegratis.net'])
+
 async function fetchHtmlInner(url, signal, extraHeaders) {
   // Skip domains known to be permanently blocked (403)
   try {
@@ -316,6 +393,11 @@ async function fetchHtmlInner(url, signal, extraHeaders) {
     if (BLOCKED_DOMAINS.has(host)) {
       console.log(`[Plurtasko] Skipping ${hostOf(url)} (permanently blocked)`)
       return ''
+    }
+    if (WEBVIEW_FIRST_HOSTS.has(host) && isAndroidNative()) {
+      const wv = await fetchViaWebView(url)
+      if (wv) return wv
+      // Si el scrape no produjo, seguir el flujo normal como último recurso
     }
   } catch { /* ignorado */ }
 
@@ -360,13 +442,12 @@ async function fetchHtmlInner(url, signal, extraHeaders) {
     // Cloudflare or rate limit → try public proxies (raw HTML), then r.jina.ai.
     // Don't mark as down: Cloudflare challenges are intermittent, not downtime.
     if (status === 'cloudflare' || status === 'ratelimit') {
-      console.log(`[Plurtasko] ${hostOf(url)} → ${status}, trying public proxies...`)
-      // Jina y los proxies públicos en paralelo: jina convierte bien las
-      // páginas Cloudflare pero puede tardar 8-20s y solo eso ya revienta el
-      // presupuesto de 10s del canal (animegratis). Los proxies suelen
-      // responder en 1-3s cuando funcionan — el primero válido gana.
-      const proxied = await raceJinaAndProxies(url, signal)
-      if (proxied) return proxied
+      console.log(`[Plurtasko] ${hostOf(url)} → ${status}, trying WebView scrape...`)
+      // WebView oculto primero: TLS de navegador real y HTML íntegro (jina lo
+      // devuelve en markdown y los proxies públicos suelen caer en el mismo
+      // challenge). Si no está disponible o falla, carrera jina+proxies.
+      const raced = await raceWebViewAndProxies(url, signal)
+      if (raced) return raced
       // Proxy also failed — return empty but DON'T mark as down
       // (Cloudflare may let the next request through)
       return ''
@@ -396,9 +477,11 @@ async function fetchHtmlInner(url, signal, extraHeaders) {
     }
 
     if (status === 'cloudflare' || status === 'ratelimit') {
-      console.log(`[Plurtasko] ${hostOf(url)} → ${status} (${e?.message || e}), trying Jina...`)
-      const proxied = await raceJinaAndProxies(url, signal)
-      if (proxied) return proxied
+      console.log(`[Plurtasko] ${hostOf(url)} → ${status} (${e?.message || e}), trying WebView scrape...`)
+      // Igual que en el success-path: el 403 de Cloudflare llega aquí como
+      // excepción ("HTTP 403"), así que el WebView oculto va primero también.
+      const raced = await raceWebViewAndProxies(url, signal)
+      if (raced) return raced
       return ''
     }
 

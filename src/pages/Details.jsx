@@ -1541,15 +1541,26 @@ export default function Details() {
     return epList
   })()
 
-  // Compute next episode for the autoplay popup (Netflix-style)
-  const nextEpisode = (() => {
+  // Compute next episode for the autoplay popup (Netflix-style).
+  // Memoizado: antes era un IIFE — objeto nuevo en CADA render de Details
+  // (los updates de progreso re-renderizan cada pocos segundos durante la
+  // reproducción). Eso re-ejecutaba el efecto de VideoPlayer que empuja
+  // setNextEpisode al nativo, y el nativo hace dismissNextEpPopup() en cada
+  // llamada: la cuenta atrás del popup moría a mitad y el autoplay del
+  // siguiente episodio quedaba errático (a veces recargaba/repitía).
+  const nextEpisode = useMemo(() => {
     if (!episodeList || !selectedEpisode) return null
     const currentIdx = episodeList.findIndex(ep =>
       ep.season === selectedEpisode.season && ep.episode === selectedEpisode.episode
     )
     if (currentIdx === -1 || currentIdx >= episodeList.length - 1) return null
-    return episodeList[currentIdx + 1]
-  })()
+    const candidate = episodeList[currentIdx + 1]
+    // Guarda anti-repetición: con episodios duplicados en la lista (algunas
+    // fuentes repiten entradas) el "siguiente" puede ser el MISMO episodio
+    // que suena — en ese caso no hay siguiente real.
+    if (candidate.season === selectedEpisode.season && candidate.episode === selectedEpisode.episode) return null
+    return candidate
+  }, [episodeList, selectedEpisode])
 
   // Props memoizadas para VideoPlayer: antes se creaban inline en el JSX
   // (meta/episodes/onPlayNext nuevos en CADA render de Details). Como Details
