@@ -20,6 +20,7 @@ import { enrichLogos } from '../../../utils/sofascore.js'
 // Candidate domains — the service rotates often; first one answering with
 // schedule markup wins and is cached. dlive.sx/dlstreams.st ya no resuelven
 // DNS; el servicio vive ahora en thedaddy.* (dlhd.st redirige ahí).
+// dlive.tv comprobado 2026-11: dominio aparcado ("Service Discontinued").
 const BASE_CANDIDATES = [
   'https://thedaddy.li',
   'https://thedaddy.pk',

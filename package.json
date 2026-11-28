@@ -36,6 +36,7 @@
     "@octostream/youtube": "file:capacitor-plugins/youtube",
     "@optopus/app-updater": "file:capacitor-plugins/app-updater",
     "@optopus/sync-server": "file:capacitor-plugins/sync-server",
+    "@optopus/webview-scraper": "file:capacitor-plugins/webview-scraper",
     "lucide-react": "^0.400.0",
     "qrcode": "^1.5.4",
     "react": "^19.3.0",

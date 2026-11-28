@@ -1,0 +1,15 @@
+{
+  "name": "@optopus/webview-scraper",
+  "version": "1.0.0",
+  "description": "Hidden WebView HTML scraping for Cloudflare-protected sites",
+  "main": "src/index.js",
+  "types": "src/index.d.ts",
+  "dependencies": {
+    "@capacitor/core": "^6.0.0"
+  },
+  "capacitor": {
+    "android": {
+      "src": "android"
+    }
+  }
+}
