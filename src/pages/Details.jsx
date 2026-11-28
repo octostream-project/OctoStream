@@ -1296,25 +1296,16 @@ export default function Details() {
           const savedStream = savedServer ? playableEp.find(s => (s.server || s.pluginName) === savedServer) : null
           const bestStream = savedStream || sortByLangPriority(playableEp)[0]
           console.log(`[Details] Autoplay (60s): will play "${bestStream?.server || bestStream?.pluginName}" (${parseStreamLang(bestStream) || 'no lang'}) for "${meta.name} S${ep.season}E${ep.episode}"`)
-          if (fromAutoplay || forcePlay) {
-            // El usuario ya ha pulsado "Continuar" en el popup nativo/web:
-            // reproducir inmediatamente, sin volver a esperar 60 segundos.
-            if (stale()) return
-            setResumeTime(resumeAt != null ? resumeAt : 0)
-            // El guard anti-doble-disparo se libera cuando la transición
-            // termina (handlePlay resuelve). Si quedara en true, ningún
-            // ended/popup posterior volvería a avanzar de episodio.
-            Promise.resolve(handlePlay(bestStream, true, epStreams))
-              .then(() => { if (!stale()) nextEpisodeTriggeredRef.current = false })
-          } else {
-            // Autoplay inicial diferido: permite elegir otro stream durante 60s.
-            scheduleAutoplay(() => {
-              if (stale()) return
-              setResumeTime(resumeAt != null ? resumeAt : 0)
-              Promise.resolve(handlePlay(bestStream, true, epStreams))
-                .then(() => { if (!stale()) nextEpisodeTriggeredRef.current = false })
-            })
-          }
+          // Antes había un autoplay diferido de 60s para clics manuales:
+          // el usuario abría la ficha, seguía navegando y al minuto el
+          // temporizador disparaba handlePlay solo — "carga otro enlace
+          // desde el principio" sin que nadie lo pidiera. Eliminado: con
+          // autoplay activo el episodio suena al instante (igual que
+          // forcePlay/Continuar viendo); sin él se muestra la lista.
+          if (stale()) return
+          setResumeTime(resumeAt != null ? resumeAt : 0)
+          Promise.resolve(handlePlay(bestStream, true, epStreams))
+            .then(() => { if (!stale()) nextEpisodeTriggeredRef.current = false })
         } else {
           // Autoplay disabled - show episode view with links (view already set to 'episode' at start)
           console.log(`[Details] Autoplay disabled, showing ${epStreams.length} streams for user selection`)
