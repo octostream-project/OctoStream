@@ -18,10 +18,14 @@ import { langFromChannelLabel } from '../../../utils/streamMeta.js'
 import { enrichLogos } from '../../../utils/sofascore.js'
 
 // Candidate domains — the service rotates often; first one answering with
-// schedule markup wins and is cached. dlive.sx/dlstreams.st ya no resuelven
-// DNS; el servicio vive ahora en thedaddy.* (dlhd.st redirige ahí).
-// dlive.tv comprobado 2026-11: dominio aparcado ("Service Discontinued").
+// schedule markup wins and is cached. Fuente de verdad: el directorio oficial
+// https://daddylive.pk/ (DaddyLive Mirror Domains). Sonda 2026-11-28 con GET
+// + UA del plugin: dlhd.pk/dlhd.st/thedaddy.pk/thedaddy.li vivos con markup
+// schedule__; dlive.sx y dlstreams.st no resuelven DNS (se mantienen al
+// final por si rotan de vuelta). OJO: estos servidores rechazan HEAD — la
+// sonda debe ser siempre GET.
 const BASE_CANDIDATES = [
+  'https://dlhd.pk',
   'https://thedaddy.li',
   'https://thedaddy.pk',
   'https://dlhd.st',
