@@ -179,6 +179,13 @@ OctoStream: media center multiplataforma (web, Electron, Android) con sistema de
   `ERR_LIB_SSL :` de boring-sys 5.3, `BORING_BSSL_RUST_CPPLIB=c++_static`).
   Verificar tras compilar: `file` debe decir "for Android 24" y
   `readelf -d` NO debe listar `libc++_shared.so`.
+- WARP anti-bloqueo LaLiga: rotación de peers MASQUE en `CloudProxyPlugin` —
+  los bloqueos de operador caen sobre rangos concretos de Cloudflare y el peer
+  fijado `162.159.198.1:443` puede quedar dentro de uno. `MASQUE_PEERS` rota a
+  `188.114.97.1` y `162.159.193.1` (rangos distintos) con presupuesto reducido
+  (22s) antes de caer al scan de mim/gool — el apagón de partido pasa de
+  minutos a segundos en el caso común. Si el ISP bloqueara Cloudflare entero
+  no hay solución WARP posible: haría falta salida no-CF (VPS).
 - DLive: extracción multi-player anti-Turnstile (`src/plugins/bundled/dlive/resolvechain.js`,
   port del resolver Lunatic16/daddylive-stream-resolver). dembed/premiumtv quedó
   tras Cloudflare Turnstile y su minteo `/api/playlist-token` devuelve 403 siempre;
