@@ -770,6 +770,12 @@ public class ExoPlayerPlugin extends Plugin {
             // podría usar WebRTC (STUN) para revelar la IP real del usuario,
             // saltándose WARP. Mismo blindaje que el WebView principal.
             com.octostream.cloudproxy.CloudProxyPlugin.applyAntiLeak(headlessWebView, true);
+            applySandboxPatchDocumentStart(headlessWebView);
+            // Autoplay también en los iframes cross-origin (embedsports y
+            // afines): injectHeadlessAutoplay por evaluateJavascript solo
+            // alcanza el main frame, y sin click/play() el player no pide
+            // el m3u8 y la extracción no ocurre.
+            addDocumentStartScript(headlessWebView, INJECTED_AUTOPLAY_BODY_JS);
 
             final String[] lastPageUrl = {url};
             final Runnable[] finishRef = new Runnable[1];
@@ -1006,8 +1012,16 @@ public class ExoPlayerPlugin extends Plugin {
     // crean un <object data="data:application/pdf;base64,..."> y si onerror
     // salta (el WebView no renderiza PDF) bloquean el vídeo. Se intercepta la
     // carga del objeto para que nunca falle y se declara pdfViewerEnabled.
-    private static final String SANDBOX_PATCH_JS =
-        "<script>(function(){"
+    private static final String SANDBOX_PATCH_BODY_JS =
+        "(function(){"
+        // NUNCA ejecutar en iframes de challenge/captcha (Cloudflare Turnstile
+        // verifica la integridad de funciones nativas como insertAdjacentHTML
+        // y falla si están parcheadas).
+        + "try{var h=location.hostname||'';if(h.indexOf('challenges.cloudflare')>=0||h.indexOf('recaptcha')>=0||h.indexOf('hcaptcha')>=0||h.indexOf('datadome')>=0)return;}catch(e){}"
+        // Guardia de idempotencia: en playback el script corre dos veces
+        // (WebViewCompat document-start en todos los frames + el documento
+        // servido por serveInjectedDocument/proxyEmbedGet).
+        + "if(window.__spx)return;window.__spx=1;"
         + "try{Object.defineProperty(navigator,'pdfViewerEnabled',{get:function(){return true}});}catch(e){}"
         + "var oc=document.createElement.bind(document);"
         + "document.createElement=function(t){"
@@ -1028,6 +1042,21 @@ public class ExoPlayerPlugin extends Plugin {
         + "  }"
         + "  return el;"
         + "};"
+        // embedsports.me (cadena DaddyLive actual): el objeto PDF se inserta
+        // con insertAdjacentHTML — fuera del alcance del parche createElement.
+        // Se neutraliza ese vector y se pre-registra sandDetect como noop con
+        // setter ignorado: la reasignación del player no surte efecto y el
+        // onerror del objeto cae en saco roto (sin setter nunca lanza, ni en
+        // strict mode — la asignación simplemente no hace nada).
+        + "try{Object.defineProperty(window,'sandDetect',{configurable:false,"
+        + "get:function(){return function(){}},set:function(){}});}catch(e){}"
+        + "try{"
+        + "var iah=Element.prototype.insertAdjacentHTML;"
+        + "Element.prototype.insertAdjacentHTML=function(p,h){"
+        + "  if(typeof h==='string'&&h.indexOf('application/pdf')>=0)return;"
+        + "  return iah.call(this,p,h);"
+        + "};"
+        + "}catch(e){}"
         // El player arranca muteado por la política de autoplay y muestra
         // "CLICK TO UNMUTE" — desmutear programáticamente y ocultar el overlay.
         + "var __mu=function(){var v=document.querySelector('video');"
@@ -1035,7 +1064,33 @@ public class ExoPlayerPlugin extends Plugin {
         + "var us=document.querySelectorAll('[class*=unmute],[id*=unmute],[class*=mute-overlay]');"
         + "for(var i=0;i<us.length;i++)us[i].style.display='none';};"
         + "setInterval(__mu,1200);setTimeout(__mu,300);"
-        + "})();</script>";
+        + "})();";
+
+    // Versión HTML (<script>…</script>) para inyectar en documentos servidos
+    // por proxy (serveInjectedDocument / proxyEmbedGet).
+    private static final String SANDBOX_PATCH_JS = "<script>" + SANDBOX_PATCH_BODY_JS + "</script>";
+
+    // Inyección document-start en TODOS los frames del WebView (incluidos
+    // iframes cross-origin — donde evaluateJavascript no llega). Es la vía
+    // robusta para embedsports.me: no depende de que el fetch nativo del
+    // documento (serveInjectedDocument) supere el WAF; aunque el iframe
+    // cargue directo, el anti-bot del PDF queda neutralizado antes de que
+    // corra cualquier script de la página.
+    private static void addDocumentStartScript(WebView wv, String js) {
+        try {
+            if (androidx.webkit.WebViewFeature.isFeatureSupported(
+                    androidx.webkit.WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                androidx.webkit.WebViewCompat.addDocumentStartJavaScript(wv, js,
+                    java.util.Collections.singleton("*"));
+            }
+        } catch (Throwable t) {
+            Log.d(TAG, "document-start script no disponible: " + t.getMessage());
+        }
+    }
+
+    private static void applySandboxPatchDocumentStart(WebView wv) {
+        addDocumentStartScript(wv, SANDBOX_PATCH_BODY_JS);
+    }
 
     private boolean isProxyEmbedHost(String u) {
         try {
@@ -1316,6 +1371,20 @@ public class ExoPlayerPlugin extends Plugin {
     // arranque inyectado dentro. Se fuerza Accept-Encoding identity para
     // poder modificar el HTML y se eliminan las cabeceras CSP (bloquearían
     // el inline script; son restrictivas, quitarlas nunca rompe nada).
+    // Hosts de challenges/captcha (turnstile, recaptcha…): NUNCA servir por
+    // proxy ni inyectar — el challenge detecta cualquier manipulación del
+    // documento y no emite el token (dembed/daddy lo exige para el media).
+    private static boolean isChallengeHost(String u) {
+        try {
+            String h = android.net.Uri.parse(u).getHost();
+            if (h == null) return false;
+            h = h.toLowerCase();
+            return h.contains("challenges.cloudflare.com") || h.contains("recaptcha")
+                    || h.contains("hcaptcha.com") || h.contains("datadome")
+                    || h.contains("arkoselabs");
+        } catch (Exception e) { return false; }
+    }
+
     private static boolean isPlayerishDocument(String u) {
         if (u == null) return false;
         String path = android.net.Uri.parse(u).getPath();
@@ -1325,8 +1394,9 @@ public class ExoPlayerPlugin extends Plugin {
         return !last.contains(".");
     }
 
-    private static final String INJECTED_AUTOPLAY_JS =
-        "<script>(function(){"
+    private static final String INJECTED_AUTOPLAY_BODY_JS =
+        "(function(){"
+        + "try{var h=location.hostname||'';if(h.indexOf('challenges.cloudflare')>=0||h.indexOf('recaptcha')>=0||h.indexOf('hcaptcha')>=0||h.indexOf('datadome')>=0)return;}catch(e){}"
         + "if(window.__pb)return;window.__pb=1;"
         + "var sels=['.jw-icon-playback','.vjs-big-play-button','#play','.play','button.play',"
         + "'[id*=playbtn]','[class*=playbtn]','button[class*=play]','a[class*=play]',"
@@ -1344,7 +1414,10 @@ public class ExoPlayerPlugin extends Plugin {
         + "  if(++n<80)setTimeout(tickPb,1500);"
         + "}"
         + "tickPb();"
-        + "})();</scr" + "ipt>";
+        + "})();";
+
+    private static final String INJECTED_AUTOPLAY_JS =
+        "<script>" + INJECTED_AUTOPLAY_BODY_JS + "</scr" + "ipt>";
 
     private WebResourceResponse serveInjectedDocument(String u, java.util.Map<String, String> reqHeaders) {
         java.net.HttpURLConnection conn = null;
@@ -1377,6 +1450,18 @@ public class ExoPlayerPlugin extends Plugin {
             String html = new String(bos.toByteArray(), "utf-8");
             // CSP por meta tag tambien bloquearia el inline: fuera.
             html = html.replaceAll("(?i)<meta[^>]+http-equiv=[\"']?content-security-policy[\"']?[^>]*>", "");
+            // Anti-sandbox lo antes posible (embedsports/tiestep): el check
+            // del objeto PDF corre en DOMContentLoaded, pero parte del anti-bot
+            // puede registrar antes — inyectar tras <head> o al inicio del doc.
+            String lower = html.toLowerCase(java.util.Locale.ROOT);
+            int hi = lower.indexOf("<head");
+            if (hi >= 0) {
+                int gt = html.indexOf('>', hi);
+                if (gt >= 0) html = html.substring(0, gt + 1) + SANDBOX_PATCH_JS + html.substring(gt + 1);
+                else html = SANDBOX_PATCH_JS + html;
+            } else {
+                html = SANDBOX_PATCH_JS + html;
+            }
             int idx = html.toLowerCase(java.util.Locale.ROOT).indexOf("</body>");
             if (idx >= 0) html = html.substring(0, idx) + INJECTED_AUTOPLAY_JS + html.substring(idx);
             else html = html + INJECTED_AUTOPLAY_JS;
@@ -1389,7 +1474,8 @@ public class ExoPlayerPlugin extends Plugin {
             Log.d(TAG, "injected autoplay into player doc: " + hostOf(u));
             return resp;
         } catch (Exception e) {
-            Log.d(TAG, "serveInjectedDocument skip: " + e.getMessage());
+            Log.d(TAG, "serveInjectedDocument skip: " + hostOf(u) + " — " + e.getMessage()
+                + " [proxy=" + System.getProperty("https.proxyHost") + ":" + System.getProperty("https.proxyPort") + "]");
             return null;
         } finally {
             if (conn != null) conn.disconnect();
@@ -2265,6 +2351,7 @@ public class ExoPlayerPlugin extends Plugin {
         // WebRTC (STUN) para revelar la IP real, saltándose WARP. Mismo
         // blindaje que el WebView principal.
         com.octostream.cloudproxy.CloudProxyPlugin.applyAntiLeak(resolverWebView, true);
+        applySandboxPatchDocumentStart(resolverWebView);
 
         // En móvil/tablet la página del embed sale diminuta (está hecha para
         // escritorio): pinch-zoom táctil y la zona del captcha se agranda por
@@ -2573,11 +2660,15 @@ public class ExoPlayerPlugin extends Plugin {
                         WebResourceResponse p = proxyEmbedGet(u, embedRefererArg, request.getRequestHeaders());
                         if (p != null) return p;
                     }
-                    // Player en iframe cross-origin: el autoplay del main
-                    // frame no lo alcanza — servir el documento con el script
-                    // de arranque inyectado dentro (dembed/daddy y afines).
+                    // NO interceptar con serveInjectedDocument si el host es
+                    // dembed.st o daddy: romper la respuesta de red de Chromium
+                    // altera los headers CSP/CORS que Cloudflare Turnstile
+                    // exige para validar el ticket. addDocumentStartJavaScript
+                    // ya inyecta el sandbox patch y el autoplay en todos los
+                    // frames de forma nativa sin tocar la conexión HTTP.
                     if (!request.isForMainFrame() && "GET".equalsIgnoreCase(request.getMethod())
-                            && isPlayerishDocument(u) && !isMediaRequest(u)) {
+                            && isPlayerishDocument(u) && !isMediaRequest(u) && !isChallengeHost(u)
+                            && !u.contains("dembed.st") && !u.contains("daddy.php")) {
                         WebResourceResponse inj = serveInjectedDocument(u, request.getRequestHeaders());
                         if (inj != null) return inj;
                     }
@@ -3401,6 +3492,14 @@ public class ExoPlayerPlugin extends Plugin {
                 // las líneas se reescriben al relay igual que en serve().
                 if (serveTokenPlaylist(sock, target)) return;
             }
+            // dembed edge (DLive/DaddyLive premiumtv): playlist con token
+            // t= minteado en /api/playlist-token y segmentos políglotas
+            // (PNG/WebP con TS oculto) — todo por HTTP plano Java, sin
+            // WebView (el edge no exige fingerprint de navegador, solo el
+            // Origin/Referer del embed; mismo approach que los resolvers
+            // de la comunidad en node). Los segmentos de CUALQUIER host se
+            // benefician del unwrap: es passthrough para TS llano.
+            if (serveDembedTarget(sock, target)) return;
             // Vía nativa genérica para todo lo demás: el relay-WebView es
             // vulnerable a CORS/mixed-content (FCTV segmentos llanos) — si
             // el CDN exige fingerprint de navegador, serveNativeTarget
@@ -3757,6 +3856,480 @@ public class ExoPlayerPlugin extends Plugin {
 
     private static final String RELAY_FETCH_UA =
             "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36";
+
+    // ── dembed edge (DLive/DaddyLive premiumtv) ─────────────────────────────
+    // El CDN edge solo sirve el playlist con un token t= de vida corta
+    // (~120s, ligado a la IP) minteado con un GET plano a
+    // {edge}/api/playlist-token?slug={canal} con Origin/Referer del embed —
+    // SIN Turnstile (el reto visual es cosa del player web; la API de tokens
+    // es HTTP puro, igual que hacen los resolvers de la comunidad en node).
+    // Los segmentos pueden viajar ofuscados como imágenes políglotas (PNG /
+    // WebP con el MPEG-TS escondido) para eludir filtros de red.
+    private static final String DEMBED_UA =
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+    // Token cacheado por edge|slug: se renueva a mitad de TTL — cada reload
+    // del playlist de ExoPlayer pasa por aquí y mintear en todos ellos
+    // martillearía la API (TTL ~120s, reload ~4-6s).
+    private static final java.util.Map<String, String> dembedTokenVal =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.Map<String, Long> dembedTokenRenewAt =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private String dembedEmbedOrigin() {
+        // relayReferer es "scheme://host/" del documento embed (dembed.st).
+        String ref = relayReferer;
+        if (ref == null) return null;
+        try {
+            java.net.URL u = new java.net.URL(ref);
+            return u.getProtocol() + "://" + u.getHost();
+        } catch (Exception e) { return null; }
+    }
+
+    private String mintDembedToken(String edge, String slug) {
+        String key = edge + "|" + slug;
+        Long renewAt = dembedTokenRenewAt.get(key);
+        String cached = dembedTokenVal.get(key);
+        if (cached != null && renewAt != null && System.currentTimeMillis() < renewAt) return cached;
+        String origin = dembedEmbedOrigin();
+        java.net.HttpURLConnection conn = null;
+        try {
+            conn = (java.net.HttpURLConnection) new java.net.URL(
+                    edge + "/api/playlist-token?slug=" + java.net.URLEncoder.encode(slug, "utf-8"))
+                    .openConnection();
+            conn.setConnectTimeout(6000);
+            conn.setReadTimeout(8000);
+            conn.setRequestProperty("User-Agent", DEMBED_UA);
+            conn.setRequestProperty("Accept", "application/json, text/plain, */*");
+            if (origin != null) {
+                conn.setRequestProperty("Origin", origin);
+                conn.setRequestProperty("Referer", origin + "/");
+            }
+            if (conn.getResponseCode() != 200) {
+                Log.d(TAG, "dembed mint http " + conn.getResponseCode() + " " + hostOf(edge));
+                return cached; // token viejo mejor que nada
+            }
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            java.io.InputStream in = conn.getInputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) > 0 && bos.size() < 16384) bos.write(buf, 0, n);
+            org.json.JSONObject j = new org.json.JSONObject(new String(bos.toByteArray(), "utf-8"));
+            String token = j.optString("token", null);
+            if (token == null || token.isEmpty()) return cached;
+            int ttl = j.optInt("ttl", 120);
+            if (ttl < 20) ttl = 120;
+            dembedTokenVal.put(key, token);
+            // renovar a mitad de vida — margen para no pillar la caducidad.
+            dembedTokenRenewAt.put(key, System.currentTimeMillis() + ttl * 500L);
+            Log.d(TAG, "dembed token minted " + hostOf(edge) + " slug=" + slug + " ttl=" + ttl);
+            return token;
+        } catch (Exception e) {
+            Log.d(TAG, "dembed mint err: " + e.getMessage());
+            return cached;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    // Extracción edge+slug de la URL del playlist: ^host/<slug>/…
+    private static String[] dembedEdgeSlug(String target) {
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("^(https?://[^/]+)/([^/?#]+)/").matcher(target);
+        if (!m.find()) return null;
+        return new String[]{m.group(1), m.group(2)};
+    }
+
+    private static String withDembedToken(String target, String token) {
+        String u = target.replaceAll("([?&])t=[^&]*&?", "$1").replaceAll("[?&]$", "");
+        if (token != null && !token.isEmpty()) {
+            u += (u.contains("?") ? "&" : "?") + "t=" + token;
+        }
+        u += (u.contains("?") ? "&" : "?") + "_=" + System.currentTimeMillis();
+        return u;
+    }
+
+    private java.net.HttpURLConnection dembedOpen(String url) throws Exception {
+        java.net.HttpURLConnection conn = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+        conn.setConnectTimeout(8000);
+        conn.setReadTimeout(20000);
+        conn.setRequestProperty("User-Agent", DEMBED_UA);
+        conn.setRequestProperty("Accept", "*/*");
+        String origin = dembedEmbedOrigin();
+        if (origin != null) {
+            conn.setRequestProperty("Referer", origin + "/");
+            conn.setRequestProperty("Origin", origin);
+        } else if (relayReferer != null) {
+            conn.setRequestProperty("Referer", relayReferer);
+        }
+        return conn;
+    }
+
+    // Playlist o segmento del edge dembed. Devuelve false solo si ni siquiera
+    // hubo conexión — el fallback WebView sigue disponible en ese caso.
+    private boolean serveDembedTarget(java.net.Socket sock, String target) {
+        boolean isPlaylist = target.contains(".m3u8");
+        String[] es = dembedEdgeSlug(target);
+        java.net.HttpURLConnection conn = null;
+        try {
+            String fetchUrl = target;
+            if (isPlaylist && es != null && es[1].startsWith("premium")) {
+                // Proactivo: el edge dembed siempre exige token en playlists —
+                // pedirlo antes ahorra el roundtrip del 403 en cada reload.
+                String token = mintDembedToken(es[0], es[1]);
+                if (token != null) fetchUrl = withDembedToken(target, token);
+            }
+            conn = dembedOpen(fetchUrl);
+            int code = conn.getResponseCode();
+            java.io.InputStream in;
+            try {
+                in = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
+            } catch (Exception e) {
+                in = null;
+            }
+            if (isPlaylist) {
+                java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                if (in != null) {
+                    byte[] buf = new byte[16384];
+                    int n;
+                    while ((n = in.read(buf)) > 0 && bos.size() < 512 * 1024) bos.write(buf, 0, n);
+                }
+                String body = new String(bos.toByteArray(), "utf-8");
+                if (!body.contains("#EXT") && es != null) {
+                    // Token inválido/caducado o el primero no venía — forzar
+                    // re-minteo ignorando caché y un único reintento.
+                    dembedTokenRenewAt.remove(es[0] + "|" + es[1]);
+                    String token = mintDembedToken(es[0], es[1]);
+                    if (token != null) {
+                        conn.disconnect();
+                        conn = dembedOpen(withDembedToken(target, token));
+                        code = conn.getResponseCode();
+                        bos.reset();
+                        if (code < 400) {
+                            in = conn.getInputStream();
+                            byte[] buf = new byte[16384];
+                            int n;
+                            while ((n = in.read(buf)) > 0 && bos.size() < 512 * 1024) bos.write(buf, 0, n);
+                            body = new String(bos.toByteArray(), "utf-8");
+                        }
+                    }
+                }
+                if (!body.contains("#EXT")) {
+                    Log.d(TAG, "dembed playlist no-playlist http " + code + " " + hostOf(target));
+                    return false;
+                }
+                return servePlaylistRewritten(sock, target, body);
+            }
+            // Segmento/contenido binario: sniff de las primeras bytes — TS
+            // llano (0x47) se sirve en streaming; políglota se bufferiza y
+            // desenvuelve.
+            if (code != 200 || in == null) {
+                Log.d(TAG, "dembed seg http " + code + " " + hostOf(target));
+                return false;
+            }
+            byte[] head = new byte[4096];
+            int headLen = 0;
+            while (headLen < 16) {
+                int r = in.read(head, headLen, 16 - headLen);
+                if (r < 0) break;
+                headLen += r;
+            }
+            java.io.OutputStream out = sock.getOutputStream();
+            String mime = conn.getContentType();
+            if (mime == null || mime.isEmpty() || mime.contains("image")) mime = "video/mp2t";
+            boolean plainMp4 = headLen > 8 && head[4] == 'f' && head[5] == 't' && head[6] == 'y' && head[7] == 'p';
+            boolean plainEbml = headLen > 4 && (head[0] & 0xff) == 0x1a && (head[1] & 0xff) == 0x45
+                    && (head[2] & 0xff) == 0xdf && (head[3] & 0xff) == 0xa3;
+            if ((headLen >= 1 && head[0] == 0x47) || plainMp4 || plainEbml) {
+                // TS llano / mp4 / mkv — streaming directo sin bufferizar.
+                int clen = conn.getContentLength();
+                String hdr = "HTTP/1.1 200 OK\r\nContent-Type: " + mime
+                        + (clen > 0 ? "\r\nContent-Length: " + clen : "")
+                        + "\r\nConnection: close\r\n\r\n";
+                out.write(hdr.getBytes("ISO-8859-1"));
+                out.write(head, 0, headLen);
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                out.flush();
+                out.close();
+                return true;
+            }
+            // Políglota: bufferizar entero y desenvolver.
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            bos.write(head, 0, headLen);
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) > 0 && bos.size() < 16 * 1024 * 1024) bos.write(buf, 0, n);
+            byte[] raw = bos.toByteArray();
+            byte[] ts = unwrapPolyglotTs(raw);
+            byte[] payload = ts != null ? ts : raw;
+            String hdr = "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: "
+                    + payload.length + "\r\nConnection: close\r\n\r\n";
+            out.write(hdr.getBytes("ISO-8859-1"));
+            out.write(payload);
+            out.flush();
+            out.close();
+            if (ts != null) Log.d(TAG, "dembed seg unwrapped: " + raw.length + "B → " + ts.length + "B " + hostOf(target));
+            return true;
+        } catch (Exception e) {
+            Log.d(TAG, "dembed target skip: " + e.getMessage());
+            return false;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    // Reescribe las líneas del playlist (segmentos y URI="…") al loopback del
+    // relay y lo sirve a ExoPlayer.
+    private boolean servePlaylistRewritten(java.net.Socket sock, String target, String body) {
+        try {
+            java.net.URL base = new java.net.URL(target);
+            StringBuilder rw = new StringBuilder(body.length() + 1024);
+            for (String line : body.split("\r?\n", -1)) {
+                java.util.regex.Matcher mm = java.util.regex.Pattern
+                        .compile("URI=\"([^\"]+)\"").matcher(line);
+                if (mm.find()) {
+                    String abs = new java.net.URL(base, mm.group(1)).toString();
+                    String rel = relayUrlFor(abs);
+                    rw.append(line.replace(mm.group(1), rel != null ? rel : abs)).append('\n');
+                } else if (!line.isEmpty() && line.charAt(0) != '#') {
+                    String abs = new java.net.URL(base, line.trim()).toString();
+                    String rel = relayUrlFor(abs);
+                    rw.append(rel != null ? rel : abs).append('\n');
+                } else {
+                    rw.append(line).append('\n');
+                }
+            }
+            byte[] b = rw.toString().getBytes("utf-8");
+            java.io.OutputStream out = sock.getOutputStream();
+            String hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: "
+                    + b.length + "\r\nConnection: close\r\n\r\n";
+            out.write(hdr.getBytes("ISO-8859-1"));
+            out.write(b);
+            out.flush();
+            out.close();
+            Log.d(TAG, "dembed playlist served: " + b.length + "B");
+            return true;
+        } catch (Exception e) {
+            Log.d(TAG, "dembed playlist serve err: " + e.getMessage());
+            return false;
+        }
+    }
+
+    // ── desenvoltura de segmentos políglotas (port de unwrap-webp-ts) ──────
+    private static final byte[] TPIX = {84, 73, 75, 84, 73, 75, 80, 88};
+    private static final byte[] TRAW = {84, 73, 75, 84, 73, 75, 82, 65, 87};
+    private static final byte[] TSGZ = {84, 73, 75, 84, 73, 75, 84, 83, 71, 90};
+
+    private static byte[] gunzip(byte[] data, int off) {
+        try {
+            java.util.zip.GZIPInputStream gz = new java.util.zip.GZIPInputStream(
+                    new java.io.ByteArrayInputStream(data, off, data.length - off));
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = gz.read(buf)) > 0) bos.write(buf, 0, n);
+            return bos.toByteArray();
+        } catch (Exception e) { return null; }
+    }
+
+    private static byte[] inflate(byte[] data) {
+        try {
+            java.util.zip.Inflater inf = new java.util.zip.Inflater();
+            inf.setInput(data);
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[16384];
+            while (!inf.finished()) {
+                int n = inf.inflate(buf);
+                if (n <= 0) {
+                    if (inf.needsInput() || inf.needsDictionary()) return null;
+                    break;
+                }
+                bos.write(buf, 0, n);
+            }
+            inf.end();
+            return bos.toByteArray();
+        } catch (Exception e) { return null; }
+    }
+
+    private static boolean asciiEq(byte[] b, int off, String s, boolean le) {
+        for (int i = 0; i < s.length(); i++) {
+            if (off + i >= b.length || b[off + i] != (byte) s.charAt(i)) return false;
+        }
+        return true;
+    }
+
+    // WebP RIFF: chunk EXIF con el TS entero como payload.
+    private static byte[] webpExifTs(byte[] b) {
+        if (b.length < 20 || !asciiEq(b, 0, "RIFF", false) || !asciiEq(b, 8, "WEBP", false)) return null;
+        int pos = 12;
+        while (pos + 8 <= b.length) {
+            int size = (b[pos + 4] & 0xff) | ((b[pos + 5] & 0xff) << 8)
+                    | ((b[pos + 6] & 0xff) << 16) | ((b[pos + 7] & 0xff) << 24);
+            int dataStart = pos + 8;
+            int dataEnd = Math.min(dataStart + size, b.length);
+            if (asciiEq(b, pos, "EXIF", false)) {
+                if (dataEnd - dataStart > 188 && b[dataStart] == 0x47) {
+                    return java.util.Arrays.copyOfRange(b, dataStart, dataEnd);
+                }
+                return null;
+            }
+            pos = dataEnd + (size & 1);
+        }
+        return null;
+    }
+
+    // PNG: TS concatenado tras el chunk IEND.
+    private static byte[] pngIendTs(byte[] b) {
+        if (b.length < 16 || (b[0] & 0xff) != 0x89 || (b[1] & 0xff) != 0x50) return null;
+        int off = 8;
+        while (off + 8 <= b.length) {
+            long len = Integer.toUnsignedLong(readU32be(b, off));
+            if (len > b.length - off - 12) return null;
+            String type = new String(b, off + 4, 4, java.nio.charset.StandardCharsets.US_ASCII);
+            off += 8 + (int) len + 4;
+            if ("IEND".equals(type)) {
+                if (off < b.length && b[off] == 0x47 && off + 188 < b.length && b[off + 188] == 0x47) {
+                    return java.util.Arrays.copyOfRange(b, off, b.length);
+                }
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private static int readU32be(byte[] b, int off) {
+        return ((b[off] & 0xff) << 24) | ((b[off + 1] & 0xff) << 16)
+                | ((b[off + 2] & 0xff) << 8) | (b[off + 3] & 0xff);
+    }
+
+    private static int paeth(int a, int b, int c) {
+        int p = a + b - c;
+        int pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+        if (pa <= pb && pa <= pc) return a;
+        if (pb <= pc) return b;
+        return c;
+    }
+
+    // PNG cuyos píxeles codifican "TPIX" + len + gzip(TS). Decode completo:
+    // inflate de IDAT, desfiltrado por scanline y extracción RGB.
+    private static byte[] pixelsTs(byte[] b) {
+        if (b.length < 8 || (b[0] & 0xff) != 0x89 || (b[1] & 0xff) != 0x50) return null;
+        int off = 8;
+        int w = 0, h = 0, depth = 0, ctype = 0, interlace = 0;
+        java.io.ByteArrayOutputStream idat = new java.io.ByteArrayOutputStream();
+        while (off + 8 <= b.length) {
+            int len = readU32be(b, off);
+            if (len > b.length - off - 12) return null;
+            String type = new String(b, off + 4, 4, java.nio.charset.StandardCharsets.US_ASCII);
+            if ("IHDR".equals(type)) {
+                w = readU32be(b, off + 8);
+                h = readU32be(b, off + 12);
+                depth = b[off + 16] & 0xff;
+                ctype = b[off + 17] & 0xff;
+                interlace = b[off + 20] & 0xff;
+            } else if ("IDAT".equals(type)) {
+                idat.write(b, off + 8, len);
+            } else if ("IEND".equals(type)) {
+                break;
+            }
+            off += 12 + len;
+        }
+        if (w == 0 || h == 0 || depth != 8 || interlace != 0 || (ctype != 2 && ctype != 6)) return null;
+        byte[] raw = inflate(idat.toByteArray());
+        if (raw == null) return null;
+        int bpp = ctype == 6 ? 4 : 3;
+        int stride = w * bpp;
+        byte[] rgb = new byte[w * h * 3];
+        int src = 0, dst = 0;
+        byte[] prev = new byte[stride];
+        for (int y = 0; y < h; y++) {
+            if (src + 1 + stride > raw.length) return null;
+            int filter = raw[src++] & 0xff;
+            byte[] rec = new byte[stride];
+            for (int i = 0; i < stride; i++) {
+                int a = i >= bpp ? rec[i - bpp] & 0xff : 0;
+                int bb = prev[i] & 0xff;
+                int c = i >= bpp ? prev[i - bpp] & 0xff : 0;
+                int v = raw[src + i] & 0xff;
+                if (filter == 1) v += a;
+                else if (filter == 2) v += bb;
+                else if (filter == 3) v += (a + bb) >> 1;
+                else if (filter == 4) v += paeth(a, bb, c);
+                else if (filter != 0) return null;
+                rec[i] = (byte) (v & 255);
+            }
+            src += stride;
+            if (ctype == 2) {
+                System.arraycopy(rec, 0, rgb, dst, stride);
+                dst += stride;
+            } else {
+                for (int i = 0; i < stride; i += 4) {
+                    rgb[dst++] = rec[i];
+                    rgb[dst++] = rec[i + 1];
+                    rgb[dst++] = rec[i + 2];
+                }
+            }
+            prev = rec;
+        }
+        if (rgb.length < 12) return null;
+        for (int k = 0; k < 8; k++) if (rgb[k] != TPIX[k]) return null;
+        int n = readU32be(rgb, 8);
+        if (n <= 0 || 12 + n > rgb.length) return null;
+        byte[] gz = java.util.Arrays.copyOfRange(rgb, 12, 12 + n);
+        if (gz.length < 2 || (gz[0] & 0xff) != 0x1f || (gz[1] & 0xff) != 0x8b) return null;
+        byte[] ts = gunzip(gz, 0);
+        return ts != null && ts.length > 0 && ts[0] == 0x47 ? ts : null;
+    }
+
+    // Marcadores TIKTIKRAW (TS llano a continuación) y TIKTIKTSGZ (gzip).
+    private static byte[] markerTs(byte[] b, byte[] marker, boolean gz) {
+        outer:
+        for (int i = 0; i + marker.length < b.length; i++) {
+            for (int j = 0; j < marker.length; j++) {
+                if (b[i + j] != marker[j]) continue outer;
+            }
+            int off = i + marker.length;
+            if (gz) {
+                byte[] ts = gunzip(b, off);
+                return ts != null && ts.length > 0 && ts[0] == 0x47 ? ts : null;
+            }
+            if (off < b.length && b[off] == 0x47) {
+                return java.util.Arrays.copyOfRange(b, off, b.length);
+            }
+            return null;
+        }
+        return null;
+    }
+
+    // Último recurso: escaneo de byte de sync TS (0x47 alineado a 188).
+    private static byte[] scanTs(byte[] b) {
+        for (int i = 0; i + 188 < b.length; i++) {
+            if (b[i] == 0x47 && b[i + 188] == 0x47) {
+                return java.util.Arrays.copyOfRange(b, i, b.length);
+            }
+        }
+        return null;
+    }
+
+    private static byte[] unwrapPolyglotTs(byte[] b) {
+        if (b == null || b.length == 0) return null;
+        byte[] r = webpExifTs(b);
+        if (r != null) return r;
+        r = pngIendTs(b);
+        if (r != null) return r;
+        r = pixelsTs(b);
+        if (r != null) return r;
+        r = markerTs(b, TRAW, false);
+        if (r != null) return r;
+        r = markerTs(b, TSGZ, true);
+        if (r != null) return r;
+        if (!((b[0] & 0xff) == 0x89 && (b[1] & 0xff) == 0x50)) {
+            r = scanTs(b);
+            if (r != null) return r;
+        }
+        return null;
+    }
 
     private String relayUrlFor(String mediaUrl) {
         if (relayPort <= 0) return null;
