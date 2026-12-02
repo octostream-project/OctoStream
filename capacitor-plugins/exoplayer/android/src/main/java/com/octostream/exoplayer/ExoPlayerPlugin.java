@@ -934,6 +934,12 @@ public class ExoPlayerPlugin extends Plugin {
                     // wrapper JS no llega al contexto del iframe.
                     if (!request.isForMainFrame() && "GET".equalsIgnoreCase(request.getMethod()))
                         probePlaylist(u, request.getRequestHeaders(), videoHeaders, videoReferer, foundRaw, done);
+                    // Bloqueo ISP (LaLiga): igual que en el embed playback —
+                    // la pagina headless carga los hosts bloqueados por WARP.
+                    if ("GET".equalsIgnoreCase(request.getMethod()) && shouldWarpWebView(u)) {
+                        WebResourceResponse w = warpWebViewGet(u, request.getRequestHeaders());
+                        if (w != null) return w;
+                    }
                     return null;
                 }
                 @Override
@@ -1229,7 +1235,20 @@ public class ExoPlayerPlugin extends Plugin {
         java.net.HttpURLConnection conn = null;
         try {
             if (!u.startsWith("http://") && !u.startsWith("https://")) return null;
-            conn = (java.net.HttpURLConnection) new java.net.URL(u).openConnection();
+            // WAF-hosts durante el bloqueo LaLiga: inalcanzables en directo —
+            // por el proxy WARP si esta vivo (TDT/geoip nunca llega aqui:
+            // esta lista es de hosts de embed deportivo/ streaming pirata).
+            java.net.Proxy wvProxy = java.net.Proxy.NO_PROXY;
+            if (com.octostream.cloudproxy.CloudProxyPlugin.isLocalProxyUp()
+                    && !isChallengeHost(u)) {
+                try {
+                    String addr = com.octostream.cloudproxy.CloudProxyPlugin.getHttpProxyAddr();
+                    String[] pp = addr.split(":", 2);
+                    wvProxy = new java.net.Proxy(java.net.Proxy.Type.HTTP,
+                            new java.net.InetSocketAddress(pp[0], Integer.parseInt(pp[1])));
+                } catch (Exception ignored) {}
+            }
+            conn = (java.net.HttpURLConnection) new java.net.URL(u).openConnection(wvProxy);
             conn.setConnectTimeout(12000);
             conn.setReadTimeout(12000);
             conn.setInstanceFollowRedirects(true);
@@ -1291,6 +1310,106 @@ public class ExoPlayerPlugin extends Plugin {
         } catch (Exception e) {
             Log.d(TAG, "ProxyEmbed fail " + hostOf(u) + ": " + e.getMessage());
             if (conn != null) conn.disconnect();
+            return null;
+        }
+    }
+
+    // GET del WebView servido a traves del proxy WARP local
+    // (127.0.0.1:1820). Durante el bloqueo LaLiga los hosts de embed son
+    // inalcanzables en directo y el WebView ignora el proxy de la app —
+    // sin esto cualquier embed muere por timeout aunque WARP este arriba.
+    // Paso fiel de bytes y headers de respuesta (CSP incluida) para no
+    // invalidar Turnstile; Accept-Encoding NO se reenvia (OkHttp gestiona
+    // gzip transparente y los bytes deben llegar al WebView sin comprimir).
+    // El cuerpo se entrega como stream sin copiar — los segmentos de video
+    // no cabrian en memoria de golpe ni conviene buferizarlos.
+    private volatile OkHttpClient warpWebViewClient;
+
+    private OkHttpClient warpWebViewClient() {
+        if (warpWebViewClient == null) {
+            synchronized (this) {
+                if (warpWebViewClient == null) {
+                    String addr = com.octostream.cloudproxy.CloudProxyPlugin.getHttpProxyAddr();
+                    String[] parts = addr.split(":", 2);
+                    warpWebViewClient = new OkHttpClient.Builder()
+                            .proxy(new java.net.Proxy(java.net.Proxy.Type.HTTP,
+                                    new java.net.InetSocketAddress(parts[0], Integer.parseInt(parts[1]))))
+                            .connectTimeout(12, TimeUnit.SECONDS)
+                            .readTimeout(30, TimeUnit.SECONDS)
+                            .followRedirects(true)
+                            .followSslRedirects(true)
+                            .build();
+                }
+            }
+        }
+        return warpWebViewClient;
+    }
+
+    // true si el request del WebView debe cruzar por WARP: externo, no TDT/
+    // geoip, no LAN/loopback y el proxy local vivo. Los hosts de challenge
+    // pasan en directo — alterar su respuesta invalida el ticket aunque el
+    // contenido sea byte-identico (huella de conexion).
+    private boolean shouldWarpWebView(String u) {
+        if (!com.octostream.cloudproxy.CloudProxyPlugin.isLocalProxyUp()) return false;
+        if (isTdtSpainDomain(u) || isYouTubeDomain(u) || isLoopbackUrl(u) || isLanUrl(u)) return false;
+        if (isChallengeHost(u)) return false;
+        return u.startsWith("http://") || u.startsWith("https://");
+    }
+
+    private WebResourceResponse warpWebViewGet(String u, java.util.Map<String, String> reqHeaders) {
+        try {
+            Request.Builder rb = new Request.Builder().url(u).get();
+            if (reqHeaders != null) {
+                for (java.util.Map.Entry<String, String> e : reqHeaders.entrySet()) {
+                    String k = e.getKey();
+                    String lk = k.toLowerCase(java.util.Locale.US);
+                    // Hop-by-hop y negociacion de contenido los rehace OkHttp;
+                    // Host lo fija la propia URL.
+                    if (lk.equals("accept-encoding") || lk.equals("connection")
+                            || lk.equals("host") || lk.equals("content-length")) continue;
+                    String v = e.getValue();
+                    if (v != null) rb.header(k, v);
+                }
+            }
+            okhttp3.Response resp = warpWebViewClient().newCall(rb.build()).execute();
+            int code = resp.code();
+            if (code < 200 || code >= 400) {
+                Log.d(TAG, "WarpWV " + hostOf(u) + " -> " + code);
+                resp.close();
+                return null; // el WebView lo intenta en directo
+            }
+            String contentType = resp.header("Content-Type");
+            String mime = null, encoding = "utf-8";
+            if (contentType != null) {
+                int ci = contentType.toLowerCase(java.util.Locale.US).indexOf("charset=");
+                if (ci >= 0) encoding = contentType.substring(ci + 8).split(";")[0].trim();
+                mime = contentType.split(";")[0].trim();
+            }
+            if (mime == null || mime.isEmpty()) {
+                String p = android.net.Uri.parse(u).getPath();
+                mime = p != null && p.endsWith(".js") ? "application/javascript"
+                     : p != null && p.endsWith(".css") ? "text/css"
+                     : p != null && p.endsWith(".m3u8") ? "application/vnd.apple.mpegurl"
+                     : "text/html";
+            }
+            java.util.Map<String, String> respHeaders = new java.util.HashMap<>();
+            for (String name : resp.headers().names()) {
+                String ln = name.toLowerCase(java.util.Locale.US);
+                // Content-Length/Encoding ya no describen los bytes tras la
+                // descompresion transparente de OkHttp; transfer-encoding y
+                // connection no aplican al stream entregado.
+                if (ln.equals("content-length") || ln.equals("content-encoding")
+                        || ln.equals("transfer-encoding") || ln.equals("connection")) continue;
+                respHeaders.put(name, resp.header(name));
+            }
+            String reason = resp.message().isEmpty() ? "OK" : resp.message();
+            Log.d(TAG, "WarpWV served " + hostOf(u) + " (" + mime + ")");
+            // NO cerrar resp: byteStream() debe seguir vivo hasta que el
+            // WebView termine de consumirlo.
+            return new WebResourceResponse(mime, encoding, code, reason, respHeaders,
+                    resp.body().byteStream());
+        } catch (Exception e) {
+            Log.d(TAG, "WarpWV fail " + hostOf(u) + ": " + e.getMessage());
             return null;
         }
     }
@@ -2705,10 +2824,25 @@ public class ExoPlayerPlugin extends Plugin {
                                 if (!resolved[0]) videoBridge.promoteEmbedToPlayer(hit, st, promoHeaders);
                             }), resolved);
                     }
+                    // Bloqueo ISP (LaLiga): el WebView sale en directo y los
+                    // hosts de embed son inalcanzables — servir el GET por
+                    // WARP. TDT/geoip/LAN/challenges nunca se desvian.
+                    if ("GET".equalsIgnoreCase(request.getMethod()) && shouldWarpWebView(u)) {
+                        WebResourceResponse w = warpWebViewGet(u, request.getRequestHeaders());
+                        if (w != null) return w;
+                    }
                     return null;
                 }
                 // Igual en modo resolver: el main frame nunca es media.
-                if (request.isForMainFrame()) return null;
+                // Bloqueo ISP (LaLiga): el documento principal tampoco carga
+                // en directo con el host bloqueado — se sirve por WARP.
+                if (request.isForMainFrame()) {
+                    if ("GET".equalsIgnoreCase(request.getMethod()) && shouldWarpWebView(u)) {
+                        WebResourceResponse w = warpWebViewGet(u, request.getRequestHeaders());
+                        if (w != null) return w;
+                    }
+                    return null;
+                }
                 // Log all requests to understand provider patterns
                 if (u.contains("/stream/") || u.contains(".m3u8") || u.contains(".mp4")
                     || u.contains("/hls/") || u.contains("/dash/") || u.contains("master")) {
@@ -2723,6 +2857,11 @@ public class ExoPlayerPlugin extends Plugin {
                             if (!resolved[0]) videoBridge.resolveEmbedVideo(hit, st);
                         }), resolved);
                 checkVideoUrl(u, resolved, call, embedTitle);
+                if ("GET".equalsIgnoreCase(request.getMethod()) && !isVideoUrl(u)
+                        && shouldWarpWebView(u)) {
+                    WebResourceResponse w = warpWebViewGet(u, request.getRequestHeaders());
+                    if (w != null) return w;
+                }
                 return null;
             }
 

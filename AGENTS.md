@@ -179,6 +179,20 @@ OctoStream: media center multiplataforma (web, Electron, Android) con sistema de
   `ERR_LIB_SSL :` de boring-sys 5.3, `BORING_BSSL_RUST_CPPLIB=c++_static`).
   Verificar tras compilar: `file` debe decir "for Android 24" y
   `readelf -d` NO debe listar `libc++_shared.so`.
+- WebView de embeds por WARP (`warpWebViewGet` en ExoPlayerPlugin): los
+  WebViews de Android ignoran el proxy de la app y durante el bloqueo LaLiga
+  los hosts de embed morían por timeout aunque WARP estuviera arriba. Ahora
+  `shouldInterceptRequest` sirve los GET por el proxy local (127.0.0.1:1820)
+  en los 3 modos (playback, resolver, headless) con paso fiel de bytes y
+  headers. Mismo bypass que los streams: TDT/RTVE/geo-ip, YouTube, LAN y
+  loopback nunca cruzan (TDT usa geo-IP español — por WARP saldría como
+  no-ES o IP de datacenter y moriría); hosts de challenge tampoco (el TLS
+  fingerprint de OkHttp invalidaría Turnstile). Accept-Encoding no se
+  reenvía (OkHttp descomprime transparente). Verificado en vivo con partido
+  en juego: `WarpWV served thedaddy.li` — host bloqueado por TCP por el ISP
+  cargando en el WebView vía túnel. Limitación conocida: algunos CDNs
+  piratas rechazan egress Cloudflare con 402/403 (patrón waterera) — sin
+  solución sin salida no-CF.
 - WARP anti-bloqueo LaLiga: rotación de peers MASQUE en `CloudProxyPlugin` —
   los bloqueos de operador caen sobre rangos concretos de Cloudflare y el peer
   fijado `162.159.198.1:443` puede quedar dentro de uno. `MASQUE_PEERS` rota a
