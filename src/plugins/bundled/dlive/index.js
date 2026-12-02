@@ -12,23 +12,26 @@
 import { createPlugin, PluginManifest, CONTENT_TYPES } from '../../base.js'
 import { logWarn } from '../../../utils/logger.js'
 import { httpGetText, httpGetJson, shortSignal } from '../../../utils/httpClient.js'
+import { isAndroidNative } from '../../../utils/platform.js'
 import { parseSchedule, extractLiveLiveUrl, catalogFor, eventId, eventKeyNoLeague, sofaSportFor, sortLinks, isGenericLabel, usableLinks, stripIcons, circularKickoffUtc, rewriteToPlayer } from './parse.js'
+import { resolveChannelStream, channelIdFromUrl, RESOLVER_UA } from './resolvechain.js'
 import { probeHlsQuality } from '../../../utils/streamProbe.js'
 import { langFromChannelLabel } from '../../../utils/streamMeta.js'
 import { enrichLogos } from '../../../utils/sofascore.js'
 
 // Candidate domains — the service rotates often; first one answering with
 // schedule markup wins and is cached. Fuente de verdad: el directorio oficial
-// https://daddylive.pk/ (DaddyLive Mirror Domains). Sonda 2026-11-28 con GET
-// + UA del plugin: dlhd.pk/dlhd.st/thedaddy.pk/thedaddy.li vivos con markup
-// schedule__; dlive.sx y dlstreams.st no resuelven DNS (se mantienen al
-// final por si rotan de vuelta). OJO: estos servidores rechazan HEAD — la
-// sonda debe ser siempre GET.
+// https://daddylive.pk/ (DaddyLive Mirror Domains). Sonda 2026-12-02 vía WARP:
+// thedaddy.li es el canónico (200 directo); dlhd.pk/thedaddy.pk/dlhd.st son
+// 301 hacia él (dlhd.pk encadena DOS saltos — el peor candidato posible por
+// latencia aunque el directorio lo liste primero); dlive.sx/dlstreams.st sin
+// DNS (se mantienen al final por si rotan de vuelta). OJO: estos servidores
+// rechazan HEAD — la sonda debe ser siempre GET.
 const BASE_CANDIDATES = [
-  'https://dlhd.pk',
   'https://thedaddy.li',
   'https://thedaddy.pk',
   'https://dlhd.st',
+  'https://dlhd.pk',
   'https://dlive.sx',
   'https://dlstreams.st',
 ]
@@ -45,17 +48,97 @@ let scheduleInflight = null // fetch en curso: lo comparten plan de carga y pág
 
 const UA = { 'User-Agent': 'Mozilla/5.0 (Linux; Android 10) OctoStream/1.0' }
 
+// En Android la AbortSignal NO cancela CapacitorHttp (el bridge nativo no la
+// conoce): una sonda a un dominio muerto sigue viva hasta el connectTimeout
+// nativo (15s). El timeout por tanto debe ser una carrera de promesas, no la
+// señal — si no, Promise.any queda rehén de los candidatos colgados y el
+// fallback WebView nunca llega a dispararse.
+function withHardTimeout(promise, ms, signal) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      const fail = (err) => { clearTimeout(t); reject(err) }
+      const t = setTimeout(() => reject(new Error(`hard timeout ${ms}ms`)), ms)
+      const cleanup = () => clearTimeout(t)
+      promise.then(cleanup, cleanup)
+      if (signal?.aborted) fail(signal.reason || new Error('aborted'))
+      else signal?.addEventListener('abort', () => fail(signal.reason || new Error('aborted')), { once: true })
+    }),
+  ])
+}
+
+// WebView oculto (TLS de Chrome real): los hosts de streaming pirata
+// rechazan cada vez más al cliente nativo por fingerprint anti-bot mientras
+// el WebView pasa — mismo patrón que plurtasko para hosts problemáticos.
+// Un solo scrape a la vez (el plugin nativo rechaza con 'busy' el resto).
+let wvChain = Promise.resolve()
+async function fetchViaWebView(url, timeoutMs = 15000) {
+  if (!isAndroidNative()) return ''
+  const task = async () => {
+    try {
+      const { default: WebViewScraper } = await import('@optopus/webview-scraper')
+      const res = await WebViewScraper.fetchHtml({ url, timeoutMs })
+      return res?.html || ''
+    } catch (e) {
+      logWarn('[DLive] WebView scrape fail:', String(e?.message || e).slice(0, 120))
+      return ''
+    }
+  }
+  const p = wvChain.then(task, task)
+  wvChain = p.catch(() => {})
+  return p
+}
+
+// Si la sonda nativa falló en la última resolución, los siguientes intentos
+// van WebView-first durante un rato — no quemar 6-8s de timeouts nativos en
+// cada refresco del catálogo.
+let wvFirstUntil = 0
+const WV_FIRST_TTL = 30 * 60 * 1000
+
+async function probeNative(base, signal) {
+  const html = await withHardTimeout(
+    httpGetText(`${base}/`, UA, shortSignal(signal, 8000)),
+    9000, signal)
+  if (!html || !html.includes('schedule__')) throw new Error('no schedule markup')
+  return base
+}
+
+async function probeWebView(base, signal) {
+  if (signal?.aborted) throw new Error('aborted')
+  const html = await withHardTimeout(fetchViaWebView(`${base}/`), 17000, signal)
+  if (!html || !html.includes('schedule__')) throw new Error('no schedule markup (wv)')
+  return base
+}
+
 async function resolveBase(signal) {
   if (baseCache && Date.now() - baseCache.ts < BASE_TTL) return baseCache.base
   // Sonda paralela con timeout corto: un dominio bloqueado por el ISP ya no
   // puede comerse 20s en serie antes de probar el siguiente.
-  const probe = async (base) => {
-    const html = await httpGetText(`${base}/`, UA, shortSignal(signal, 6000))
-    if (!html || !html.includes('schedule__')) throw new Error('no schedule markup')
-    return base
+  const tryNative = () => Promise.any(BASE_CANDIDATES.map(b => probeNative(b, signal)))
+  // WebView serializado (uno a la vez) sobre los candidatos más probables —
+  // solo se usa cuando el transporte nativo falla entero.
+  const tryWebView = async () => {
+    for (const base of BASE_CANDIDATES.slice(0, 4)) {
+      try { return await probeWebView(base, signal) } catch (e) {
+        if (signal?.aborted) throw e
+      }
+    }
+    throw new Error('no dlive domain reachable (wv)')
   }
   try {
-    const base = await Promise.any(BASE_CANDIDATES.map(probe))
+    let base = null
+    if (isAndroidNative() && Date.now() < wvFirstUntil) {
+      base = await tryWebView().catch(() => null)
+      if (!base) base = await tryNative().catch(() => null)
+    } else {
+      base = await tryNative().catch(() => null)
+      if (!base && isAndroidNative()) {
+        logWarn('[DLive] sonda nativa falló entera — probando WebView')
+        base = await tryWebView().catch(() => null)
+        if (base) wvFirstUntil = Date.now() + WV_FIRST_TTL
+      }
+    }
+    if (!base) throw new Error('no dlive domain reachable')
     baseCache = { ts: Date.now(), base }
     return base
   } catch (e) {
@@ -77,13 +160,38 @@ async function fetchAllEvents(signal) {
   return scheduleInflight
 }
 
+// Fuentes extra que respondieron "No … available": memoria de 30 min para no
+// repetir 6 peticiones vacías por refresco (cada una cuesta un viaje WARP en
+// Android). Hoy todas las fuentes extra responden vacío siempre.
+const emptyExtras = new Map() // source → ts
+const EMPTY_EXTRA_TTL = 30 * 60 * 1000
+
 async function fetchAllEventsUncached(signal) {
   const base = await resolveBase(signal)
+  const wvMode = isAndroidNative() && Date.now() < wvFirstUntil
+  const now = Date.now()
+  const liveExtras = EXTRA_SOURCES.filter(src => {
+    const t = emptyExtras.get(src)
+    return !t || now - t > EMPTY_EXTRA_TTL
+  })
   const [mainHtml, ...extras] = await Promise.all([
-    httpGetText(`${base}/`, UA, signal),
-    ...EXTRA_SOURCES.map(src =>
+    wvMode
+      ? fetchViaWebView(`${base}/`).then(h => {
+          if (!h || !h.includes('schedule__')) throw new Error('wv schedule empty')
+          return h
+        })
+      : httpGetText(`${base}/`, UA, signal),
+    ...liveExtras.map(src =>
       httpGetJson(`${base}/schedule-api.php?source=${src}`, UA, signal)
-        .then(j => j?.html || '')
+        .then(j => {
+          const html = j?.html || ''
+          // "No extra sports backup available." y variantes — sin eventos.
+          if (!html || /no .*available/i.test(html) && !html.includes('schedule__')) {
+            emptyExtras.set(src, Date.now())
+            return ''
+          }
+          return html
+        })
         .catch(() => '')),
   ])
 
@@ -190,6 +298,46 @@ function toItem(e, catId) {
 // watch.php / watchextra / stream-N son players ofuscados → embed (la app los
 // resuelve con el WebView headless). El picker de Sports prefiere siempre los
 // directos; los embeds quedan como fallback cuando no hay HLS.
+
+// ─── Cadena dembed por HTTP puro (sin WebView) ─────────────────────────────
+// El player premiumtv/daddy.php publica en su HTML tres constantes en claro:
+//   const SRC     = "https://edge.xxx/premium<N>/index.m3u8"  (playlist)
+//   const EDGE    = "https://edge.xxx"                        (CDN)
+//   const CHANNEL = "premium<N>"                              (slug)
+// El edge sirve el playlist solo con un token corto (t=) que se mintea con un
+// GET plano a {EDGE}/api/playlist-token?slug={CHANNEL} con Origin/Referer del
+// embed — SIN Turnstile de por medio (eso es lo que hace la comunidad, ver
+// daddylive-stream-resolver). El minteo y la renovación los hace el relay
+// nativo por petición de playlist; aquí solo se extrae la terna SRC/EDGE/
+// CHANNEL y se produce un HLS directo marcado `_viaRelay`.
+const DEMBED_SRC_RE = /const\s+SRC\s*=\s*"(https?:\/\/[^"\s]+\.m3u8)"/
+const DEMBED_EDGE_RE = /const\s+EDGE\s*=\s*"(https?:\/\/[^"\s]+)"/
+const DEMBED_CHANNEL_RE = /const\s+CHANNEL\s*=\s*"([^"\s]+)"/
+const IFRAME_RE = /<iframe[^>]+id="thatframe"[^>]+src="([^"]+)"|<iframe[^>]+src="([^"]+)"[^>]*>/i
+
+async function resolveDembedChain(playerUrl, signal) {
+  try {
+    const pageHtml = await httpGetText(playerUrl, UA, shortSignal(signal, 8000))
+    if (!pageHtml) return null
+    const im = pageHtml.match(IFRAME_RE)
+    const embedUrl = im?.[1] || im?.[2]
+    if (!embedUrl || !/^https?:\/\//.test(embedUrl)) return null
+    const embedHtml = await httpGetText(embedUrl, { ...UA, Referer: playerUrl }, shortSignal(signal, 8000))
+    if (!embedHtml) return null
+    const src = embedHtml.match(DEMBED_SRC_RE)?.[1]
+    const edge = embedHtml.match(DEMBED_EDGE_RE)?.[1]
+    const slug = embedHtml.match(DEMBED_CHANNEL_RE)?.[1]
+    if (!src || !edge || !slug) return null
+    try {
+      if (new URL(src).hostname !== new URL(edge).hostname) return null
+    } catch { return null }
+    return { url: src, edge, slug, referer: embedUrl }
+  } catch (e) {
+    if (e?.name === 'AbortError') throw e
+    return null
+  }
+}
+
 async function resolveEventStreams(item, signal) {
   // Solo canales con nombre real: los códigos genéricos de respaldo
   // (admin/delta/foxtrot… Stream) se ocultan cuando hay al menos un canal
@@ -200,6 +348,11 @@ async function resolveEventStreams(item, signal) {
   // códigos genéricos de respaldo (admin/delta/foxtrot…) — si se empujara al
   // array según resuelve cada uno, ese orden se perdería por timing de red.
   const slots = new Array(links.length)
+  // Embeds de respaldo para enlaces que SÍ extrajeron directo: si el HLS/webm
+  // muere en reproducción (el ISP bloquea también los CDN de segmentos), el
+  // usuario conserva una alternativa visible en el picker.
+  // Van al final para no competir con los directos.
+  const embedExtras = []
   let genericIdx = 0
   const jobs = links.map(async (link, i) => {
     // Idioma declarado en la etiqueta (bandera 🇪🇸, "(ES)", "… Arabic")
@@ -231,18 +384,98 @@ async function resolveEventStreams(item, signal) {
         if (e?.name === 'AbortError') throw e
       }
     }
-    // Player web (ofuscado) o watchlivelive no resuelto → embed fallback.
-    // Los players sirven el m3u8 firmado con Turnstile SOLO a su propio
-    // documento — la URL extraída da 403 en ExoPlayer, así que van directo
-    // al WebView playback (relay a través del documento). watch.php?id=N →
-    // stream-N.php: el embedder legítimo del player (daddy.php cargado
-    // directo se niega — exige estar en iframe).
+    // Player web (ofuscado) o watchlivelive no resuelto: primero la cadena
+    // dembed por HTTP puro — stream-N → iframe thatframe → SRC/EDGE/CHANNEL
+    // en el HTML del embed. El playlist del edge solo se sirve con un token
+    // t= minteado en /api/playlist-token (lo renueva el relay nativo), así
+    // que el HLS va marcado `_viaRelay`: ExoPlayer lo pide al loopback y el
+    // relay hace minteo/rewrite/unwrap. Sin cadena → embed fallback como
+    // antes (watch.php?id=N → stream-N.php: el embedder legítimo del player
+    // — daddy.php cargado directo se niega, exige estar en iframe).
     const playerUrl = rewriteToPlayer(link.url)
-    const wvPlayback = /watch\.php|\/stream\/|watchextra|watchplus|\/plus\b|daddy\.php|premiumtv/i.test(playerUrl)
     // Códigos genéricos de respaldo (isGenericLabel) sin nombre real: el
     // proveedor ya no da el canal, así que se numeran en vez de mostrar la
     // palabra en crudo ("admin Stream" → "DLive · Enlace 1").
     const name = isGenericLabel(link.label) ? null : cleanLabel
+    // Extracción multi-player (port del resolver Lunatic16): cada canal tiene
+    // 7 rutas /{cast,plus,casting,player,hub,stream,watch}/stream-N.php y solo
+    // la familia dembed exige Turnstile. Se disparan todas en paralelo y gana
+    // la primera NO-dembed que produzca stream reproducible; un dembed queda
+    // como último recurso vía relay. Presupuesto total ~25s (la cadena más
+    // profunda son ~4 fetches encadenados con timeout de 7s).
+    const chanId = channelIdFromUrl(link.url) || channelIdFromUrl(playerUrl)
+    let resolved = null
+    if (chanId && baseCache?.base) {
+      try {
+        resolved = await withHardTimeout(
+          resolveChannelStream(baseCache.base, chanId, shortSignal(signal, 25000)),
+          27000, signal)
+      } catch (e) {
+        if (e?.name === 'AbortError') throw e
+        resolved = null
+      }
+    }
+    if (resolved && resolved.family !== 'dembed') {
+      slots[i] = {
+        name,
+        title: 'Directo',
+        url: resolved.url,
+        referer: resolved.referer,
+        headers: { Referer: resolved.referer, 'User-Agent': RESOLVER_UA },
+        // hub/livelive24 sirven webm progresivo en vez de HLS
+        streamType: resolved.mime === 'video/webm' ? 'mp4' : 'hls',
+        lang,
+        isLive: true,
+        _noCache: true,
+      }
+      embedExtras.push({
+        name,
+        title: 'DLive · Web',
+        url: playerUrl,
+        referer: baseCache?.base ? baseCache.base + '/' : undefined,
+        streamType: 'embed',
+        lang,
+        isLive: true,
+        _noCache: true,
+        _wvPlayback: true,
+      })
+      return
+    }
+    const chain = resolved && resolved.family === 'dembed'
+      ? { url: resolved.url, edge: resolved.edge, slug: resolved.slug, referer: resolved.referer }
+      : (/watch\.php|\/stream\/|watchextra|watchplus|\/plus\b/i.test(playerUrl)
+        ? await resolveDembedChain(playerUrl, signal)
+        : null)
+    if (chain) {
+      slots[i] = {
+        name,
+        title: 'Directo',
+        url: chain.url,
+        referer: chain.referer,
+        headers: { Referer: chain.referer },
+        streamType: 'hls',
+        lang,
+        isLive: true,
+        _noCache: true,
+        _viaRelay: true,
+      }
+      // El relay dembed depende del minteo de tokens que hoy está tras
+      // Turnstile — el embed WebView (navegador real, pasa Turnstile solo)
+      // es aquí el respaldo importante, no un extra opcional.
+      embedExtras.push({
+        name,
+        title: 'DLive · Web',
+        url: playerUrl,
+        referer: baseCache?.base ? baseCache.base + '/' : undefined,
+        streamType: 'embed',
+        lang,
+        isLive: true,
+        _noCache: true,
+        _wvPlayback: true,
+      })
+      return
+    }
+    const wvPlayback = /watch\.php|\/stream\/|watchextra|watchplus|\/plus\b|daddy\.php|premiumtv/i.test(playerUrl)
     slots[i] = {
       name,
       title: 'DLive · Web',
@@ -253,11 +486,10 @@ async function resolveEventStreams(item, signal) {
       isLive: true,
       _noCache: true,
       _wvPlayback: wvPlayback || undefined,
-      _wvOnly: wvPlayback || undefined,
     }
   })
   await Promise.all(jobs)
-  const streams = slots.filter(Boolean)
+  const streams = [...slots.filter(Boolean), ...embedExtras]
   for (const s of streams) {
     if (s.name === null) s.name = `DLive · Enlace ${++genericIdx}`
   }

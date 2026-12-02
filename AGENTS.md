@@ -171,6 +171,30 @@ OctoStream: media center multiplataforma (web, Electron, Android) con sistema de
   nativo **y** el `SshDirectProxy` (:2830) están vivos — si no, unlock y
   playback saldrían por IPs distintas y daría 403. Cubierto arm64-v8a,
   armeabi-v7a y x86_64; si el binario falta o no enlaza, cae al path JSch.
+- `libaether.so` se compila desde fuente (Aether v2.4.0) con
+  `scripts/build-libaether.sh <src-dir>` — API 24, NDK r26d, libc++ estático,
+  sin feature `tor`. Los prebuilt de upstream van a API 29 (minSdk 24 de
+  OctoStream) y dependen de nada externo; el script documenta los 3 parches
+  necesarios (wrapper cmake para benchmark/boringssl, bug bindgen
+  `ERR_LIB_SSL :` de boring-sys 5.3, `BORING_BSSL_RUST_CPPLIB=c++_static`).
+  Verificar tras compilar: `file` debe decir "for Android 24" y
+  `readelf -d` NO debe listar `libc++_shared.so`.
+- DLive: extracción multi-player anti-Turnstile (`src/plugins/bundled/dlive/resolvechain.js`,
+  port del resolver Lunatic16/daddylive-stream-resolver). dembed/premiumtv quedó
+  tras Cloudflare Turnstile y su minteo `/api/playlist-token` devuelve 403 siempre;
+  pero cada canal expone 7 rutas `/{stream,cast,watch,plus,casting,player,hub}/stream-N.php`
+  y solo la familia dembed exige Turnstile. La extracción corre las rutas en paralelo
+  (menos `watch`, duplicado de `stream`) siguiendo la cadena de iframes anidados y
+  transiciones scripteadas (wikisport fid→igniteandship, blogger zdec) hasta 6 niveles,
+  y descifra en JS puro: tiestep (`window._econfig` — familia de waterera/cast, la
+  única viva hoy), epiembeds (XOR), hub (AES-CBC WebCrypto), livelive24, wideiptv,
+  cdnlivetv, igniteandship, daddy3, matchora y ehgembxe. Gana el primer resultado
+  no-dembed; dembed degrada a `_viaRelay` como último recurso. OJO: plus/casting
+  sirven segmentos PNG camuflados (no reproducibles sin relay re-codificador) y
+  los hosts de embed 403an las IPs de salida de Cloudflare/WARP. Todo directo
+  extraído lleva entrada embed `_wvPlayback` de respaldo (el WebView pasa Turnstile
+  solo al ser navegador real). Los dominios están bloqueados por los ISP españoles
+  (bloqueo LaLiga) — testear requiere túnel.
 - ESLint usa baseline (`lint-baseline.json` + `scripts/lint-check.mjs`):
   errores legacy permitidos, cero nuevos. Tras corregir errores viejos,
   regenerar con `node scripts/lint-check.mjs --update`.
@@ -311,6 +335,17 @@ OctoStream: media center multiplataforma (web, Electron, Android) con sistema de
   (iframe expandido a pantalla completa, sin extracción). `proxyEmbedGet`
   sirve el HTML de hosts con WAF anti-WebView e inyecta el parche
   anti-PDF-check ("Sandbox not allowed") + desmuteo del player.
+  El parche (`SANDBOX_PATCH_BODY_JS`) cubre los dos vectores del anti-bot:
+  `createElement('object'/'embed')` (tiestep) e `insertAdjacentHTML` con
+  `application/pdf` (embedsports.me, player final de la cadena DaddyLive
+  actual: thedaddy.li/extra/stream-N.php → embedsports.me) — el objeto PDF
+  filtrado nunca dispara `onerror` y `window.sandDetect` queda pre-registrado
+  como noop no reasignable. Se aplica por dos vías redundantes: inyectado en
+  el HTML servido por `serveInjectedDocument`/`proxyEmbedGet` y, desde
+  androidx.webkit 1.14, `WebViewCompat.addDocumentStartJavaScript` en TODOS
+  los frames (los iframes cross-origin no son alcanzables por
+  evaluateJavascript) — así sobrevive aunque el fetch nativo del documento
+  del player no supere el WAF y el iframe cargue directo.
   `VideoPlayer.jsx` cae a ese modo cuando una URL resuelta de embed falla en
   ExoPlayer, o directo si el stream trae `_wvPlayback`.
 - Paridad de embeds en escritorio (`electron/embed.cjs` + IPC `embed:*` +
