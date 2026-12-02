@@ -697,12 +697,19 @@ public class CloudProxyPlugin extends Plugin {
                         + CONNECT_PROTOCOL_BUDGET_MS;
                 Exception lastErr = null;
                 boolean started = false;
+                masquePeerOverride = null;
                 protocolAttempts:
                 for (int i = 0; i < chain.length && !started; i++) {
                     String proto = chain[(startIdx + i) % chain.length];
                     boolean unpinnedRetry = false;
+                    int masquePeerIdx = 0;
                     while (true) {
-                        long protocolBudgetMs = "masque".equals(proto) ? 40_000L : 55_000L;
+                        // Reintentos de rotación de peer con presupuesto
+                        // reducido: un peer bloqueado por el ISP suele caer por
+                        // timeout y cada intento extra no debe costar los 40s
+                        // completos antes de saltar al siguiente rango.
+                        long protocolBudgetMs = "masque".equals(proto)
+                                ? (masquePeerIdx == 0 ? 40_000L : 22_000L) : 55_000L;
                         long protocolDeadline = Math.min(connectionDeadline,
                                 android.os.SystemClock.elapsedRealtime() + protocolBudgetMs);
                         try {
@@ -724,6 +731,17 @@ public class CloudProxyPlugin extends Plugin {
                             // Sticky exit: si el edge interior fijado muriÃ³,
                             // una segunda oportunidad sin Ã©l antes de caer
                             // al siguiente protocolo de la cadena.
+                            // Bloqueo de rangos (LaLiga): el peer fijado de
+                            // masque puede caer dentro de un rango bloqueado
+                            // mientras otros rangos de edge siguen abiertos —
+                            // rotar por los candidatos antes de pagar el scan
+                            // del siguiente protocolo de la cadena.
+                            if ("masque".equals(proto) && masquePeerIdx < MASQUE_PEERS.length - 1) {
+                                masquePeerIdx++;
+                                masquePeerOverride = MASQUE_PEERS[masquePeerIdx];
+                                Log.w(TAG, "masque peer posiblemente bloqueado — rotando a " + masquePeerOverride);
+                                continue;
+                            }
                             if ("gool".equals(proto) && !unpinnedRetry && !wiwInner().isEmpty()) {
                                 Log.w(TAG, "pinned inner peer dead â€” retrying gool unpinned");
                                 setWiwInner("");
@@ -1794,6 +1812,23 @@ public class CloudProxyPlugin extends Plugin {
      * Starts the Aether binary as a background process.
      * The binary is bundled as libaether.so in jniLibs.
      */
+    // Peers MASQUE rotativos en rangos de red distintos: los bloqueos de
+    // operador (LaLiga) caen sobre rangos concretos de Cloudflare y rara vez
+    // sobre todos a la vez — si el peer principal está en un rango bloqueado,
+    // rotar a otro rango conecta en segundos sin pagar el scan completo de
+    // mim/gool (que queda como red de seguridad en la cadena de protocolos).
+    private static final String[] MASQUE_PEERS = {
+            "162.159.198.1:443",   // histórico de la app
+            "188.114.97.1:443",    // rango 188.114.x — suele sobrevivir cuando 162.159.x cae
+            "162.159.193.1:443",   // otra /24 distinta dentro de 162.159
+    };
+    private volatile String masquePeerOverride = null;
+
+    private String masquePeer() {
+        String p = masquePeerOverride;
+        return p != null ? p : MASQUE_PEERS[0];
+    }
+
     private void startAether(String protocol, long generation, long deadlineElapsed) throws Exception {
         synchronized (PROCESS_LOCK) {
             if (!connecting || generation != connectionGeneration) {
@@ -1871,11 +1906,11 @@ public class CloudProxyPlugin extends Plugin {
         if (isH2) {
             // Transporte HTTP/2 sobre TCP con peer fijado (sin scan).
             env.put("AETHER_MASQUE_HTTP2", "1");
-            env.put("AETHER_MASQUE_H2_PEER", "162.159.198.1:443");
+            env.put("AETHER_MASQUE_H2_PEER", masquePeer());
         } else if (isMasque) {
             // Endpoint MASQUE fijado para saltarse el scan de 120s â€” solo vale
             // para QUIC/443; en WG los endpoints son otros puertos (908â€¦).
-            env.put("AETHER_PEER", "162.159.198.1:443");
+            env.put("AETHER_PEER", masquePeer());
             // Enable QUIC v2 opener (helps on networks that block QUIC v1)
             env.put("AETHER_QUIC_V2", "1");
         }
