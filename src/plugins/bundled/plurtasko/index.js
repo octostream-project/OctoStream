@@ -79,15 +79,20 @@ const CHANNELS = [hdfull, animegratis, animeflvone, animeyt, monoschinos, pelisp
 //   son dominios aparcados (parklogic).
 // RepelisHD se reactivó migrando a CineHDPlus (cinehdplus.work + playlatinsrc).
 const DEAD_CHANNEL_IDS = new Set(['gnulatv', 'doramaexpress', 'entrepeliculasyseries', 'pelisgratishd', 'pelisplushd',
-  // sololatino: ficha/búsqueda/episodios OK pero sus players son embed69 por
-  // episodio (tt{id}-SxE) y el token api/player-url exige CSRF — 0 streams.
-  'sololatino',
+  // sololatino re-habilitado dic/2026: sus players embed69 vuelven a resolver
+  // (12 streams verificados por el túnel WARP del Pixel) tras el fix de
+  // LINK_CHALLENGE/LINK_SALT en resolver.js — antes exigía CSRF y daba 0.
   // Auditoría nov/2026 (3 fichas por canal):
   // - pelispedia: catálogo y búsqueda timeout >25s — sitio caído/colgado.
+  //   Re-habilitado dic/2026: catálogo+búsqueda+streams verificados en vivo.
   // - bloghorror: mismo timeout en catálogo y búsqueda — sitio caído.
   // grantorrent y repelishd re-habilitados (27-11-2026): Alfa confirma dominios
   // vivos grantorrent.zip y cinehdplus.surf — la auditoría desde el Pixel decide.
-  'pelispedia', 'bloghorror'])
+  'bloghorror',
+  // Auditoría dic/2026 desde Kali:
+  // - animeyt: vvw.animeyt.one NXDOMAIN global (8.8.8.8 también); .es→animeytx.net
+  //   y animeytx.com están aparcados — sin dominio vivo conocido.
+  'animeyt'])
 
 // Canales torrent: se desactivan con el ajuste "Búsquedas torrent" de
 // Settings (octostream_torrent_search). Apagado = no se consultan los sitios
