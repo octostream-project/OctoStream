@@ -1,8 +1,11 @@
-// RepelisHD channel — el sitio se trasladó a CineHDPlus (DLE,
-// cinehdplus.work). Estructura verificada en vivo:
-//   tarjetas : <div class="card"> … <a href="/peliculas/NNN-slug.html">
-//              <img data-src="…" alt="Título"> + <img class="idioma" alt="Castellano|Latino|Subtitulado">
-//   ficha    : var imdb = 'ttNNN';  player #movie_iframe | #serial_iframe
+// RepelisHD channel — el sitio migró de CineHDPlus DLE a una app Next.js
+// (cinehdplus.stream; cinehdplus.surf redirige 301). Estructura verificada:
+//   tarjetas : <a class="cv" href="/film|serie/NNN-ver-slug-online" title="X">
+//              <img src="…"> — mismo markup en catálogo (/film, /series,
+//              /explorar?page=N) y búsqueda (/buscar?q=)
+//   ficha    : "embedUrl":"playlatinsrc.co/movie|serial/<imdb>" (también en
+//              el iframe del player con ?lang=), "versioni":["latino",…],
+//              poster chh-loc>img, backdrop "sfondo", año b-nudo>YYYY
 //   player   : playlatinsrc.co/movie|serial/<imdb> → token:"<b64>.<sig>"
 //              POST /api/embed-links {type:'movie'|'tv', id, token} →
 //              movie: sources[{name,url,version:latino|castellano|subtitulado}]
@@ -12,34 +15,33 @@ import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, postJson, decodeEntities, absoluteUrl } from '../http.js'
 import { findSingleMatch, findMultipleMatches, normalizeServer, detectServerFromUrl } from '../scraper.js'
 
-const HOST = 'https://cinehdplus.surf/'
+const HOST = 'https://cinehdplus.stream/'
 const PLAYER = 'https://playlatinsrc.co'
 
 const VERSION_LANG = { castellano: 'ESP', latino: 'LAT', subtitulado: 'VOSE' }
 
 function parseCards(html, typeFilter) {
   const items = []
-  // Cada ficha enlaza /peliculas/NNN-slug.html dos veces (portada y título);
-  // la primera ocurrencia (card__cover) lleva el <img alt> con el nombre y el
-  // data-src del póster. Las banderas de idioma (card__langs) van tras el
-  // anchor — se capturan en la ventana posterior para informar la tarjeta.
-  for (const m of findMultipleMatches(html, '<a href="([^"]*peliculas/[^"]+\\.html)"[^>]*>([\\s\\S]*?)</a>([\\s\\S]{0,900})')) {
+  for (const m of findMultipleMatches(html, '<a[^>]*class="cv[^"]*"[^>]*href="(/(?:film|serie)/[^"]+)"[^>]*>([\\s\\S]*?)</a>')) {
     const itemUrl = absoluteUrl(m[1], HOST)
     const inner = m[2]
-    const tail = m[3]
+    const tag = m[0].slice(0, m[0].indexOf('>'))
     const title = decodeEntities(
-      findSingleMatch(inner, 'alt="([^"]+)"') || inner.replace(/<[^>]*>/g, '')).trim()
+      findSingleMatch(tag, 'title="([^"]+)"') ||
+      findSingleMatch(inner, 'alt="([^"]+)"')).trim()
     if (!itemUrl || !title) continue
+    const type = itemUrl.includes('/serie/') ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE
+    if (typeFilter && type !== typeFilter) continue
     const poster = findSingleMatch(inner, '(?:data-src|src)="([^"]+\\.(?:webp|jpe?g|png)[^"]*)"')
-    const langs = findMultipleMatches(tail, 'idioma"[^>]*alt="([^"]+)"').map(x => VERSION_LANG[(x[1] || '').toLowerCase()]).filter(Boolean)
+    const year = findSingleMatch(itemUrl, 'ver-[^/]*?-(\\d{4})-online')
     items.push({
       id: `repelishd:${itemUrl}`,
-      type: typeFilter || CONTENT_TYPES.MOVIE,
+      type,
       name: title,
       title,
+      year: year ? parseInt(year, 10) : null,
       poster: poster ? absoluteUrl(poster, HOST) : null,
       url: itemUrl,
-      cardLangs: [...new Set(langs)],
       pluginId: 'plurtasko',
     })
   }
@@ -48,10 +50,13 @@ function parseCards(html, typeFilter) {
 }
 
 function pageIds(html) {
+  // "embedUrl":"https://playlatinsrc.co/movie|serial/ttNNN" — aparece tanto
+  // literal como escapado (\") dentro del payload RSC de Next.js.
+  const m = html.match(/playlatinsrc\.co\\?\/(movie|serial)\\?\/(tt\d+)/)
   return {
-    imdb: findSingleMatch(html, "imdb\\s*=\\s*'(tt\\d+)'"),
-    isSerial: /id=["']serial_iframe["']/.test(html),
-    isMovie: /id=["']movie_iframe["']/.test(html),
+    imdb: m ? m[2] : null,
+    isSerial: m ? m[1] === 'serial' : /b-serie/.test(html),
+    isMovie: m ? m[1] === 'movie' : /b-film/.test(html),
   }
 }
 
@@ -102,12 +107,12 @@ export const repelishd = {
   ],
 
   async getCatalog({ id, skip = 0, top = 50, signal }) {
-    const path = id === 'repelishd-movies' ? 'cine/' : id === 'repelishd-series' ? 'series/' : null
+    const path = id === 'repelishd-movies' ? 'film' : id === 'repelishd-series' ? 'series' : null
     if (!path) return []
-    const page = Math.floor(skip / 24) + 1
-    const html = await fetchHtml(`${HOST}${path}${page > 1 ? `page/${page}/` : ''}`, signal)
+    const page = Math.floor(skip / 48) + 1
+    const html = await fetchHtml(`${HOST}${path}${page > 1 ? `?page=${page}` : ''}`, signal)
     const type = id === 'repelishd-series' ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE
-    return parseCards(html, type).slice(page > 1 ? 0 : skip % 24, (page > 1 ? 0 : skip % 24) + top)
+    return parseCards(html, type).slice(page > 1 ? 0 : skip % 48, (page > 1 ? 0 : skip % 48) + top)
   },
 
   async getMeta({ id, signal }) {
@@ -116,15 +121,18 @@ export const repelishd = {
     if (!html) return null
     const { imdb, isSerial } = pageIds(html)
     const title = decodeEntities(
+      findSingleMatch(html, '<h1[^>]*>([^<]+)<span') ||
       findSingleMatch(html, '<meta[^>]*property="og:title"[^>]*content="([^"]+)"') ||
-      findSingleMatch(html, '<h1[^>]*>([\\s\\S]*?)</h1>') ||
       findSingleMatch(html, '<title>([\\s\\S]*?)</title>')
-    ).replace(/\s*\|.*$/, '').replace(/\s*[-–]\s*CineHDPlus.*$/i, '').trim()
-    const poster = findSingleMatch(html, '<meta[^>]*property="og:image"[^>]*content="([^"]+)"') ||
-      findSingleMatch(html, '<img[^>]*(?:data-src|src)="([^"]+)"[^>]*class="[^"]*poster')
+    ).replace(/^Ver\s+/i, '').replace(/\s*\(\d{4}\)\s*(online.*)?$/i, '')
+      .replace(/\s*[-–]\s*CineHDPlus.*$/i, '').trim()
+    const poster = findSingleMatch(html, 'chh-loc"><img[^>]*src="([^"]+)"') ||
+      findSingleMatch(html, '<meta[^>]*property="og:image"[^>]*content="([^"]+)"')
+    const backdrop = findSingleMatch(html, 'sfondo.{0,6}(https?:[^"\\\\]{10,})')
     const description = decodeEntities(
       findSingleMatch(html, '<meta[^>]*name="description"[^>]*content="([^"]+)"') || '')
-    const year = findSingleMatch(html, 'xfsearch/year/(\\d{4})') || findSingleMatch(html, '(\\d{4})')
+      .replace(/^Ver\s+\S+\s*(\(\d{4}\))?\s*online gratis[^:]*:\s*/i, '')
+    const year = findSingleMatch(html, 'b-nudo">\\s*(\\d{4})') || findSingleMatch(url, 'ver-[^/]*?-(\\d{4})-online')
 
     const meta = {
       id,
@@ -132,7 +140,7 @@ export const repelishd = {
       name: title,
       title,
       poster: poster ? absoluteUrl(poster, HOST) : null,
-      backdrop: null,
+      backdrop: backdrop ? absoluteUrl(backdrop, HOST) : null,
       description,
       year: year ? parseInt(year, 10) : null,
       url,
@@ -181,10 +189,8 @@ export const repelishd = {
   },
 
   async search({ query, type, signal }) {
-    const html = await fetchHtml(
-      `${HOST}?story=${encodeURIComponent(query)}&do=search&subaction=search`, signal)
-    // Las URLs /peliculas/ valen para ambos tipos — el tipo real lo fija
-    // getMeta por el player de la ficha; aquí solo filtramos lo obvio.
+    const html = await fetchHtml(`${HOST}buscar?q=${encodeURIComponent(query)}`, signal)
+    // Las tarjetas ya distinguen /film/ de /serie/ — filtrar por el tipo pedido.
     return parseCards(html, type === CONTENT_TYPES.SERIES ? CONTENT_TYPES.SERIES : null)
   },
 }
