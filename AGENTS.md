@@ -200,6 +200,21 @@ OctoStream: media center multiplataforma (web, Electron, Android) con sistema de
   (22s) antes de caer al scan de mim/gool — el apagón de partido pasa de
   minutos a segundos en el caso común. Si el ISP bloqueara Cloudflare entero
   no hay solución WARP posible: haría falta salida no-CF (VPS).
+- `masque-h2` ya forma parte de la cadena Android (`masque → masque-h2 → mim
+  → gool`, mismo orden en la escalada de `onTunnelDied`): cuando el ISP
+  acepta el handshake QUIC pero tira el data-plane ("accepts control but
+  drops traffic") en TODOS los peers fijados, el intento h2 dispara el scan
+  con perfil firewall que encuentra edges sanos (verificado en vivo desde
+  un Pixel 8 — `warp=on` tras agotar los 3 peers QUIC). OJO:
+  `AETHER_MASQUE_H2_PEER` no fija el peer como hace `AETHER_PEER` — h2
+  siempre escanea, por eso también comparte `MASQUE_PEERS`/rotación y el
+  protocolo ganador se persiste como preferido.
+- Migraciones de dominio dic/2026: repelishd → `cinehdplus.stream` (sitio
+  reescrito a Next.js — tarjetas `a.cv`, fichas `/film|serie/ID-ver-slug`,
+  embedUrl playlatinsrc sin cambios); grantorrent → `grantorrent.foo`
+  (.zip 301; el fetch directo cae en challenge CF que el WebView resuelve
+  en Android). sololatino re-habilitado: sus players embed69 vuelven a
+  resolver tras el fix LINK_CHALLENGE/LINK_SALT del resolver.
 - DLive: extracción multi-player anti-Turnstile (`src/plugins/bundled/dlive/resolvechain.js`,
   port del resolver Lunatic16/daddylive-stream-resolver). dembed/premiumtv quedó
   tras Cloudflare Turnstile y su minteo `/api/playlist-token` devuelve 403 siempre;
