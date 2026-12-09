@@ -13,7 +13,8 @@ import { extractQualityFromText } from '../meta.js'
 // aparcados (parklogic) entre migraciones — el canal está en
 // DEAD_CHANNEL_IDS mientras no haya ninguno vivo.
 const HOSTS = [
-  // Alfa (26-11-2026): grantorrent.zip vivo; todos los .lol/.wf en su black_list.
+  // dic/2026: .zip redirige 301 → grantorrent.foo (sitio vivo, mismo markup).
+  'https://grantorrent.foo/',
   'https://grantorrent.zip/',
   'https://www3.grantorrent.lol/',
   'https://www2.grantorrent.lol/',
@@ -72,7 +73,16 @@ export const grantorrent = {
   async getCatalog({ id, skip = 0, top = 50 }) {
     const { html, host } = await fetchHost(id === 'grantorrent-series' ? 'series_p/' : 'peliculas/')
     if (!html) return []
-    return parseCards(html, host).slice(skip, skip + top)
+    const type = id === 'grantorrent-series' ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE
+    return parseCards(html, host).slice(skip, skip + top).map(card => ({
+      id: `grantorrent:${card.url}`,
+      type,
+      name: card.name + (card.quality ? ` [${card.quality}]` : ''),
+      title: card.name,
+      poster: card.poster,
+      url: card.url,
+      pluginId: 'plurtasko',
+    }))
   },
 
   async getMeta({ id }) {
