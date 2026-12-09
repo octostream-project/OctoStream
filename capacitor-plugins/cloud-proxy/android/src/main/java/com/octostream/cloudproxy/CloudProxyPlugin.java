@@ -122,7 +122,8 @@ public class CloudProxyPlugin extends Plugin {
         try {
             String stored = getContext().getSharedPreferences(PREFS_WARP, 0)
                     .getString("preferred_protocol", preferredProtocol);
-            if ("masque".equals(stored) || "mim".equals(stored) || "gool".equals(stored)) {
+            if ("masque".equals(stored) || "masque-h2".equals(stored)
+                    || "mim".equals(stored) || "gool".equals(stored)) {
                 preferredProtocol = stored;
             }
         } catch (Exception ignored) {
@@ -132,7 +133,8 @@ public class CloudProxyPlugin extends Plugin {
     }
 
     private void rememberWarpProtocol(String protocol) {
-        if (!"masque".equals(protocol) && !"mim".equals(protocol) && !"gool".equals(protocol)) return;
+        if (!"masque".equals(protocol) && !"masque-h2".equals(protocol)
+                && !"mim".equals(protocol) && !"gool".equals(protocol)) return;
         preferredProtocol = protocol;
         try {
             getContext().getSharedPreferences(PREFS_WARP, 0).edit()
@@ -686,9 +688,9 @@ public class CloudProxyPlugin extends Plugin {
                         && !"auto".equalsIgnoreCase(requestedExit);
                 String[] chain = fixedExit
                         ? new String[] { "mim", "gool" }
-                        : new String[] { "masque", "mim", "gool" };
+                        : new String[] { "masque", "masque-h2", "mim", "gool" };
                 String preferred = preferredWarpProtocol();
-                if (fixedExit && "masque".equals(preferred)) preferred = "mim";
+                if (fixedExit && ("masque".equals(preferred) || "masque-h2".equals(preferred))) preferred = "mim";
                 int startIdx = 0;
                 for (int i = 0; i < chain.length; i++) {
                     if (chain[i].equals(preferred)) { startIdx = i; break; }
@@ -703,12 +705,17 @@ public class CloudProxyPlugin extends Plugin {
                     String proto = chain[(startIdx + i) % chain.length];
                     boolean unpinnedRetry = false;
                     int masquePeerIdx = 0;
+                    // masque-h2 comparte el pool de peers MASQUE (mismo TCP 443).
+                    boolean masqueFamily = "masque".equals(proto) || "masque-h2".equals(proto);
+                    // Cada protocolo arranca en el peer primario — la rotación
+                    // de masque no debe heredar el último peer fallido en h2.
+                    masquePeerOverride = null;
                     while (true) {
                         // Reintentos de rotación de peer con presupuesto
                         // reducido: un peer bloqueado por el ISP suele caer por
                         // timeout y cada intento extra no debe costar los 40s
                         // completos antes de saltar al siguiente rango.
-                        long protocolBudgetMs = "masque".equals(proto)
+                        long protocolBudgetMs = masqueFamily
                                 ? (masquePeerIdx == 0 ? 40_000L : 22_000L) : 55_000L;
                         long protocolDeadline = Math.min(connectionDeadline,
                                 android.os.SystemClock.elapsedRealtime() + protocolBudgetMs);
@@ -736,7 +743,7 @@ public class CloudProxyPlugin extends Plugin {
                             // mientras otros rangos de edge siguen abiertos —
                             // rotar por los candidatos antes de pagar el scan
                             // del siguiente protocolo de la cadena.
-                            if ("masque".equals(proto) && masquePeerIdx < MASQUE_PEERS.length - 1) {
+                            if (masqueFamily && masquePeerIdx < MASQUE_PEERS.length - 1) {
                                 masquePeerIdx++;
                                 masquePeerOverride = MASQUE_PEERS[masquePeerIdx];
                                 Log.w(TAG, "masque peer posiblemente bloqueado — rotando a " + masquePeerOverride);
@@ -2384,8 +2391,10 @@ public class CloudProxyPlugin extends Plugin {
         tunnelFailStreak++;
         // ~5 muertes (~10s de tÃºnel invÃ¡lido) bastan para rendirse.
         if (tunnelFailStreak < 5 || protocolSwitching) return;
-        // Escalate through the same order as initial connection: masque -> mim -> gool.
-        final String next = "masque".equals(currentProtocol) ? "mim"
+        // Escalate through the same order as initial connection:
+        // masque -> masque-h2 -> mim -> gool.
+        final String next = "masque".equals(currentProtocol) ? "masque-h2"
+                : "masque-h2".equals(currentProtocol) ? "mim"
                 : "mim".equals(currentProtocol) ? "gool" : null;
         if (next == null) return;
         protocolSwitching = true;
