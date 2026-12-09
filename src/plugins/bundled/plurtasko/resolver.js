@@ -2211,7 +2211,40 @@ export async function resolveEmbed69All(url) {
   const difficulty = parseInt(re1(html, /POW_DIFFICULTY\s*=\s*(\d+)/) || '3', 10)
   const salt = re1(html, /POW_SALT\s*=\s*'([^']+)'/)
 
-  if (!challenge || !salt) {
+  // Esquema sin PoW (repelis28/embed69 nuevo): LINK_CHALLENGE y LINK_SALT
+  // fijos en la página; la clave AES-CBC es SHA-256(challenge + salt).
+  const linkChallenge = re1(html, /LINK_CHALLENGE\s*=\s*'([^']+)'/)
+  const linkSalt = re1(html, /LINK_SALT\s*=\s*'([^']+)'/)
+
+  const dataLinkMatch = re1(html, /dataLink\s*=\s*(\[[\s\S]*?\]);/)
+  let dataLink = null
+  try { dataLink = dataLinkMatch ? JSON.parse(dataLinkMatch) : null } catch { dataLink = null }
+
+  let aesKey = null
+  if (challenge && salt) {
+    console.log('[embed69] POW challenge found, difficulty=' + difficulty + ', solving...')
+    const prefix = '0'.repeat(difficulty)
+    for (let n = 0; n < 10000000; n++) {
+      const powData = challenge + n
+      const powHash = Array.from(
+        new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(powData)))
+      ).map(b => b.toString(16).padStart(2, '0')).join('')
+
+      if (powHash.startsWith(prefix)) {
+        aesKey = new Uint8Array(
+          await crypto.subtle.digest('SHA-256', new TextEncoder().encode(challenge + n + salt))
+        )
+        break
+      }
+      if (n % 1000 === 0) await new Promise(r => setTimeout(r, 0))
+    }
+  } else if (linkChallenge && linkSalt && dataLink) {
+    aesKey = new Uint8Array(
+      await crypto.subtle.digest('SHA-256', new TextEncoder().encode(linkChallenge + linkSalt))
+    )
+  }
+
+  if (!aesKey || !dataLink) {
     console.log('[embed69] No POW challenge found in', url, '(len=' + html.length + ')')
     // Fallback: try to extract direct video URLs from the page
     const sources = scrapeSources(html)
@@ -2221,34 +2254,6 @@ export async function resolveEmbed69All(url) {
     }
     return []
   }
-
-  console.log('[embed69] POW challenge found, difficulty=' + difficulty + ', solving...')
-
-  const dataLinkMatch = re1(html, /let\s+dataLink\s*=\s*(\[.*?\]);/)
-  if (!dataLinkMatch) return []
-
-  let dataLink
-  try { dataLink = JSON.parse(dataLinkMatch) } catch { return [] }
-
-  const prefix = '0'.repeat(difficulty)
-  let aesKey = null
-
-  for (let n = 0; n < 10000000; n++) {
-    const powData = challenge + n
-    const powHash = Array.from(
-      new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(powData)))
-    ).map(b => b.toString(16).padStart(2, '0')).join('')
-
-    if (powHash.startsWith(prefix)) {
-      aesKey = new Uint8Array(
-        await crypto.subtle.digest('SHA-256', new TextEncoder().encode(challenge + n + salt))
-      )
-      break
-    }
-    if (n % 1000 === 0) await new Promise(r => setTimeout(r, 0))
-  }
-
-  if (!aesKey) return []
 
   async function decryptAES(encryptedBase64) {
     try {
