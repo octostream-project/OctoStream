@@ -61,6 +61,8 @@ export const BACKUP_CATEGORIES = [
       'octostream_mdblist_key',
       'octostream_hdfull_username',
       'octostream_hdfull_password',
+      'octostream_dixmax_username',
+      'octostream_dixmax_password',
       'octostream_pair_tokens',
       // Acceso al VPS (host + SSH): viaja con las cuentas — en Android la
       // clave se inyecta desde el Keystore en exportSettings/localSyncPayload.

@@ -187,6 +187,22 @@ export default function Settings() {
   const [hdfullSaved, setHdfullSaved] = useState(false)
   const [hdfullTesting, setHdfullTesting] = useState(false)
   const [hdfullTestResult, setHdfullTestResult] = useState('') // 'ok' | 'fail' | ''
+  const [dixmaxUser, setDixmaxUser] = useState(getItemSync('octostream_dixmax_username') || '')
+  const [dixmaxPass, setDixmaxPass] = useState(getItemSync('octostream_dixmax_password') || '')
+  const [dixmaxSaved, setDixmaxSaved] = useState(false)
+  const [dixmaxTesting, setDixmaxTesting] = useState(false)
+  const [dixmaxTestResult, setDixmaxTestResult] = useState('') // 'ok' | 'fail' | ''
+  const [dixmaxEmail, setDixmaxEmail] = useState('')
+  const [dixmaxRegistering, setDixmaxRegistering] = useState(false)
+  const [dixmaxRegResult, setDixmaxRegResult] = useState('') // 'ok' | 'fail' | ''
+  const [dixmaxRegError, setDixmaxRegError] = useState('')
+  const [dixmaxShowRegister, setDixmaxShowRegister] = useState(false)
+  const [dixmaxShowChangePass, setDixmaxShowChangePass] = useState(false)
+  const [dixmaxCurrentPass, setDixmaxCurrentPass] = useState('')
+  const [dixmaxNewPass, setDixmaxNewPass] = useState('')
+  const [dixmaxChangingPass, setDixmaxChangingPass] = useState(false)
+  const [dixmaxChangeResult, setDixmaxChangeResult] = useState('') // 'ok' | 'fail' | ''
+  const [dixmaxChangeError, setDixmaxChangeError] = useState('')
 
   // AIOStreams (agregador tipo POV/Stremio: uuid + password por Basic auth)
   const [aioInstance, setAioInstance] = useState(getItemSync('octostream_aiostreams_instance') || 'https://aiostreams.elfhosted.com')
@@ -400,6 +416,103 @@ export default function Settings() {
       console.warn('[Settings] HDFull test failed:', e?.message || e)
     } finally {
       setHdfullTesting(false)
+    }
+  }
+
+  const handleDixmaxSave = () => {
+    const u = dixmaxUser.trim()
+    const p = dixmaxPass.trim()
+    if (!u || !p) {
+      removeItemSync('octostream_dixmax_username')
+      removeItemSync('octostream_dixmax_password')
+    } else {
+      setItemSync('octostream_dixmax_username', u)
+      setItemSync('octostream_dixmax_password', p)
+    }
+    setDixmaxSaved(true)
+    setTimeout(() => setDixmaxSaved(false), 2000)
+  }
+
+  const handleDixmaxTest = async () => {
+    setDixmaxTesting(true)
+    setDixmaxTestResult('')
+    try {
+      const u = dixmaxUser.trim()
+      const p = dixmaxPass.trim()
+      if (u) setItemSync('octostream_dixmax_username', u)
+      if (p) setItemSync('octostream_dixmax_password', p)
+      const { dixmax } = await import('../plugins/bundled/plurtasko/channels/dixmax.js')
+      const items = await dixmax.search({ query: 'dune', type: 'movie' })
+      setDixmaxTestResult(items.length > 0 ? 'ok' : 'fail')
+    } catch (e) {
+      setDixmaxTestResult('fail')
+      console.warn('[Settings] DixMax test failed:', e?.message || e)
+    } finally {
+      setDixmaxTesting(false)
+    }
+  }
+
+  // Crear cuenta → si el alta es correcta, guarda las credenciales y
+  // valida el login (autoconecta el canal sin pasos extra).
+  const handleDixmaxRegister = async () => {
+    setDixmaxRegistering(true)
+    setDixmaxRegResult('')
+    setDixmaxRegError('')
+    setDixmaxTestResult('')
+    try {
+      const { dixmaxRegister } = await import('../plugins/bundled/plurtasko/channels/dixmax.js')
+      const res = await dixmaxRegister({
+        username: dixmaxUser.trim(),
+        email: dixmaxEmail.trim(),
+        password: dixmaxPass.trim(),
+      })
+      if (!res.ok) {
+        setDixmaxRegResult('fail')
+        setDixmaxRegError(res.error || 'Error desconocido')
+        return
+      }
+      setDixmaxRegResult('ok')
+      setItemSync('octostream_dixmax_username', dixmaxUser.trim())
+      setItemSync('octostream_dixmax_password', dixmaxPass.trim())
+      // Validar login recién creado → autoconectar
+      const { dixmax } = await import('../plugins/bundled/plurtasko/channels/dixmax.js')
+      const items = await dixmax.search({ query: 'dune', type: 'movie' })
+      setDixmaxTestResult(items.length > 0 ? 'ok' : 'fail')
+    } catch (e) {
+      setDixmaxRegResult('fail')
+      setDixmaxRegError(e?.message || String(e))
+    } finally {
+      setDixmaxRegistering(false)
+    }
+  }
+
+  // Cambiar contraseña: usa las credenciales guardadas para la sesión y, si
+  // el cambio tiene éxito, actualiza la contraseña almacenada (autoconecta).
+  const handleDixmaxChangePass = async () => {
+    setDixmaxChangingPass(true)
+    setDixmaxChangeResult('')
+    setDixmaxChangeError('')
+    try {
+      const { dixmaxChangePassword } = await import('../plugins/bundled/plurtasko/channels/dixmax.js')
+      const res = await dixmaxChangePassword({
+        currentPassword: dixmaxCurrentPass,
+        newPassword: dixmaxNewPass,
+      })
+      if (!res.ok) {
+        setDixmaxChangeResult('fail')
+        setDixmaxChangeError(res.error || 'Error desconocido')
+        return
+      }
+      setItemSync('octostream_dixmax_password', dixmaxNewPass)
+      setDixmaxPass(dixmaxNewPass)
+      setDixmaxNewPass('')
+      setDixmaxCurrentPass('')
+      setDixmaxChangeResult('ok')
+    } catch (e) {
+      setDixmaxChangeResult('fail')
+      setDixmaxChangeError(e?.message || String(e))
+    } finally {
+      setDixmaxChangingPass(false)
     }
   }
 
@@ -1403,6 +1516,221 @@ export default function Settings() {
             </div>
           </div>
 
+          {/* DixMax credentials */}
+          <div className="bg-dark-800 rounded-xl p-5 border border-dark-700">
+            <div className="flex items-center gap-3 mb-4">
+              <div className="w-10 h-10 bg-primary-600/20 rounded-lg flex items-center justify-center">
+                <Key className="text-primary-400" size={22} />
+              </div>
+              <div>
+                <h3 className="text-white font-bold">DixMax</h3>
+                <p className="text-dark-400 text-sm">
+                  Cuenta necesaria para acceder al catálogo de DixMax (películas y series)
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label className="flex items-center gap-2 text-sm text-dark-300 mb-2">
+                  <Key size={14} />
+                  Usuario o correo
+                </label>
+                <input
+                  type="text"
+                  value={dixmaxUser}
+                  onChange={e => setDixmaxUser(e.target.value)}
+                  placeholder="Email o usuario de DixMax"
+                  className="input w-full"
+                  onKeyDown={e => e.key === 'Enter' && handleDixmaxSave()}
+                  autoCapitalize="off"
+                  autoCorrect="off"
+                  spellCheck="false"
+                />
+              </div>
+              <div>
+                <label className="flex items-center gap-2 text-sm text-dark-300 mb-2">
+                  <Key size={14} />
+                  Contraseña
+                </label>
+                <input
+                  type="password"
+                  value={dixmaxPass}
+                  onChange={e => setDixmaxPass(e.target.value)}
+                  placeholder="Contraseña de DixMax"
+                  className="input w-full"
+                  onKeyDown={e => e.key === 'Enter' && handleDixmaxSave()}
+                />
+              </div>
+
+              {dixmaxSaved && (
+                <div className="flex items-center gap-2 text-green-400 text-sm bg-green-500/10 rounded-lg p-3">
+                  <Check size={16} />
+                  Configuración guardada correctamente
+                </div>
+              )}
+
+              {dixmaxTestResult === 'ok' && (
+                <div className="flex items-center gap-2 text-green-400 text-sm bg-green-500/10 rounded-lg p-3">
+                  <Check size={16} />
+                  Login correcto — DixMax responde
+                </div>
+              )}
+              {dixmaxTestResult === 'fail' && (
+                <div className="flex items-center gap-2 text-red-400 text-sm bg-red-500/10 rounded-lg p-3">
+                  <AlertCircle size={16} />
+                  No se pudo iniciar sesión. Verifica tus credenciales.
+                </div>
+              )}
+
+              <div className="flex gap-2">
+                <button onClick={handleDixmaxSave} className="btn-primary">
+                  <Check size={18} />
+                  Guardar
+                </button>
+                <button
+                  onClick={handleDixmaxTest}
+                  disabled={dixmaxTesting || !dixmaxUser.trim() || !dixmaxPass.trim()}
+                  className="btn-secondary"
+                >
+                  {dixmaxTesting ? (
+                    <><OctoLoader size={16} /> Probando...</>
+                  ) : (
+                    <><Key size={16} /> Probar login</>
+                  )}
+                </button>
+              </div>
+            </div>
+
+            <div className="mt-4 pt-4 border-t border-dark-700">
+              <button
+                onClick={() => setDixmaxShowRegister(!dixmaxShowRegister)}
+                className="text-primary-400 text-sm hover:text-primary-300"
+              >
+                {dixmaxShowRegister ? 'Ya tengo cuenta' : '¿No tienes cuenta? Créala aquí'}
+              </button>
+
+              {dixmaxShowRegister && (
+                <div className="mt-3 space-y-3">
+                  <p className="text-dark-500 text-sm">
+                    Usa un email de gmail, hotmail o yahoo (otros dominios pueden ser rechazados).
+                  </p>
+                  <div>
+                    <label className="flex items-center gap-2 text-sm text-dark-300 mb-2">
+                      <Key size={14} />
+                      Email
+                    </label>
+                    <input
+                      type="email"
+                      value={dixmaxEmail}
+                      onChange={e => setDixmaxEmail(e.target.value)}
+                      placeholder="tu@email.com"
+                      className="input w-full"
+                      onKeyDown={e => e.key === 'Enter' && handleDixmaxRegister()}
+                      autoCapitalize="off"
+                      autoCorrect="off"
+                      spellCheck="false"
+                    />
+                  </div>
+                  <p className="text-dark-500 text-xs">
+                    Usa los campos Usuario y Contraseña de arriba para la cuenta nueva.
+                  </p>
+
+                  {dixmaxRegResult === 'ok' && (
+                    <div className="flex items-center gap-2 text-green-400 text-sm bg-green-500/10 rounded-lg p-3">
+                      <Check size={16} />
+                      Cuenta creada y conectada
+                    </div>
+                  )}
+                  {dixmaxRegResult === 'fail' && (
+                    <div className="flex items-center gap-2 text-red-400 text-sm bg-red-500/10 rounded-lg p-3">
+                      <AlertCircle size={16} />
+                      No se pudo crear la cuenta{dixmaxRegError ? `: ${dixmaxRegError}` : '.'}
+                    </div>
+                  )}
+
+                  <button
+                    onClick={handleDixmaxRegister}
+                    disabled={dixmaxRegistering || !dixmaxUser.trim() || !dixmaxPass.trim() || !dixmaxEmail.trim()}
+                    className="btn-secondary"
+                  >
+                    {dixmaxRegistering ? (
+                      <><OctoLoader size={16} /> Creando cuenta...</>
+                    ) : (
+                      <><Key size={16} /> Registrar y conectar</>
+                    )}
+                  </button>
+                </div>
+              )}
+
+              <button
+                onClick={() => setDixmaxShowChangePass(!dixmaxShowChangePass)}
+                className="text-primary-400 text-sm hover:text-primary-300 block mt-2"
+              >
+                {dixmaxShowChangePass ? 'Ocultar' : 'Cambiar contraseña'}
+              </button>
+
+              {dixmaxShowChangePass && (
+                <div className="mt-3 space-y-3">
+                  <div>
+                    <label className="flex items-center gap-2 text-sm text-dark-300 mb-2">
+                      <Key size={14} />
+                      Contraseña actual
+                    </label>
+                    <input
+                      type="password"
+                      value={dixmaxCurrentPass}
+                      onChange={e => setDixmaxCurrentPass(e.target.value)}
+                      placeholder="Contraseña actual"
+                      className="input w-full"
+                      autoCapitalize="off"
+                    />
+                  </div>
+                  <div>
+                    <label className="flex items-center gap-2 text-sm text-dark-300 mb-2">
+                      <Key size={14} />
+                      Contraseña nueva
+                    </label>
+                    <input
+                      type="password"
+                      value={dixmaxNewPass}
+                      onChange={e => setDixmaxNewPass(e.target.value)}
+                      placeholder="Contraseña nueva"
+                      className="input w-full"
+                      onKeyDown={e => e.key === 'Enter' && handleDixmaxChangePass()}
+                      autoCapitalize="off"
+                    />
+                  </div>
+
+                  {dixmaxChangeResult === 'ok' && (
+                    <div className="flex items-center gap-2 text-green-400 text-sm bg-green-500/10 rounded-lg p-3">
+                      <Check size={16} />
+                      Contraseña actualizada y guardada
+                    </div>
+                  )}
+                  {dixmaxChangeResult === 'fail' && (
+                    <div className="flex items-center gap-2 text-red-400 text-sm bg-red-500/10 rounded-lg p-3">
+                      <AlertCircle size={16} />
+                      No se pudo cambiar{dixmaxChangeError ? `: ${dixmaxChangeError}` : '.'}
+                    </div>
+                  )}
+
+                  <button
+                    onClick={handleDixmaxChangePass}
+                    disabled={dixmaxChangingPass || !dixmaxCurrentPass.trim() || !dixmaxNewPass.trim() || !getItemSync('octostream_dixmax_username')}
+                    className="btn-secondary"
+                  >
+                    {dixmaxChangingPass ? (
+                      <><OctoLoader size={16} /> Cambiando...</>
+                    ) : (
+                      <><Key size={16} /> Cambiar contraseña</>
+                    )}
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+
           {/* OpenSubtitles API key */}
           <div className="bg-dark-800 rounded-xl p-5 border border-dark-700">
             <div className="flex items-center gap-3 mb-4">
@@ -1539,6 +1867,18 @@ export default function Settings() {
               <div className="flex items-center justify-between">
                 <span className="text-dark-400">HDFull</span>
                 {getItemSync('octostream_hdfull_username') ? (
+                  <span className="flex items-center gap-1 text-green-400">
+                    <Check size={14} /> Configurada
+                  </span>
+                ) : (
+                  <span className="flex items-center gap-1 text-dark-500">
+                    <AlertCircle size={14} /> No configurada
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-dark-400">DixMax</span>
+                {getItemSync('octostream_dixmax_username') ? (
                   <span className="flex items-center gap-1 text-green-400">
                     <Check size={14} /> Configurada
                   </span>
