@@ -35,6 +35,7 @@ import { poseidonhd2 } from './channels/poseidonhd2.js'
 import { sololatino } from './channels/sololatino.js'
 import { animeav1 } from './channels/animeav1.js'
 import { hdfull, hasHdfullCredentials } from './channels/hdfull.js'
+import { dixmax, hasDixmaxCredentials } from './channels/dixmax.js'
 import { entrepeliculasyseries } from './channels/entrepeliculasyseries.js'
 import { serieskao } from './channels/serieskao.js'
 import { flizzmovies } from './channels/flizzmovies.js'
@@ -63,7 +64,7 @@ import { getItemSync } from '../../../utils/storage.js'
 // Registry of all available channels.
 // doramedplay excluido: el sitio pasó a ser 100% VIP (páginas de contenido
 // redirigen a /vip/); catálogo y búsqueda siguen públicos pero no hay streams.
-const CHANNELS = [hdfull, animegratis, animeflvone, animeyt, monoschinos, pelispedia, pelisplushd, repelishd, animeav1, entrepeliculasyseries, serieskao, flizzmovies, pelisgratishd, gnulatv, seriesyonkissx, doramaexpress, doramasyt, tioanime, jkanime, dontorrent, grantorrent, subtorrents, bloghorror, estrenoscinesaa, cinemitas, pelispanda, magistv24, documaniatv, latanime, repelis28, poseidonhd2]
+const CHANNELS = [hdfull, dixmax, animegratis, animeflvone, animeyt, monoschinos, pelispedia, pelisplushd, repelishd, animeav1, entrepeliculasyseries, serieskao, flizzmovies, pelisgratishd, gnulatv, seriesyonkissx, doramaexpress, doramasyt, tioanime, jkanime, dontorrent, grantorrent, subtorrents, bloghorror, estrenoscinesaa, cinemitas, pelispanda, magistv24, documaniatv, latanime, repelis28, poseidonhd2]
 
 // Canales caídos (auditoría feb/2026): fuera del registro activo para que no
 // consuman tiempo de búsqueda ni devuelvan errores al usuario. Se conserva el
@@ -1212,8 +1213,16 @@ export const plurtaskoFactory = (config) => {
           const hd = candidates.findIndex(c => c.id === 'hdfull')
           if (hd > 0) candidates.unshift(candidates.splice(hd, 1)[0])
         }
-        const sortHdfull = (list) => hdfullFirst
-          ? [...list].sort((a, b) => (b._channelId === 'hdfull') - (a._channelId === 'hdfull'))
+        // DixMax igual: fuente configurada por el usuario, streams HLS directos.
+        const dixmaxFirst = hasDixmaxCredentials()
+        if (dixmaxFirst) {
+          const dx = candidates.findIndex(c => c.id === 'dixmax')
+          if (dx > 0) candidates.unshift(candidates.splice(dx, 1)[0])
+        }
+        const sortHdfull = (list) => (hdfullFirst || dixmaxFirst)
+          ? [...list].sort((a, b) =>
+            ((b._channelId === 'hdfull' || b._channelId === 'dixmax') ? 1 : 0) -
+            ((a._channelId === 'hdfull' || a._channelId === 'dixmax') ? 1 : 0))
           : list
 
         // Título normalizado para fallback (sin artículos como "The", "El", etc.)

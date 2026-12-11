@@ -234,6 +234,23 @@ OctoStream: media center multiplataforma (web, Electron, Android) con sistema de
 - ESLint usa baseline (`lint-baseline.json` + `scripts/lint-check.mjs`):
   errores legacy permitidos, cero nuevos. Tras corregir errores viejos,
   regenerar con `node scripts/lint-check.mjs --update`.
+- Canal DixMax (`plurtasko/channels/dixmax.js`): API oficial de la app
+  (`dixmaxapp.top`, `api_key` hardcodeada) con cuenta del usuario
+  (`octostream_dixmax_username/password`, o `VITE_DIXMAX_*`). Streams HLS
+  directos del CDN propio `sNN.odistream.com` (HTTP plano). El link se pide a
+  `POST /api/v1/get/tv_hash_link_v7/{key}/{sid}/{isSerie}/{fichaId}` con body
+  `{auth, season, episode, pr}` — `auth` es base64 de
+  `{"skk":"<cert-signature>","auth":null}` (skk = SHA-1 b64 del certificado de
+  la APK de TV con sustitución 2→. 3→: 4→- 6→? M→! N→_; valor fijo público
+  dentro de la APK). El path móvil `hash_link_v6` exige Play Integrity — el
+  de TV no, por eso se usa `tv_hash_link_v7`. Respuesta `{"data":"<m3u8>"}`;
+  el sentinel `forbidden.mp4` = petición rechazada (auth o sesión mal).
+  `dixmaxRegister` crea cuentas (`reg_data` = b64 JSON) y
+  `dixmaxChangePassword` cambia la contraseña (`ch_data` = b64 JSON) — ambos
+  desde la tarjeta DixMax en Settings (cambiar contraseña caduca el sid,
+  el canal re-logea solo). OJO: cuentas recién registradas por API pueden
+  recibir `{"error":"Error desconocido","code":-1}` en el link hasta que el
+  backend las activa (cuentas existentes/verificadas funcionan).
 
 ## Dependencias de Electron
 
