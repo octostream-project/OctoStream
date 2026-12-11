@@ -1,13 +1,13 @@
 import { describe, it, expect, beforeAll } from 'vitest'
-import { dixmax, hasDixmaxCredentials, dixmaxRegister } from './dixmax.js'
+import { dixmax, hasDixmaxCredentials, dixmaxRegister, dixmaxRescuePassword, dixmaxChangePassword } from './dixmax.js'
 
 // Live test contra la API real de DixMax — solo con LIVE=1.
 // Usa la cuenta de prueba creada vía /register: octotest9988.
 const RUN = process.env.LIVE === '1'
 describe.skipIf(!RUN)('live: dixmax channel', () => {
   beforeAll(() => {
-    localStorage.setItem('octostream_dixmax_username', 'octotest9988')
-    localStorage.setItem('octostream_dixmax_password', 'OctoTest#9988')
+    localStorage.setItem('octostream_dixmax_username', 'octotest9989')
+    localStorage.setItem('octostream_dixmax_password', 'OctoTest#9989')
   })
 
   it('hasDixmaxCredentials', () => {
@@ -49,6 +49,34 @@ describe.skipIf(!RUN)('live: dixmax channel', () => {
     const items = await dixmax.getCatalog({ id: 'dixmax-top-movies', skip: 0, top: 5 })
     console.log('catalog:', items.map(i => i.name))
     expect(items.length).toBeGreaterThan(0)
+  }, 30000)
+
+  // OJO: rescue invalida la contraseña actual al momento (manda una nueva
+  // por correo) — por eso se usa una cuenta desechable creada al vuelo.
+  it('rescue sin sesión devuelve ok para email real', async () => {
+    const u = `octorescue${Date.now().toString(36).slice(-6)}`
+    const reg = await dixmaxRegister({ username: u, email: `${u}@gmail.com`, password: 'Rescue#1234' })
+    expect(reg.ok).toBe(true)
+    const res = await dixmaxRescuePassword({ email: `${u}@gmail.com` })
+    console.log('rescue:', res)
+    expect(res.ok).toBe(true)
+    expect(res.username).toBe(u)
+  }, 30000)
+
+  it('rescue con email inexistente devuelve error', async () => {
+    const res = await dixmaxRescuePassword({ email: 'noexiste999@hotmail.com' })
+    expect(res.ok).toBe(false)
+    console.log('rescue error esperado:', res.error)
+  }, 30000)
+
+  it('change password con login ad-hoc (sin creds guardadas)', async () => {
+    const res = await dixmaxChangePassword({
+      username: 'octotest9989',
+      currentPassword: 'OctoTest#9989',
+      newPassword: 'OctoTest#9989',
+    })
+    console.log('change adhoc:', res)
+    expect(res.ok).toBe(true)
   }, 30000)
 
   it('dixmaxRegister rechaza email de dominio no autorizado', async () => {

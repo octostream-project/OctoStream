@@ -203,6 +203,11 @@ export default function Settings() {
   const [dixmaxChangingPass, setDixmaxChangingPass] = useState(false)
   const [dixmaxChangeResult, setDixmaxChangeResult] = useState('') // 'ok' | 'fail' | ''
   const [dixmaxChangeError, setDixmaxChangeError] = useState('')
+  const [dixmaxShowRescue, setDixmaxShowRescue] = useState(false)
+  const [dixmaxRescueEmail, setDixmaxRescueEmail] = useState('')
+  const [dixmaxRescuing, setDixmaxRescuing] = useState(false)
+  const [dixmaxRescueResult, setDixmaxRescueResult] = useState('') // 'ok' | 'fail' | ''
+  const [dixmaxRescueError, setDixmaxRescueError] = useState('')
 
   // AIOStreams (agregador tipo POV/Stremio: uuid + password por Basic auth)
   const [aioInstance, setAioInstance] = useState(getItemSync('octostream_aiostreams_instance') || 'https://aiostreams.elfhosted.com')
@@ -486,8 +491,9 @@ export default function Settings() {
     }
   }
 
-  // Cambiar contraseña: usa las credenciales guardadas para la sesión y, si
-  // el cambio tiene éxito, actualiza la contraseña almacenada (autoconecta).
+  // Cambiar contraseña: abre sesión al vuelo con el usuario + contraseña
+  // actual escritos arriba — funciona aunque no haya credenciales guardadas.
+  // Si el cambio tiene éxito, esa cuenta queda configurada con la nueva.
   const handleDixmaxChangePass = async () => {
     setDixmaxChangingPass(true)
     setDixmaxChangeResult('')
@@ -495,6 +501,7 @@ export default function Settings() {
     try {
       const { dixmaxChangePassword } = await import('../plugins/bundled/plurtasko/channels/dixmax.js')
       const res = await dixmaxChangePassword({
+        username: dixmaxUser.trim(),
         currentPassword: dixmaxCurrentPass,
         newPassword: dixmaxNewPass,
       })
@@ -503,6 +510,7 @@ export default function Settings() {
         setDixmaxChangeError(res.error || 'Error desconocido')
         return
       }
+      setItemSync('octostream_dixmax_username', dixmaxUser.trim())
       setItemSync('octostream_dixmax_password', dixmaxNewPass)
       setDixmaxPass(dixmaxNewPass)
       setDixmaxNewPass('')
@@ -513,6 +521,30 @@ export default function Settings() {
       setDixmaxChangeError(e?.message || String(e))
     } finally {
       setDixmaxChangingPass(false)
+    }
+  }
+
+  // Recuperar contraseña: endpoint sin sesión (password/rescue) — el
+  // servidor envía un correo con las instrucciones de recuperación.
+  const handleDixmaxRescue = async () => {
+    setDixmaxRescuing(true)
+    setDixmaxRescueResult('')
+    setDixmaxRescueError('')
+    try {
+      const { dixmaxRescuePassword } = await import('../plugins/bundled/plurtasko/channels/dixmax.js')
+      const res = await dixmaxRescuePassword({ email: dixmaxRescueEmail.trim() })
+      if (!res.ok) {
+        setDixmaxRescueResult('fail')
+        setDixmaxRescueError(res.error || 'Error desconocido')
+        return
+      }
+      setDixmaxRescueResult('ok')
+      if (res.username) setDixmaxUser(res.username)
+    } catch (e) {
+      setDixmaxRescueResult('fail')
+      setDixmaxRescueError(e?.message || String(e))
+    } finally {
+      setDixmaxRescuing(false)
     }
   }
 
@@ -1672,6 +1704,9 @@ export default function Settings() {
 
               {dixmaxShowChangePass && (
                 <div className="mt-3 space-y-3">
+                  <p className="text-dark-500 text-sm">
+                    Usa el usuario o correo del campo de arriba. No hace falta estar logueado.
+                  </p>
                   <div>
                     <label className="flex items-center gap-2 text-sm text-dark-300 mb-2">
                       <Key size={14} />
@@ -1717,13 +1752,71 @@ export default function Settings() {
 
                   <button
                     onClick={handleDixmaxChangePass}
-                    disabled={dixmaxChangingPass || !dixmaxCurrentPass.trim() || !dixmaxNewPass.trim() || !getItemSync('octostream_dixmax_username')}
+                    disabled={dixmaxChangingPass || !dixmaxUser.trim() || !dixmaxCurrentPass.trim() || !dixmaxNewPass.trim()}
                     className="btn-secondary"
                   >
                     {dixmaxChangingPass ? (
                       <><OctoLoader size={16} /> Cambiando...</>
                     ) : (
                       <><Key size={16} /> Cambiar contraseña</>
+                    )}
+                  </button>
+                </div>
+              )}
+
+              <button
+                onClick={() => setDixmaxShowRescue(!dixmaxShowRescue)}
+                className="text-primary-400 text-sm hover:text-primary-300 block mt-2"
+              >
+                {dixmaxShowRescue ? 'Ocultar' : '¿Olvidaste tu contraseña? Recupérala por email'}
+              </button>
+
+              {dixmaxShowRescue && (
+                <div className="mt-3 space-y-3">
+                  <p className="text-dark-500 text-sm">
+                    DixMax te enviará un correo para restablecer la contraseña.
+                    La contraseña actual dejará de funcionar hasta que la restablezcas.
+                  </p>
+                  <div>
+                    <label className="flex items-center gap-2 text-sm text-dark-300 mb-2">
+                      <Key size={14} />
+                      Email de la cuenta
+                    </label>
+                    <input
+                      type="email"
+                      value={dixmaxRescueEmail}
+                      onChange={e => setDixmaxRescueEmail(e.target.value)}
+                      placeholder="tu@email.com"
+                      className="input w-full"
+                      onKeyDown={e => e.key === 'Enter' && handleDixmaxRescue()}
+                      autoCapitalize="off"
+                      autoCorrect="off"
+                      spellCheck="false"
+                    />
+                  </div>
+
+                  {dixmaxRescueResult === 'ok' && (
+                    <div className="flex items-center gap-2 text-green-400 text-sm bg-green-500/10 rounded-lg p-3">
+                      <Check size={16} />
+                      Correo de recuperación enviado — revisa tu bandeja
+                    </div>
+                  )}
+                  {dixmaxRescueResult === 'fail' && (
+                    <div className="flex items-center gap-2 text-red-400 text-sm bg-red-500/10 rounded-lg p-3">
+                      <AlertCircle size={16} />
+                      No se pudo enviar{dixmaxRescueError ? `: ${dixmaxRescueError}` : '.'}
+                    </div>
+                  )}
+
+                  <button
+                    onClick={handleDixmaxRescue}
+                    disabled={dixmaxRescuing || !dixmaxRescueEmail.trim()}
+                    className="btn-secondary"
+                  >
+                    {dixmaxRescuing ? (
+                      <><OctoLoader size={16} /> Enviando...</>
+                    ) : (
+                      <><Key size={16} /> Enviar recuperación</>
                     )}
                   </button>
                 </div>
