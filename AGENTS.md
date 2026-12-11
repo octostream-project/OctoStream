@@ -245,12 +245,16 @@ OctoStream: media center multiplataforma (web, Electron, Android) con sistema de
   dentro de la APK). El path móvil `hash_link_v6` exige Play Integrity — el
   de TV no, por eso se usa `tv_hash_link_v7`. Respuesta `{"data":"<m3u8>"}`;
   el sentinel `forbidden.mp4` = petición rechazada (auth o sesión mal).
-  `dixmaxRegister` crea cuentas (`reg_data` = b64 JSON) y
-  `dixmaxChangePassword` cambia la contraseña (`ch_data` = b64 JSON) — ambos
-  desde la tarjeta DixMax en Settings (cambiar contraseña caduca el sid,
-  el canal re-logea solo). OJO: cuentas recién registradas por API pueden
-  recibir `{"error":"Error desconocido","code":-1}` en el link hasta que el
-  backend las activa (cuentas existentes/verificadas funcionan).
+  `dixmaxRegister` crea cuentas (`reg_data` = b64 JSON),
+  `dixmaxChangePassword` cambia la contraseña (`ch_data` = b64 JSON —
+  abre sesión al vuelo con usuario+actual, no hace falta estar logueado)
+  y `dixmaxRescuePassword` recupera por email SIN sesión
+  (`POST /password/rescue/{key}`, campo `email` = b64(email); OJO:
+  invalida la contraseña actual al momento). Cambiar contraseña caduca
+  el sid, el canal re-logea solo. OJO: cuentas recién registradas por API
+  pueden recibir `{"error":"Error desconocido","code":-1}` en el link
+  hasta que el backend las activa (cuentas existentes/verificadas
+  funcionan). Live test con `LIVE=1` + cuenta octotest9989.
 
 ## Dependencias de Electron
 

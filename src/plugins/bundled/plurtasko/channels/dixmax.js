@@ -75,9 +75,14 @@ export async function dixmaxRegister({ username, email, password }) {
 }
 
 // Cambio de contraseña: POST /password/change/{key}/{sid} con ch_data =
-// base64 de {"password": actual, "newpassword": nueva}.
-export async function dixmaxChangePassword({ currentPassword, newPassword }) {
-  const s = await ensureSession()
+// base64 de {"password": actual, "newpassword": nueva}. Si se pasa
+// `username`, la sesión se abre al vuelo con ese usuario + la contraseña
+// actual (no hace falta tener credenciales guardadas); si no, reutiliza
+// la sesión de las credenciales almacenadas.
+export async function dixmaxChangePassword({ username, currentPassword, newPassword }) {
+  const s = username
+    ? await login({ username, password: currentPassword, keepSession: false })
+    : await ensureSession()
   if (!s) return { ok: false, error: 'Sin sesión' }
   const chData = toB64(JSON.stringify({ password: currentPassword, newpassword: newPassword }))
   try {
@@ -88,6 +93,26 @@ export async function dixmaxChangePassword({ currentPassword, newPassword }) {
       true,
     )
     if (data?.code === 0) return { ok: true }
+    return { ok: false, error: data?.error || `Error ${data?.code}` }
+  } catch (e) {
+    return { ok: false, error: e?.message || String(e) }
+  }
+}
+
+// Recuperación de contraseña SIN sesión ("olvidé mi contraseña"):
+// POST /password/rescue/{key} con email = base64(email). El servidor
+// envía un correo con las instrucciones de recuperación. code 15 =
+// "El correo no existe".
+export async function dixmaxRescuePassword({ email }) {
+  if (!email) return { ok: false, error: 'Falta el email' }
+  try {
+    const data = await httpPostJson(
+      `${API_BASE}/api/v1/get/password/rescue/${API_KEY}`,
+      `email=${encodeURIComponent(toB64(email))}`,
+      { 'Content-Type': 'application/x-www-form-urlencoded' },
+      true,
+    )
+    if (data?.code === 0) return { ok: true, username: data?.result?.username }
     return { ok: false, error: data?.error || `Error ${data?.code}` }
   } catch (e) {
     return { ok: false, error: e?.message || String(e) }
@@ -108,8 +133,12 @@ function deviceId() {
   return id
 }
 
-async function login() {
-  const { username, password } = getDixmaxCredentials()
+// keepSession=false → login puntual (cambio de contraseña sin sesión
+// guardada): devuelve {sid, profileId} sin pisar el caché global.
+async function login({ username, password, keepSession = true } = {}) {
+  const creds = getDixmaxCredentials()
+  username = username || creds.username
+  password = password || creds.password
   if (!username || !password) return null
   const body = `username=${encodeURIComponent(username)}&password=${encodeURIComponent(password)}`
   const data = await httpPostJson(`${API_BASE}/api/v1/get/login/${API_KEY}`, body, {
@@ -137,9 +166,10 @@ async function login() {
   // Fallback: el id del login suele coincidir con el perfil por defecto
   if (!profileId) profileId = data?.result?.id || data?.id || 0
 
-  session = { sid, profileId }
+  const s = { sid, profileId }
+  if (keepSession) session = s
   console.log(`[DixMax] login ok (sid ${sid.slice(0, 8)}…, perfil ${profileId})`)
-  return session
+  return s
 }
 
 async function ensureSession() {
