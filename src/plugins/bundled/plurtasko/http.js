@@ -5,13 +5,51 @@
 // then r.jina.ai. Cloudflare challenges skip WARP (its exit IP makes
 // challenges worse) and go straight to proxies.
 
-import { httpGetText, httpPostText, httpPostJson, shortSignal } from '../../../utils/httpClient.js'
+import { httpGetText, httpPostText, httpPostJson, httpGetWithHeaders, httpPostWithHeaders, shortSignal } from '../../../utils/httpClient.js'
 import { isAndroidNative } from '../../../utils/platform.js'
 import { isWarpConnected, refreshWarpStatus } from '../../../utils/warpStatus.js'
 import { getItemSync, setItemSync } from '../../../utils/storage.js'
 
 // Solo host:puerto para logs — las URLs pueden llevar tokens de sesión.
 export const hostOf = (u) => { try { return new URL(u).host } catch { return 'unknown' } }
+
+// Jar de cookies por host. Los sitios Laravel (jkanime…) validan el token
+// CSRF contra la cookie de sesión — sin replay el POST de episodios/search
+// devuelve 419 siempre. Se alimenta de los set-cookie de cada respuesta y
+// se reenvía en las peticiones siguientes al mismo host.
+const hostCookies = new Map() // host → Map(nombre → valor)
+
+function splitSetCookieHeader(s) {
+  // set-cookie combinado en un string: cortar por comas seguidas de
+  // nombre=valor (las fechas Expires llevan comas — no cortar ahí).
+  return s.split(/,(?=\s*[^\s,;=]+=[^\s,;])/)
+}
+
+function harvestCookies(url, respHeaders) {
+  if (!respHeaders) return
+  const raw = respHeaders['set-cookie-all'] || respHeaders['set-cookie'] || respHeaders['Set-Cookie']
+  if (!raw) return
+  const list = Array.isArray(raw) ? raw : splitSetCookieHeader(String(raw))
+  let host
+  try { host = new URL(url).hostname } catch { return }
+  let jar = hostCookies.get(host)
+  if (!jar) { jar = new Map(); hostCookies.set(host, jar) }
+  for (const c of list) {
+    const pair = String(c).split(';')[0]
+    const eq = pair.indexOf('=')
+    if (eq > 0) jar.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim())
+  }
+}
+
+function withCookies(url, headers) {
+  if (headers.Cookie || headers.cookie) return headers
+  let host
+  try { host = new URL(url).hostname } catch { return headers }
+  const jar = hostCookies.get(host)
+  if (!jar || !jar.size) return headers
+  const c = [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ')
+  return { ...headers, Cookie: c }
+}
 
 const DEFAULT_HEADERS = {
   'User-Agent': 'Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
@@ -460,7 +498,8 @@ async function fetchHtmlInner(url, signal, extraHeaders) {
       const direct = await tryDirectFetch(url, headers, signal)
       if (direct) return direct
     }
-    const result = await httpGetText(url, headers, signal)
+    const { data: result, headers: respH } = await httpGetWithHeaders(url, withCookies(url, headers), signal)
+    harvestCookies(url, respH)
     const status = classifyResponse(result, null)
 
     if (status === 'ok') return result
@@ -562,14 +601,23 @@ export async function postHtml(url, body, signal, extraHeaders) {
       const direct = await postDirectFirst(url, body, headers, signal)
       if (direct) return direct
     }
-    const result = await httpPostText(url, body, headers, signal)
+    const { data: result, headers: respH } = await httpPostWithHeaders(url, body, withCookies(url, headers), signal)
+    harvestCookies(url, respH)
     if (classifyResponse(result, null) === 'blocked' && await connectWarpForBlocked()) {
-      try { return (await httpPostText(url, body, headers, signal)) || result } catch { return result }
+      try {
+        const r2 = await httpPostWithHeaders(url, body, withCookies(url, headers), signal)
+        harvestCookies(url, r2.headers)
+        return r2.data || result
+      } catch { return result }
     }
     return result
   } catch (e) {
     if (await connectWarpForBlocked()) {
-      try { return (await httpPostText(url, body, headers, signal)) || '' } catch { /* ignorado */ }
+      try {
+        const r3 = await httpPostWithHeaders(url, body, withCookies(url, headers), signal)
+        harvestCookies(url, r3.headers)
+        return r3.data || ''
+      } catch { /* ignorado */ }
     }
     console.warn(`[Plurtasko] postHtml failed: ${hostOf(url)}`, e?.message || e)
     return ''
