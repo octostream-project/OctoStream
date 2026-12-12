@@ -157,10 +157,26 @@ describe('gnulatv channel', () => {
     expect(dl.quality).toBe('1080P')
   })
 
-  it('search returns cards from ?s= results', async () => {
-    fetchHtml.mockResolvedValue(CATALOG_HTML)
+  it('search uses the wp-json API and filters by type', async () => {
+    const apiJson = JSON.stringify({
+      q: 'isla',
+      results: [
+        { title: 'La isla olvidada', url: `${HOST}ver/la-isla-olvidada/`, img: `${HOST}wp-content/uploads/poster1.jpg`, type: 'Pelicula', year: '2023' },
+        { title: 'Isla de perros', url: `${HOST}ver/isla-de-perros/`, img: '', type: 'Serie', year: '2021' },
+      ],
+    })
+    fetchHtml.mockResolvedValue(apiJson)
     const items = await gnulatv.search({ query: 'isla' })
-    expect(fetchHtml).toHaveBeenCalledWith(`${HOST}?s=isla`)
+    expect(fetchHtml).toHaveBeenCalledWith(`${HOST}wp-json/gnrd/v1/search?q=isla`, undefined)
     expect(items).toHaveLength(2)
+    expect(items[0].name).toBe('La isla olvidada')
+    expect(items[0].type).toBe('movie')
+    expect(items[0].year).toBe(2023)
+    expect(items[1].type).toBe('series')
+    // Filtro por tipo: solo películas
+    fetchHtml.mockResolvedValue(apiJson)
+    const movies = await gnulatv.search({ query: 'isla', type: 'movie' })
+    expect(movies).toHaveLength(1)
+    expect(movies[0].name).toBe('La isla olvidada')
   })
 })
