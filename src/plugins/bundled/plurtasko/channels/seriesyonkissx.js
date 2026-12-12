@@ -86,17 +86,24 @@ export const seriesyonkissx = {
   },
 
   async _getEpisodes(showId) {
-    const episodes = []
-    // Fetch season 1 first, then try other seasons
-    for (let season = 1; season <= 1; season++) {
+    // La API pagina por temporada — antes se pedía solo la 1 (`season <= 1`)
+    // y series multi-temporada mostraban únicamente S1 (Breaking Bad: 7/62).
+    // Sondeo paralelo de las temporadas 1-15 conservando las consecutivas
+    // desde la 1 (no hay series con huecos de temporada).
+    const fetchSeason = async (season) => {
       const url = `${API}single/episodes/list?_id=${showId}&season=${season}&page=1&postsPerPage=100`
-      let data
       try {
-        data = await httpGetJson(url, { 'User-Agent': 'Mozilla/5.0' })
-      } catch { break }
-      if (!data || data.error || !data.data || !data.data.posts) break
-
-      for (const ep of data.data.posts) {
+        const data = await httpGetJson(url, { 'User-Agent': 'Mozilla/5.0' })
+        return data?.data?.posts || []
+      } catch { return [] }
+    }
+    const seasonsPosts = await Promise.all(
+      Array.from({ length: 15 }, (_, i) => i + 1).map(fetchSeason)
+    )
+    const episodes = []
+    for (const posts of seasonsPosts) {
+      if (!posts.length) break
+      for (const ep of posts) {
         episodes.push({
           id: `seriesyonkissx:episodes:${ep._id}`,
           name: `S${ep.season_number}E${ep.episode_number}`,
@@ -106,8 +113,6 @@ export const seriesyonkissx = {
           _postId: ep._id,
         })
       }
-      // If no episodes in season 1, stop
-      if (data.data.posts.length === 0) break
     }
     episodes.sort((a, b) => a.season - b.season || a.episode - b.episode)
     return episodes

@@ -10,7 +10,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, cleanHtml, decodeEntities, absoluteUrl } from '../http.js'
-import { findSingleMatch, findMultipleMatches, normalizeServer } from '../scraper.js'
+import { findSingleMatch, findMultipleMatches, normalizeServer, matchesQueryLoose } from '../scraper.js'
 import { detectLangFromText } from '../meta.js'
 
 const HOST = 'https://www.poseidonhd2.co/'
@@ -117,7 +117,9 @@ export const poseidonhd2 = {
 
   async search({ query, type, signal }) {
     const html = await fetchHtml(`${HOST}search?q=${encodeURIComponent(query).replace(/%20/g, '+')}`, signal)
-    return parseCards(html, type)
+    // Su búsqueda es OR por palabra (29-31 items para cualquier query) —
+    // filtrar el ruido aquí en vez de pagar el matching downstream.
+    return parseCards(html, type).filter(it => matchesQueryLoose(query, it.title || it.name))
   },
 
   async getMeta({ id }) {

@@ -2,7 +2,7 @@
 // Provides movies and series in Spanish (Latino, Castellano, Vose)
 
 import { CONTENT_TYPES } from '../../../base.js'
-import { fetchHtml, cleanHtml, decodeEntities } from '../http.js'
+import { fetchHtml, postHtml, cleanHtml, decodeEntities, absoluteUrl } from '../http.js'
 import { findSingleMatch, findMultipleMatches, detectType, normalizeServer, detectServerFromUrl } from '../scraper.js'
 import { detectLangFromText } from '../meta.js'
 
@@ -51,7 +51,7 @@ export const pelispedia = {
     return items.slice(skip, skip + top)
   },
 
-  async getMeta({ id }) {
+  async getMeta({ id, signal }) {
     const url = id.replace(/^pelispedia:/, '')
     const html = cleanHtml(await fetchHtml(url))
     let title = findSingleMatch(html, '<h1[^>]*>(.*?)</h1>') || findSingleMatch(html, '<title>(.*?)</title>')
@@ -74,31 +74,62 @@ export const pelispedia = {
     }
 
     if (meta.type === CONTENT_TYPES.SERIES) {
-      meta.episodes = await this._getEpisodes(url)
+      meta.episodes = await this._getEpisodes(url, signal)
     }
     return meta
   },
 
-  async _getEpisodes(url) {
-    const html = cleanHtml(await fetchHtml(url))
-    const episodes = []
-    // Pelispedia series have season/episode links
-    const matches = findMultipleMatches(html, 'href="(https?://[^"]*temporada[^"]*)"[^>]*>(.*?)</a>')
-    let epNum = 0
-    for (const m of matches) {
-      const epUrl = m[1]
-      const epTitle = decodeEntities(m[2]).replace(/<[^>]*>/g, '').trim()
-      const seasonMatch = epTitle.match(/T(\d+)\s*E(\d+)/i) || epUrl.match(/temporada\/(\d+)\/capitulo\/(\d+)/i)
-      epNum++
-      episodes.push({
-        id: `pelispedia:${epUrl}`,
-        name: epTitle,
-        season: seasonMatch ? parseInt(seasonMatch[1], 10) : 1,
-        episode: seasonMatch ? parseInt(seasonMatch[2], 10) : epNum,
-        url: epUrl,
-      })
+  // Tema torofilm: la ficha solo precarga la temporada 1; el resto llega por
+  // POST admin-ajax action=action_select_season (post, season). El selector
+  // de temporada lleva <a data-post="N" data-season="S">. URLs de episodio:
+  // /capitulo/{slug}-temporada-{S}-capitulo-{E}/
+  async _getEpisodes(url, signal) {
+    const html = await fetchHtml(url, signal)
+    if (!html) return []
+    const post = findSingleMatch(html, 'data-post="(\\d+)"[^>]*data-season="1"') ||
+      findSingleMatch(html, 'data-season="1"[^>]*data-post="(\\d+)"')
+    const seasons = [...new Set(
+      findMultipleMatches(html, 'data-season="(\\d+)"').map(m => parseInt(m[1], 10)).filter(Boolean)
+    )].sort((a, b) => a - b)
+
+    const host = url.match(/^https?:\/\/[^/]+/)[0]
+    const parseEps = (pageHtml) => {
+      const out = []
+      for (const m of findMultipleMatches(pageHtml, 'href="([^"]*\\/capitulo\\/[^"]*-temporada-(\\d+)-capitulo-(\\d+)\\/?)"')) {
+        out.push({ epUrl: m[1], season: parseInt(m[2], 10), episode: parseInt(m[3], 10) })
+      }
+      return out
     }
-    return episodes
+
+    const all = parseEps(html)
+    // Temporadas no precargadas: una petición AJAX por cada una (paralelo)
+    const missing = seasons.filter(s => s > 1 && !all.some(e => e.season === s))
+    if (post && missing.length) {
+      const pages = await Promise.all(missing.map(async s => {
+        const body = new URLSearchParams({ action: 'action_select_season', post, season: String(s) })
+        return postHtml(`${host}/wp-admin/admin-ajax.php`, body.toString(), signal, { Referer: url })
+      }))
+      for (const pageHtml of pages) {
+        if (pageHtml) all.push(...parseEps(pageHtml))
+      }
+    }
+
+    const seen = new Set()
+    return all
+      .filter(e => {
+        const k = `${e.season}x${e.episode}`
+        if (seen.has(k)) return false
+        seen.add(k)
+        return true
+      })
+      .sort((a, b) => a.season - b.season || a.episode - b.episode)
+      .map(e => ({
+        id: `pelispedia:${absoluteUrl(e.epUrl, host + '/')}`,
+        name: `T${e.season} E${e.episode}`,
+        season: e.season,
+        episode: e.episode,
+        url: absoluteUrl(e.epUrl, host + '/'),
+      }))
   },
 
   async getStreams({ id }) {
