@@ -240,19 +240,37 @@ export const gnulatv = {
     try { return new URL(url).hostname.replace(/^www\./, '').split('.')[0] } catch { return '' }
   },
 
-  async search({ query, type }) {
-    const html = await fetchHtml(`${HOST}?s=${encodeURIComponent(query)}`)
-    if (!html) return []
-    let items = this._parseCards(html)
-    // Las tarjetas no marcan tipo: para filtrar por series/pelis hay que
-    // abrir cada ficha y mirar si tiene episodios (paralelo, cap 8).
-    if (!type || !items.length) return items
-    const checked = await Promise.all(items.slice(0, 8).map(async it => {
-      const meta = await this.getMeta({ id: it.id }).catch(() => null)
-      return meta?.episodes?.length ? { ...it, type: CONTENT_TYPES.SERIES } : it
-    }))
-    // Verificados del tipo pedido + el resto sin verificar (getMeta corrige el
-    // tipo al abrir la ficha — mejor mostrarlos que perder resultados).
-    return checked.filter(it => it.type === type).concat(items.slice(8))
+  async search({ query, type, signal }) {
+    // El endpoint ?s= del tema no devuelve tarjetas (la búsqueda visible es
+    // live-search JS). La API wp-json/gnrd/v1/search?q= devuelve JSON con
+    // title/url/img/type/year — y el tipo viene marcado, así que el filtrado
+    // no necesita abrir cada ficha.
+    let json = null
+    try { json = JSON.parse(await fetchHtml(`${HOST}wp-json/gnrd/v1/search?q=${encodeURIComponent(query)}`, signal)) } catch { return [] }
+    const results = json?.results
+    if (!Array.isArray(results)) return []
+    const items = []
+    const seen = new Set()
+    for (const r of results) {
+      const itemUrl = (r.url || '').replace(/\\\//g, '/')
+      if (!itemUrl.includes('/ver/') || seen.has(itemUrl)) continue
+      seen.add(itemUrl)
+      const isSeries = /serie/i.test(r.type || '')
+      if (type === CONTENT_TYPES.MOVIE && isSeries) continue
+      if (type === CONTENT_TYPES.SERIES && !isSeries) continue
+      const title = decodeEntities(r.title || '').trim()
+      if (!title) continue
+      items.push({
+        id: `gnulatv:${itemUrl}`,
+        type: isSeries ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE,
+        name: title,
+        title,
+        poster: r.img ? absoluteUrl(r.img.replace(/\\\//g, '/'), HOST) : null,
+        year: r.year ? parseInt(r.year, 10) || null : null,
+        url: itemUrl,
+        pluginId: 'plurtasko',
+      })
+    }
+    return items
   },
 }
