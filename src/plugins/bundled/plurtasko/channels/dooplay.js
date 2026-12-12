@@ -75,8 +75,9 @@ export function makeDooplayChannel({ id, name, host, defaultLang = 'ESP' }) {
   async function getStreamsForPage(url, signal) {
     const rawHtml = await fetchHtml(url, signal)
     if (!rawHtml) return []
-    const streams = []
-    const seen = new Set()
+    // One POST per player option used to run sequentially — each takes
+    // ~1-1.5s and a movie carries 3-6 options, blowing the channel budget.
+    const options = []
     for (const m of rawHtml.matchAll(OPTION_LI_RE)) {
       const tag = m[0]
       const inner = m[1]
@@ -85,13 +86,21 @@ export function makeDooplayChannel({ id, name, host, defaultLang = 'ESP' }) {
       const nume = tag.match(/data-nume='([^']+)'/)?.[1]
       if (!post || !nume || nume === 'trailer') continue
       const optTitle = decodeEntities(findSingleMatch(inner, "<span class='title'>([\\s\\S]*?)</span>")).trim()
-      const lang = parseLangFromTitle(optTitle)
-      const serverTitle = stripLangFromTitle(optTitle)
+      options.push({ post, dtype, nume, optTitle })
+    }
+    const embeds = await Promise.all(options.map(async ({ post, dtype, nume }) => {
       const body = new URLSearchParams({ action: 'doo_player_ajax', post, nume, type: dtype })
       const json = await postHtml(`${HOST}wp-admin/admin-ajax.php`, body.toString(), signal, { Referer: url })
-      const videoUrl = extractEmbedUrl(json, HOST)
-      if (!videoUrl || seen.has(videoUrl)) continue
+      return extractEmbedUrl(json, HOST)
+    }))
+    const streams = []
+    const seen = new Set()
+    options.forEach(({ optTitle }, i) => {
+      const videoUrl = embeds[i]
+      if (!videoUrl || seen.has(videoUrl)) return
       seen.add(videoUrl)
+      const lang = parseLangFromTitle(optTitle)
+      const serverTitle = stripLangFromTitle(optTitle)
       const server = /uqload|filemoon|streamtape|dood|voe|mixdrop|upstream|okru|vidmoly|lulustream|mp4upload|sendvid|vidoza|supervideo|fastream|fivemanage|turbovid|streamwish|fembed|netu|waaw|youtube|mega|dailymotion|rumble|vk\.com/i.test(videoUrl)
         ? detectServerFromUrl(videoUrl)
         : serverTitle.toLowerCase().split(/[^a-z0-9]+/)[0]
@@ -105,7 +114,7 @@ export function makeDooplayChannel({ id, name, host, defaultLang = 'ESP' }) {
         pluginName: name,
         pluginId: 'plurtasko',
       })
-    }
+    })
     return streams
   }
 

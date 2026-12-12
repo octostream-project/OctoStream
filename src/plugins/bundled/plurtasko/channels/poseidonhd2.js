@@ -181,7 +181,20 @@ export const poseidonhd2 = {
     const url = id.replace(/^poseidonhd2:/, '')
     const html = cleanHtml(await fetchHtml(url, signal))
     if (!html) return []
-    return parsePlayerOptions(html, signal)
+    const streams = parsePlayerOptions(html, signal)
+    // Los enlaces son wrappers player.poseidonhd2.co/player.php?h=… — una
+    // página intermedia que redirige por JS (`var url = '<embed real>'`).
+    // El pipeline de resolución no atraviesa ese redirect: desenvolvemos
+    // aquí (en paralelo) para emitir el embed real del hoster.
+    await Promise.all(streams.map(async s => {
+      if (!/player\.poseidonhd2\.co\/player\.php/.test(s.url)) return
+      try {
+        const page = await fetchHtml(s.url, signal)
+        const real = page && findSingleMatch(page, "var url = '(https?[^']+)'")
+        if (real) s.url = real
+      } catch { /* se queda como wrapper — embed no resoluble */ }
+    }))
+    return streams
   },
 
   // Últimos episodios subidos — /episodios → sección "Destacadas" con
