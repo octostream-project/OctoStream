@@ -10,7 +10,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, postHtml, cleanHtml, decodeEntities, absoluteUrl, googleSiteSearch } from '../http.js'
-import { findSingleMatch, findMultipleMatches, detectServerFromUrl, normalizeServer } from '../scraper.js'
+import { findSingleMatch, findMultipleMatches, detectServerFromUrl, normalizeServer, matchesQueryLoose } from '../scraper.js'
 
 const ARTICLE_RE = '<article[^>]*>([\\s\\S]*?)</article>'
 // The data-post/data-type/data-nume attribute order varies between options
@@ -229,7 +229,9 @@ export function makeDooplayChannel({ id, name, host, defaultLang = 'ESP' }) {
         }
       }
       const seen = new Set()
+      // La búsqueda de estos temas hace OR por palabra — fuera ruido.
       return items.filter(it => (seen.has(it.url) ? false : seen.add(it.url)))
+        .filter(it => matchesQueryLoose(query, it.title || it.name))
     },
   }
 }

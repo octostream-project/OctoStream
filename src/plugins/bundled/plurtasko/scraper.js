@@ -6,6 +6,30 @@ import { detectLangFromText } from './meta.js'
 // Find first regex match in text. Returns '' if not found.
 // Accepts a raw string or a previous match array (uses capture group 1).
 // The 's' flag lets .?* span newlines — all channel patterns are non-greedy.
+// Filtro de ruido para búsquedas con matching OR por palabra en origen
+// (estrenoscinesaa, poseidonhd2, cinehdplus…): una query multi-palabra
+// devuelve todo lo que comparte UNA palabra. Se queda lo que comparte al
+// menos la mitad de las palabras significativas (≥3 letras) de la query o
+// la contiene/está contenido.
+export function normTitleLoose(s) {
+  return (s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/^(the|el|la|los|las|un|una|unos|unas|a|an)\s+/i, '')
+    .replace(/[^a-z0-9\s]/g, '').replace(/\s+/g, ' ').trim()
+}
+
+export function matchesQueryLoose(query, title) {
+  const q = normTitleLoose(query)
+  const t = normTitleLoose(title)
+  if (!q || !t) return false
+  if (t.includes(q) || q.includes(t)) return true
+  const qTok = new Set(q.split(' ').filter(w => w.length >= 3))
+  const tTok = new Set(t.split(' ').filter(w => w.length >= 3))
+  if (!qTok.size) return t.includes(q)
+  let shared = 0
+  for (const w of qTok) if (tTok.has(w)) shared++
+  return shared / qTok.size >= 0.5
+}
+
 export function findSingleMatch(text, pattern) {
   try {
     if (Array.isArray(text)) text = text[1] ?? text[0] ?? ''

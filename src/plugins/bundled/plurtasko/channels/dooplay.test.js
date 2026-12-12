@@ -64,10 +64,12 @@ describe('dooplay channels', () => {
   it('search filters results by requested type', async () => {
     const CIN_HTML = CATALOG_HTML.replaceAll(HOST, 'https://cinemitas.org/')
     fetchHtml.mockResolvedValue(CIN_HTML)
-    const m = await cinemitas.search({ query: 'x', type: 'movie' })
+    // La búsqueda filtra ruido por relevancia de título — la query debe
+    // compartir palabras con el fixture.
+    const m = await cinemitas.search({ query: 'unabomber', type: 'movie' })
     expect(m).toHaveLength(1)
     expect(m[0].id.startsWith('cinemitas:')).toBe(true)
-    const s = await cinemitas.search({ query: 'x', type: 'series' })
+    const s = await cinemitas.search({ query: 'agatha', type: 'series' })
     expect(s).toHaveLength(1)
     expect(s[0].type).toBe('series')
   })
