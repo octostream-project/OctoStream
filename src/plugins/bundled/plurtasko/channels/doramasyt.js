@@ -62,7 +62,7 @@ export const doramasyt = {
     return items.slice(skip, skip + top)
   },
 
-  async getMeta({ id }) {
+  async getMeta({ id, signal }) {
     const url = id.replace(/^doramasyt:/, '')
     const html = await fetchHtml(url)
     if (!html) return null
@@ -86,6 +86,39 @@ export const doramasyt = {
 
     if (!isMovie) {
       meta.episodes = this._parseEpisodes(html)
+      // La lista completa de episodios carga por AJAX con CSRF (Laravel) —
+      // inalcanzable sin jar de cookies. Pero las URLs son deterministas
+      // (/ver/slug-episodio-N, 200 si existe / 404 limpio si no): sondear
+      // N=2..24 en paralelo y quedarse hasta el primer hueco.
+      const first = meta.episodes[0]?.url?.match(/^(https:\/\/www\.doramasyt\.com\/ver\/.+-episodio-)\d+$/)
+      if (first) {
+        const base = first[1]
+        const probes = await Promise.all(
+          Array.from({ length: 23 }, (_, i) => i + 2).map(async n => {
+            const h = await fetchHtml(`${base}${n}`, signal).catch(() => '')
+            return h ? n : null
+          })
+        )
+        const seen = new Set(meta.episodes.map(e => e.episode))
+        let expect = 2
+        for (const n of probes) {
+          if (n !== expect) break
+          if (n === null || n === undefined) break
+          const epUrl = `${base}${n}`
+          if (!seen.has(n)) {
+            meta.episodes.push({
+              id: `doramasyt:${epUrl}`,
+              name: `Episodio ${n}`,
+              season: 1,
+              episode: n,
+              url: epUrl,
+            })
+            seen.add(n)
+          }
+          expect++
+        }
+        meta.episodes.sort((a, b) => a.episode - b.episode)
+      }
     }
     return meta
   },
@@ -276,10 +309,15 @@ export const doramasyt = {
       })
     }
 
-    // Filter by requested type if specified
+    // Filter by requested type if specified. Los doramas son series: una
+    // query type=dorama debe aceptar los items SERIES del canal (y una de
+    // anime/series también los ve — mismo contenido episódico).
     let results = items
     if (type) {
-      results = items.filter(item => item.type === type)
+      const wantSeriesLike = type === CONTENT_TYPES.DORAMA || type === CONTENT_TYPES.SERIES || type === CONTENT_TYPES.ANIME
+      results = items.filter(item =>
+        item.type === type ||
+        (wantSeriesLike && item.type === CONTENT_TYPES.SERIES))
     }
 
     // Fallback: if search returned nothing usable, filter the catalog

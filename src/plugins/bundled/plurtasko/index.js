@@ -79,7 +79,11 @@ const CHANNELS = [hdfull, dixmax, animegratis, animeflvone, animeyt, monoschinos
 // - grantorrent: .zip/.foo/.mov/.net/.one sin DNS; los .lol/.wf actuales
 //   son dominios aparcados (parklogic).
 // RepelisHD se reactivó migrando a CineHDPlus (cinehdplus.work + playlatinsrc).
-const DEAD_CHANNEL_IDS = new Set(['gnulatv', 'doramaexpress', 'entrepeliculasyseries', 'pelisgratishd', 'pelisplushd',
+// gnulatv y pelisgratishd re-habilitados dic/2026: auditados en vivo por el
+// túnel WARP — gnulatv migró su búsqueda a wp-json/gnrd/v1/search (canal
+// reescrito; 8 streams verificados en Duna) y pelisgratishd produce 9
+// streams embed69 reales por ficha.
+const DEAD_CHANNEL_IDS = new Set(['doramaexpress', 'entrepeliculasyseries', 'pelisplushd',
   // sololatino re-habilitado dic/2026: sus players embed69 vuelven a resolver
   // (12 streams verificados por el túnel WARP del Pixel) tras el fix de
   // LINK_CHALLENGE/LINK_SALT en resolver.js — antes exigía CSRF y daba 0.

@@ -346,6 +346,9 @@ function classifyResponse(result, error) {
     && !/sources?\s*:|jwplayer|\.m3u8|\.mp4/i.test(result)) {
     return 'captcha'
   }
+  // JSON de APIs internas (búsquedas wp-json, players): una respuesta corta
+  // vacía (`{"results":[]}`) es válida — no es un dominio caído.
+  if (/^\s*[[{]/.test(result)) return 'ok'
   // Empty/too short = not a real page
   if (result.length < 200) return 'down'
   return 'ok'
@@ -391,6 +394,43 @@ export async function fetchHtml(url, signal, extraHeaders) {
 // cargan ya sin challenge (~1-2s).
 const WEBVIEW_FIRST_HOSTS = new Set(['animegratis.net'])
 
+// Hosters de vídeo (embeds). NO están bloqueados por los ISP españoles — el
+// bloqueo LaLiga cae sobre las webs índice — pero sí devuelven muro de
+// captcha/granito a las IPs de salida de Cloudflare/WARP (verificado:
+// doodstream sirve el player real 138KB directo y un captcha-player de
+// 4.5KB vía WARP). Para estos dominios el fetch va direct-first: si la
+// salida directa funciona nos ahorramos el captcha; si el ISP los bloquea
+// (TCP timeout/TLS reset), se cae al flujo normal vía WARP.
+const EMBED_HOSTER_RE = /(?:^|\.)(?:dood[a-z0-9]*\.|doo\.lat|my3cloud|voe|voex|allison[a-z]+|streamtape|streamwish|uqload|mp4upload|mixdrop|mxdrop|upstream|waaw|netu|filelions|vidhide|vidmoly|lulustream|luluvdo|fastream|turbovid|supervideo|vidoza|okru|fembed|sendvid|fivemanage|filemoon|streamvid|d-s\.io|dooodster|embed69|player4u|vidmoly|vidora|vidara|turbovid|vidxen|hdmoli|ruanwen|movearnpre|smoothpre|kinoger|strmup|strm8)/i
+
+function isEmbedHoster(url) {
+  try { return EMBED_HOSTER_RE.test(new URL(url).hostname) } catch { return false }
+}
+
+// Fetch directo (sin túnel) con presupuesto corto. Devuelve el HTML si la
+// respuesta es usable ('ok', 'notfound' o 'captcha' — el captcha directo es
+// el mismo que daría WARP, pero nos ahorramos la espera) o null si hay que
+// caer al flujo normal (blocked/down/timeout = posible bloqueo ISP).
+async function tryDirectFetch(url, headers, signal) {
+  try {
+    const result = await httpGetText(url, headers, shortSignal(signal, 6000), true)
+    if (!result) return null
+    const status = classifyResponse(result, null)
+    if (status === 'blocked' || status === 'down') return null
+    return result
+  } catch { return null }
+}
+
+async function postDirectFirst(url, body, headers, signal) {
+  try {
+    const result = await httpPostText(url, body, headers, shortSignal(signal, 6000), true)
+    if (!result) return null
+    const status = classifyResponse(result, null)
+    if (status === 'blocked' || status === 'down') return null
+    return result
+  } catch { return null }
+}
+
 async function fetchHtmlInner(url, signal, extraHeaders) {
   // Skip domains known to be permanently blocked (403)
   try {
@@ -414,6 +454,12 @@ async function fetchHtmlInner(url, signal, extraHeaders) {
 
   const headers = extraHeaders ? { ...DEFAULT_HEADERS, ...extraHeaders } : DEFAULT_HEADERS
   try {
+    // Hosters de embed: direct-first. Solo en Android hay túnel que saltarse;
+    // en web/desktop el bypass es no-op y esto equivale al fetch normal.
+    if (isAndroidNative() && isEmbedHoster(url)) {
+      const direct = await tryDirectFetch(url, headers, signal)
+      if (direct) return direct
+    }
     const result = await httpGetText(url, headers, signal)
     const status = classifyResponse(result, null)
 
@@ -512,6 +558,10 @@ async function fetchHtmlInner(url, signal, extraHeaders) {
 export async function postHtml(url, body, signal, extraHeaders) {
   const headers = { ...DEFAULT_HEADERS, 'Content-Type': 'application/x-www-form-urlencoded', ...(extraHeaders || {}) }
   try {
+    if (isAndroidNative() && isEmbedHoster(url)) {
+      const direct = await postDirectFirst(url, body, headers, signal)
+      if (direct) return direct
+    }
     const result = await httpPostText(url, body, headers, signal)
     if (classifyResponse(result, null) === 'blocked' && await connectWarpForBlocked()) {
       try { return (await httpPostText(url, body, headers, signal)) || result } catch { return result }
