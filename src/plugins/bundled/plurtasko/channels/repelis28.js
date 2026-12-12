@@ -101,7 +101,9 @@ export const repelis28 = {
   },
 
   async search({ query, type, signal }) {
-    const html = await fetchHtml(`${HOST}?s=${encodeURIComponent(query).replace(/%20/g, '+')}`, signal)
+    // /?s= del home ignora la query y devuelve novedades sin filtrar
+    // (32+ items para cualquier búsqueda) — el endpoint real es /search?s=.
+    const html = await fetchHtml(`${HOST}search?s=${encodeURIComponent(query).replace(/%20/g, '+')}`, signal)
     return parseCards(html, type)
   },
 

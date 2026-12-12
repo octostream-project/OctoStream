@@ -94,6 +94,31 @@ function sourcesToStreams(sources, lang, pluginName) {
   return streams
 }
 
+
+// La búsqueda del sitio es OR por palabra: una query multi-palabra devuelve
+// todo lo que comparta UNA sola palabra ("aterrizaje de emergencia en tu
+// corazón" → 60 tarjetas de ruido). Filtro local: se queda lo que comparte
+// al menos la mitad de las palabras significativas (≥3 letras) de la query
+// o la contiene/está contenido en ella.
+function normTitleFilter(s) {
+  return (s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/^(the|el|la|los|las|un|una|unos|unas|a|an)\s+/i, '')
+    .replace(/[^a-z0-9\s]/g, '').replace(/\s+/g, ' ').trim()
+}
+
+function matchesQueryLoose(query, title) {
+  const q = normTitleFilter(query)
+  const t = normTitleFilter(title)
+  if (!q || !t) return false
+  if (t.includes(q) || q.includes(t)) return true
+  const qTok = new Set(q.split(' ').filter(w => w.length >= 3))
+  const tTok = new Set(t.split(' ').filter(w => w.length >= 3))
+  if (!qTok.size) return t.includes(q)
+  let shared = 0
+  for (const w of qTok) if (tTok.has(w)) shared++
+  return shared / qTok.size >= 0.5
+}
+
 export const repelishd = {
   id: 'repelishd',
   name: 'CineHDPlus',
@@ -191,6 +216,7 @@ export const repelishd = {
   async search({ query, type, signal }) {
     const html = await fetchHtml(`${HOST}buscar?q=${encodeURIComponent(query)}`, signal)
     // Las tarjetas ya distinguen /film/ de /serie/ — filtrar por el tipo pedido.
-    return parseCards(html, type === CONTENT_TYPES.SERIES ? CONTENT_TYPES.SERIES : null)
+    const cards = parseCards(html, type === CONTENT_TYPES.SERIES ? CONTENT_TYPES.SERIES : null)
+    return cards.filter(it => matchesQueryLoose(query, it.title || it.name))
   },
 }
