@@ -90,7 +90,12 @@ const PUBLIC_PROXIES = [
 async function fetchViaPublicProxies(url, signal) {
   const tryOne = async (prefix) => {
     const proxyUrl = prefix + encodeURIComponent(url)
-    const result = await httpGetText(proxyUrl, {}, signal)
+    // Cap por proxy: allorigins median 11s en producción — sin tope individual
+    // un proxy lento colgado retrasa la carrera aunque los demás respondan.
+    const result = await Promise.race([
+      httpGetText(proxyUrl, {}, signal),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('proxy timeout')), 5000)),
+    ])
     // El proxy puede devolver la página de challenge anti-bot del sitio
     // (Anubis/Cloudflare) — clasificarla como válida impediría rotar de host.
     if (result && result.length > 200 && classifyResponse(result, null) === 'ok') {
