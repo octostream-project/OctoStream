@@ -26,7 +26,7 @@ import { getTorrentEngine } from '../utils/torrentEngine.js'
 import { enqueueDownload, subscribeDownloadQueue } from '../utils/downloadQueue.js'
 import { formatDuration } from '../utils/format.js'
 import { useWindowedList } from '../hooks/useWindowedList.js'
-import { Play, Heart, Star, ArrowLeft, Clock, Users, Film as FilmIcon, RotateCcw, AlertCircle, Check, Download, Bookmark, X } from 'lucide-react'
+import { Play, Heart, Star, ArrowLeft, Clock, Users, Film as FilmIcon, RotateCcw, AlertCircle, Check, Download, Bookmark, X, CalendarClock } from 'lucide-react'
 import OctoLoader from '../components/OctoLoader.jsx'
 import LogoLoader from '../components/LogoLoader.jsx'
 import EmptyState from '../components/ui/EmptyState.jsx'
@@ -1553,6 +1553,20 @@ export default function Details() {
     return candidate
   }, [episodeList, selectedEpisode])
 
+  // Chip de estreno: fecha completa + cuenta regresiva para estrenos futuros
+  // (TMDB ya trae release_date/first_air_date aunque la peli no se haya
+  // estrenado — antes solo se mostraba el año).
+  const releaseChip = useMemo(() => {
+    if (!meta?.releaseDate) return null
+    const date = new Date(`${meta.releaseDate}T00:00:00`)
+    if (isNaN(date)) return null
+    const days = Math.ceil((date.getTime() - Date.now()) / 864e5)
+    if (days < 0) return null
+    const label = date.toLocaleDateString('es-ES', { day: 'numeric', month: 'short', year: 'numeric' })
+    const eta = days === 0 ? 'hoy' : days === 1 ? 'mañana' : `en ${days} días`
+    return `Estreno: ${label} · ${eta}`
+  }, [meta?.releaseDate])
+
   // Props memoizadas para VideoPlayer: antes se creaban inline en el JSX
   // (meta/episodes/onPlayNext nuevos en CADA render de Details). Como Details
   // se re-renderiza con cada updateProgress del store, esas identidades
@@ -2054,6 +2068,12 @@ export default function Details() {
 
             <div className="flex flex-wrap items-center gap-3 text-sm">
               {meta.year && <span className="rounded-full border border-white/10 bg-black/30 px-2.5 py-1 text-dark-100">{meta.year}</span>}
+              {releaseChip && (
+                <span className="flex items-center gap-1.5 rounded-full border border-primary-500/40 bg-primary-500/10 px-2.5 py-1 text-primary-300">
+                  <CalendarClock size={14} />
+                  {releaseChip}
+                </span>
+              )}
               {meta.rating && (
                 <span className="flex items-center gap-1 rounded-full bg-yellow-500/10 px-2.5 py-1 text-yellow-300">
                   <Star size={14} className="fill-yellow-400" />
