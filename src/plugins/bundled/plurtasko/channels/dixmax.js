@@ -4,10 +4,15 @@
 // plano — el link se obtiene firmado desde /api/v1/get/tv_hash_link_v7 con un
 // "auth" estático extraído de la APK de TV (base64 de {"skk": cert-signature,
 // "auth": null}), por eso no hace falta Play Integrity como en la app móvil.
+//
+// Todas las peticiones van con bypassVpn=true (directFetch): es la API
+// oficial — la app de DixMax tampoco sale por VPN — y no es dominio del
+// bloqueo LaLiga, así evita el waitForWarp fail-closed que reventaba el
+// presupuesto de 10s del canal cuando el túnel aún no estaba arriba.
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { httpGetJson, httpPostJson } from '../../../../utils/httpClient.js'
-import { getItemSync, setItemSync } from '../../../../utils/storage.js'
+import { getItemSync, setItemSync, removeItemSync } from '../../../../utils/storage.js'
 
 const API_BASE = 'https://dixmaxapp.top'
 const API_KEY = 'a24ff7acd3804c205ff06d45'
@@ -65,7 +70,7 @@ export async function dixmaxRegister({ username, email, password }) {
       `${API_BASE}/api/v1/get/register/${API_KEY}`,
       `reg_data=${encodeURIComponent(regData)}`,
       { 'Content-Type': 'application/x-www-form-urlencoded' },
-      true,
+      true, undefined, true,
     )
     if (data?.code === 0) return { ok: true }
     return { ok: false, error: data?.error || `Error ${data?.code}` }
@@ -90,7 +95,7 @@ export async function dixmaxChangePassword({ username, currentPassword, newPassw
       `${API_BASE}/api/v1/get/password/change/${API_KEY}/${s.sid}`,
       `ch_data=${encodeURIComponent(chData)}`,
       { 'Content-Type': 'application/x-www-form-urlencoded', 'x-device-id': deviceId(), ...DEVICE_HEADERS },
-      true,
+      true, undefined, true,
     )
     if (data?.code === 0) return { ok: true }
     return { ok: false, error: data?.error || `Error ${data?.code}` }
@@ -110,7 +115,7 @@ export async function dixmaxRescuePassword({ email }) {
       `${API_BASE}/api/v1/get/password/rescue/${API_KEY}`,
       `email=${encodeURIComponent(toB64(email))}`,
       { 'Content-Type': 'application/x-www-form-urlencoded' },
-      true,
+      true, undefined, true,
     )
     if (data?.code === 0) return { ok: true, username: data?.result?.username }
     return { ok: false, error: data?.error || `Error ${data?.code}` }
@@ -121,8 +126,30 @@ export async function dixmaxRescuePassword({ email }) {
 
 // Sesión: sid + perfil. El sid caduca — se re-logea cuando el server
 // responde error de auth (code 401) o devuelve el sentinel forbidden.
-let session = null // { sid, profileId, deviceId }
+// Se persiste en storage (12h) para que cada resolución sea 1 sola
+// request en vez de login+perfiles+búsqueda (3 requests que reventaban
+// el timeout de 10s del canal).
+const SESSION_KEY = 'octostream_dixmax_session'
+const SESSION_TTL_MS = 12 * 3600e3
+let session = null // { sid, profileId }
 let loginPromise = null
+
+function restoreSession() {
+  try {
+    const s = JSON.parse(getItemSync(SESSION_KEY) || 'null')
+    if (s?.sid && Date.now() - (s.at || 0) < SESSION_TTL_MS) return s
+  } catch { /* noop */ }
+  return null
+}
+
+function saveSession(s) {
+  try { setItemSync(SESSION_KEY, JSON.stringify({ ...s, at: Date.now() })) } catch { /* noop */ }
+}
+
+function dropSession() {
+  session = null
+  try { removeItemSync(SESSION_KEY) } catch { /* noop */ }
+}
 
 function deviceId() {
   let id = getItemSync('octostream_dixmax_device_id')
@@ -143,7 +170,7 @@ async function login({ username, password, keepSession = true } = {}) {
   const body = `username=${encodeURIComponent(username)}&password=${encodeURIComponent(password)}`
   const data = await httpPostJson(`${API_BASE}/api/v1/get/login/${API_KEY}`, body, {
     'Content-Type': 'application/x-www-form-urlencoded',
-  }, true)
+  }, true, undefined, true)
   const sid = data?.sid || data?.result?.sid
   if (!sid) {
     console.warn('[DixMax] login rechazado:', data?.error || `code ${data?.code}`)
@@ -155,7 +182,7 @@ async function login({ username, password, keepSession = true } = {}) {
   try {
     const profiles = await httpGetJson(`${API_BASE}/api/v1/get/user_profiles/${API_KEY}/${sid}`, {
       'x-device-id': deviceId(), ...DEVICE_HEADERS,
-    })
+    }, undefined, true)
     const list = profiles?.result || profiles
     const arr = Array.isArray(list) ? list : (list?.profiles || [])
     const selected = arr.find(p => p.selected || p.main || p.default) || arr[0]
@@ -167,12 +194,16 @@ async function login({ username, password, keepSession = true } = {}) {
   if (!profileId) profileId = data?.result?.id || data?.id || 0
 
   const s = { sid, profileId }
-  if (keepSession) session = s
+  if (keepSession) {
+    session = s
+    saveSession(s)
+  }
   console.log(`[DixMax] login ok (sid ${sid.slice(0, 8)}…, perfil ${profileId})`)
   return s
 }
 
 async function ensureSession() {
+  if (!session) session = restoreSession()
   if (session?.sid) return session
   if (!loginPromise) {
     loginPromise = login().finally(() => { loginPromise = null })
@@ -188,7 +219,7 @@ async function apiCall(fn) {
     return await fn(s)
   } catch (e) {
     if (e?.name === 'AbortError') throw e
-    session = null
+    dropSession()
     const s2 = await ensureSession()
     if (!s2) return null
     try {
@@ -209,7 +240,7 @@ function isAuthError(data) {
 async function apiGet(path, s, signal) {
   const data = await httpGetJson(`${API_BASE}/api/v1/get/${path}`, {
     'x-device-id': deviceId(), ...DEVICE_HEADERS,
-  }, signal)
+  }, signal, true)
   if (isAuthError(data)) throw Object.assign(new Error(data.error || 'auth'), { auth: true })
   return data
 }
@@ -229,6 +260,9 @@ function mapItem(item) {
     type,
     name: item.title || item.originalTitle || '',
     title: item.originalTitle || item.title || '',
+    // url requerida por el pipeline de plurtasko (rechaza matches sin url).
+    // Es una ficha inexistente en la API: si el year-check la pide, 404 rápido.
+    url: `${API_BASE}/title/${item.id}`,
     year: item.year || null,
     poster: posterOf(item),
     backdrop: item.cover ? `${TMDB_BACKDROP}${item.cover}` : '',
@@ -336,33 +370,52 @@ export const dixmax = {
     return meta
   },
 
-  async getStreams({ id, type, season, episode, signal }) {
+  async getStreams({ id, type, season, episode, name, signal }) {
     if (!hasDixmaxCredentials()) return []
-    const parsed = parseId(id)
+    let parsed = parseId(id)
     if (!parsed.fichaId) return []
+
+    const requestLink = (sess, fichaId, isSerie, s, e) =>
+      httpPostJson(
+        `${API_BASE}/api/v1/get/${LINK_PATH}/${API_KEY}/${sess.sid}/${isSerie}/${fichaId}`,
+        { auth: VIDEO_AUTH, season: s, episode: e, pr: sess.profileId },
+        { 'Content-Type': 'application/json', 'x-device-id': deviceId(), ...DEVICE_HEADERS },
+        false, signal, true,
+      )
+
+    const resolve = async (fichaId, isSerie, s, e) => {
+      let data = await apiCall(sess => requestLink(sess, fichaId, isSerie, s, e))
+      let url = data?.data || data?.url
+      // Sentinel del servidor: sesión vieja o petición rechazada — reintenta
+      // una vez con un sid recién logeado por si era la sesión caducada.
+      if (typeof url === 'string' && url.includes(FORBIDDEN_MARK)) {
+        dropSession()
+        data = await apiCall(sess => requestLink(sess, fichaId, isSerie, s, e))
+        url = data?.data || data?.url
+      }
+      return url
+    }
 
     const isSerie = parsed.season != null ? 1
       : (type === CONTENT_TYPES.SERIES ? 1 : 0)
     const s = parsed.season != null ? parsed.season : (isSerie ? (season ?? 1) : 0)
     const e = parsed.episode != null ? parsed.episode : (isSerie ? (episode ?? 1) : 0)
 
-    const requestLink = sess =>
-      httpPostJson(
-        `${API_BASE}/api/v1/get/${LINK_PATH}/${API_KEY}/${sess.sid}/${isSerie}/${parsed.fichaId}`,
-        { auth: VIDEO_AUTH, season: s, episode: e, pr: sess.profileId },
-        { 'Content-Type': 'application/json', 'x-device-id': deviceId(), ...DEVICE_HEADERS },
-        false, signal,
-      )
+    let url = await resolve(parsed.fichaId, isSerie, s, e)
 
-    let data = await apiCall(requestLink)
-    let url = data?.data || data?.url
-    // Sentinel del servidor: sesión vieja o petición rechazada — reintenta
-    // una vez con un sid recién logeado por si era la sesión caducada.
-    if (typeof url === 'string' && url.includes(FORBIDDEN_MARK)) {
-      session = null
-      data = await apiCall(requestLink)
-      url = data?.data || data?.url
+    // Ficha muerta: el índice de búsqueda/catálogo puede devolver ids que la
+    // API ya no conoce (episodes → 404, tv_hash → code -1). Si el caller pasa
+    // el título, buscar la ficha viva y reintentar una vez con su id.
+    if ((!url || typeof url !== 'string' || url.includes(FORBIDDEN_MARK)) && name) {
+      const items = await this.search({ query: name, type, signal }).catch(() => [])
+      const alt = items.find(it => it.id !== `dixmax:${parsed.fichaId}`) || items[0]
+      if (alt) {
+        const altId = parseId(alt.id)
+        console.warn(`[DixMax] ficha ${parsed.fichaId} muerta — reintentando con ${altId.fichaId} ("${alt.name}")`)
+        url = await resolve(altId.fichaId, alt.type === CONTENT_TYPES.SERIES ? 1 : 0, s, e)
+      }
     }
+
     if (!url || typeof url !== 'string' || url.includes(FORBIDDEN_MARK)) {
       console.warn('[DixMax] link rechazado por el servidor (forbidden)')
       return []

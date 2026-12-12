@@ -1114,7 +1114,7 @@ export const plurtaskoFactory = (config) => {
       }
     },
 
-    async getStreams({ type, id, name, genres, season, episode, originalName, originCountry, originalLanguage, seasonsList, englishName, year, onBatch }) {
+    async getStreams({ type, id, name, genres, season, episode, originalName, originCountry, originalLanguage, seasonsList, englishName, year, onBatch, signal }) {
       const debridEnabled = await anyDebridEnabled()
       try {
         if (isEpisodicType(type) && (season == null || episode == null)) return []
@@ -1129,7 +1129,7 @@ export const plurtaskoFactory = (config) => {
             if (!providerEpisode?.id) return []
             streamId = providerEpisode.id
           }
-          const rawStreams = await channel.getStreams({ type, id: streamId, season, episode, debridEnabled })
+          const rawStreams = await channel.getStreams({ type, id: streamId, season, episode, debridEnabled, signal, name })
           return await resolveStreams(rawStreams, onBatch, { season, episode, defaultLang: channel.defaultLang })
         }
 
@@ -1233,19 +1233,19 @@ export const plurtaskoFactory = (config) => {
         const runStreamChannel = async (ch) => {
           try {
             // Intentar búsqueda con el nombre localizado
-            let items = await ch.search({ query: name, type, originalName })
+            let items = await ch.search({ query: name, type, originalName, signal })
 
             // Si no hay resultados y el nombre empieza con artículo,
             // reintentar sin el artículo (ej: "The Matrix" -> "Matrix")
             if ((!items || items.length === 0) && strippedName !== name) {
-              items = await ch.search({ query: strippedName, type, originalName })
+              items = await ch.search({ query: strippedName, type, originalName, signal })
             }
 
             // Si todavía no hay resultados y tenemos el título original,
             // reintentar con el título original (ej: "Cadena perpetua" -> "The Shawshank Redemption")
             if ((!items || items.length === 0) && originalName && originalName !== name) {
               console.log(`[Plurtasko] Channel ${ch.id}: no results for "${name}", retrying with original "${originalName}"`)
-              items = await ch.search({ query: originalName, type, originalName: name })
+              items = await ch.search({ query: originalName, type, originalName: name, signal })
             }
 
             // Si todavía no hay resultados y tenemos el título en inglés,
@@ -1253,7 +1253,7 @@ export const plurtaskoFactory = (config) => {
             // Muchos providers de dorama/anime indexan por el título en inglés.
             if ((!items || items.length === 0) && englishName && englishName !== name && englishName !== originalName) {
               console.log(`[Plurtasko] Channel ${ch.id}: no results for "${name}", retrying with english "${englishName}"`)
-              items = await ch.search({ query: englishName, type, originalName: name })
+              items = await ch.search({ query: englishName, type, originalName: name, signal })
             }
 
             if (!items || items.length === 0) return
@@ -1475,7 +1475,7 @@ export const plurtaskoFactory = (config) => {
                   }
 
                   if (ep) {
-                    rawStreams = await ch.getStreams({ type, id: ep.id, debridEnabled })
+                    rawStreams = await ch.getStreams({ type, id: ep.id, debridEnabled, signal, name })
                     console.log(`[Plurtasko] Channel ${ch.id}: ${rawStreams?.length || 0} streams for "${name}" S${season}E${episode}`)
                   } else {
                     console.log(`[Plurtasko] Channel ${ch.id}: episode S${season}E${episode} not found (${episodes.length} episodes available), trying direct URL`)
@@ -1494,7 +1494,7 @@ export const plurtaskoFactory = (config) => {
             // página devuelve 0, usar el primer episodio disponible para exponer
             // fuentes desde todas las webs (no solo AnimeFlvOne).
             if (!rawStreams) {
-              rawStreams = await ch.getStreams({ type, id: match.id, season, episode, debridEnabled })
+              rawStreams = await ch.getStreams({ type, id: match.id, season, episode, debridEnabled, signal, name })
             }
             if ((!rawStreams || rawStreams.length === 0) &&
                 (isEpisodicType(type) || type === CONTENT_TYPES.MOVIE) &&
@@ -1506,7 +1506,7 @@ export const plurtaskoFactory = (config) => {
                 // getMeta loads the series/anime HTML and lets each channel
                 // parse its own episode format. For movies, many anime sites
                 // store the player on the episode page, not the anime page.
-                const meta = ch.getMeta ? await ch.getMeta({ id: match.id, type }) : null
+                const meta = ch.getMeta ? await ch.getMeta({ id: match.id, type, signal }) : null
                 const episodes = meta?.episodes || []
                 // Si se especificó season/episode, buscar el episodio correcto
                 // (con mapeo absoluto para anime). Si no, usar el primero.
@@ -1528,7 +1528,7 @@ export const plurtaskoFactory = (config) => {
                   if (ep) targetEpisode = ep
                 }
                 if (targetEpisode?.id) {
-                  rawStreams = await ch.getStreams({ type, id: targetEpisode.id, debridEnabled })
+                  rawStreams = await ch.getStreams({ type, id: targetEpisode.id, debridEnabled, signal, name })
                   console.log(`[Plurtasko] Channel ${ch.id}: ${rawStreams?.length || 0} streams from episode ${targetEpisode.episode}`)
                 }
               } catch (e) {
@@ -1566,7 +1566,7 @@ export const plurtaskoFactory = (config) => {
                   for (const variant of variants) {
                     try {
                       let vStreams = null
-                      const vMeta = ch.getMeta ? await ch.getMeta({ id: variant.id, type }) : null
+                      const vMeta = ch.getMeta ? await ch.getMeta({ id: variant.id, type, signal }) : null
                       const vEps = vMeta?.episodes || []
                       let vEp = null
                       if (vEps.length) {
@@ -1582,9 +1582,9 @@ export const plurtaskoFactory = (config) => {
                         if (!vEp) vEp = vEps[0]
                       }
                       if (vEp?.id) {
-                        vStreams = await ch.getStreams({ type, id: vEp.id, debridEnabled })
+                        vStreams = await ch.getStreams({ type, id: vEp.id, debridEnabled, signal, name })
                       } else {
-                        vStreams = await ch.getStreams({ type, id: variant.id, season, episode, debridEnabled })
+                        vStreams = await ch.getStreams({ type, id: variant.id, season, episode, debridEnabled, signal, name })
                       }
                       if (vStreams?.length) {
                         const vLang = langVariantOf(variant.name)
@@ -1636,15 +1636,18 @@ export const plurtaskoFactory = (config) => {
         // PluginManager y arrastrar a TODOS los demás canales — antes un solo
         // canal lento dejaba la búsqueda entera sin enlaces.
         const CHANNEL_STREAMS_TIMEOUT_MS = 10000
-        const channelPromises = candidates.map(ch =>
-          Promise.race([
-            runStreamChannel(ch),
+        const channelPromises = candidates.map(ch => {
+          let finished = false
+          return Promise.race([
+            runStreamChannel(ch).finally(() => { finished = true }),
             new Promise(res => setTimeout(() => {
-              console.warn(`[Plurtasko] Channel ${ch.id} timeout (${CHANNEL_STREAMS_TIMEOUT_MS}ms) — canal descartado`)
+              if (!finished) {
+                console.warn(`[Plurtasko] Channel ${ch.id} timeout (${CHANNEL_STREAMS_TIMEOUT_MS}ms) — canal descartado`)
+              }
               res()
             }, CHANNEL_STREAMS_TIMEOUT_MS))
           ])
-        )
+        })
 
         // Torrentio ES: providers españoles (MejorTorrent, Wolfmax4k,
         // Cinecalidad) por IMDb ID — la API no busca por nombre, así que
