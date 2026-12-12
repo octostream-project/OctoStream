@@ -114,6 +114,10 @@ export const jkanime = {
   async _getEpisodes(url, html) {
     const episodes = []
 
+    // La pipeline de streams llama sin html — sin la ficha no hay token
+    // CSRF ni id de serie y todo cae al fallback de 1 solo episodio.
+    if (!html) html = await fetchHtml(url).catch(() => '') || ''
+
     // Get CSRF token and series ID
     const token = findSingleMatch(html, '<meta name="csrf-token" content="(.*?)"')
     // JKAnime exposes episode pages as /<slug>/<number>/ even when its

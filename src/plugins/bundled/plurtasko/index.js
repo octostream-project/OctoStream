@@ -300,8 +300,11 @@ function isTitleMatch(itemName, targetName) {
   const wordsA = a.split(/\s+/).filter(w => w.length >= 4)
   const wordsB = b.split(/\s+/).filter(w => w.length >= 4)
   // Single-word titles must match exactly to avoid false positives
-  // (e.g. "Reacher" must NOT match "Preacher" even though it's a substring)
-  if (wordsA.length <= 1 || wordsB.length <= 1) return false
+  // (e.g. "Reacher" must NOT match "Preacher" even though it's a substring).
+  // Ojo: mirar el nº real de palabras — "one punch man" solo aporta "punch"
+  // al filtro de ≥4 letras y quedaba descartado como mono-palabra, así que
+  // jamás matcheaba la página de temporada "one punch man 3".
+  if (a.split(/\s+/).length <= 1 || b.split(/\s+/).length <= 1) return false
   // Contains check: only if the shorter title is at least 80% of the longer one
   // This prevents "Matrix Revolutions" from matching "Matrix"
   const shorter = a.length < b.length ? a : b
@@ -387,6 +390,11 @@ export function titleSeasonMarker(s) {
   if (/\b(final|last)\s+season\b/.test(t) || /\btemporada\s+final\b/.test(t)) return 'final'
   m = t.match(/\b(ii|iii|iv|v|vi|vii|viii|ix)\s*$/)
   if (m) return { ii: 2, iii: 3, iv: 4, v: 5, vi: 6, vii: 7, viii: 8, ix: 9 }[m[1]]
+  // Número pelado al final ("One Punch Man 3", "Naruto 2") — las webs de
+  // anime marcan así la mayoría de las temporadas. No años ni 3+ dígitos
+  // (episodios/resoluciones), no el primer título de franquicia sin número.
+  m = t.match(/\b(\d{1,2})$/)
+  if (m && !/^(19|20)\d{2}$/.test(m[1]) && Number(m[1]) > 1) return Number(m[1])
   return null
 }
 
@@ -416,6 +424,10 @@ function yearOfItem(it) {
 function softYearFilter(items, wantedYear) {
   if (wantedYear == null || !items || items.length < 2) return items || []
   const ok = items.filter(it => {
+    // Páginas por temporada ("One Punch Man 3" — 2025): su año es el de la
+    // temporada, no el de la serie (TMDB manda el del estreno, 2015) — el
+    // filtro las mataría injustamente.
+    if (titleSeasonMarker(it.name) != null || titleSeasonMarker(it.title) != null) return true
     const y = yearOfItem(it)
     return y == null || Math.abs(y - wantedYear) <= 1
   })
@@ -1423,7 +1435,13 @@ export const plurtaskoFactory = (config) => {
                 .slice(0, 3)
                 .map(x => x.it)
               const pool = [match, ...rivals].filter(it => it?.url)
-              const checked = await Promise.all(pool.map(async it => ({ it, y: await pageYearOf(it.url) })))
+              // Páginas por temporada: el año de la página es el de la
+              // temporada y difiere legítimamente del de la serie — la
+              // verificación anti-homónimos no aplica y rechazaba el match
+              // correcto justo en los episodios nuevos de anime en emisión.
+              const seasonPaged = isEpisodicType(type) && Number(season) > 1 &&
+                (titleSeasonMarker(match.name) != null || titleSeasonMarker(match.title) != null)
+              const checked = seasonPaged ? [] : await Promise.all(pool.map(async it => ({ it, y: await pageYearOf(it.url) })))
               const verified = checked.filter(c => c.y != null && Math.abs(c.y - wantedYear) <= 1)
               if (verified.length) {
                 if (verified[0].it !== match) {
@@ -1449,6 +1467,19 @@ export const plurtaskoFactory = (config) => {
                   let ep = episodes.find(e =>
                     e.season === season && e.episode === episode
                   )
+
+                  // Página específica de la temporada pedida ("One Punch Man
+                  // 3" resolviendo S3): sus episodios son RELATIVOS a la
+                  // temporada — el número es directo. Esta comprobación debe
+                  // ir antes que el mapeo absoluto, que asume numeración
+                  // continua y devolvería un episodio inexistente.
+                  if (!ep && season > 1) {
+                    const matchMarker = titleSeasonMarker(match.name) ?? titleSeasonMarker(match.title)
+                    if (matchMarker != null && Number(matchMarker) === Number(season)) {
+                      ep = episodes.find(e => e.episode === episode)
+                      if (ep) console.log(`[Plurtasko] Channel ${ch.id}: season-specific page, relative ep ${episode}`)
+                    }
+                  }
 
                   // Anime/dorama: los providers suelen listar todos los episodios
                   // como S1E1..S1E366, pero TMDB los divide en múltiples temporadas.
@@ -1517,6 +1548,14 @@ export const plurtaskoFactory = (config) => {
                 let targetEpisode = episodes[0]
                 if (season != null && episodes.length > 0) {
                   let ep = episodes.find(e => e.season === season && e.episode === episode)
+                  // Página específica de temporada: episodios relativos (ver
+                  // la nota del bloque principal) — antes que el absoluto.
+                  if (!ep && season > 1) {
+                    const matchMarker2 = titleSeasonMarker(match.name) ?? titleSeasonMarker(match.title)
+                    if (matchMarker2 != null && Number(matchMarker2) === Number(season)) {
+                      ep = episodes.find(e => e.episode === episode)
+                    }
+                  }
                   if (!ep && seasonsList && season > 1) {
                     let absEp = episode || 1
                     for (const s of seasonsList) {

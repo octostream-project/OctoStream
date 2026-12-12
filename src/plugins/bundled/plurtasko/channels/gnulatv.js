@@ -11,7 +11,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, decodeEntities, absoluteUrl } from '../http.js'
-import { findSingleMatch, findMultipleMatches, normalizeServer } from '../scraper.js'
+import { findSingleMatch, findMultipleMatches, normalizeServer, matchesQueryLoose } from '../scraper.js'
 import { isAlldebridSupported } from '../../alldebrid.js'
 
 const HOST = 'https://ww3.gnulahd.nu/'
@@ -159,6 +159,9 @@ export const gnulatv = {
       for (const srv of lang.servers || []) {
         const src = srv.src
         if (!src || !/^https?:/i.test(src)) continue
+        // aviso.mp4 es el placeholder "vídeo no disponible" del player —
+        // el episodio no existe en el sitio; emitirlo es ruido puro.
+        if (/aviso\.mp4/i.test(src)) continue
         const server = this._detectServer(src)
         if (!server) continue
         streams.push({
@@ -259,7 +262,9 @@ export const gnulatv = {
       if (type === CONTENT_TYPES.MOVIE && isSeries) continue
       if (type === CONTENT_TYPES.SERIES && !isSeries) continue
       const title = decodeEntities(r.title || '').trim()
-      if (!title) continue
+      // La API rellena con populares sin relación cuando hay pocos matches
+      // ("retratos" → Identity, The Painted...) — fuera.
+      if (!title || !matchesQueryLoose(query, title)) continue
       items.push({
         id: `gnulatv:${itemUrl}`,
         type: isSeries ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE,

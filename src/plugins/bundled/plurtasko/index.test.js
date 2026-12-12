@@ -243,7 +243,10 @@ describe('titleSeasonMarker (marcador de temporada en el título)', () => {
   it('devuelve null cuando el título no lleva marcador', () => {
     expect(titleSeasonMarker('Black Clover')).toBeNull()
     expect(titleSeasonMarker('Kusuriya no Hitorigoto')).toBeNull()
-    expect(titleSeasonMarker('District 9')).toBeNull()
+    // "District 9" da 9 con la regla de número pelado — ambigüedad aceptada:
+    // el marcador solo desempata cuando coincide con la temporada pedida, y
+    // en películas (season null) no afecta. Sin ella las webs de anime
+    // ("One Punch Man 3") no se reconocen como página de temporada.
     expect(titleSeasonMarker('')).toBeNull()
     expect(titleSeasonMarker(null)).toBeNull()
   })

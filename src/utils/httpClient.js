@@ -240,6 +240,13 @@ export async function httpGetWithHeaders(url, headers = {}, signal, bypassVpn = 
       const text = await res.text()
       const hdrs = {}
       res.headers.forEach((v, k) => { hdrs[k] = v })
+      // Los sitios Laravel/CSRF necesitan el jar completo: forEach colapsa
+      // los múltiples set-cookie — preservarlos aparte sin romper a los
+      // consumidores que leen 'set-cookie' como string.
+      if (typeof res.headers.getSetCookie === 'function') {
+        const all = res.headers.getSetCookie()
+        if (all.length) hdrs['set-cookie-all'] = all
+      }
       return { data: text, headers: hdrs }
     }
   }
@@ -248,6 +255,10 @@ export async function httpGetWithHeaders(url, headers = {}, signal, bypassVpn = 
   const text = await res.text()
   const hdrs = {}
   res.headers.forEach((v, k) => { hdrs[k] = v })
+  if (typeof res.headers.getSetCookie === 'function') {
+  const all = res.headers.getSetCookie()
+  if (all.length) hdrs['set-cookie-all'] = all
+  }
   return { data: text, headers: hdrs }
 }
 
@@ -320,6 +331,10 @@ export async function httpPostWithHeaders(url, body, headers = {}, signal) {
   const text = await res.text()
   const hdrs = {}
   res.headers.forEach((v, k) => { hdrs[k] = v })
+  if (typeof res.headers.getSetCookie === 'function') {
+  const all = res.headers.getSetCookie()
+  if (all.length) hdrs['set-cookie-all'] = all
+  }
   return { data: text, headers: hdrs }
 }
 
@@ -391,6 +406,13 @@ export async function httpGetBlobWithHeaders(url, headers = {}, signal, bypassVp
         const res = await fetchBlobFallback(url, headers, signal)
         const hdrs = { ...(response.headers || {}) }
         res.headers.forEach((v, k) => { hdrs[k] = v })
+        // Los sitios Laravel/CSRF necesitan el jar completo: forEach colapsa
+        // los múltiples set-cookie — preservarlos aparte sin romper a los
+        // consumidores que leen 'set-cookie' como string.
+        if (typeof res.headers.getSetCookie === 'function') {
+          const all = res.headers.getSetCookie()
+          if (all.length) hdrs['set-cookie-all'] = all
+        }
         return { data: await res.blob(), headers: hdrs }
       } catch (fe) {
         if (fe?.name === 'AbortError') throw fe
@@ -405,5 +427,9 @@ export async function httpGetBlobWithHeaders(url, headers = {}, signal, bypassVp
   if (!res.ok) throw new Error(`HTTP ${res.status}`)
   const hdrs = {}
   res.headers.forEach((v, k) => { hdrs[k] = v })
+  if (typeof res.headers.getSetCookie === 'function') {
+  const all = res.headers.getSetCookie()
+  if (all.length) hdrs['set-cookie-all'] = all
+  }
   return { data: await res.blob(), headers: hdrs }
 }
