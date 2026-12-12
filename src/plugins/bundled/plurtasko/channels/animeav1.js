@@ -88,7 +88,9 @@ export const animeav1 = {
   async _getEpisodes(url, html) {
     const episodes = []
     // Episode data is in a JS array: const data = [[1,"4437-1"],[2,"4437-2"]];
-    const dataMatch = findSingleMatch(html, 'const\\s+data\\s*=\\s*(\\[\\[\\d+,["\'][^\\]]+["\']\\][\\s\\S]*?\\])')
+    // El array cierra con ']]' — un lazy cualquiera cortaba en el primer ']'
+    // interno y solo se parseaban 2 episodios (Lain 2/13).
+    const dataMatch = findSingleMatch(html, 'const\\s+data\\s*=\\s*(\\[\\[[\\s\\S]*?\\]\\])')
     if (dataMatch) {
       // Parse the JS array of [episodeNumber, episodeId] pairs
       const pairs = findMultipleMatches(dataMatch, '\\[(\\d+),["\']([^"\']+)["\']\\]')
