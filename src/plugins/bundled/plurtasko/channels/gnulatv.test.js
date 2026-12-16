@@ -128,12 +128,12 @@ describe('gnulatv channel', () => {
   it('getStreams movie decodes the XOR player payload per language', async () => {
     fetchHtml.mockResolvedValue(MOVIE_HTML)
     mockPlayerApi(PLAYER_JSON)
-    const streams = await gnulatv.getStreams({ id: `gnulatv:${HOST}ver/bestia/`, debridEnabled: false })
+    const streams = await gnulatv.getStreams({ id: `gnulatv:${HOST}ver/bestia/` })
     expect(global.fetch).toHaveBeenCalledWith(
       expect.stringContaining('player?id=218067&t=abc123tok'),
       expect.anything(),
     )
-    // Solo embeds (dl filtrado sin debrid)
+    // Solo embeds (las descargas de file hosts se ignoran: sin servicio debrid)
     expect(streams).toHaveLength(3)
     const vose = streams.filter(s => s.lang === 'VOSE')
     const lat = streams.filter(s => s.lang === 'Lat')
@@ -144,17 +144,14 @@ describe('gnulatv channel', () => {
 
   it('getStreams episode resolves by pid+token without fetching the page', async () => {
     mockPlayerApi(PLAYER_JSON)
-    const streams = await gnulatv.getStreams({ id: 'gnulatv:ep:215749:tok310', debridEnabled: true })
+    const streams = await gnulatv.getStreams({ id: 'gnulatv:ep:215749:tok310' })
     expect(fetchHtml).not.toHaveBeenCalled()
     expect(global.fetch).toHaveBeenCalledWith(
       expect.stringContaining('player?id=215749&t=tok310'),
       expect.anything(),
     )
-    // Con AllDebrid: 3 embeds + 1fichier (gofile no está soportado)
-    expect(streams).toHaveLength(4)
-    const dl = streams.find(s => s.server === '1fichier')
-    expect(dl.lang).toBe('VOSE')
-    expect(dl.quality).toBe('1080P')
+    expect(streams).toHaveLength(3)
+    expect(streams.some(s => s.server === '1fichier')).toBe(false)
   })
 
   it('search uses the wp-json API and filters by type', async () => {

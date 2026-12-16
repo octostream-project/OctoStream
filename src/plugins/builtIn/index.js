@@ -6,10 +6,7 @@ import { embedStreamPlugin } from './embedStream.js'
 import { openSubtitlesPlugin } from './openSubtitles.js'
 import { screensaverPlugin } from './screensaver.js'
 import {
-  mdblistPlugin,
   traktPlugin,
-  letterboxdPlugin,
-  filmaffinityPlugin,
 } from './extProviders.js'
 
 export const builtInPlugins = [
@@ -17,10 +14,7 @@ export const builtInPlugins = [
   embedStreamPlugin,
   openSubtitlesPlugin,
   screensaverPlugin,
-  mdblistPlugin,
   traktPlugin,
-  letterboxdPlugin,
-  filmaffinityPlugin,
 ]
 
 export {

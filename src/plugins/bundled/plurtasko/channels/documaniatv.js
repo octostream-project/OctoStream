@@ -7,7 +7,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { httpGetText } from '../../../../utils/httpClient.js'
-import { detectServerFromUrl } from '../scraper.js'
+import { detectServerFromUrl, matchesQueryLoose } from '../scraper.js'
 import { resolveYouTubeStream } from '../../../../utils/youtube.js'
 
 const HOST = 'https://www.documaniatv.com'
@@ -172,6 +172,8 @@ export const documaniatv = {
 
   async search({ query, signal }) {
     const html = await fetchHtml(`${HOST}/search.php?keywords=${encodeURIComponent(query)}`, signal)
-    return parseCards(html)
+    const items = parseCards(html)
+    const filtered = items.filter(it => matchesQueryLoose(query, it.title || it.name))
+    return filtered.length ? filtered : items
   },
 }

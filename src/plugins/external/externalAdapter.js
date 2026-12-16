@@ -3,6 +3,7 @@ import { logWarn } from '../../utils/logger.js'
 import { sanitizeUrl } from '../../utils/sanitizeUrl.js'
 import { validateExternalPluginConfig } from '../schemas.js'
 import { replaceParams, fetchJson } from '../utils.js'
+import { httpGetJson } from '../../utils/httpClient.js'
 
 const STREMIO_TO_CONTENT_TYPE = {
   movie: CONTENT_TYPES.MOVIE,
@@ -220,9 +221,10 @@ export function createExternalPlugin(config) {
 export async function fetchManifest(manifestUrl) {
   const safeUrl = sanitizeUrl(manifestUrl)
   if (!safeUrl) throw new Error('Invalid manifest URL')
-  const res = await fetch(safeUrl, {
-    signal: AbortSignal.timeout ? AbortSignal.timeout(15000) : undefined,
-  })
-  if (!res.ok) throw new Error(`Failed to fetch manifest: ${res.status}`)
-  return res.json()
+  try {
+    return await httpGetJson(safeUrl, {},
+      AbortSignal.timeout ? AbortSignal.timeout(15000) : undefined)
+  } catch (e) {
+    throw new Error(`Failed to fetch manifest: ${e?.httpStatus || e?.message || e}`)
+  }
 }

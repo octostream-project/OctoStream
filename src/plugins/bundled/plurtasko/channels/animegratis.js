@@ -56,9 +56,9 @@ export const animegratis = {
     return items
   },
 
-  async search({ query }) {
+  async search({ query, signal }) {
     const url = `${HOST}api/animes/search?q=${encodeURIComponent(query)}&limit=15`
-    const text = await fetchHtml(url)
+    const text = await fetchHtml(url, signal)
     if (!text) return []
     let data = null
     // Si el HTML vino del scrape WebView, la respuesta JSON llega envuelta

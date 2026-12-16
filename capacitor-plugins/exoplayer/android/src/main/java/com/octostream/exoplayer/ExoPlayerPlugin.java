@@ -148,11 +148,6 @@ import okio.BufferedSink;
 public class ExoPlayerPlugin extends Plugin {
 
     private static final String TAG = "ExoPlayerPlugin";
-    // Relay segmentado debrid sobre la ruta direct-tcpip del VPS: una sola
-    // conexion rinde ~9 Mbit/s (cap por conexion medido), el archivo remux
-    // 1080p pide mas. Pool acotado para no saturar la cuenta AllDebrid si
-    // varios dispositivos de la familia reproducen a la vez.
-    private static final boolean DEBRID_RELAY_ENABLED = true;
     private static final int ACCENT_COLOR = 0xFF7B5BF5; // morado estilo Stremio
     private ExoPlayer player = null;
     private PlayerView playerView = null;
@@ -178,12 +173,6 @@ public class ExoPlayerPlugin extends Plugin {
     private String currentStreamType = "hls";
     private boolean currentDirect = false;
     private boolean currentBypassVpn = false;
-    // Stream desbloqueado por debrid: se rutea por el forward SSH al VPS
-    // (2820) en vez del proxy WARP general (1820) — la URL quedó IP-bound
-    // a la salida del VPS al desbloquear.
-    private boolean currentVps = false;
-    private DebridRangeRelay debridRelay = null;
-    private DebridRangeRelay pendingDebridRelay = null;
     private final java.util.concurrent.atomic.AtomicLong playRequestId = new java.util.concurrent.atomic.AtomicLong();
     // Ruta con la que JS resolvió el enlace (null = sin marcar): si salió
     // por WARP la URL quedó ligada a la IP de salida del túnel y debe
@@ -605,7 +594,7 @@ public class ExoPlayerPlugin extends Plugin {
                                 headers.put("Origin", origin);
                             }
                             currentBypassVpn = false;
-                            boundToWarp = null; currentVps = false;
+                            boundToWarp = null;
                             openPlayer(directUrl, st, false, null, headers, new JSObject(), embedTitle, "vod", null, -1, null, null, 0, 0, null, "", 0, 0, null, -1, null);
                         });
                         return;
@@ -724,7 +713,7 @@ public class ExoPlayerPlugin extends Plugin {
                 relayKeepAlive = true;
                 try {
                     currentBypassVpn = false;
-                    boundToWarp = null; currentVps = false;
+                    boundToWarp = null;
                     openPlayer(relayUrl, "hls", false, null, new JSObject(), new JSObject(),
                             title, mode, null, -1, null, null, 0, 0, null, "", 0, 0, null, -1, null);
                 } finally {
@@ -2535,7 +2524,7 @@ public class ExoPlayerPlugin extends Plugin {
                                 headers.put("Cookie", cookies);
                             }
                             currentBypassVpn = false;
-                            boundToWarp = null; currentVps = false;
+                            boundToWarp = null;
                             openPlayer(videoUrl, st, false, null, headers, new JSObject(), embedTitle, "vod", null, -1, null, null, 0, 0, null, "", 0, 0, null, -1, null);
                         });
             }
@@ -2582,7 +2571,7 @@ public class ExoPlayerPlugin extends Plugin {
                                     relayKeepAlive = true;
                                     try {
                                         currentBypassVpn = false;
-                                        boundToWarp = null; currentVps = false;
+                                        boundToWarp = null;
                                         openPlayer(relayUrl, "hls", false, null,
                                                 new JSObject(), new JSObject(), embedTitle, "live",
                                                 null, -1, null, null, 0, 0, null, "", 0, 0, null, -1, null);
@@ -2606,7 +2595,7 @@ public class ExoPlayerPlugin extends Plugin {
                     if (origin != null && origin.startsWith("http")) headers.put("Origin", origin);
                     if (cookies != null && !cookies.isEmpty()) headers.put("Cookie", cookies);
                     currentBypassVpn = false;
-                    boundToWarp = null; currentVps = false;
+                    boundToWarp = null;
                     openPlayer(videoUrl, st, false, null, headers, new JSObject(), embedTitle, "live", null, -1, null, null, 0, 0, null, "", 0, 0, null, -1, null);
                 });
             }
@@ -2987,6 +2976,10 @@ public class ExoPlayerPlugin extends Plugin {
             // (captcha en su sitio, botón de play, iframe del player…).
             // En móvil además se agrandan captcha/botones (~1.7×) porque la
             // página del proveedor está pensada para pantallas de escritorio.
+            // El embed pudo cerrarse (cleanupResolver → resolverWebView=null)
+            // mientras este runnable seguía en cola a los +30s — invalidate()
+            // sobre null era un NPE fatal en main.
+            if (resolverWebView == null) return;
             String revealJs =
                 "javascript:(function(){var o=document.getElementById('resolver-overlay');"
                 + "if(o)o.remove();"
@@ -3002,6 +2995,7 @@ public class ExoPlayerPlugin extends Plugin {
             try {
                 resolverWebView.evaluateJavascript(revealJs, null);
             } catch (Exception ignored) {}
+            if (resolverWebView == null) return;
             closeBtn.bringToFront();
             resolverWebView.invalidate();
         };
@@ -3135,18 +3129,6 @@ public class ExoPlayerPlugin extends Plugin {
         } else {
             resolverWebView.loadUrl(url);
         }
-    }
-
-    // Anti-iframe: players como tiestep.top hacen `if (window==top)
-    // location="/"` para escapar del embed. Como top page esa fuga mata el
-    // player — bloquear la navegación a la raíz del propio host lo mantiene.
-    private boolean isRootEscape(String u, String currentUrl) {
-        try {
-            android.net.Uri pu = android.net.Uri.parse(u);
-            String p = pu.getPath();
-            return (p == null || p.equals("/") || p.isEmpty())
-                && !u.equals(currentUrl);
-        } catch (Exception ignored) { return false; }
     }
 
     // En modo playback el vídeo ya corre dentro de la página del embed — no
@@ -3436,7 +3418,12 @@ public class ExoPlayerPlugin extends Plugin {
                     final java.net.Socket sock = srv.accept();
                     new Thread(() -> handleRelaySocket(sock), "relay-io").start();
                 }
-            } catch (Exception ignored) {}
+            } catch (Exception e) {
+                // Cierre normal (srv.close()) no es un fallo; cualquier otra
+                // causa mata el relay en silencio y el player se queda sin
+                // segmentos — que al menos quede en logcat.
+                if (!srv.isClosed()) Log.w(TAG, "relay accept loop died: " + e);
+            }
         }, "embed-relay");
         relayAcceptThread.start();
 
@@ -4594,7 +4581,7 @@ public class ExoPlayerPlugin extends Plugin {
                 headers.put("Cookie", cookies);
             }
             currentBypassVpn = false;
-            boundToWarp = null; currentVps = false;
+            boundToWarp = null;
             openPlayer(url, st, false, null, headers, new JSObject(), title, "vod", null, -1, null, null, 0, 0, null, "", 0, 0, null, -1, null);
         });
     }
@@ -4625,6 +4612,9 @@ public class ExoPlayerPlugin extends Plugin {
 
         // JS: find captcha and play button, move them to a clean overlay, hide everything else
         String js = "javascript:(function(){" +
+            // Inyección única por documento: onPageFinished re-inyecta a +2s/+5s
+            // y sin guard cada evaluación suma un setInterval más (ANR por flood).
+            "if(window._detInstalled)return;window._detInstalled=true;" +
             // Create a clean overlay container
             "if(document.getElementById('resolver-overlay'))return;" +
             "var overlay=document.createElement('div');" +
@@ -4696,7 +4686,7 @@ public class ExoPlayerPlugin extends Plugin {
             "  }" +
             "}" +
             "scanForElements();" +
-            "setInterval(scanForElements,2000);" +
+            "var _detN=0;var _detIv=setInterval(function(){if(++_detN>45){clearInterval(_detIv);return;}scanForElements();},2000);" +
             // Also check scripts for video URLs
             "var scripts=document.getElementsByTagName('script');" +
             "for(var i=0;i<scripts.length;i++){" +
@@ -4761,6 +4751,7 @@ public class ExoPlayerPlugin extends Plugin {
         view.evaluateJavascript(js, null);
         // VOE encoded source decoder (AniWorld-Downloader port) - separate injection
         String voeJs = "(function(){" +
+            "if(window._voeInstalled)return;window._voeInstalled=true;" +
             "function voeRot13(s){var o='';for(var i=0;i<s.length;i++){var c=s.charCodeAt(i);if(c>=65&&c<=90)c=(c-65+13)%26+65;else if(c>=97&&c<=122)c=(c-97+13)%26+97;o+=String.fromCharCode(c);}return o;}" +
             "function voeB64(s){while(s.length%4)s+='=';try{return atob(s);}catch(e){return '';}}" +
             "function voeShiftBack(s,n){var o='';for(var i=0;i<s.length;i++){o+=String.fromCharCode(s.charCodeAt(i)-n);}return o;}" +
@@ -4800,6 +4791,10 @@ public class ExoPlayerPlugin extends Plugin {
             "  var hasVideo=html.indexOf('video')>-1;" +
             "  var ifrSrc='';var ifr=document.querySelector('iframe');if(ifr)ifrSrc=ifr.src||'';" +
             "  var smallHtml='';if(html.length<2000)smallHtml=html.substring(0,500);" +
+            // Log throttled: solo los 3 primeros scans y luego 1 de cada 15 —
+            // cada console.log cruza al hilo UI (Log.d) y el flood provoca ANR.
+            "  window._voeScanN=(window._voeScanN||0)+1;" +
+            "  if(window._voeScanN<=3||window._voeScanN%15===0)" +
             "  console.log('[VoeScan] len='+html.length+' src='+(src?src.substring(0,80):'none')+' json='+hasJson+' m3u8='+hasM3u8+' altcha='+hasAltcha+' iframe='+hasIframe+' video='+hasVideo+' ifrSrc='+ifrSrc+' html='+smallHtml);" +
             // Follow iframe if page is small and has no video source (voe-dl approach)
             "  if(ifrSrc&&html.length<3000&&!src&&!hasM3u8&&window._iframeFollowed!==ifrSrc){" +
@@ -4856,10 +4851,10 @@ public class ExoPlayerPlugin extends Plugin {
             "      var f=document.querySelector('form.access-form,form');if(f)f.submit();" +
             "    }" +
             "  }" +
-            "  if(src)window.AndroidVideoResolver.onVideoFound(src);" +
+            "  if(src){if(window._voeIv)clearInterval(window._voeIv);window.AndroidVideoResolver.onVideoFound(src);}" +
             "}" +
             "voeScan();" +
-            "setInterval(voeScan,1000);" +
+            "window._voeIv=setInterval(function(){if(window._voeScanN>90){clearInterval(window._voeIv);return;}voeScan();},1000);" +
             "})();";
         view.evaluateJavascript(voeJs, null);
     }
@@ -4901,6 +4896,12 @@ public class ExoPlayerPlugin extends Plugin {
         if (lowerPath.contains(".m3u8?") || lowerPath.contains(".mp4?")) return true;
         // Google video
         if (lowerPath.contains("videoplayback")) return true;
+        // API JSON/protobuf endpoints are never media: FCTV's player page
+        // calls /api/stream/detail (protobuf) which trips the "/stream/" +
+        // long-path rules below — the embed "resolved" to the API URL and
+        // ExoPlayer died on protobuf. probePlaylist still catches real
+        // playlists served from /api/ paths by sniffing the body.
+        if (lowerPath.contains("/api/")) return false;
         // HLS manifest patterns
         if (lowerPath.contains("/hls/") && lowerPath.endsWith(".m3u8")) return true;
         // Stream URLs with /stream/ path (common in voe, vidhide)
@@ -4975,7 +4976,6 @@ public class ExoPlayerPlugin extends Plugin {
         boolean direct = call.getBoolean("direct", false);
         boolean bypassVpn = call.getBoolean("bypassVpn", false);
         final Boolean requestedWarpBound = call.getBoolean("warpBound");
-        final boolean requestedVps = Boolean.TRUE.equals(call.getBoolean("vps", false));
         String licenseUrl = call.getString("licenseUrl", null);
         JSONObject headersJson = call.getObject("headers", new JSObject());
         JSONObject drmHeadersJson = call.getObject("drmHeaders", new JSObject());
@@ -5072,7 +5072,6 @@ public class ExoPlayerPlugin extends Plugin {
             }
             try {
                 boundToWarp = requestedWarpBound;
-                currentVps = requestedVps;
                 providerSubConfigs = subs.isEmpty() ? null : subs;
                 longBuffering = longBuf;
                 fastStart = fastStartFlag;
@@ -5087,83 +5086,13 @@ public class ExoPlayerPlugin extends Plugin {
                 if (!overlaySubUris.isEmpty()) applyLocalOverlaySubtitles(overlaySubUris);
                 call.resolve(new JSObject().put("status", "playing"));
             } catch (Exception e) {
-                if (debridRelay != null) {
-                    debridRelay.close();
-                    debridRelay = null;
-                }
                 // Log only the message, not the full stack trace (avoids StackOverflow
                 // when the exception has a circular cause chain from PlayerView inflation)
                 Log.e(TAG, "Error opening player: " + e.getMessage());
                 call.reject("Failed to open player: " + e.getMessage());
-            } finally {
-                if (pendingDebridRelay != null) {
-                    pendingDebridRelay.close();
-                    pendingDebridRelay = null;
-                }
             }
         };
-        // Probe on a worker: a debrid CDN may take seconds to answer even a
-        // one-byte request. Never block the UI thread or force Range on hosts
-        // that ignore it. Other streams keep the existing direct path.
-        // URL distinta: el relay anterior ya no sirve (la misma URL se
-        // reutiliza más abajo — sobrevive al closePlayer entre playStream).
-        if (debridRelay != null
-                && (!url.equals(debridRelay.getSourceUrl()) || !debridRelay.isRunning())) {
-            debridRelay.close();
-            debridRelay = null;
-        }
-        // Segunda playStream de la misma fuente (reload/re-resolve): reutilizar
-        // el relay vivo en vez de sondear y crear otro — era doble descarga.
-        final boolean relayAlive = debridRelay != null
-                && url.equals(debridRelay.getSourceUrl()) && debridRelay.isRunning();
-        if (DEBRID_RELAY_ENABLED && requestedVps && !direct && !localFile && !relayAlive
-                && "vod".equals(playerModeForCall)
-                && "mp4".equalsIgnoreCase(streamType)
-                && (licenseUrl == null || licenseUrl.isEmpty())) {
-            final Map<String, String> probeHeaders = parseHeaders(headersJson);
-            probeHeaders.putIfAbsent("User-Agent",
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
-            new Thread(() -> {
-                DebridRangeRelay ready = null;
-                try {
-                    // Varios ssh -D paralelos = varios flujos TCP al VPS: un
-                    // solo transporte no da abasto para un remux 1080p.
-                    OkHttpClient[] clients;
-                    if (requestedVps) {
-                        String[] socks = com.octostream.cloudproxy.CloudProxyPlugin.getVpsSocksAddrs();
-                        if (socks.length > 1) {
-                            clients = new OkHttpClient[socks.length];
-                            for (int i = 0; i < socks.length; i++) {
-                                clients[i] = createStreamHttpClient(url, false, false, true, socks[i]);
-                            }
-                        } else {
-                            clients = new OkHttpClient[] {
-                                    createStreamHttpClient(url, false, false, true) };
-                        }
-                    } else {
-                        clients = new OkHttpClient[] {
-                                createStreamHttpClient(url, false, false, false) };
-                    }
-                    ready = DebridRangeRelay.probe(url, clients, probeHeaders,
-                        lowEndDevice ? 48 : 128);
-                } catch (Exception e) {
-                    Log.i(TAG, "Debrid Range unsupported/unavailable; using direct source: "
-                            + e.getClass().getSimpleName());
-                }
-                final DebridRangeRelay relay = ready;
-                mainHandler.post(() -> {
-                    if (requestId != playRequestId.get()) {
-                        if (relay != null) relay.close();
-                        call.reject("Playback request superseded");
-                        return;
-                    }
-                    pendingDebridRelay = relay;
-                    open.run();
-                });
-            }, "debrid-range-probe").start();
-        } else {
-            mainHandler.post(open);
-        }
+        mainHandler.post(open);
     }
 
     /**
@@ -5318,6 +5247,132 @@ public class ExoPlayerPlugin extends Plugin {
         ret.put("saved", true);
         ret.put("uri", uri.toString());
         call.resolve(ret);
+    }
+
+    /**
+     * Copia de seguridad automática diaria: escribe Download/OctoStream/
+     * octostream-auto-<fecha>.json (una por día, se sobrescribe si ya existe)
+     * y poda las octostream-auto-* más viejas conservando las 7 recientes.
+     * Sin picker, sin permisos (MediaStore en API 29+; app-specific dir en
+     * las anteriores). Pensada para llamarse en segundo plano — nunca abre UI.
+     */
+    @PluginMethod
+    public void writeAutoBackup(PluginCall call) {
+        String content = call.getString("content", "{}");
+        String day = new java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+                .format(new java.util.Date());
+        String name = "octostream-auto-" + day + ".json";
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 29) {
+                writeAutoBackupMediaStore(content, name);
+            } else {
+                writeAutoBackupLegacy(content, name);
+            }
+            JSObject ret = new JSObject();
+            ret.put("saved", true);
+            ret.put("filename", name);
+            call.resolve(ret);
+        } catch (Exception e) {
+            Log.w(TAG, "writeAutoBackup: " + e.getMessage());
+            call.reject("writeAutoBackup: " + e.getMessage(), e);
+        }
+    }
+
+    private static final int AUTO_BACKUP_KEEP = 7;
+
+    private void writeAutoBackupMediaStore(String content, String name) throws Exception {
+        android.content.ContentResolver cr = getContext().getContentResolver();
+        // Si ya existe la copia de hoy la borramos antes de reescribir —
+        // insert duplicaría el nombre (MediaStore lo permite en Downloads).
+        deleteMediaStoreBackup(cr, name);
+        android.content.ContentValues cv = new android.content.ContentValues();
+        cv.put(android.provider.MediaStore.Downloads.DISPLAY_NAME, name);
+        cv.put(android.provider.MediaStore.Downloads.MIME_TYPE, "application/json");
+        cv.put(android.provider.MediaStore.Downloads.RELATIVE_PATH, "Download/OctoStream");
+        cv.put(android.provider.MediaStore.Downloads.IS_PENDING, 1);
+        Uri uri = cr.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+        if (uri == null) throw new IllegalStateException("mediastore insert null");
+        try (java.io.OutputStream out = cr.openOutputStream(uri)) {
+            if (out == null) throw new IllegalStateException("openOutputStream null");
+            out.write(content.getBytes("UTF-8"));
+            out.flush();
+        }
+        cv.clear();
+        cv.put(android.provider.MediaStore.Downloads.IS_PENDING, 0);
+        cr.update(uri, cv, null, null);
+        pruneMediaStoreBackups(cr);
+    }
+
+    private void deleteMediaStoreBackup(android.content.ContentResolver cr, String displayName) {
+        try (android.database.Cursor c = cr.query(
+                android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                new String[]{android.provider.MediaStore.Downloads._ID},
+                android.provider.MediaStore.Downloads.DISPLAY_NAME + "=? AND " +
+                    android.provider.MediaStore.Downloads.RELATIVE_PATH + " LIKE ?",
+                new String[]{displayName, "Download/OctoStream%"}, null)) {
+            while (c != null && c.moveToNext()) {
+                long id = c.getLong(0);
+                Uri item = android.content.ContentUris.withAppendedId(
+                        android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, id);
+                try { cr.delete(item, null, null); } catch (Exception e) {
+                    Log.w(TAG, "deleteMediaStoreBackup item: " + e.getMessage());
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "deleteMediaStoreBackup query: " + e.getMessage());
+        }
+    }
+
+    // Borra las octostream-auto-* más viejas dejando las AUTO_BACKUP_KEEP
+    // recientes. Los archivos creados por la propia app se pueden borrar
+    // sin permiso ni confirmación en API 29+.
+    private void pruneMediaStoreBackups(android.content.ContentResolver cr) {
+        java.util.List<Long> ids = new java.util.ArrayList<>();
+        java.util.List<Long> dates = new java.util.ArrayList<>();
+        try (android.database.Cursor c = cr.query(
+                android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                new String[]{android.provider.MediaStore.Downloads._ID,
+                        android.provider.MediaStore.Downloads.DATE_MODIFIED},
+                android.provider.MediaStore.Downloads.DISPLAY_NAME + " LIKE ? AND " +
+                    android.provider.MediaStore.Downloads.RELATIVE_PATH + " LIKE ?",
+                new String[]{"octostream-auto-%", "Download/OctoStream%"},
+                android.provider.MediaStore.Downloads.DATE_MODIFIED + " DESC")) {
+            while (c != null && c.moveToNext()) {
+                ids.add(c.getLong(0));
+                dates.add(c.getLong(1));
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "pruneMediaStoreBackups query: " + e.getMessage());
+            return;
+        }
+        for (int i = AUTO_BACKUP_KEEP; i < ids.size(); i++) {
+            Uri item = android.content.ContentUris.withAppendedId(
+                    android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, ids.get(i));
+            try { cr.delete(item, null, null); } catch (Exception e) {
+                Log.w(TAG, "pruneMediaStoreBackups delete: " + e.getMessage());
+            }
+        }
+    }
+
+    // API <29: sin MediaStore.Downloads. Se escribe en el directorio externo
+    // privado de la app (visible desde un explorador en Android/data) con la
+    // misma rotación.
+    private void writeAutoBackupLegacy(String content, String name) throws Exception {
+        java.io.File base = getContext().getExternalFilesDir(null);
+        if (base == null) base = getContext().getFilesDir();
+        java.io.File dir = new java.io.File(base, "backups");
+        if (!dir.exists() && !dir.mkdirs()) throw new IllegalStateException("mkdirs backups");
+        java.io.File out = new java.io.File(dir, name);
+        try (java.io.FileOutputStream fos = new java.io.FileOutputStream(out)) {
+            fos.write(content.getBytes("UTF-8"));
+        }
+        java.io.File[] all = dir.listFiles((d, n) -> n.startsWith("octostream-auto-"));
+        if (all != null && all.length > AUTO_BACKUP_KEEP) {
+            java.util.Arrays.sort(all, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+            for (int i = AUTO_BACKUP_KEEP; i < all.length; i++) {
+                if (!all[i].delete()) Log.w(TAG, "writeAutoBackupLegacy prune: " + all[i].getName());
+            }
+        }
     }
 
     /**
@@ -6088,38 +6143,12 @@ public class ExoPlayerPlugin extends Plugin {
             Log.w(TAG, "Could not set cookie manager", e);
         }
 
-        // Attach after both internal closePlayer() calls (they keep a live
-        // relay for reuse). Keep currentUrl as the remote URL for Cast/retries.
         String playbackUrl = url;
-        if (pendingDebridRelay == null && debridRelay != null
-                && url.equals(debridRelay.getSourceUrl()) && debridRelay.isRunning()) {
-            playbackUrl = debridRelay.getLocalUrl();
-            Log.i(TAG, "Debrid Range relay reutilizado — mismo upstream");
-        } else if (pendingDebridRelay != null) {
-            try {
-                playbackUrl = pendingDebridRelay.start();
-                debridRelay = pendingDebridRelay;
-                pendingDebridRelay = null;
-                Log.i(TAG, "Debrid Range relay active, exit="
-                        + (com.octostream.cloudproxy.CloudProxyPlugin.isDebridDirect()
-                                ? "direct"
-                                : (com.octostream.cloudproxy.CloudProxyPlugin.getVpsHttpProxyAddr() != null
-                                        || com.octostream.cloudproxy.CloudProxyPlugin.getVpsSocksAddrs().length > 0)
-                                ? "VPS" : "WARP"));
-            } catch (Exception e) {
-                Log.w(TAG, "Debrid relay bind failed; using direct source");
-                pendingDebridRelay.close();
-                pendingDebridRelay = null;
-            }
-        }
         // URLs loopback (relay local de embeds, servidores LAN): nunca por WARP —
         // el proxy intentaría resolver 127.0.0.1 en su extremo remoto.
         lastSourceUsedWarp = shouldUseWarpProxy(url, direct, false);
-        // El relay sobrevive a closePlayer(): solo aplica si ESTA reproducción
-        // sale realmente por él (cabeceras ya van en el relay, URL loopback).
-        final boolean viaRelay = debridRelay != null && playbackUrl.equals(debridRelay.getLocalUrl());
         DataSource.Factory dataSourceFactory = buildStreamDataSourceFactory(
-                playbackUrl, viaRelay ? new HashMap<>() : headers, viaRelay || direct, false);
+                playbackUrl, headers, direct, false);
 
         // Build DRM session manager if license URL is provided
         DrmSessionManager drmSessionManager = null;
@@ -6726,10 +6755,9 @@ public class ExoPlayerPlugin extends Plugin {
         bufferedAccumMs = 0;
         rebufferWindowStart = now;
         if (lastSourceUsedWarp && !warpBypassedAfterRebuffer
-                // URL ligada a la IP de salida del túnel (warpBound o debrid
-                // al VPS): salir en directo solo puede dar 403 — pasar
-                // directo a la mitigación de calidad sin el rodeo.
-                && !Boolean.TRUE.equals(boundToWarp) && !currentVps
+                                // URL ligada a la IP de salida del tunel (warpBound): salir
+                // en directo solo puede dar 403.
+                && !Boolean.TRUE.equals(boundToWarp)
                 && currentUrl != null && !currentUrl.isEmpty()) {
             warpBypassedAfterRebuffer = true;
             Log.w(TAG, "Rebuffer crónico vía WARP — reconstruyendo fuente en directo");
@@ -8317,7 +8345,6 @@ public class ExoPlayerPlugin extends Plugin {
                 String streamType = call.getString("streamType", "hls");
                 boolean direct = call.getBoolean("direct", false);
         boolean bypassVpn = call.getBoolean("bypassVpn", false);
-                currentVps = Boolean.TRUE.equals(call.getBoolean("vps", false));
                 String title = call.getString("title", "");
                 int idx = call.getInt("channelIndex", channelIndex);
                 String now = call.getString("epgNow", null);
@@ -8500,9 +8527,6 @@ public class ExoPlayerPlugin extends Plugin {
     private boolean shouldUseWarpProxy(String url, boolean direct, boolean forceBypassProxy) {
         if (forceBypassProxy || direct) return false;
         if (isTdtSpainDomain(url) || isYouTubeDomain(url) || isLoopbackUrl(url) || isLanUrl(url)) return false;
-        // El debrid del VPS no depende del estado de WARP: su forward tiene
-        // otra salida y otra sonda. Evita una prueba TLS a WARP en cada open.
-        if (currentVps && com.octostream.cloudproxy.CloudProxyPlugin.isDebridVpsConfigured()) return true;
         // La única salida física permitida para streams externos es la marcada
         // explícitamente como TDT/direct arriba. Si WARP cae, conservar la ruta
         // del proxy hace que el stream falle y active la reconexión, en vez de
@@ -8525,7 +8549,7 @@ public class ExoPlayerPlugin extends Plugin {
         if (useWarpProxy || direct || forceBypassProxy || isTdtSpainDomain(url) || isYouTubeDomain(url)) {
             try {
                 OkHttpDataSource.Factory okHttpFactory = new OkHttpDataSource.Factory(
-                        createStreamHttpClient(url, direct, forceBypassProxy, currentVps))
+                        createStreamHttpClient(url, direct, forceBypassProxy))
                         .setUserAgent(ua);
                 if (!headers.isEmpty()) okHttpFactory.setDefaultRequestProperties(headers);
                 return new DefaultDataSource.Factory(getContext(), okHttpFactory);
@@ -8546,64 +8570,21 @@ public class ExoPlayerPlugin extends Plugin {
         return new DefaultDataSource.Factory(getContext(), httpFactory);
     }
 
-    private OkHttpClient createStreamHttpClient(String url, boolean direct,
-            boolean forceBypassProxy, boolean vps) {
-        return createStreamHttpClient(url, direct, forceBypassProxy, vps, null);
-    }
 
-    // socksOverride: fuerza un transporte concreto (relay multi-SSH reparte
-    // chunks entre varios ssh -D paralelos); null = autodetectar.
     private OkHttpClient createStreamHttpClient(String url, boolean direct,
-            boolean forceBypassProxy, boolean vps, String socksOverride) {
-        // vps && !debrid_direct => la única salida permitida es el VPS;
-        // sin él el stream no se reproduce (nunca WARP ni IP de casa).
-        boolean vpsRequired = vps && !com.octostream.cloudproxy.CloudProxyPlugin.isDebridDirect();
-        boolean vpsConfigured = vpsRequired
-                && com.octostream.cloudproxy.CloudProxyPlugin.isDebridVpsConfigured();
-        boolean useProxy = vpsRequired
-                ? !direct && !forceBypassProxy && !isLoopbackUrl(url) && !isLanUrl(url)
-                : shouldUseWarpProxy(url, direct, forceBypassProxy);
+            boolean forceBypassProxy) {
+        boolean useProxy = shouldUseWarpProxy(url, direct, forceBypassProxy);
         OkHttpClient.Builder builder = new OkHttpClient.Builder()
                 .connectTimeout(15, TimeUnit.SECONDS)
                 .readTimeout(30, TimeUnit.SECONDS)
                 .followRedirects(true)
                 .followSslRedirects(true);
         if (useProxy) {
-            // openssh nativo (-D): direct-tcpip con cripto en C. Si no
-            // esta vivo, el HTTP forward JSch/VPS; null = debrid directo
-            // (pref debrid_direct): IP de casa, sin tunel.
-            String socksAddr = vps
-                    ? (socksOverride != null ? socksOverride
-                            : com.octostream.cloudproxy.CloudProxyPlugin.getVpsSocksAddr()) : null;
-            String proxyAddr = socksAddr == null ? (vps
-                    ? com.octostream.cloudproxy.CloudProxyPlugin.getDebridHttpProxyAddr()
-                    : com.octostream.cloudproxy.CloudProxyPlugin.getHttpProxyAddr()) : null;
-            if (socksAddr != null) {
-                String[] parts = socksAddr.split(":", 2);
-                builder.proxy(new java.net.Proxy(java.net.Proxy.Type.SOCKS,
-                        new java.net.InetSocketAddress(parts[0], Integer.parseInt(parts[1]))));
-            } else if (proxyAddr != null) {
+            String proxyAddr = com.octostream.cloudproxy.CloudProxyPlugin.getHttpProxyAddr();
+            if (proxyAddr != null) {
                 String[] parts = proxyAddr.split(":", 2);
                 builder.proxy(new java.net.Proxy(java.net.Proxy.Type.HTTP,
                         new java.net.InetSocketAddress(parts[0], Integer.parseInt(parts[1]))));
-                // SshDirectProxy (:2830) exige auth; el forward aether nunca
-                // reta, así que el authenticator solo se dispara cuando toca.
-                if ("2830".equals(parts[1])
-                        && com.octostream.cloudproxy.CloudProxyPlugin.isDirectVpsProxyActive()) {
-                    builder.proxyAuthenticator((route, response) -> {
-                        if (response.request().header("Proxy-Authorization") != null) return null;
-                        return response.request().newBuilder()
-                                .header("Proxy-Authorization",
-                                        com.octostream.cloudproxy.CloudProxyPlugin.getProxyAuthHeader())
-                                .build();
-                    });
-                }
-            } else if (vpsRequired) {
-                // Ruta VPS pedida pero sin proxy vivo (sin configurar o
-                // túnel caído): proxy muerto en loopback para fallar
-                // rápido — nunca NO_PROXY (fuga por IP de casa).
-                builder.proxy(new java.net.Proxy(java.net.Proxy.Type.HTTP,
-                        new java.net.InetSocketAddress("127.0.0.1", 9)));
             } else {
                 builder.proxy(java.net.Proxy.NO_PROXY);
             }
@@ -12038,8 +12019,6 @@ public class ExoPlayerPlugin extends Plugin {
         cleanupHeadless();
         stopPipInternal();
         closePlayer();
-        if (debridRelay != null) { debridRelay.close(); debridRelay = null; }
-        if (pendingDebridRelay != null) { pendingDebridRelay.close(); pendingDebridRelay = null; }
         playlistProbePool.shutdownNow();
         logoCache.clear();
         super.handleOnDestroy();

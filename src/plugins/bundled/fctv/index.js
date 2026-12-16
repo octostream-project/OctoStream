@@ -13,6 +13,7 @@ import {
 } from './proto.js'
 import { enrichLogos } from '../../../utils/sofascore.js'
 import { httpGetBlob, httpGetBlobWithHeaders, httpGetText, shortSignal } from '../../../utils/httpClient.js'
+import { retryWithExitRotation } from '../../../utils/warpStatus.js'
 import { canonTeam } from '../../../utils/teamMatch.js'
 import { parseMasterQuality } from '../../../utils/streamProbe.js'
 import { langFromChannelLabel } from '../../../utils/streamMeta.js'
@@ -131,11 +132,14 @@ async function resolveConfig(signal) {
   // 1. Params on the known API hosts also yields web domain + player domains.
   // Sonda paralela con timeout corto: un host caído no puede bloquear en
   // serie los siguientes candidatos durante 20s cada uno.
+  // Si todos fallan con el túnel arriba, rotar la IP de salida (egress CF
+  // quemado por bloqueo de rango) y repetir una vez.
+  const tryApiHosts = () => Promise.any(API_HOST_CANDIDATES.map(async (apiHost) => {
+    const params = await fetchParams(apiHost, shortSignal(signal, 6000))
+    return parseConfig(params, apiHost)
+  }))
   try {
-    const hit = await Promise.any(API_HOST_CANDIDATES.map(async (apiHost) => {
-      const params = await fetchParams(apiHost, shortSignal(signal, 6000))
-      return parseConfig(params, apiHost)
-    }))
+    const hit = await retryWithExitRotation(tryApiHosts, { signal })
     cache = hit
     return cache
   } catch (e) {
@@ -492,6 +496,7 @@ export function fctvLookupItem(item) {
   const qth = qch.split(' ').filter(Boolean), qta = qca.split(' ').filter(Boolean)
   const qths = new Set(qth), qtas = new Set(qta)
   let best = null
+  let bestPartial = null
   for (const e of sitemapIdx.entries) {
     if (qd && e.dateMs && Math.abs(e.dateMs - qd) > 48 * 3600e3) continue
     if (!qd && e.dateMs && Math.abs(e.dateMs - Date.now()) > 72 * 3600e3) continue
@@ -501,9 +506,24 @@ export function fctvLookupItem(item) {
     const swapped = !direct
       && smTeamishPre(qch, qsh, qth, qths, e._ca, e._sa, e._ta, e._tas)
       && smTeamishPre(qca, qsa, qta, qtas, e._ch, e._sh, e._th, e._ths)
-    if (!direct && !swapped) continue
+    if (!direct && !swapped) {
+      // Rescate: las fuentes transliteran distinto al mismo club
+      // ("Abou Qir Fertilizers SC" FCTV vs "Abu Qair Semad" DLive). Un
+      // equipo que case en la ventana de fecha es el mismo partido — un
+      // club no juega dos veces en 48h. Menor prioridad que el full-match.
+      const oneTeam = smTeamishPre(qch, qsh, qth, qths, e._ch, e._sh, e._th, e._ths)
+        || smTeamishPre(qch, qsh, qth, qths, e._ca, e._sa, e._ta, e._tas)
+        || smTeamishPre(qca, qsa, qta, qtas, e._ca, e._sa, e._ta, e._tas)
+        || smTeamishPre(qca, qsa, qta, qtas, e._ch, e._sh, e._th, e._ths)
+      if (oneTeam && (!bestPartial
+        || Math.abs(e.dateMs - (qd || Date.now())) < Math.abs(bestPartial.dateMs - (qd || Date.now())))) {
+        bestPartial = e
+      }
+      continue
+    }
     if (!best || Math.abs(e.dateMs - (qd || Date.now())) < Math.abs(best.dateMs - (qd || Date.now()))) best = e
   }
+  if (!best) best = bestPartial
   if (!best) { lookupCache.set(cacheKey, null); return null }
   // dateMs del sitemap es el <lastmod> de la página (lotes de partidos
   // comparten el mismo instante de regeneración — NO es el saque). La

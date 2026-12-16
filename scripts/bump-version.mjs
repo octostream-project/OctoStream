@@ -58,7 +58,8 @@ let sha256 = ''
 if (apkPath && existsSync(apkPath)) {
   sha256 = createHash('sha256').update(readFileSync(apkPath)).digest('hex')
 } else if (apkPath) {
-  console.warn(`apk no encontrado: ${apkPath} — sha256 queda vacío`)
+  console.error(`apk no encontrado: ${apkPath} - el updater exige sha256 (falla cerrado); abortando`)
+  process.exit(1)
 }
 
 // Splits por ABI: si el dir de salida tiene app-<abi>-release.apk se genera

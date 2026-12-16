@@ -248,10 +248,10 @@ export const doramasyt = {
     return ''
   },
 
-  async search({ query, type }) {
+  async search({ query, type, signal }) {
     // Balandro-style search: host + 'buscar?q=' + query with spaces as '+'
     const searchUrl = `${HOST}buscar?q=${encodeURIComponent(query).replace(/%20/g, '+')}`
-    const html = await fetchHtml(searchUrl)
+    const html = await fetchHtml(searchUrl, signal)
     if (!html) return []
 
     const items = []

@@ -246,6 +246,7 @@ export interface ExoPlayerPlugin {
   exportConfig(options: { filename?: string; content: string }): Promise<{ saved: boolean; uri?: string }>
   /** SAF "Abrir": lee un archivo JSON y devuelve su contenido (tope 4 MB) */
   importConfig(): Promise<{ content: string; name?: string }>
+  writeAutoBackup(options: { content: string }): Promise<{ saved: boolean; filename?: string }>
   /**
    * Lee un archivo de texto vía ContentResolver (content://file://) y lo
    * devuelve decodificado a UTF-8 — detecta UTF-8/BOM y cae a

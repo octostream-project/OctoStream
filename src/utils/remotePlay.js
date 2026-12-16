@@ -3,7 +3,7 @@
 // /ping, /play y /stop. El escaneo hace un barrido del /24 local en lotes.
 
 import { isAndroidNative } from './platform.js'
-import { httpGetJson, httpPostJson } from './httpClient.js'
+import { httpGetJson, httpPostJson, shortSignal } from './httpClient.js'
 import { isValidWatchPartyState } from './watchParty.js'
 import { getItemSync, setItemSync, removeItemSync } from './storage.js'
 // Import ESTÁTICO del plugin — registra 'SyncServer' al cargar la app. El
@@ -118,12 +118,12 @@ export async function getDiscovered() {
   } catch { return [] }
 }
 
-// Combina un timeout propio con un signal externo (AbortSignal.any no está
-// en WebViews antiguos — sin él se pierde el timeout pero no la cancelación).
+// Combina un timeout propio con un signal externo. Usa shortSignal
+// (AbortController manual): AbortSignal.timeout/any no están en WebViews
+// antiguos y el fallback anterior devolvía el signal pelado — las llamadas
+// quedaban sin timeout y podían colgar para siempre.
 function linkSignal(signal, timeoutMs) {
-  const t = AbortSignal.timeout(timeoutMs)
-  if (!signal) return t
-  return typeof AbortSignal.any === 'function' ? AbortSignal.any([t, signal]) : signal
+  return shortSignal(signal, timeoutMs)
 }
 
 // /pair: el receptor responde {pending:true} mientras el usuario decide;

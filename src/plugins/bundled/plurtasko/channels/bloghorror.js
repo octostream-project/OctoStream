@@ -125,9 +125,9 @@ export const bloghorror = {
     return streams
   },
 
-  async search({ query, type }) {
+  async search({ query, type, signal }) {
     if (type && type !== CONTENT_TYPES.MOVIE) return []
-    const html = await fetchHtml(`${HOST}?s=${encodeURIComponent(query).replace(/%20/g, '+')}`)
+    const html = await fetchHtml(`${HOST}?s=${encodeURIComponent(query).replace(/%20/g, '+')}`, signal)
     if (!html) return []
     return parseArticleCards(html)
   },

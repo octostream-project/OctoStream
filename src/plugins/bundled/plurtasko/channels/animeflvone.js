@@ -74,18 +74,58 @@ export const animeflvone = {
     return items
   },
 
+  async getLatestEpisodes({ top = 20, signal } = {}) {
+    const html = cleanHtml(await fetchHtml(HOST, signal))
+    if (!html) return []
+    const items = []
+    const seen = new Set()
+    // Sección "Últimos episodios agregados": <article class="li"> con
+    // href=/ver/<slug>-<num>, <u>Episodio N</u>, <span>Título</span>.
+    for (const m of findMultipleMatches(html, '<article class="li">(.*?)</article>')) {
+      const block = m[1]
+      const epUrl = findSingleMatch(block, 'href="([^"]*/ver/[^"]+)"')
+      const epMatch = epUrl && epUrl.match(/\/ver\/(.*)-(\d+)$/)
+      if (!epMatch) continue
+      const [, slug, epStr] = epMatch
+      const episode = parseInt(epStr, 10)
+      if (!episode || !slug || seen.has(epUrl)) continue
+      seen.add(epUrl)
+      let title = decodeEntities(
+        findSingleMatch(block, '<span>(.*?)</span>') ||
+        findSingleMatch(block, 'title="Ver\\s+([^"]+?)\\s+episodio') ||
+        findSingleMatch(block, 'alt="([^"]+?)"').replace(/\s+episodio\s*\d+.*$/i, '')
+      ).trim()
+      if (!title) continue
+      const poster = findSingleMatch(block, 'data-src="([^"]+)"') || findSingleMatch(block, 'src="([^"]+)"')
+      items.push({
+        id: `animeflvone:${HOST}anime/${slug}`,
+        type: CONTENT_TYPES.ANIME,
+        name: `${title} E${episode}`,
+        title,
+        episode,
+        poster: poster ? absoluteUrl(poster, HOST) : null,
+        url: epUrl,
+        pluginId: 'plurtasko',
+      })
+    }
+    return items.slice(0, top)
+  },
+
   async getMeta({ id }) {
     const url = id.replace(/^animeflvone:/, '')
     const html = cleanHtml(await fetchHtml(url))
     if (!html) return null
 
+    // OJO: en strings JS '\s' es 's' literal (escape inválido) — los
+    // patterns og:* con \s sin escapar nunca casaban: el poster caía al
+    // primer <img> (logo del sitio) y la descripción tragaba el <style>.
     const title = findSingleMatch(html, '<h1[^>]*>(.*?)</h1>')
-             || findSingleMatch(html, 'og:title"\s*content="([^"]*)"')
+             || findSingleMatch(html, 'og:title"\\s*content="([^"]*)"')
              || findSingleMatch(html, '<title>(.*?)</title>')
-    const poster = findSingleMatch(html, 'og:image"\s*content="([^"]*)"')
-             || findSingleMatch(html, '<img[^>]*class="[^"]*cover[^"]*"[^>]*src="(.*?)"')
-             || findSingleMatch(html, '<img[^>]*src="([^"]*)"')
-    const description = findSingleMatch(html, 'og:description"\s*content="([^"]*)"')
+    const poster = findSingleMatch(html, 'og:image"\\s*content="([^"]*)"')
+             || findSingleMatch(html, '<img[^>]*class="[^"]*cover[^"]*"[^>]*data-src="(.*?)"')
+             || findSingleMatch(html, '<img[^>]*data-src="([^"]*)"')
+    const description = findSingleMatch(html, 'og:description"\\s*content="([^"]*)"')
              || findSingleMatch(html, '<div class="[^"]*description[^"]*"[^>]*>(.*?)</div>')
              || findSingleMatch(html, '<p[^>]*>(.*?)</p>')
 
@@ -98,7 +138,9 @@ export const animeflvone = {
       title: cleanTitle || url,
       poster: poster || null,
       backdrop: poster || null,
-      description: decodeEntities(description) || '',
+      // El regex puede capturar marcado anidado (la ficha mostraba HTML
+      // crudo como texto) — limpiar tags antes de las entidades.
+      description: decodeEntities(String(description || '').replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ').trim(),
       url,
       pluginId: 'plurtasko',
     }
@@ -132,6 +174,26 @@ export const animeflvone = {
           season: 1,
           episode: parseInt(epNum, 10) || episodes.length + 1,
           url: epUrl,
+        })
+      }
+    }
+
+    // Lag del sitio: el rail "Últimos episodios agregados" ya enlaza
+    // /ver/<slug>-<N+1> pero `var eps` tarda en actualizarse — la ficha
+    // mostraba un episodio menos del anunciado. Sondear los siguientes:
+    // si la página existe (player data-encrypt), se inyecta el episodio.
+    if (episodes.length && slug) {
+      let next = Math.max(...episodes.map(e => e.episode)) + 1
+      for (let probes = 0; probes < 3; probes++, next++) {
+        const probeUrl = `${HOST.replace(/\/$/, '')}/ver/${slug}-${next}`
+        const probe = cleanHtml(await fetchHtml(probeUrl))
+        if (!probe || !/data-encrypt=/.test(probe)) break
+        episodes.push({
+          id: `animeflvone:${probeUrl}`,
+          name: `Episodio ${next}`,
+          season: 1,
+          episode: next,
+          url: probeUrl,
         })
       }
     }
@@ -201,9 +263,10 @@ export const animeflvone = {
       if (/\.(webp|jpe?g|png|gif|svg|css|js|ico|woff2?)(\?|$)/i.test(embedUrl)) return
       if (embedUrl.includes('youtube.com/embed') || /trailer/i.test(embedUrl)) return
       if (streams.some(stream => stream.url === embedUrl)) return
-      const server = serverHint
+      // El sitio numera las pestañas ("Filemoon 1") — quitar el dígito.
+      const server = (serverHint
         || embedUrl.match(/(?:voe\.|dood|ok\.ru|streamtape|filemoon|filelions|mixdrop|upstream|fembed|mega\.nz|streamwish|mp4upload|yourupload|uqload|streamium|vidhide|fastream|lulustream|sendvid|turbovid|vidmoly)/i)?.[0]?.replace(/\..*/, '')
-        || 'embed'
+        || 'embed').replace(/\s+\d+$/, '').trim()
       // El idioma sale del label del server ("latino"/"dub"→doblaje);
       // sin pista queda sin etiqueta en vez de asumir VOSE.
       const langLabel = detectLangFromText(serverHint) || (/dub/i.test(serverHint) ? 'Lat' : '')

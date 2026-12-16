@@ -315,6 +315,12 @@ public class AppUpdaterPlugin extends Plugin {
             call.reject("downloadApk requires an https:// url");
             return;
         }
+        // Fail closed: sin huella no se puede detectar un APK corrupto o
+        // sustituido antes de pasarlo al instalador del sistema.
+        if (expectedSha == null || !expectedSha.matches("(?i)[0-9a-f]{64}")) {
+            call.reject("downloadApk requires a valid sha256 (64 hex chars)");
+            return;
+        }
         new Thread(() -> {
             HttpURLConnection conn = null;
             try {

@@ -1,5 +1,5 @@
 // Plurtasko bundled plugin for OctoStream.
-// Aggregates multiple channel implementations (hdfull, animeflvone, etc.)
+// Aggregates multiple channel implementations (dixmax, animeflvone, etc.)
 // into a single OctoStream plugin. Each channel handles its own scraping logic.
 //
 // This plugin is "completely external" in the sense that it is loaded via an
@@ -10,19 +10,13 @@ import { createPlugin, PluginManifest, CONTENT_TYPES } from '../../base.js'
 import { logWarn } from '../../../utils/logger.js'
 import { withCancelTimeout, safeFetchJson } from '../../utils.js'
 
-// Solo host para logs: las URLs de embed/debrid llevan tokens en el query.
+// Solo host para logs: las URLs de embed resueltas llevan tokens en el query.
 const hostOf = (u) => { try { return new URL(u).host } catch { return 'unknown' } }
 
 import { getTmdbApiKey } from '../../builtIn/tmdb.js'
 import { resolveEmbedWithMeta, resolveEmbed69All, probeM3u8Quality, DEAD_LINK } from './resolver.js'
 import { fetchHtml } from './http.js'
 import { detectLangFromText, normalizeLang, extractQualityFromUrl, extractQualityFromText } from './meta.js'
-import { isAlldebridSupported, debridAvailable } from '../alldebrid.js'
-
-// AllDebrid es el único servicio debrid configurado. Debrid solo existe
-// con ruta VPS (todo debrid por VPS): sin él no se producen ni se
-// desbloquean fuentes debrid.
-const anyDebridEnabled = () => debridAvailable()
 import { inferStreamType } from '../../../utils/streamType.js'
 import { animeflvone } from './channels/animeflvone.js'
 import { animeyt } from './channels/animeyt.js'
@@ -34,7 +28,6 @@ import { repelis28 } from './channels/repelis28.js'
 import { poseidonhd2 } from './channels/poseidonhd2.js'
 import { sololatino } from './channels/sololatino.js'
 import { animeav1 } from './channels/animeav1.js'
-import { hdfull, hasHdfullCredentials } from './channels/hdfull.js'
 import { dixmax, hasDixmaxCredentials } from './channels/dixmax.js'
 import { entrepeliculasyseries } from './channels/entrepeliculasyseries.js'
 import { serieskao } from './channels/serieskao.js'
@@ -58,13 +51,19 @@ import { cinemitas } from './channels/cinemitas.js'
 import { pelispanda } from './channels/pelispanda.js'
 import { magistv24 } from './channels/magistv24.js'
 import { documaniatv } from './channels/documaniatv.js'
-import { aiostreams, aiostreamsConfig, applyDebridAvailability } from './channels/aiostreams.js'
+import { doramasmp4 } from './channels/doramasmp4.js'
+import { estrenosanime } from './channels/estrenosanime.js'
+import { ennovelas } from './channels/ennovelas.js'
+import { verpelis } from './channels/verpelis.js'
+import { doramasflix } from './channels/doramasflix.js'
+import { seriesdonghua } from './channels/seriesdonghua.js'
+import { mundodonghua } from './channels/mundodonghua.js'
 import { getItemSync } from '../../../utils/storage.js'
 
 // Registry of all available channels.
 // doramedplay excluido: el sitio pasó a ser 100% VIP (páginas de contenido
 // redirigen a /vip/); catálogo y búsqueda siguen públicos pero no hay streams.
-const CHANNELS = [hdfull, dixmax, animegratis, animeflvone, animeyt, monoschinos, pelispedia, pelisplushd, repelishd, animeav1, entrepeliculasyseries, serieskao, flizzmovies, pelisgratishd, gnulatv, seriesyonkissx, doramaexpress, doramasyt, tioanime, jkanime, dontorrent, grantorrent, subtorrents, bloghorror, estrenoscinesaa, cinemitas, pelispanda, magistv24, documaniatv, latanime, repelis28, poseidonhd2]
+const CHANNELS = [dixmax, animegratis, animeflvone, animeyt, monoschinos, pelispedia, pelisplushd, repelishd, animeav1, entrepeliculasyseries, serieskao, flizzmovies, pelisgratishd, gnulatv, seriesyonkissx, doramaexpress, doramasyt, tioanime, jkanime, dontorrent, grantorrent, subtorrents, bloghorror, estrenoscinesaa, cinemitas, pelispanda, magistv24, documaniatv, latanime, repelis28, poseidonhd2, sololatino, doramasmp4, estrenosanime, ennovelas, verpelis, doramasflix, seriesdonghua, mundodonghua]
 
 // Canales caídos (auditoría feb/2026): fuera del registro activo para que no
 // consuman tiempo de búsqueda ni devuelvan errores al usuario. Se conserva el
@@ -83,7 +82,11 @@ const CHANNELS = [hdfull, dixmax, animegratis, animeflvone, animeyt, monoschinos
 // túnel WARP — gnulatv migró su búsqueda a wp-json/gnrd/v1/search (canal
 // reescrito; 8 streams verificados en Duna) y pelisgratishd produce 9
 // streams embed69 reales por ficha.
-const DEAD_CHANNEL_IDS = new Set(['doramaexpress', 'entrepeliculasyseries', 'pelisplushd',
+// entrepeliculasyseries y pelisplushd re-habilitados dic/2026 (auditoría
+// desde el Pixel): bajo el egress WARP ambos devuelven catálogo y streams
+// reales (embed69 ×4/ítem; pelisplushd vía WebViewScraper). El DNS local
+// los declara muertos pero solo es bloqueo del ISP.
+const DEAD_CHANNEL_IDS = new Set(['doramaexpress',
   // sololatino re-habilitado dic/2026: sus players embed69 vuelven a resolver
   // (12 streams verificados por el túnel WARP del Pixel) tras el fix de
   // LINK_CHALLENGE/LINK_SALT en resolver.js — antes exigía CSRF y daba 0.
@@ -93,11 +96,9 @@ const DEAD_CHANNEL_IDS = new Set(['doramaexpress', 'entrepeliculasyseries', 'pel
   // - bloghorror: mismo timeout en catálogo y búsqueda — sitio caído.
   // grantorrent y repelishd re-habilitados (27-11-2026): Alfa confirma dominios
   // vivos grantorrent.zip y cinehdplus.surf — la auditoría desde el Pixel decide.
-  'bloghorror',
-  // Auditoría dic/2026 desde Kali:
-  // - animeyt: vvw.animeyt.one NXDOMAIN global (8.8.8.8 también); .es→animeytx.net
-  //   y animeytx.com están aparcados — sin dominio vivo conocido.
-  'animeyt'])
+  'bloghorror'])
+// animeyt re-habilitado dic/2026 (auditoría en vivo): el rotador de hosts del
+// canal encontró dominio vivo — catálogo 8+8, búsqueda y 5 streams por ficha.
 
 // Canales torrent: se desactivan con el ajuste "Búsquedas torrent" de
 // Settings (octostream_torrent_search). Apagado = no se consultan los sitios
@@ -201,7 +202,7 @@ function normalizeStream(s, defaultLang) {
   if (!lang) lang = normalizeLang(defaultLang)
   const server = s.server || 'Unknown'
   // Build name: "Server (Lang) Quality" - e.g. "Streamwish (Lat) 1080P".
-  // Canales con título de release real (AIOStreams: nombre del torrent)
+  // Canales con título de release real (nombre del torrent/release)
   // lo usan como base — el servidor queda solo en `server`.
   const base = s.releaseTitle || server
   const name = `${base}${lang ? ` (${lang})` : ''} ${quality}`.trim()
@@ -253,11 +254,27 @@ const normLatestKey = (title, ep) =>
     .replace(/\b(castellano|latino|subtitulado|vose|espanol|english|japones)\b/g, '')
     .replace(/[^a-z0-9]+/g, ' ').trim()}#${ep || ''}`
 
+// Presupuesto por fuente del rail "Últimos episodios": getCatalogContent
+// corta a los 15s (SEARCH_TIMEOUT_MS) y allSettled espera a TODAS — un
+// solo canal en la cadena challenge→WebView (~25s) vaciaba el rail
+// entero. Con límite por fuente, la lenta sale del merge y el rail
+// muestra el resto.
+const LATEST_SOURCE_MS = 12000
+
+// El rail de últimos episodios de anime se alimenta solo de animeflvone
+// (animeflv1.com) — petición del usuario: una fuente fiable y rápida en
+// vez del merge multi-canal que mezclaba duplicados y sitios lentos.
+const LATEST_ANIME_SOURCES = new Set(['animeflvone'])
+
 async function latestEpisodesCatalog({ top = 20, type } = {}) {
   const sources = await Promise.allSettled(
     activeChannels()
       .filter(ch => typeof ch.getLatestEpisodes === 'function' && (!type || ch.types.includes(type)))
-      .map(ch => ch.getLatestEpisodes({ top }))
+      .filter(ch => type !== CONTENT_TYPES.ANIME || LATEST_ANIME_SOURCES.has(ch.id))
+      .map(ch => Promise.race([
+        ch.getLatestEpisodes({ top }),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('latest-src timeout')), LATEST_SOURCE_MS)),
+      ]))
   )
   const lists = sources.filter(r => r.status === 'fulfilled').map(r => r.value || [])
   const seen = new Set()
@@ -572,54 +589,35 @@ const BLOCKED_SERVERS = [
   'upnshare', 'uns.bio', // animeav1 — sin resolver
   'vimeos',          // vimeos.net — sin resolver
   'la.movie', 'lamovie', // enlaces muertos
+  // Auditoría en vivo dic/2026 (resolveEmbed probe): hosts muertos o gate
+  // pages sin vídeo — emitirlos solo deja enlaces que nunca cargan.
+  'mdnemonicplayer', // dominio muerto (fetch failed) — players de mundodonghua
+  'mdplayer.xyz',    // /nemonicplayer/dmplayer.php devuelve 404
+  'my3cloud',        // fetch failed
+  'savefiles',       // respuesta vacía (host caído)
+  'playmogo',        // respuesta vacía (host caído)
+  'primeload',       // primeload.co — gate page sin fuentes (/player/ 1.7KB muerto)
   'mediafire',     // página de descarga, no stream
-  'ok.ru', 'okru', // sin resolver ni soporte debrid — embed que no carga
+  // Auditoría móvil dic/2026 (verificado por el túnel): muertos/irresolubles.
+  'uqload.vc',       // espejo muerto (404) — uqload.io/.is/.co siguen vivos
+  'videoapp',        // videoapp.zip — "Mi Player" JS-shell sin fuente extraíble
+  'okru.link',       // proxy de redirect JS a path ofuscado (no a ok.ru real)
+  // ok.ru DESBLOQUEADO dic/2026: el resolver okru quedó reparado (entidades
+  // HTML + metadata JSON de doble parseo) y produce URLs vkuser.net reales.
   // PowVideo/StreamPlay sirven reCAPTCHA en TODOS los embeds (form + token):
-  // sin cuenta debrid son enlaces captcha garantizados. Debrid los desbloquea
-  // directo — se mantienen visibles solo cuando hay cuenta configurada.
+  // son enlaces captcha garantizados sin forma de reproducirlos — bloqueados.
   'powvideo', 'powwideo', 'powvldeo', 'povwideo',
   'streamplay', 'stape.fun', 'watchadsontape',
 ]
 
-// Hosts que SÓLO sirven con debrid (file hosts: 1fichier, rapidgator…).
-// Sin cuenta activa son páginas de descarga/captcha, nunca un stream —
-// se ocultan por completo; con debrid pasan y se desbloquean.
-const DEBRID_ONLY_HOSTS = [
+// File hosts premium (1fichier, rapidgator…): son páginas de descarga
+// con captcha/cuenta de pago, nunca un stream reproducible — se ocultan.
+const UNPLAYABLE_HOSTS = [
   '1fichier', 'rapidgator', 'turbobit', 'hitfile',
   'katfile', 'filefactory', 'file.al', 'filedot', 'filespace', 'filerio',
   'filezip', 'prefiles', 'alfafile', 'simfileshare', 'world-files',
   'plustream', 'embedsito', 'uploadfox', 'xupalace', 'up2box', 'ddownload',
   'mega.nz', 'nitroflare', 'wupfile', 'drop.download', 'bigfile',
-]
-
-// Servers that may be unlocked through debrid.
-// When a debrid account is configured, these are NOT filtered out.
-// Host candidates that debrid may support.
-const DEBRID_UNLOCKABLE = [
-  // Voe — resolver JS propio (port ResolveURL), no necesita debrid pero se
-  // mantiene aquí para que el filtro no lo descarte cuando hay cuenta.
-  'voe.sx', 'voe-unblock', 'voeunblock', 'eugenemakedraw', 'morencius',
-  // Mixdrop (debrid)
-  'mixdrop.co', 'mixdrop.to', 'mixdrop.sx', 'mixdrop.ag', 'mixdrop.bz',
-  // Streamtape (debrid)
-  'streamtape.com', 'streamtape.to',
-  // Upstream — resolver JS propio.
-  'upstream.to',
-  // Doodstream NO está: sin soporte debrid —
-  // va por el resolver propio (port AniWorld).
-  // Mega (debrid)
-  'mega.nz', 'mega.',
-  // 1fichier (debrid)
-  '1fichier',
-  // Rapidgator (debrid)
-  'rapidgator',
-  // Turbobit (debrid)
-  'turbobit',
-  // Hitfile (debrid)
-  'hitfile',
-  // File hosts (debrid)
-  'katfile.com', 'filefactory', 'file.al', 'filedot', 'filespace',
-  'filerio', 'filezip', 'prefiles', 'alfafile', 'simfileshare', 'world-files',
 ]
 
 // Cache of search results by title+type+season+episode (5 min TTL)
@@ -681,7 +679,7 @@ function normalizeStreamForPlayback(stream) {
 // infohash or decoded .torrent filename) — the provider stays in the key so
 // the same release listed by two torrent sites shows one entry per site
 // (the user picks the source); only true repeats within a site collapse.
-// Debrid-resolved variants dedupe by originalUrl.
+// Resolved variants dedupe by originalUrl.
 export function dedupeTorrentStreams(streams) {
   const pos = new Map()
   const keyOf = (s) => {
@@ -701,7 +699,7 @@ export function dedupeTorrentStreams(streams) {
     if (!key) { out.push(s); continue }
     const prev = pos.get(key)
     if (prev === undefined) { pos.set(key, out.length); out.push(s); continue }
-    // Prefer the debrid-resolved variant (direct mp4/hls) over the raw torrent.
+    // Prefer the resolved variant (direct mp4/hls) over the raw torrent.
     const prevIsResolved = !/\.torrent|magnet:/i.test(String(out[prev].url || ''))
     const curIsResolved = !/\.torrent|magnet:/i.test(String(s.url || ''))
     if (curIsResolved && !prevIsResolved) out[prev] = s
@@ -709,7 +707,7 @@ export function dedupeTorrentStreams(streams) {
 
   // Propagación de seeds por infoHash: las webs de torrent no publican el
   // dato y el scrape HTTP de trackers está muerto, pero Torrentio/
-  // AIOStreams sí lo traen (MejorTorrent, Wolfmax4k…). Si el mismo btih
+  // sí lo trae (MejorTorrent, Wolfmax4k…). Si el mismo btih
   // aparece en otro canal (pelispanda, dontorrent…), le copiamos el count
   // para que la ficha muestre 👤N en todos los enlaces del mismo release.
   const hashOf = (s) => s._infoHash?.toLowerCase()
@@ -732,25 +730,15 @@ async function resolveStreams(streams, onBatch, context = {}) {
   if (!streams || !streams.length) return []
 
   // Filter out blocked servers that crash the app
-  const debridActive = await anyDebridEnabled()
   const normalizedStreams = streams.map(normalizeStreamForPlayback)
   const isBlockedStream = (url, server, name) => {
     const urlLower = (url || '').toLowerCase()
     const serverLower = (server || '').toLowerCase()
     const nameLower = (name || '').toLowerCase()
-    // Check if this server is debrid-unlockable
-    const isDebridUnlockable = DEBRID_UNLOCKABLE.some(b => urlLower.includes(b) || serverLower.includes(b))
-    // Filter blocked servers/hosts (unless debrid can unlock them)
-    if (BLOCKED_SERVERS.some(b => urlLower.includes(b) || serverLower.includes(b))) {
-      if (debridActive && isDebridUnlockable) {
-        // Keep it - debrid will unlock it
-      } else {
-        return true
-      }
-    }
-    // Hosts exclusivos de debrid (1fichier y demás file hosts): sin cuenta
-    // activa no son reproducibles — se ocultan en vez de dar enlaces muertos.
-    if (!debridActive && DEBRID_ONLY_HOSTS.some(b => urlLower.includes(b) || serverLower.includes(b))) {
+    if (BLOCKED_SERVERS.some(b => urlLower.includes(b) || serverLower.includes(b))) return true
+    // File hosts premium (1fichier y demás): nunca son un stream reproducible —
+    // se ocultan en vez de dar enlaces muertos.
+    if (UNPLAYABLE_HOSTS.some(b => urlLower.includes(b) || serverLower.includes(b))) {
       return true
     }
     // Filter YouTube trailers, "pelicula completa", "full movie" by name
@@ -783,7 +771,7 @@ async function resolveStreams(streams, onBatch, context = {}) {
   const expanded = []
   const { withDefaultTrackers } = await import('../../../utils/torrentFile.js')
 
-  // Stream discovery must not upload magnets to AllDebrid. Torrents remain
+  // Stream discovery must not make network requests for magnets. Torrents remain
   // on the local P2P path; any cache request must be a separate, explicit
   // user action outside this resolver.
   const directStreams = limited.filter(s =>
@@ -805,11 +793,6 @@ async function resolveStreams(streams, onBatch, context = {}) {
 
   // Resolve all embeds in parallel with a concurrency limit
   const CONCURRENCY = 5
-  // Una sola comprobación de ruta debrid para todo el lote: las fuentes
-  // que la necesitan se emiten como streamType 'debrid' y Details las
-  // desbloquea AL PULSAR PLAY — cero llamadas /link/unlock durante el
-  // browse (antes cada embed que fallaba el resolver JS gastaba una).
-  const debridOk = await anyDebridEnabled()
   const resolveOne = async (s) => {
     // Check if this is an embed69 URL (cuevana embed wrapper)
     if (s.url && /embed69\.org|cuevanapro\.org|\/vidurl\//.test(s.url)) {
@@ -840,12 +823,6 @@ async function resolveStreams(streams, onBatch, context = {}) {
               } catch (e) {
                 logWarn(`[Plurtasko] JS resolver failed for ${srv.server}: ${hostOf(srv.url)}`, String(e?.message || e))
               }
-              // Debrid lazy: sin unlock durante el browse — el servidor
-              // se marca para emitirse como fuente 'debrid'.
-              const candUrl = srv.url.replace(/mega\.nz\/embed\//i, 'mega.nz/file/')
-              if (debridOk && isAlldebridSupported(candUrl)) {
-                return { ...srv, debridUrl: candUrl }
-              }
               // Resolution failed - keep as embed for native WebView
               return { ...srv, directUrl: null, streamType: 'embed' }
             })
@@ -862,24 +839,6 @@ async function resolveStreams(streams, onBatch, context = {}) {
             const meta = srv.meta || {}
             const lang = srv.lang || s.lang || meta.lang || ''
 
-            if (srv.debridUrl) {
-              // Fila 'debrid' (se desbloquea al pulsarla) + la embed
-              // original como fallback si el unlock falla en Details.
-              const dServer = `${srv.server} (Debrid)`
-              results.push({
-                ...s,
-                name: `${dServer}${lang ? ` (${lang})` : ''}`,
-                url: srv.debridUrl,
-                streamType: 'debrid',
-                server: dServer,
-                lang,
-                quality: pickQuality(srv.quality, s.quality),
-                title: meta.title || s.title,
-                originalUrl: s.url,
-                headers,
-              })
-              srv.directUrl = null
-            }
             if (!srv.directUrl) {
               // Keep unresolved embeds - the WebView/native player can try to play them
               results.push({
@@ -919,12 +878,12 @@ async function resolveStreams(streams, onBatch, context = {}) {
       return []
     }
 
-    // Other embed types - try JS resolver, then debrid, keep as embed if both fail
+    // Other embed types - try JS resolver, keep as embed if it fails
     if (s.streamType === 'embed' || s.streamType === 'iframe' || !s.streamType) {
       let directUrl = null
 
-      // Premium/captcha hosts - skip JS resolver, go straight to debrid
-      // Rapidgator, Nitroflare, Mega and similar always need a premium account or captcha
+      // Premium/captcha hosts (rapidgator, nitroflare, mega…) need a paid
+      // account or captcha — no playable URL exists, they get skipped below
       const isPremiumHost = /1fichier|rapidgator|turbobit|nitroflare|katfile|filefactory|uptobox|clicknupload|hexupload|hitfile|ddownload|ddl\.to|filespace|filestore|filextras|mediafire|prefiles|uploady|wipfiles|mexa\.sh|isra\.cloud|terabytez|4shared|brupload|dailyuploads|gigapeta|file\.al|filedot|filerio|filezip|alfafile|simfileshare|world-files|mega\.nz|mega\.co\.nz/i.test(s.url)
 
       let embedMeta = {}
@@ -944,20 +903,11 @@ async function resolveStreams(streams, onBatch, context = {}) {
         }
       }
 
-      // Debrid lazy: sin unlock durante el browse. Si el host es
-      // desbloqueable por AllDebrid la fuente se emite como 'debrid' y
-      // Details la desbloquea al pulsarla (mega.nz/embed → /file/, que
-      // es la forma que AllDebrid acepta).
-      const lazyDebridUrl = (!directUrl && debridOk
-        && isAlldebridSupported(s.url.replace(/mega\.nz\/embed\//i, 'mega.nz/file/')))
-        ? s.url.replace(/mega\.nz\/embed\//i, 'mega.nz/file/') : null
-
       if (directUrl) {
         // Detect stream type from URL - check for HLS patterns including query params
-        // El tipo se deduce de la URL final — un .mkv desbloqueado por
-        // debrid clasificado como 'hls' hacía que ExoPlayer lo parseara
-        // como playlist → error 3002 "Input does not start with #EXTM3U"
-        // → caía al player web.
+        // El tipo se deduce de la URL final — un .mkv resuelto clasificado
+        // como 'hls' hacía que ExoPlayer lo parseara como playlist → error
+        // 3002 "Input does not start with #EXTM3U" → caía al player web.
         const newType = inferStreamType(directUrl, 'hls')
         console.log(`[Plurtasko] Resolved ${s.server}: ${directUrl.substring(0, 80)} → ${newType}`)
         // Set Referer/Origin based on provider.
@@ -992,48 +942,14 @@ async function resolveStreams(streams, onBatch, context = {}) {
           if (probed) quality = pickQuality(probed, quality)
         }
         const lang = s.lang || embedMeta.lang || ''
-        // For premium hosts unlocked via debrid, use a descriptive server name
-        let serverName = s.server
-        if (isPremiumHost) {
-          const hostMatch = s.url.match(/https?:\/\/([^\/]+)/)
-          serverName = hostMatch ? hostMatch[1].replace(/^www\./, '') + ' (Debrid)' : 'Premium (Debrid)'
-        }
+        const serverName = s.server
         return [{ ...s, server: serverName, name: serverName + (lang ? ` (${lang})` : ''), url: directUrl, streamType: newType, quality, lang, title: embedMeta.title || s.title, originalUrl: s.url, headers }]
       }
-      // Fila 'debrid' perezosa: Details la desbloquea al pulsarla. Los
-      // hosts premium no tienen fallback embed (nunca lo tuvieron); el
-      // resto la emite junto a la embed por si el unlock falla al play.
-      let lazyRow = null
-      if (lazyDebridUrl) {
-        const lazyLang = s.lang || embedMeta.lang || ''
-        const lazyHost = (() => { try { return new URL(s.url).origin } catch { return '' } })()
-        const MOBILE_UA = 'Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36'
-        const lazyHeaders = lazyHost
-          ? { Referer: lazyHost + '/', Origin: lazyHost, 'User-Agent': MOBILE_UA }
-          : { 'User-Agent': MOBILE_UA }
-        const hostMatch = s.url.match(/https?:\/\/([^\/]+)/)
-        const dServer = isPremiumHost
-          ? (hostMatch ? hostMatch[1].replace(/^www\./, '') + ' (Debrid)' : 'Premium (Debrid)')
-          : `${s.server} (Debrid)`
-        lazyRow = {
-          ...s,
-          server: dServer,
-          name: `${dServer}${lazyLang ? ` (${lazyLang})` : ''}`,
-          url: lazyDebridUrl,
-          streamType: 'debrid',
-          quality: pickQuality(embedMeta.quality, s.quality),
-          lang: lazyLang,
-          title: embedMeta.title || s.title,
-          originalUrl: s.url,
-          headers: lazyHeaders,
-        }
-      }
       // Keep as embed - the WebView/native player can try to play it.
-      // But skip hosts that can never be played without debrid:
-      // - premium file hosts (rapidgator, nitroflare, etc.) when debrid failed
+      // But skip premium file hosts (rapidgator, nitroflare, etc.) —
+      // they can never produce a playable stream:
       if (isPremiumHost) {
-        if (lazyRow) return [lazyRow]
-        console.log(`[Plurtasko] Skipping ${s.server} (no playable URL available, debrid failed or not supported)`)
+        console.log(`[Plurtasko] Skipping ${s.server} (premium file host, no playable URL)`)
         return []
       }
       const embedHost = (() => { try { return new URL(s.url).origin } catch { return '' } })()
@@ -1041,7 +957,7 @@ async function resolveStreams(streams, onBatch, context = {}) {
         ? { Referer: embedHost + '/', Origin: embedHost, 'User-Agent': 'Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36' }
         : { 'User-Agent': 'Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36' }
       const embedRow = { ...s, streamType: 'embed', lang: s.lang || embedMeta.lang || '', quality: s.quality || embedMeta.quality || '', title: embedMeta.title || s.title, originalUrl: s.url, headers }
-      return lazyRow ? [lazyRow, embedRow] : [embedRow]
+      return [embedRow]
     }
 
     return []
@@ -1082,7 +998,14 @@ async function resolveStreams(streams, onBatch, context = {}) {
   return expanded.map(s => normalizeStream(s, context.defaultLang))
 }
 
-export { CHANNELS }
+export { CHANNELS, BLOCKED_SERVERS }
+
+// Auditoría en vivo dentro del WebView de la app (CapacitorHttp + WARP
+// reales): window.__plurtaskoAudit(itemsPerChannel) → {report,...}.
+// Import dinámico: no carga el runner hasta que alguien lo invoca.
+if (typeof window !== 'undefined') {
+  import('./auditRunner.js').then(m => { window.__plurtaskoAudit = m.runPlurtaskoAudit }).catch(() => {})
+}
 export const plurtaskoFactory = (config) => {
   const manifest = new PluginManifest({
     id: 'plurtasko',
@@ -1131,7 +1054,6 @@ export const plurtaskoFactory = (config) => {
     },
 
     async getStreams({ type, id, name, genres, season, episode, originalName, originCountry, originalLanguage, seasonsList, englishName, year, onBatch, signal }) {
-      const debridEnabled = await anyDebridEnabled()
       try {
         if (isEpisodicType(type) && (season == null || episode == null)) return []
 
@@ -1145,7 +1067,7 @@ export const plurtaskoFactory = (config) => {
             if (!providerEpisode?.id) return []
             streamId = providerEpisode.id
           }
-          const rawStreams = await channel.getStreams({ type, id: streamId, season, episode, debridEnabled, signal, name })
+          const rawStreams = await channel.getStreams({ type, id: streamId, season, episode, signal, name })
           return await resolveStreams(rawStreams, onBatch, { season, episode, defaultLang: channel.defaultLang })
         }
 
@@ -1157,9 +1079,7 @@ export const plurtaskoFactory = (config) => {
         const cached = getCachedSearch(cacheKey)
         if (cached) {
           console.log(`[Plurtasko] Cache hit for "${name}" S${season || '?'}E${episode || '?'} (${cached.length} streams)`)
-          // El estado de caché debrid puede haber cambiado desde que se
-          // guardó la lista — /magnet/instant la actualiza por infoHash.
-          return await applyDebridAvailability(cached)
+          return cached
         }
 
         // Extraer TMDB ID y fetch IMDb ID para validación estricta cuando el canal lo permita.
@@ -1222,23 +1142,16 @@ export const plurtaskoFactory = (config) => {
           console.log(`[Plurtasko] ${type} search → ${candidates.length} channels (anime excluded)`)
         }
 
-        // HDFull primero cuando hay credenciales: sus streams se ordenan delante
-        // del resto (el usuario pagó/configuró esa fuente a propósito).
-        const hdfullFirst = hasHdfullCredentials()
-        if (hdfullFirst) {
-          const hd = candidates.findIndex(c => c.id === 'hdfull')
-          if (hd > 0) candidates.unshift(candidates.splice(hd, 1)[0])
-        }
-        // DixMax igual: fuente configurada por el usuario, streams HLS directos.
+        // DixMax primero: fuente configurada por el usuario, streams HLS directos.
         const dixmaxFirst = hasDixmaxCredentials()
         if (dixmaxFirst) {
           const dx = candidates.findIndex(c => c.id === 'dixmax')
           if (dx > 0) candidates.unshift(candidates.splice(dx, 1)[0])
         }
-        const sortHdfull = (list) => (hdfullFirst || dixmaxFirst)
+        const sortHdfull = (list) => dixmaxFirst
           ? [...list].sort((a, b) =>
-            ((b._channelId === 'hdfull' || b._channelId === 'dixmax') ? 1 : 0) -
-            ((a._channelId === 'hdfull' || a._channelId === 'dixmax') ? 1 : 0))
+            (b._channelId === 'dixmax' ? 1 : 0) -
+            (a._channelId === 'dixmax' ? 1 : 0))
           : list
 
         // Título normalizado para fallback (sin artículos como "The", "El", etc.)
@@ -1510,7 +1423,7 @@ export const plurtaskoFactory = (config) => {
                   }
 
                   if (ep) {
-                    rawStreams = await ch.getStreams({ type, id: ep.id, debridEnabled, signal, name })
+                    rawStreams = await ch.getStreams({ type, id: ep.id, signal, name })
                     console.log(`[Plurtasko] Channel ${ch.id}: ${rawStreams?.length || 0} streams for "${name}" S${season}E${episode}`)
                   } else {
                     console.log(`[Plurtasko] Channel ${ch.id}: episode S${season}E${episode} not found (${episodes.length} episodes available), trying direct URL`)
@@ -1529,7 +1442,7 @@ export const plurtaskoFactory = (config) => {
             // página devuelve 0, usar el primer episodio disponible para exponer
             // fuentes desde todas las webs (no solo AnimeFlvOne).
             if (!rawStreams) {
-              rawStreams = await ch.getStreams({ type, id: match.id, season, episode, debridEnabled, signal, name })
+              rawStreams = await ch.getStreams({ type, id: match.id, season, episode, signal, name })
             }
             if ((!rawStreams || rawStreams.length === 0) &&
                 (isEpisodicType(type) || type === CONTENT_TYPES.MOVIE) &&
@@ -1571,7 +1484,7 @@ export const plurtaskoFactory = (config) => {
                   if (ep) targetEpisode = ep
                 }
                 if (targetEpisode?.id) {
-                  rawStreams = await ch.getStreams({ type, id: targetEpisode.id, debridEnabled, signal, name })
+                  rawStreams = await ch.getStreams({ type, id: targetEpisode.id, signal, name })
                   console.log(`[Plurtasko] Channel ${ch.id}: ${rawStreams?.length || 0} streams from episode ${targetEpisode.episode}`)
                 }
               } catch (e) {
@@ -1625,9 +1538,9 @@ export const plurtaskoFactory = (config) => {
                         if (!vEp) vEp = vEps[0]
                       }
                       if (vEp?.id) {
-                        vStreams = await ch.getStreams({ type, id: vEp.id, debridEnabled, signal, name })
+                        vStreams = await ch.getStreams({ type, id: vEp.id, signal, name })
                       } else {
-                        vStreams = await ch.getStreams({ type, id: variant.id, season, episode, debridEnabled, signal, name })
+                        vStreams = await ch.getStreams({ type, id: variant.id, season, episode, signal, name })
                       }
                       if (vStreams?.length) {
                         const vLang = langVariantOf(variant.name)
@@ -1722,56 +1635,7 @@ export const plurtaskoFactory = (config) => {
           }
         })()
 
-        // AIOStreams: la instancia del usuario agrega providers + debrid
-        // (misma API que el addon POV de Kodi). Solo corre con uuid+password
-        // configurados en Ajustes → Debrid.
-        const aioPromise = (async () => {
-          if (!tmdbId || !aiostreamsConfig().enabled) return
-          try {
-            if (imdbId === null) imdbId = await imdbIdPromise
-            if (!imdbId) return
-            const rawStreams = await aiostreams.getStreamsByImdb({ imdbId, type, season, episode })
-            // Estado real de caché en AllDebrid antes de emitir: las
-            // no-listas pasan a "descargando" ya en el primer batch —
-            // si esperábamos al merge final, la UI las mostraba como
-            // reproducibles unos segundos (y reproducían el vídeo
-            // placeholder "not cached" de la instancia).
-            const checked = await applyDebridAvailability(rawStreams)
-            // Entradas "processing": magnets que el debrid aún está
-            // descargando — se muestran atenuadas con su título (no
-            // clicable) y Details re-pide la lista cuando terminen.
-            // Sin url: no pasan por resolveStreams.
-            const aioProcessing = checked.filter(s => s.processing)
-            const aioPlayable = checked.filter(s => !s.processing)
-            if (!aioPlayable.length) {
-              if (aioProcessing.length) {
-                allStreams = allStreams.filter(s => s._channelId !== 'aiostreams')
-                allStreams = allStreams.concat(aioProcessing.map(s => ({ ...s, _channelId: 'aiostreams' })))
-                if (onBatch) onBatch(sortHdfull(allStreams))
-              }
-              return
-            }
-            const tagAio = (s) => ({ ...s, _channelId: 'aiostreams' })
-            const aioOnBatch = onBatch ? (batch) => {
-              allStreams = allStreams.filter(s => s._channelId !== 'aiostreams')
-              allStreams = allStreams.concat(batch.map(tagAio), aioProcessing.map(tagAio))
-              allStreams = dedupeTorrentStreams(allStreams)
-              onBatch(sortHdfull(allStreams))
-            } : null
-            const resolved = await resolveStreams(aioPlayable, aioOnBatch, { season, episode })
-            resolved.push(...aioProcessing)
-            if (resolved && resolved.length > 0) {
-              allStreams = allStreams.filter(s => s._channelId !== 'aiostreams')
-              allStreams = allStreams.concat(resolved.map(tagAio))
-              allStreams = dedupeTorrentStreams(allStreams)
-              if (onBatch) onBatch(sortHdfull(allStreams))
-            }
-          } catch (e) {
-            logWarn('[Plurtasko] AIOStreams failed:', String(e?.message || e))
-          }
-        })()
-
-        await Promise.all([...channelPromises, torrentioPromise, aioPromise])
+        await Promise.all([...channelPromises, torrentioPromise])
 
         // Limpiar el marcador interno _channelId antes de devolver
         allStreams = sortHdfull(dedupeTorrentStreams(allStreams))
@@ -1779,11 +1643,6 @@ export const plurtaskoFactory = (config) => {
           const { _channelId, ...rest } = s
           return rest
         })
-        // Estado real de caché en AllDebrid por infoHash — el formatter de
-        // la instancia puede no marcarlo y las no-listas servirían el
-        // vídeo placeholder "not cached". Convierte a entradas
-        // "descargando" (popup de descarga) y confirma las listas.
-        allStreams = await applyDebridAvailability(allStreams)
         console.log(`[Plurtasko] Total resolved streams for "${name}": ${allStreams.length}`)
         // No cachear resultados vacíos: un fallo temporal (WARP no listo,
         // timeout, red lenta) no debe bloquear búsquedas posteriores 5 min.

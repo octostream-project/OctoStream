@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import { useLocation, useParams, useNavigate } from 'react-router-dom'
 import { pluginManager } from '../plugins/manager.js'
 import { getItemSync } from '../utils/storage.js'
+import { matchEpisodeEntry } from '../utils/torrentPick.js'
 import { tmdbPlugin, getCast, getPersonDetails } from '../plugins/builtIn/tmdb.js'
 import { useStore } from '../store/useStore.js'
 import VideoPlayer from '../components/VideoPlayer.jsx'
@@ -15,11 +16,8 @@ import BookmarkChips from '../components/BookmarkChips.jsx'
 import Modal from '../components/ui/Modal.jsx'
 import { toast } from '../components/ui/Toast.jsx'
 import { resolveEmbed } from '../plugins/bundled/plurtasko/resolver.js'
-import { hasAnyDebrid, debridAvailable, unlockLink as adUnlockLink, uploadMagnet as adUploadMagnet } from '../plugins/bundled/alldebrid.js'
-import { getDebridJob, trackMagnet, adoptDebridMagnets, btihOf, resolveDebridJob, markDebridTriggered, isDebridTriggered, clearDebridTriggered } from '../utils/debridJobs.js'
 import { resolveYouTubeStream } from '../utils/youtube.js'
 import { waitForWarp } from '../utils/warpStatus.js'
-import { httpGetText } from '../utils/httpClient.js'
 import { isAndroidNative, isElectron } from '../utils/platform.js'
 import { switchChannel, stopPlayback } from '../utils/exoPlayer.js'
 import { getTorrentEngine } from '../utils/torrentEngine.js'
@@ -32,41 +30,6 @@ import LogoLoader from '../components/LogoLoader.jsx'
 import EmptyState from '../components/ui/EmptyState.jsx'
 
 const urlHost = (u) => { try { return new URL(u).host } catch { return 'unknown' } }
-
-// Unlock a file-host link (1fichier, etc.) through the configured debrid
-// service. Returns a direct URL or null.
-async function unlockDebrid(url) {
-  if (!(await debridAvailable())) return { link: null, error: 'Debrid no disponible: configura AllDebrid y el VPS en Ajustes.' }
-  try {
-    const result = await adUnlockLink(url)
-    return result?.link
-      ? { link: result.link }
-      : { link: null, error: result?.error || 'AllDebrid no pudo desbloquear el enlace.' }
-  } catch (e) {
-    console.warn('[Details] AllDebrid unlock failed:', e?.message)
-    return { link: null, error: e?.message || 'AllDebrid unlock failed' }
-  }
-}
-
-// Mensaje legible según el error del debrid.
-function debridErrorMessage(err) {
-  const e = String(err || '')
-  if (/software caused connection abort|ECONNABORTED|connection reset|socket hang up/i.test(e)) {
-    return 'Se cortó la conexión con el servicio debrid y no se recibió confirmación. Comprueba la red y reintenta en unos segundos.'
-  }
-  if (/error scanning this link|offline or inaccessible|try a different link/i.test(e)) {
-    return 'AllDebrid no puede acceder a este enlace original: puede estar caído, requerir sesión o no ser compatible. Prueba otro servidor.'
-  }
-  // Enlace muerto: el archivo ya no existe en el hoster (borrado/DMCA).
-  if (/LINK_DOWN|LINK_TEMPORARY|not available on the file hoster|link is not available/i.test(e)) {
-    return 'El archivo fue eliminado en el servidor de origen — el enlace está muerto. Prueba otra fuente o calidad.'
-  }
-  if (/unavailable|hoster_unavailable/i.test(e)) return 'Enlace caído en el servidor de descarga. Prueba otro.'
-  if (/token|apikey|auth|premium|MUST_BE_PREMIUM/i.test(e)) return 'Revisa la API key y tu suscripción de AllDebrid en Ajustes → Debrid.'
-  // Diagnóstico: el mensaje genérico ocultaba el error real de la API
-  // (p. ej. bloqueo por IP del túnel). Se muestra el motivo crudo.
-  return `No se pudo desbloquear el enlace (debrid): ${e || 'error desconocido'}`
-}
 
 export default function Details() {
   const { type, id } = useParams()
@@ -135,9 +98,6 @@ export default function Details() {
   // Picker de archivo dentro del torrent (packs multi-archivo):
   // {stream, files, skipResume, candidatesPool} mientras el diálogo está abierto.
   const [torrentPick, setTorrentPick] = useState(null)
-  // Confirmación antes de mandar un magnet a AllDebrid — un toque
-  // accidental en la ficha no debe quemar la cuota/cooldown del debrid.
-  const [debridConfirm, setDebridConfirm] = useState(null)
   // Chip de progreso de descarga offline (torrent → carpeta Descargas).
   const [dlStatus, setDlStatus] = useState(null)
   const dlJobIdRef = useRef('')
@@ -195,8 +155,8 @@ export default function Details() {
     }
   }
 
-  // Descarga directa http(s): el enlace debrid se desbloquea primero y el
-  // archivo resultante baja a la misma carpeta de Descargas que los torrents.
+  // Descarga directa http(s): el archivo baja a la misma carpeta de Descargas
+  // que los torrents.
   const downloadDirect = async (stream) => {
     try {
       const engine = await getTorrentEngine()
@@ -204,34 +164,14 @@ export default function Details() {
         toast.error('Descargas no disponibles en esta plataforma')
         return
       }
-      const needsDebridUnlock = stream.streamType === 'debrid' || !!stream.originalDebridUrl
-      const useVpsRoute = !!stream.viaDebrid || stream.streamType === 'debrid'
-      if (needsDebridUnlock && !(await debridAvailable())) {
-        toast.error('Debrid no disponible: configura AllDebrid y el VPS (Ajustes)')
-        return
-      }
       const displayName = [meta?.name, parseStreamQuality(stream)].filter(Boolean).join(' ')
         || stream.name || stream.server || 'video'
       const id = enqueueDownload({
         name: displayName,
         kind: 'http',
-        // Solo debrid es persistible (se guarda el enlace original del host,
-        // nunca la URL desbloqueada ni las cabeceras). Un http directo puede
-        // llevar firma temporal → no se guarda.
-        persist: needsDebridUnlock
-          ? { kind: 'debrid', url: stream.originalDebridUrl || stream.url }
-          : undefined,
-        start: async downloadEngine => {
-          let url = stream.url
-          if (needsDebridUnlock) {
-            const result = await unlockDebrid(stream.originalDebridUrl || stream.url)
-            if (!result?.link) throw new Error(debridErrorMessage(result?.error))
-            url = result.link
-          }
-          return downloadEngine.downloadHttp({
-            url, name: displayName, headers: stream.headers, vps: useVpsRoute,
-          })
-        },
+        start: downloadEngine => downloadEngine.downloadHttp({
+          url: stream.url, name: displayName, headers: stream.headers,
+        }),
       })
       dlJobIdRef.current = id
       setDlStatus({ name: displayName, progress: 0, done: false, status: 'queued' })
@@ -243,7 +183,7 @@ export default function Details() {
     }
   }
 
-  // Icono ⬇ de la fila: torrent → picker/descarga; directo/debrid → downloadHttp.
+  // Icono ⬇ de la fila: torrent → picker/descarga; directo -> downloadHttp.
   const handleDownloadClick = (stream) => {
     if (stream.streamType === 'torrent') return handleTorrentDownload(stream)
     return downloadDirect(stream)
@@ -294,9 +234,6 @@ export default function Details() {
   const castAbortRef = useRef(null)
   const streamAbortRef = useRef(null)
   const episodeStreamAbortRef = useRef(null)
-  // Apunta al refetchProcessing del efecto activo (película o episodio) —
-  // handlePlay lo usa tras mandar una fuente "descargando" al debrid.
-  const processingRefetchRef = useRef(null)
   // Token para descartar resultados de carga de episodios anteriores
   const episodeLoadIdRef = useRef(0)
   const [trailerStream, setTrailerStream] = useState(null)
@@ -439,9 +376,13 @@ export default function Details() {
       // Se hace aunque getMeta falle: el stream es lo que importa.
       if (type === 'live' || type === 'channel' || m?.type === 'live' || m?.type === 'channel') {
         try {
+          // U7D ("Últimos 7 días") es VOD grabado, no directo: con type 'live'
+          // la rama abría la UI de TV sin seek ni progreso — se marca aquí y
+          // el player abre en modo 'vod' con reanudación.
+          const isU7d = String(id).startsWith('u7d-') || m?.isU7d === true
           // Cargar la lista de canales en background para el zapping nativo
           // (OK abre la lista, ↑/↓ cambian de canal dentro del player).
-          ;(async () => {
+          if (!isU7d) (async () => {
             try {
               const allCatalogs = await pluginManager.getAllCatalogs()
               const cats = allCatalogs.filter(c => (c.type === 'live' || c.type === 'channel') && !c.id?.startsWith('u7d-'))
@@ -468,9 +409,22 @@ export default function Details() {
           const stream = streams?.[0]
           if (stream) {
             // Meta mínimo si getMeta falló — VideoPlayer usa meta.name/type/id.
-            if (!m) setMeta({ id, type, name: 'Canal en directo', poster: '' })
-            setResumeTime(0)
+            if (!m) setMeta({ id, type, name: 'Canal en directo', poster: '', isU7d })
+            // U7D sí reanuda: es VOD grabado, su progreso se guarda.
+            setResumeTime(isU7d && savedProgress > 0.05 && savedProgress < 0.95 ? savedTime : 0)
             setSelectedStream(stream)
+            if (isU7d) {
+              // La entrada de historial debe existir desde el inicio de la
+              // reproducción: updateProgress solo escribe si encuentra el item
+              // (idx>=0). Antes se creaba solo al cerrar el player → los ticks
+              // de progreso caían en idx=-1 y la posición nunca se guardaba.
+              const u7d = m || meta || { id, type, name: 'Canal en directo' }
+              addToHistory({
+                id: u7d.id || id, type: u7d.type || type, name: u7d.name,
+                poster: u7d.poster || u7d.logo || '',
+                server: u7d.group || u7d.pluginName || '',
+              })
+            }
             // Guardar el canal inicial para que onClose lo añada al historial.
             currentChannelRef.current = m || { id, type, name: 'Canal en directo' }
             if (!cancelled) setLoading(false)
@@ -544,33 +498,7 @@ export default function Details() {
         if (cancelled) return
         setStreams(s)
         setLoading(false)
-        // Fuentes "procesándose" (debrid bajando el magnet): re-petición
-        // silenciosa cada ~45s hasta que aparezcan cacheadas (máx 3).
-        let procAttempts = 0
-        const refetchProcessing = () => {
-          if (cancelled || ++procAttempts > 3) return
-          setTimeout(async () => {
-            if (cancelled) return
-            const ctrl2 = new AbortController()
-            streamAbortRef.current = ctrl2
-            try {
-              const all = await pluginManager.getStreamsProgressive(
-                type, id, m.name, ctrl2.signal,
-                (batch) => { if (!cancelled) setStreams(batch) },
-                m.genres, null, null, m.originalName, m.originCountry, m.originalLanguage, m.seasonsList, m.englishName, m.year)
-              if (cancelled || !all?.length) return
-              setStreams(all)
-              if (all.some(st => st.processing)) { adoptDebridMagnets(all); refetchProcessing() }
-            } catch { /* reintento silencioso */ }
-          }, 45000)
-        }
-        processingRefetchRef.current = refetchProcessing
-        if (hasAnyDebrid() && s?.some(st => st.processing)) {
-          adoptDebridMagnets(s)
-          refetchProcessing()
-        }
-        // El marcador "processing" no es reproducible — el autoplay elige
-        // solo entre las fuentes reales.
+        // El autoplay elige solo entre fuentes reproducibles.
         const playable = (s || []).filter(st => !st.processing)
         if (location.state?.autoplay && playable.length > 0) {
           const autoplayEnabled = getItemSync('octostream_autoplay') !== 'false'
@@ -667,53 +595,7 @@ export default function Details() {
   // el caller. Importante en autoplay/cambio de episodio: el estado
   // `episodeStreams` aún lleva los enlaces del episodio ANTERIOR cuando
   // handlePlay corre dentro de handlePlayEpisode — usarlo haría que el
-  // fallback debrid reprodujera el capítulo viejo.
-  // Lanza la descarga real del magnet en el debrid (tras confirmación):
-  // upload a AllDebrid con seguimiento de progreso, o la URL de la
-  // instancia AIOStreams (pedirla es lo que dispara el procesamiento).
-  const startDebridDownload = async (stream) => {
-    try {
-      // Torrents de canales que no son AIOStreams solo llevan el magnet en
-      // `url` — sin _magnet/_infoHash no se podría subir a AllDebrid.
-      if (!stream._magnet && /^magnet:/i.test(String(stream.url || ''))) {
-        stream = { ...stream, _magnet: stream.url, _infoHash: stream._infoHash || btihOf(stream.url) }
-      }
-      const hash = (btihOf(stream._magnet) || stream._infoHash || '').toLowerCase()
-      // Dedup local: ya trackeado en la cola o trigger enviado hace
-      // segundos — ni la subida ni el disparo a la instancia deben
-      // repetirse (descarga doble).
-      const existing = hash ? getDebridJob(hash) : null
-      if ((existing && existing.status !== 'failed' && existing.status !== 'error')
-          || (hash && isDebridTriggered(hash))) {
-        toast('Esta fuente ya está en cola del debrid — aparecerá al estar lista')
-        return
-      }
-      if (stream._magnet && (await debridAvailable())) {
-        toast('Enviando el magnet a AllDebrid…')
-        if (hash) markDebridTriggered(hash)
-        const id = await adUploadMagnet(stream._magnet)
-        if (id) {
-          trackMagnet(id, hash || stream._infoHash, stream.releaseTitle || stream.name)
-          toast('Añadido a AllDebrid — verás el progreso aquí y aparecerá al estar listo')
-        } else {
-          if (hash) clearDebridTriggered(hash)
-          toast.error('AllDebrid no aceptó el magnet (cooldown o límite de la cuenta)')
-        }
-      } else if (stream._triggerUrl) {
-        toast('Solicitando la descarga a AIOStreams…')
-        if (hash) markDebridTriggered(hash)
-        httpGetText(stream._triggerUrl).catch(() => {})
-        toast('Descarga solicitada — la ficha se actualiza sola')
-      } else {
-        toast('Esta fuente ya está en cola del debrid — aparecerá al estar lista')
-      }
-    } catch (e) {
-      toast.error(`No se pudo iniciar la descarga: ${e?.message || e}`)
-    }
-    // Re-pedir la lista pronto para reflejar el estado de la cola.
-    processingRefetchRef.current?.()
-  }
-
+  // fallback de streams alternativos reprodujera el capítulo viejo.
   // Overlay de resolución con texto de estado: un magnet sin peers tarda
   // hasta ~90s en dar metadatos — sin pista parece colgado ("resolviendo
   // video y nada más").
@@ -723,45 +605,6 @@ export default function Details() {
   const handlePlay = async (stream, skipResume = false, candidatesPool = null) => {
     // El usuario eligió manualmente: cancelar autoplay diferido
     cancelAutoplay()
-    // Fuente "descargando" (debrid aún procesa el magnet): pulsarla la pone
-    // a bajar — subimos el magnet a AllDebrid, o pedimos la URL de la
-    // instancia AIOStreams, que es lo que dispara el procesamiento allí.
-    // No reproduce nada; la ficha re-pide y aparece lista cuando termine.
-    if (stream?.processing) {
-      // Sin debrid ni AIOStreams configurado las entradas procesándose
-      // ni se muestran (StreamList las filtra) — si aun así llega una
-      // (config quitada a mitad de sesión), no hay acción posible.
-      if (!hasAnyDebrid()) {
-        toast.error('Esta fuente necesita debrid — configura AllDebrid o AIOStreams en Ajustes → Debrid')
-        return
-      }
-      // Magnet ya listo en AllDebrid (job tracked) → resolver el enlace
-      // restringido a URL directa y reproducir sin esperar al re-poll.
-      const job = stream._infoHash ? getDebridJob(stream._infoHash) : null
-      if (job?.status === 'ready') {
-        try {
-          beginResolving('Desbloqueando enlace debrid…')
-          const directUrl = await resolveDebridJob(job, { season: stream.season, episode: stream.episode })
-          endResolving()
-          if (directUrl) {
-            stream = { ...stream, processing: undefined, url: directUrl, streamType: 'mp4', server: `${stream.server || 'AIOStreams'} (Debrid)`, viaDebrid: 'AllDebrid' }
-          } else {
-            toast.error('El magnet está listo pero no se pudo desbloquear el enlace')
-            return
-          }
-        } catch (e) {
-          endResolving()
-          toast.error(`No se pudo desbloquear: ${e?.message || e}`)
-          return
-        }
-      } else {
-        // Aún descargando o sin job: confirmación antes de (re)lanzar la
-        // descarga — consume cuota del debrid y un toque accidental en la
-        // ficha no debe dispararla.
-        setDebridConfirm(stream)
-        return
-      }
-    }
     // Torrent multi-archivo (pack de temporada): listar los vídeos y dejar
     // elegir antes de reproducir. listFiles solo trae metadatos — el plugin
     // cachea el TorrentInfo y start() lo reutiliza, así que no cuesta el
@@ -793,6 +636,16 @@ export default function Details() {
         endResolving()
         const files = list?.files || []
         if (files.length > 1) {
+          // Auto-pick por episodio: en packs de temporada el archivo SxxEyy
+          // correcto se reproduce directo sin obligar a elegir en el modal.
+          // Sin coincidencia clara se mantiene el picker manual.
+          if (selectedEpisode) {
+            const hit = matchEpisodeEntry(files, { season: selectedEpisode.season, episode: selectedEpisode.episode })
+            if (hit) {
+              console.log('[Details] torrent auto-pick:', hit.name)
+              return handlePlay({ ...stream, torrentFileIndex: hit.index }, skipResume, candidatesPool)
+            }
+          }
           setTorrentPick({ stream, files, skipResume, candidatesPool })
           return
         }
@@ -802,99 +655,17 @@ export default function Details() {
         console.warn('[Details] listFiles falló, reproduciendo con auto-pick:', e?.message)
       }
     }
-    // Debrid streams (Palantir 1fichier, etc.): unlock lazily at play time so
-    // browsing never burns debrid API calls.
-    if (stream.streamType === 'debrid') {
-      if (!(await debridAvailable())) {
-        setEpisodeError('Este enlace requiere debrid por VPS. Configura AllDebrid y el VPS en Ajustes.')
-        return
-      }
-      setEpisodeError(null)
-      beginResolving('Desbloqueando con debrid…')
-      // Muchos enlaces 1fichier están bloqueados (DMCA) o caídos: se prueban
-      // varios candidatos EN PARALELO y gana el primero que desbloquee. En
-      // serie, un enlace remoto puede tardar y
-      // caché) podía bloquear hasta 2 min aunque otro resolviera al instante.
-      const pool = (candidatesPool && candidatesPool.length ? candidatesPool
-        : (episodeStreams && episodeStreams.length ? episodeStreams : streams)) || []
-      const seen = new Set([stream.url])
-      const others = pool
-        .filter(s => s.streamType === 'debrid' && s.url && !seen.has(s.url) && seen.add(s.url))
-      const candidates = [stream, ...others].slice(0, 8)
-      const errors = []
-      // Enlace eliminado en el hoster (LINK_DOWN/DMCA): se quita de la
-      // lista al momento — no tiene sentido dejar una fuente muerta a la vista.
-      const deadRe = /LINK_DOWN|LINK_TEMPORARY|not available on the file hoster|link is not available/i
-      const dropDead = (cand, err) => {
-        if (!deadRe.test(String(err || ''))) return
-        setEpisodeStreams(prev => Array.isArray(prev) ? prev.filter(s => s.url !== cand.url) : prev)
-        setStreams(prev => Array.isArray(prev) ? prev.filter(s => s.url !== cand.url) : prev)
-      }
-      const attempts = candidates.map(cand =>
-        unlockDebrid(cand.url).then(r => {
-          if (r?.link) return { cand, direct: r.link }
-          dropDead(cand, r?.error)
-          errors.push(r?.error || 'unlock failed')
-          throw new Error(r?.error || 'unlock failed')
-        }).catch(e => {
-          dropDead(cand, e?.message)
-          errors.push(e?.message)
-          console.warn('[Details] Debrid unlock error:', e?.message)
-          throw e
-        })
-      )
-      let resolved = null
-      try {
-        // Tope global: si los 8 candidatos están procesando, la espera puede
-        // llegar a ~2 min en "Resolviendo…"
-        // y parecía que el enlace no abría. A los 90s se informa y se puede
-        // reintentar.
-        // Tope al esperar debrid: un archivo no cacheado puede tardar.
-        // grande sigue descargándose en su CDN y el job persiste — cortar
-        // antes dejaba "resolviendo" muerto aunque el progreso avanzara.
-        resolved = await Promise.race([
-          Promise.any(attempts),
-          new Promise((_, r) => setTimeout(() => r(new Error('debrid resolve timeout')), 190000)),
-        ])
-      } catch { /* todos fallaron o timeout */ }
-      const lastError = errors[errors.length - 1]
-      endResolving()
-      if (!resolved) {
-        console.warn(`[Details] Debrid unlock failed for ${urlHost(stream.url || '')}`)
-        // Todos muertos: los enlaces del listado están eliminados en el
-        // hoster (DMCA/caducados) — no vale reintentar el mismo servidor.
-        const allDead = errors.length > 1 && errors.every(er =>
-          /LINK_DOWN|LINK_TEMPORARY|not available on the file hoster|link is not available/i.test(String(er)))
-        setEpisodeError(allDead
-          ? `Todos los enlaces probados (${errors.length}) están eliminados en el servidor de origen — prueba otra fuente o calidad.`
-          : debridErrorMessage(lastError)
-            + (candidates.length > 1 ? ` (${candidates.length} enlaces probados)` : ''))
-        return
-      }
-      stream = {
-        ...resolved.cand,
-        url: resolved.direct,
-        // El enlace 1fichier original — si la URL firmada caduca en mitad de
-        // la reproducción, VideoPlayer re-desbloquea desde aquí.
-        originalDebridUrl: resolved.cand.url,
-        viaDebrid: true,
-        streamType: inferStreamType(resolved.direct, 'mp4'),
-      }
-    }
     // If the stream has an originalUrl (embed page), always resolve fresh
     // because tokens from CDNs like fastream expire quickly
-    // (.avi y los CDN de debrid también son URLs directas: sin ellos un
-    // .avi desbloqueado disparaba un resolveEmbed sobre la URL .torrent).
     const isDirectUrl = /\.(m3u8|mp4|mkv|avi|ts|mov|m4v|webm|wmv)(\?|$)/i.test(stream.url)
       || /videoplayback/.test(stream.url)
-      || /download\.alldebrid\.com|alldebrid\.com\/d\/|\.debrid\.(it|al|com|cx|ee|is)\//i.test(stream.url)
     // Re-resolve if: has originalUrl, is not an embed, and either:
     // - URL is not direct (still an embed page), OR
     // - URL is direct but from a CDN with expiring tokens (fastream, streamwish, etc.)
     // Also re-resolve embed-type servers that have a dedicated JS resolver (waaw, etc.)
-    // Streams debrid/torrent se re-resuelven por _refreshUrl (magnet) u
-    // originalDebridUrl (unlock) — nunca por el resolver de embeds.
-    const needsFreshResolve = stream.originalUrl && !stream.viaDebrid && !stream._refreshUrl && !stream.originalDebridUrl && (
+    // Streams torrent se re-resuelven por _refreshUrl (magnet), nunca por el
+    // resolver de embeds.
+    const needsFreshResolve = stream.originalUrl && !stream._refreshUrl && (
       stream.streamType !== 'embed' ||
       /waaw|wolfstream/i.test(stream.server || '') ||
       /waaw\.(tv|to)/i.test(stream.originalUrl)
@@ -1252,36 +1023,7 @@ export default function Details() {
         })
       })
       if (stale()) return
-      // Mismo auto-refresh que en películas: fuentes procesándose en
-      // debrid → re-petición silenciosa hasta que estén cacheadas.
-      let procAttempts = 0
-      const refetchProcessing = () => {
-        if (stale() || ++procAttempts > 3) return
-        setTimeout(async () => {
-          if (stale()) return
-          const ctrl2 = new AbortController()
-          streamAbortRef.current = ctrl2
-          try {
-            const all = await pluginManager.getStreamsProgressive(
-              type, id, meta.name, ctrl2.signal,
-              (batch) => { if (!stale()) setEpisodeStreams(batch) },
-              meta.genres, ep.season, ep.episode, meta.originalName, meta.originCountry, meta.originalLanguage, meta.seasonsList, meta.englishName, meta.year)
-            if (stale() || !all?.length) return
-            setEpisodeStreams(all)
-            if (all.some(st => st.processing)) { adoptDebridMagnets(all); refetchProcessing() }
-          } catch { /* reintento silencioso */ }
-        }, 45000)
-      }
-      processingRefetchRef.current = refetchProcessing
-      // El marcador "processing" no es reproducible — solo cuenta para el
-      // aviso y el auto-refresh; el autoplay usa las fuentes reales.
       const playableEp = (epStreams || []).filter(st => !st.processing)
-      if (hasAnyDebrid() && epStreams?.some(st => st.processing)) {
-        setEpisodeStreams(epStreams)
-        setEpisodeLoading(false)
-        adoptDebridMagnets(epStreams)
-        refetchProcessing()
-      }
       if (playableEp.length > 0) {
         setEpisodeStreams(epStreams)
         setEpisodeLoading(false)
@@ -1310,9 +1052,6 @@ export default function Details() {
           // Autoplay disabled - show episode view with links (view already set to 'episode' at start)
           console.log(`[Details] Autoplay disabled, showing ${epStreams.length} streams for user selection`)
         }
-      } else if (epStreams?.some(st => st.processing)) {
-        // Solo marcadores "procesándose": el aviso ya está visible y el
-        // refetch en marcha — no es un error, no mostrar "sin enlaces".
       } else {
         // No streams found for this episode
         console.warn(`[Details] No streams found for ${meta.name} S${ep.season}E${ep.episode}`)
@@ -1468,6 +1207,7 @@ export default function Details() {
 
     // Android: NewPipeExtractor → URL directa en ExoPlayer. Electron: la
     // misma superficie vía yt-dlp (window.octostream.youtube) → player web.
+    // Sin fallback a iframe: YouTube solo va por el extractor.
     if (isAndroidNative() || isElectron()) {
       setTrailerLoading(true)
       try {
@@ -1483,13 +1223,11 @@ export default function Details() {
             },
           })
         } else {
-          console.warn('[Details] NewPipeExtractor failed, falling back to iframe')
-          // Fallback: open iframe
-          setTrailerStream({ url: url, streamType: 'embed', fallback: true })
+          toast.error('No se pudo extraer el tráiler de YouTube')
         }
       } catch (e) {
         console.warn('[Details] Trailer resolution failed:', e?.message)
-        setTrailerStream({ url: url, streamType: 'embed', fallback: true })
+        toast.error('No se pudo extraer el tráiler de YouTube')
       }
       setTrailerLoading(false)
     } else {
@@ -1556,10 +1294,12 @@ export default function Details() {
   // Chip de estreno: fecha completa + cuenta regresiva para estrenos futuros
   // (TMDB ya trae release_date/first_air_date aunque la peli no se haya
   // estrenado — antes solo se mostraba el año).
+  // eslint-disable-next-line react-hooks/purity, react-hooks/preserve-manual-memoization -- chip de cuenta regresiva: depende de Date.now() por naturaleza
   const releaseChip = useMemo(() => {
     if (!meta?.releaseDate) return null
     const date = new Date(`${meta.releaseDate}T00:00:00`)
     if (isNaN(date)) return null
+    // eslint-disable-next-line react-hooks/purity -- cuenta regresiva de estreno: impura por naturaleza
     const days = Math.ceil((date.getTime() - Date.now()) / 864e5)
     if (days < 0) return null
     const label = date.toLocaleDateString('es-ES', { day: 'numeric', month: 'short', year: 'numeric' })
@@ -1780,14 +1520,14 @@ export default function Details() {
           // Canales: modo live (sin progreso/duración, con zapping y overlay
           // EPG) — antes iba siempre 'vod' y "Seguir viendo" abría la TV
           // como si fuera una película.
-          mode={playerMeta?.type === 'live' || playerMeta?.type === 'channel' ? 'live' : 'vod'}
+          mode={playerMeta?.isU7d ? 'vod' : (playerMeta?.type === 'live' || playerMeta?.type === 'channel' ? 'live' : 'vod')}
           stream={selectedStream}
           title={selectedEpisode ? `${meta.name} - ${selectedEpisode.name}` : meta.name}
           meta={playerMeta}
           startTime={resumeTime}
-          channels={liveChannels}
-          channelIndex={liveChannels.findIndex(c => c.id === id)}
-          onZapChannel={handleZapChannel}
+          channels={playerMeta?.isU7d ? null : liveChannels}
+          channelIndex={playerMeta?.isU7d ? -1 : liveChannels.findIndex(c => c.id === id)}
+          onZapChannel={playerMeta?.isU7d ? null : handleZapChannel}
           nextEpisode={nextEpisode}
           episodes={playerEpisodes}
           // Chips T1/T2… del panel nativo: cambio de temporada sin salir del
@@ -1819,7 +1559,7 @@ export default function Details() {
         />
       )}
 
-      {/* Error de resolución debrid/etc: overlay fijo — el banner inline
+      {/* Error de resolución: overlay fijo — el banner inline
           solo existía dentro de la vista de episodio y en películas el
           error se tragaba sin mostrarse. */}
       {episodeError && (
@@ -1944,58 +1684,6 @@ export default function Details() {
             >
               Cancelar
             </button>
-        </Modal>
-      )}
-
-      {/* Confirmación antes de lanzar la descarga en debrid */}
-      {debridConfirm && (
-        <Modal onClose={() => setDebridConfirm(null)} labelledBy="debrid-confirm-title">
-          <h2 id="debrid-confirm-title" className="text-xl font-bold text-white mb-1">Descargar en debrid</h2>
-          {/* Layout estilo Torrentio: [AD ⏳] addon · calidad, filename,
-              y la línea de stats 💾 size 👤 seeds ⚙️ indexer 🌎 idioma */}
-          <p className="text-sm mb-2">
-            <span className="text-amber-400 font-bold">[AD ⏳]</span>{' '}
-            <span className="text-dark-200 font-medium">
-              {debridConfirm.server || 'AIOStreams'}{debridConfirm.quality ? ` ${debridConfirm.quality}` : ''}
-            </span>
-          </p>
-          <p className="text-dark-300 text-sm mb-2 break-all">{debridConfirm.releaseTitle || debridConfirm.name}</p>
-          <div className="text-sm text-dark-300 space-y-1.5 mb-2">
-            <p>
-              {debridConfirm.size && <span>💾{debridConfirm.size} </span>}
-              {debridConfirm.seeds > 0 && <span className="text-emerald-400">👤{debridConfirm.seeds} </span>}
-              {debridConfirm._magnet && (
-                <span>📡{(debridConfirm._magnet.match(/&tr=/g) || []).length} trackers </span>
-              )}
-              {debridConfirm.server && <span>⚙️{debridConfirm.server}</span>}
-            </p>
-            {debridConfirm.lang && <p>🌎 {debridConfirm.lang}</p>}
-          </div>
-          <p className="text-dark-400 text-sm mb-4">
-            Esta fuente aún no está cacheada. Se enviará a AllDebrid para descargarla — aparecerá reproducible al terminar.
-          </p>
-          <div className="flex gap-3">
-            <button
-              data-tv-card
-              data-tv-initial
-              autoFocus
-              onClick={() => {
-                const s = debridConfirm
-                setDebridConfirm(null)
-                startDebridDownload(s)
-              }}
-              className="flex-1 bg-amber-600 hover:bg-amber-500 text-white rounded-lg px-4 py-3 font-medium transition-colors"
-            >
-              Descargar
-            </button>
-            <button
-              data-tv-card
-              onClick={() => setDebridConfirm(null)}
-              className="flex-1 bg-dark-700 hover:bg-dark-600 text-dark-300 rounded-lg px-4 py-3 transition-colors"
-            >
-              Cancelar
-            </button>
-          </div>
         </Modal>
       )}
 
@@ -2328,7 +2016,6 @@ export default function Details() {
               streams={sortByLangPriority(streams)}
               onPlay={handlePlay}
               onDownload={handleDownloadClick}
-              onCacheDebrid={startDebridDownload}
               disabled={!!resolvingStream}
             />
           </div>
@@ -2501,7 +2188,6 @@ export default function Details() {
               streams={sortByLangPriority(episodeStreams)}
               onPlay={handlePlay}
               onDownload={handleDownloadClick}
-              onCacheDebrid={startDebridDownload}
               disabled={!!resolvingStream}
             />
           </div>

@@ -77,7 +77,7 @@ let manifest = readFileSync(manifestPath, 'utf8')
 manifest = manifest.replace(/<application\b([^>]*)>/, (_tag, rawAttributes) => {
   let attributes = rawAttributes
   const desired = {
-    'android:allowBackup': 'false',
+    'android:allowBackup': 'true',
     'android:enableOnBackInvokedCallback': 'true',
     'android:largeHeap': 'true',
     'android:extractNativeLibs': 'true',

@@ -47,7 +47,10 @@ export PATH="$HOME/.cargo/bin:$PATH"
 export ANDROID_NDK_HOME="$NDK" ANDROID_NDK_ROOT="$NDK" ANDROID_NDK="$NDK"
 export CMAKE_POLICY_VERSION_MINIMUM=3.5
 export BORING_BSSL_RUST_CPPLIB=c++_static
-export RUSTFLAGS="-C link-args=-lc++abi"
+# -z max-page-size=16384: compatibilidad Android 15+ con páginas de 16 KB
+# (Pixel 8/9, GrapheneOS) — sin el flag los PT_LOAD quedan a 4 KB y el
+# sistema avisa "no compatible con 16 KB" al instalar.
+export RUSTFLAGS="-C link-args=-lc++abi -C link-args=-Wl,-z,max-page-size=16384"
 
 NB="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
 for pair in aarch64-linux-android:aarch64-linux-android armv7-linux-androideabi:armv7a-linux-androideabi x86_64-linux-android:x86_64-linux-android; do

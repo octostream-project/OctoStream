@@ -11,8 +11,8 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, decodeEntities, absoluteUrl } from '../http.js'
+import { httpGetJson } from '../../../../utils/httpClient.js'
 import { findSingleMatch, findMultipleMatches, normalizeServer, matchesQueryLoose } from '../scraper.js'
-import { isAlldebridSupported } from '../../alldebrid.js'
 
 const HOST = 'https://ww3.gnulahd.nu/'
 const API = `${HOST}wp-json/gnrd/v1/player`
@@ -36,7 +36,6 @@ const LANG_LABEL = {
 }
 const langFromLabel = (l) => LANG_LABEL[String(l || '').toLowerCase().trim()] || ''
 
-const qualFromLabel = (q) => /4k|2160/i.test(q) ? '4K' : /1080|fullhd|hd-r|hdrip|bd/i.test(q) ? '1080P' : /720|hd/i.test(q) ? '720P' : /cam|ts|scr/i.test(q) ? 'CAM' : ''
 
 export const gnulatv = {
   id: 'gnulatv',
@@ -142,14 +141,12 @@ export const gnulatv = {
     return meta
   },
 
-  // Player API: pid+token → streams de todos los idiomas + descargas debrid.
-  async _playerStreams(pid, tok, referer, debridEnabled) {
-    const res = await fetch(`${API}?id=${pid}&t=${encodeURIComponent(tok)}`, {
-      headers: { 'Referer': referer },
-      signal: AbortSignal.timeout ? AbortSignal.timeout(15000) : undefined,
-    }).catch(() => null)
-    if (!res?.ok) return []
-    const raw = await res.json().catch(() => null)
+  // Player API: pid+token → streams de todos los idiomas + descargas.
+  async _playerStreams(pid, tok, referer) {
+    const raw = await httpGetJson(`${API}?id=${pid}&t=${encodeURIComponent(tok)}`, {
+      'Referer': referer,
+    }, AbortSignal.timeout ? AbortSignal.timeout(15000) : undefined).catch(() => null)
+    if (!raw) return []
     const data = raw?.p ? gnrdUnpack(raw.p) : raw
     if (!data) return []
 
@@ -176,32 +173,13 @@ export const gnulatv = {
         })
       }
     }
-    // Descargas (1fichier, megaup…) solo como enlaces debrid cuando hay key
-    if (debridEnabled) {
-      for (const d of data.dl || []) {
-        const src = d.url
-        if (!src || !/^https?:/i.test(src) || !isAlldebridSupported(src)) continue
-        const l = langFromLabel(d.lang)
-        const server = String(d.name || 'descarga').toLowerCase()
-        streams.push({
-          name: `${server}${l ? ` (${l})` : ''}`,
-          url: src,
-          streamType: 'embed',
-          quality: qualFromLabel(d.qual),
-          server,
-          lang: l,
-          pluginName: 'Gnula',
-          pluginId: 'plurtasko',
-        })
-      }
-    }
     return streams
   },
 
-  async getStreams({ id, debridEnabled }) {
+  async getStreams({ id }) {
     // Episodio de serie: el id ya lleva pid+token
     const epMatch = id.match(/^gnulatv:ep:(\d+):(.+)$/)
-    if (epMatch) return this._playerStreams(epMatch[1], epMatch[2], HOST, debridEnabled)
+    if (epMatch) return this._playerStreams(epMatch[1], epMatch[2], HOST)
 
     const url = id.replace(/^gnulatv:/, '')
     const html = await fetchHtml(url)
@@ -210,7 +188,7 @@ export const gnulatv = {
     const pid = findSingleMatch(html, '_gnrdPid=(\\d+)')
     const tok = findSingleMatch(html, '_gnrdTok="([^"]+)"')
     if (!pid || !tok) return []
-    return this._playerStreams(pid, tok, url, debridEnabled)
+    return this._playerStreams(pid, tok, url)
   },
 
   _detectServer(url) {

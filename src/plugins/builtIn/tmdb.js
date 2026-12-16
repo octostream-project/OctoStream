@@ -5,7 +5,7 @@ import { httpGetJson } from '../../utils/httpClient.js'
 const TMDB_BASE = 'https://api.themoviedb.org/3'
 const TMDB_IMG = 'https://image.tmdb.org/t/p'
 
-// API key resolution order: env var > user-provided key in settings > bundled demo key.
+// API key: env var (VITE_TMDB_API_KEY) o la clave integrada de la app.
 // Set VITE_TMDB_API_KEY in your .env to override the bundled demo key.
 const ENV_API_KEY =
   (import.meta.env && import.meta.env.VITE_TMDB_API_KEY) ||
@@ -18,16 +18,11 @@ let cachedApiKey = null
 export function getTmdbApiKey() {
   if (cachedApiKey) return cachedApiKey
   try {
-    cachedApiKey = getItemSync('octostream_tmdb_key') || ENV_API_KEY || BUNDLED_DEMO_KEY
+    cachedApiKey = ENV_API_KEY || BUNDLED_DEMO_KEY
   } catch {
     cachedApiKey = ENV_API_KEY || BUNDLED_DEMO_KEY
   }
   return cachedApiKey
-}
-
-// Invalida el caché cuando la clave cambia en settings
-export function invalidateTmdbApiKey() {
-  cachedApiKey = null
 }
 
 function getApiKey() {
@@ -751,7 +746,7 @@ export async function searchCategory(query, signal) {
 }
 
 // Resuelve un id externo (IMDb tt*) a ids de TMDB. Usado por proveedores de
-// catálogos externos (MDBList, Trakt, Letterboxd, FilmAffinity) que a veces
+// catálogos externos (Trakt) que a veces
 // solo conocen el imdb_id del item.
 export async function findByImdb(imdbId, signal) {
   const apiKey = getApiKey()

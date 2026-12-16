@@ -4,6 +4,7 @@ import DownloadsList from '../components/DownloadsList.jsx'
 import { embedStreamPlugin } from '../plugins/builtIn/index.js'
 import { pickLocalVideo, pickLocalSubtitle, playLocalFile } from '../utils/exoPlayer.js'
 import { isAndroidNative, isElectron } from '../utils/platform.js'
+import { resolveYouTubeStream } from '../utils/youtube.js'
 import { Play, Link2, Plus, Trash2, Clapperboard, Usb, Subtitles, X } from 'lucide-react'
 import EmptyState from '../components/ui/EmptyState.jsx'
 import { getItemSync, setItemSync } from '../utils/storage.js'
@@ -90,7 +91,32 @@ export default function AddStream() {
     }
   }
 
-  const handlePlay = (streamUrl, streamName) => {
+  const handlePlay = async (streamUrl, streamName) => {
+    // YouTube siempre por el extractor (NewPipe/yt-dlp) — nunca iframe.
+    if (/(?:youtube\.com|youtu\.be)\//i.test(streamUrl)) {
+      if (!(isAndroidNative() || isElectron())) {
+        setLocalError('YouTube solo se reproduce con el extractor nativo')
+        return
+      }
+      try {
+        const stream = await resolveYouTubeStream(streamUrl)
+        if (stream?.url) {
+          setPlaying({
+            url: stream.url,
+            streamType: stream.streamType || 'mp4',
+            name: streamName || 'YouTube',
+            quality: stream.quality || 'Auto',
+            subtitles: stream.subtitles,
+            _refreshUrl: async () => (await resolveYouTubeStream(streamUrl, { force: true }))?.url || null,
+          })
+          return
+        }
+        setLocalError('No se pudo resolver el vídeo de YouTube')
+      } catch (e) {
+        setLocalError(`Error al resolver YouTube: ${e?.message || 'desconocido'}`)
+      }
+      return
+    }
     const resolved = embedStreamPlugin.resolveEmbed(streamUrl)
     setPlaying({
       url: resolved,

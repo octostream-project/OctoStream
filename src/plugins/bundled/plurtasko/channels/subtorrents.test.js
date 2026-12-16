@@ -37,13 +37,15 @@ const SERIE_HTML = `<h1>Roots</h1><table>
 beforeEach(() => vi.clearAllMocks())
 
 describe('subtorrents channel', () => {
-  it('search parses result rows with quality', async () => {
+  it('search parses result rows with quality and filters noise', async () => {
     fetchHtml.mockResolvedValue(SEARCH_HTML)
     const items = await subtorrents.search({ query: 'matrix' })
-    expect(items).toHaveLength(2)
+    expect(items).toHaveLength(1)
     expect(items[0].name).toBe('Matrix [BRrip]')
     expect(items[0].title).toBe('Matrix')
-    expect(items[1].type).toBe('series')
+    const series = await subtorrents.search({ query: 'roots' })
+    expect(series).toHaveLength(1)
+    expect(series[0].type).toBe('series')
   })
 
   it('getStreams returns direct .torrent links from movie pages', async () => {

@@ -7,6 +7,8 @@ import {
 } from 'lucide-react'
 import OctoLoader from '../components/OctoLoader.jsx'
 import { getJsonSync } from '../utils/storage.js'
+import { httpGetJson } from '../utils/httpClient.js'
+import { sanitizeUrl } from '../utils/sanitizeUrl.js'
 
 const iconMap = {
   film: Film,
@@ -128,11 +130,10 @@ export default function Plugins() {
     setRepoLoading(true)
     setRepoItems([])
     try {
-      const res = await fetch(repoUrl.trim(), {
-        signal: AbortSignal.timeout ? AbortSignal.timeout(15000) : undefined,
-      })
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      const data = await res.json()
+      const safeUrl = sanitizeUrl(repoUrl.trim())
+      if (!safeUrl) throw new Error('URL de repositorio no válida')
+      const data = await httpGetJson(safeUrl, {},
+        AbortSignal.timeout ? AbortSignal.timeout(15000) : undefined)
       const items = Array.isArray(data) ? data : (data.addons || data.plugins || [])
       if (!Array.isArray(items) || items.length === 0) {
         throw new Error('El repositorio no contiene addons')

@@ -1,8 +1,8 @@
 // Selección de archivo dentro de un torrent multi-archivo (fileIdx al estilo
 // Peerflix): los packs de temporada llevan un .mkv por episodio y los torrents
-// de película suelen traer samples/extras. Sin elegir archivo, el debrid baja
-// el torrent entero (más lento de cachear), hay que desbloquear un link por
-// fichero y se puede acabar reproduciendo el episodio equivocado.
+// de película suelen traer samples/extras. Sin elegir archivo, el motor P2P
+// baja piezas del torrent entero (más ancho de banda) y se puede acabar
+// reproduciendo el episodio equivocado.
 
 const VIDEO_EXT = /\.(?:mkv|mp4|m4v|avi|wmv|mov|ts|webm|mpg|mpeg)$/i
 const SAMPLE_JUNK = /\b(?:sample|trailer|extra|bonus|deleted\.scene|behind\.the\.scenes)\b/i
@@ -22,6 +22,21 @@ function episodePatterns(season, episode) {
       new RegExp(`\\b0*${e}(?!\\d)\\s*-\\s*`, 'i'),
     ] : []),
   ]
+}
+
+// Variante estricta para auto-pick en reproducción: devuelve el archivo que
+// matchea el episodio pedido o null si no hay coincidencia — sin el fallback
+// de "vídeo más grande", que no es suficientemente seguro para saltarse el
+// picker manual.
+export function matchEpisodeEntry(entries, { season, episode } = {}) {
+  if (!Array.isArray(entries) || !entries.length) return null
+  const videos = entries.filter(f => VIDEO_EXT.test(f.name || '') && !SAMPLE_JUNK.test(f.name || ''))
+  const pats = episodePatterns(season, episode)
+  if (!pats.length) return null
+  const match = videos.filter(f => pats.some(p => p.test(f.name || '')))
+  if (!match.length) return null
+  match.sort((a, b) => (b.size || 0) - (a.size || 0))
+  return match[0]
 }
 
 // entries: [{ name, size, id? }]. Devuelve el subconjunto a usar (normalmente

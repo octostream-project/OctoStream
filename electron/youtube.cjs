@@ -7,7 +7,7 @@ const https = require('https')
 
 let ytdlpResolver = null
 let proxyAgentFor = null // (url) => agent | undefined — lo inyecta main.cjs
-let proxyUrlFor = null // () => Promise<string> — HTTP CONNECT activo de Aether/VPS
+let proxyUrlFor = null // () => Promise<string> — HTTP CONNECT activo de Aether
 
 function init({ resolver, agentFor, proxyUrl }) {
   ytdlpResolver = resolver
@@ -22,7 +22,7 @@ function ytdlpPath() {
 }
 
 async function runYtDlp(args, timeoutMs = 90000) {
-  if (!proxyUrlFor) throw new Error('Proxy WARP/VPS de YouTube no configurado')
+  if (!proxyUrlFor) throw new Error('Proxy WARP de YouTube no configurado')
   const proxyUrl = await proxyUrlFor()
   return new Promise((resolve, reject) => {
     // Resolver y reproducir con el mismo egress: las URLs de googlevideo
@@ -126,7 +126,7 @@ async function searchMore({ query, nextPage }) {
 // Sugerencias: igual que búsqueda y reproducción, usa el proxy activo.
 async function suggest({ query }) {
   const target = `https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&q=${encodeURIComponent(query)}`
-  if (!proxyUrlFor) throw new Error('Proxy WARP/VPS de YouTube no configurado')
+  if (!proxyUrlFor) throw new Error('Proxy WARP de YouTube no configurado')
   await proxyUrlFor()
   return new Promise((resolve, reject) => {
     const agent = proxyAgentFor ? proxyAgentFor(target) : undefined

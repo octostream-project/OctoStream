@@ -385,6 +385,7 @@ export const esLanguagePlugin = createPlugin(
         'sports.other': 'Otros',
         'sports.no_plugin': 'No hay plugin de deportes instalado',
         'sports.no_stream': 'No se encontró stream para este evento',
+        'sports.not_started': 'El partido aún no ha empezado',
         'sports.load_error': 'Error al cargar los deportes',
         'sports.matches': 'partidos',
         'sports.finished': 'FINALIZADO',

@@ -12,6 +12,7 @@
 import { createPlugin, PluginManifest, CONTENT_TYPES } from '../../base.js'
 import { logWarn } from '../../../utils/logger.js'
 import { httpGetText, httpGetJson, shortSignal } from '../../../utils/httpClient.js'
+import { retryWithExitRotation } from '../../../utils/warpStatus.js'
 import { isAndroidNative } from '../../../utils/platform.js'
 import { parseSchedule, extractLiveLiveUrl, catalogFor, eventId, eventKeyNoLeague, sofaSportFor, sortLinks, isGenericLabel, usableLinks, stripIcons, circularKickoffUtc, rewriteToPlayer } from './parse.js'
 import { resolveChannelStream, channelIdFromUrl, RESOLVER_UA } from './resolvechain.js'
@@ -125,7 +126,7 @@ async function resolveBase(signal) {
     }
     throw new Error('no dlive domain reachable (wv)')
   }
-  try {
+  const attempt = async () => {
     let base = null
     if (isAndroidNative() && Date.now() < wvFirstUntil) {
       base = await tryWebView().catch(() => null)
@@ -139,6 +140,13 @@ async function resolveBase(signal) {
       }
     }
     if (!base) throw new Error('no dlive domain reachable')
+    return base
+  }
+  try {
+    // Si todos los dominios fallan con el túnel arriba, la IP de salida
+    // puede estar quemada (bloqueo LaLiga por rango CF): rotar el egress
+    // y repetir la sonda una vez antes de rendirse.
+    const base = await retryWithExitRotation(attempt, { signal })
     baseCache = { ts: Date.now(), base }
     return base
   } catch (e) {
@@ -315,6 +323,30 @@ const DEMBED_EDGE_RE = /const\s+EDGE\s*=\s*"(https?:\/\/[^"\s]+)"/
 const DEMBED_CHANNEL_RE = /const\s+CHANNEL\s*=\s*"([^"\s]+)"/
 const IFRAME_RE = /<iframe[^>]+id="thatframe"[^>]+src="([^"]+)"|<iframe[^>]+src="([^"]+)"[^>]*>/i
 
+// Mirror tvnow247 (port del fork pkwesi709/daddylive-stream-resolver):
+// GET /api/resolve-dlstream/<channelId> → { m3u8, proxyPlaylistUrl,
+// proxyPlayerUrl, referer }. Devuelve el MISMO feed DaddyLive proxyado —
+// los segmentos /api/proxy/seg?token&u=<cdn real .ts> redirigen 302 a
+// cdn.tvnow247.today con MPEG-TS real (verificado 2026-12-14). Una sola
+// llamada, sin cadena de iframes ni Turnstile, y el dominio resuelve en
+// ISPs que ya bloquean thedaddy.li/dembed.st por DNS. proxyPlayerUrl es
+// el player del proveedor servido por su proxy → fallback embed que
+// funciona aun con thedaddy.li bloqueado por DNS en el dispositivo.
+const TVNOW_RESOLVE = 'https://chat.cfbu247.sbs/api/resolve-dlstream/'
+
+async function resolveTvnow(chanId, signal) {
+  try {
+    const res = await httpGetText(TVNOW_RESOLVE + encodeURIComponent(chanId), UA, shortSignal(signal, 8000))
+    const data = JSON.parse(res)
+    const url = data?.m3u8 || data?.proxyPlaylistUrl
+    if (!url || !/^https?:\/\//.test(url)) return null
+    return { url, referer: data.referer || null, playerUrl: data.proxyPlayerUrl || null }
+  } catch (e) {
+    if (e?.name === 'AbortError') throw e
+    return null
+  }
+}
+
 async function resolveDembedChain(playerUrl, signal) {
   try {
     const pageHtml = await httpGetText(playerUrl, UA, shortSignal(signal, 8000))
@@ -404,16 +436,53 @@ async function resolveEventStreams(item, signal) {
     // como último recurso vía relay. Presupuesto total ~25s (la cadena más
     // profunda son ~4 fetches encadenados con timeout de 7s).
     const chanId = channelIdFromUrl(link.url) || channelIdFromUrl(playerUrl)
+    // Presupuesto por enlace: la carrera multi-player (~25s) seguida de la
+    // cadena dembed en serie podía superar los 45s del manager — el abort se
+    // llevaba por delante TODO el lote (incluido el tvnow ya resuelto en
+    // ~1s). Con señal propia el enlace muere a los 30s y el resto sobrevive.
+    const jobSignal = shortSignal(signal, 30000)
+    // Mirror tvnow247: una sola llamada → HLS proxy del feed DaddyLive
+    // (ver cabecera de resolveTvnow). Corre en paralelo a la cadena
+    // multi-player — resuelve en ~1s frente a los ~25s de la cadena.
+    const tvnowJob = chanId ? resolveTvnow(chanId, jobSignal).catch(() => null)
+      : Promise.resolve(null)
+    // La cadena dembed corre en paralelo desde el inicio: en hosts muertos
+    // falla rápido y en vivos está lista cuando la carrera acaba.
+    const dembedJob = /watch\.php|\/stream\/|watchextra|watchplus|\/plus\b/i.test(playerUrl)
+      ? resolveDembedChain(playerUrl, jobSignal).catch(() => null)
+      : Promise.resolve(null)
     let resolved = null
     if (chanId && baseCache?.base) {
       try {
         resolved = await withHardTimeout(
-          resolveChannelStream(baseCache.base, chanId, shortSignal(signal, 25000)),
-          27000, signal)
+          resolveChannelStream(baseCache.base, chanId, shortSignal(jobSignal, 25000)),
+          27000, jobSignal)
       } catch (e) {
         if (e?.name === 'AbortError') throw e
         resolved = null
       }
+    }
+    const tvnow = await tvnowJob
+    const tvnowDirect = tvnow && {
+      name,
+      title: 'Directo',
+      url: tvnow.url,
+      referer: tvnow.referer || undefined,
+      headers: tvnow.referer ? { Referer: tvnow.referer } : undefined,
+      streamType: 'hls',
+      lang,
+      isLive: true,
+      _noCache: true,
+    }
+    const tvnowEmbed = tvnow?.playerUrl && {
+      name,
+      title: 'DLive · Web',
+      url: tvnow.playerUrl,
+      streamType: 'embed',
+      lang,
+      isLive: true,
+      _noCache: true,
+      _wvPlayback: true,
     }
     if (resolved && resolved.family !== 'dembed') {
       slots[i] = {
@@ -428,7 +497,8 @@ async function resolveEventStreams(item, signal) {
         isLive: true,
         _noCache: true,
       }
-      embedExtras.push({
+      if (tvnowDirect) embedExtras.push({ ...tvnowDirect, title: 'Directo · Alt' })
+      embedExtras.push(tvnowEmbed || {
         name,
         title: 'DLive · Web',
         url: playerUrl,
@@ -443,40 +513,21 @@ async function resolveEventStreams(item, signal) {
     }
     const chain = resolved && resolved.family === 'dembed'
       ? { url: resolved.url, edge: resolved.edge, slug: resolved.slug, referer: resolved.referer }
-      : (/watch\.php|\/stream\/|watchextra|watchplus|\/plus\b/i.test(playerUrl)
-        ? await resolveDembedChain(playerUrl, signal)
-        : null)
-    if (chain) {
-      slots[i] = {
-        name,
-        title: 'Directo',
-        url: chain.url,
-        referer: chain.referer,
-        headers: { Referer: chain.referer },
-        streamType: 'hls',
-        lang,
-        isLive: true,
-        _noCache: true,
-        _viaRelay: true,
-      }
-      // El relay dembed depende del minteo de tokens que hoy está tras
-      // Turnstile — el embed WebView (navegador real, pasa Turnstile solo)
-      // es aquí el respaldo importante, no un extra opcional.
-      embedExtras.push({
-        name,
-        title: 'DLive · Web',
-        url: playerUrl,
-        referer: baseCache?.base ? baseCache.base + '/' : undefined,
-        streamType: 'embed',
-        lang,
-        isLive: true,
-        _noCache: true,
-        _wvPlayback: true,
-      })
-      return
+      : await dembedJob
+    const relayStream = chain && {
+      name,
+      title: 'Directo',
+      url: chain.url,
+      referer: chain.referer,
+      headers: { Referer: chain.referer },
+      streamType: 'hls',
+      lang,
+      isLive: true,
+      _noCache: true,
+      _viaRelay: true,
     }
     const wvPlayback = /watch\.php|\/stream\/|watchextra|watchplus|\/plus\b|daddy\.php|premiumtv/i.test(playerUrl)
-    slots[i] = {
+    const fallbackEmbed = tvnowEmbed || {
       name,
       title: 'DLive · Web',
       url: playerUrl,
@@ -487,8 +538,21 @@ async function resolveEventStreams(item, signal) {
       _noCache: true,
       _wvPlayback: wvPlayback || undefined,
     }
+    if (tvnowDirect || relayStream) {
+      // tvnow gana al relay dembed: es un proxy del mismo feed que no
+      // depende del minteo de tokens (hoy tras Turnstile/edge caído).
+      slots[i] = tvnowDirect || relayStream
+      if (tvnowDirect && relayStream) embedExtras.push({ ...relayStream, title: 'Directo · Alt' })
+      // El embed por el proxy de tvnow sigue funcionando aunque el
+      // dispositivo tenga thedaddy.li/dembed.st bloqueado por DNS.
+      embedExtras.push(fallbackEmbed)
+      return
+    }
+    slots[i] = fallbackEmbed
   })
-  await Promise.all(jobs)
+  // allSettled: un enlace abortado por su propio presupuesto (o por el abort
+  // del manager) no debe arrastrar los resultados ya colocados de los demás.
+  await Promise.allSettled(jobs)
   const streams = [...slots.filter(Boolean), ...embedExtras]
   for (const s of streams) {
     if (s.name === null) s.name = `DLive · Enlace ${++genericIdx}`
@@ -559,6 +623,14 @@ export const dliveFactory = (config) => {
         return null
       }
     },
+
+    // Las cadenas de resolución multi-link presupuestan ~27s por canal —
+    // el timeout global de getStreams (15s) abortaba antes y el evento
+    // devolvía 0 fuentes pese a estar en directo. 45s: en frío se paga el
+    // descubrimiento de dominio (sonda + schedule) además de los enlaces —
+    // con 30s abortaba justo en el límite (medido: 30008ms → 0 fuentes;
+    // caliente ~18s → 14 fuentes).
+    streamsTimeoutMs: 45000,
 
     async getStreams({ id, signal }) {
       if (!String(id).startsWith('dlive:')) return []

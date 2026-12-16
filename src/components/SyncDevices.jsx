@@ -6,7 +6,6 @@ import OctoLoader from './OctoLoader.jsx'
 import Modal from './ui/Modal.jsx'
 import { getSyncServer, getDiscovered, scanDevices, pullSync, pushSync, forgetTokens } from '../utils/remotePlay.js'
 import { mergeRemoteData, localSyncPayload, previewRemoteSync, SYNC_CATEGORIES, loadSyncCategories, saveSyncCategories } from '../utils/syncMerge.js'
-import { logAdKeyPropagation } from '../plugins/bundled/alldebrid.js'
 import { getItemSync, setItemSync } from '../utils/storage.js'
 
 // Panel de sincronización LAN (estilo LocalSend): los demás OctoStream de la
@@ -257,11 +256,6 @@ export default function SyncDevices() {
         setMessage('El otro dispositivo rechazó el emparejamiento.')
         return
       }
-      // Auditoría: la clave AllDebrid viajó en este envío si 'accounts' va
-      // activa — queda registrado a qué dispositivo se entregó.
-      if ((syncCats || []).includes('accounts')) {
-        logAdKeyPropagation(dev?.alias || dev?.ip || dev?.deviceId)
-      }
       setMessage('Descargando los datos del otro dispositivo...')
       const remoteData = await pullSync(url, dev)
       if (remoteData === 'denied') {
@@ -361,7 +355,7 @@ export default function SyncDevices() {
           ))}
         </div>
         <p className="text-xs text-dark-500 mt-3">
-          «Cuentas y claves» y «Ajustes» pueden incluir credenciales/API (AllDebrid, HDFull, WARP/VPS…): actívalas solo con dispositivos tuyos.
+          «Cuentas y claves» y «Ajustes» pueden incluir credenciales/API (DixMax, TMDB…): actívalas solo con dispositivos tuyos.
         </p>
       </div>
 

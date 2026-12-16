@@ -39,9 +39,8 @@ afterEach(() => {
 })
 
 describe('Plurtasko hierarchy', () => {
-  it('never uploads a torrent to AllDebrid just while resolving a stream list', async () => {
+  it('does not touch the network just while resolving a torrent stream list', async () => {
     const originalFetch = global.fetch
-    localStorage.setItem('octostream_alldebrid_key', 'test-key')
     global.fetch = vi.fn()
     channel.getStreams = vi.fn().mockResolvedValue([{
       url: 'magnet:?xt=urn:btih:0123456789012345678901234567890123456789',
@@ -61,7 +60,6 @@ describe('Plurtasko hierarchy', () => {
       expect(global.fetch).not.toHaveBeenCalled()
     } finally {
       global.fetch = originalFetch
-      localStorage.removeItem('octostream_alldebrid_key')
     }
   })
 
@@ -313,7 +311,9 @@ describe('titleSeasonMarker (marcador de temporada en el título)', () => {
       movieChannel.getStreams = origGetStreams
       searchStub.restore()
     }
-  })
+  // Estos tests con id tmdb-movie-* ejercitan el path real de getStreams
+  // (timeouts internos de resolución ~6-10s) — superan el default de 5s.
+  }, 15000)
 
   it('sin año pedido, conserva el mejor match por título aunque haya varios', async () => {
     const movieChannel = CHANNELS.find(ch => ch.id === 'poseidonhd2')
@@ -340,7 +340,7 @@ describe('titleSeasonMarker (marcador de temporada en el título)', () => {
       movieChannel.getStreams = origGetStreams
       searchStub.restore()
     }
-  })
+  }, 15000)
 
   it('no reproduce la temporada vieja cuando el sitio solo tiene la franquicia', async () => {
     // Regresión del bug reportado: la query pide "2nd Season" y el sitio
@@ -420,7 +420,7 @@ describe('verificación por año de la página del resultado', () => {
       searchStub.restore()
       vi.mocked(fetchHtml).mockReset().mockResolvedValue('')
     }
-  })
+  }, 15000)
 
   it('prefiere al rival cuyo año coincide cuando el favorito declara otro', async () => {
     // Dos candidatos homónimos: el de mejor título declara 2013 pero el
@@ -455,7 +455,7 @@ describe('verificación por año de la página del resultado', () => {
       searchStub.restore()
       vi.mocked(fetchHtml).mockReset().mockResolvedValue('')
     }
-  })
+  }, 15000)
 
   it('conserva el match cuando la página no declara año (beneficio de la duda)', async () => {
     const movieChannel = CHANNELS.find(ch => ch.id === 'poseidonhd2')

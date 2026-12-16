@@ -74,6 +74,10 @@ public class WebViewScraperPlugin extends Plugin {
         scraperView.setVisibility(View.INVISIBLE);
         root.addView(scraperView, lp);
         scraperView.setWebViewClient(new WebViewClient());
+        // Anti-leak compartido: el proxy de WebView es global de la app pero
+        // WebRTC (STUN/TURN UDP) lo ignora — una página scrapeada con
+        // RTCPeerConnection filtraría la IP real al host objetivo.
+        com.octostream.cloudproxy.CloudProxyPlugin.applyAntiLeak(scraperView, true);
     }
 
     private void startScrape(PluginCall call, String url, int timeoutMs) {

@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom'
 import { Star, Play, Tv } from 'lucide-react'
 import { useStore } from '../store/useStore.js'
 import { isAllowedInProfile } from '../utils/profiles.js'
+import { httpGetBlob } from '../utils/httpClient.js'
 
 // Cache de blobs para pósters de AniList (evitan re-fetch con hotlink-block).
 // LRU acotado: sin límite ni revokeObjectURL las URLs blob se acumulaban
@@ -45,12 +46,19 @@ function Poster({ item }) {
       return
     }
     try {
-      const response = await fetch(src, {
-        referrerPolicy: 'no-referrer',
-        signal: AbortSignal.timeout ? AbortSignal.timeout(15000) : undefined,
-      })
-      if (!response.ok) throw new Error(String(response.status))
-      const objectUrl = URL.createObjectURL(await response.blob())
+      const data = await httpGetBlob(src, {},
+        AbortSignal.timeout ? AbortSignal.timeout(15000) : undefined)
+      // CapacitorHttp devuelve el blob como base64; en web/Electron es un Blob.
+      let blob
+      if (typeof data === 'string') {
+        const bin = atob(data)
+        const bytes = new Uint8Array(bin.length)
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+        blob = new Blob([bytes])
+      } else {
+        blob = data
+      }
+      const objectUrl = URL.createObjectURL(blob)
       cachePoster(src, objectUrl)
       setSrc(objectUrl)
     } catch {

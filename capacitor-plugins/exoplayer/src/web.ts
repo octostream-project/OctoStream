@@ -92,6 +92,10 @@ export class ExoPlayerWeb extends WebPlugin implements ExoPlayerPlugin {
     throw new Error('importConfig is only available on Android')
   }
 
+  async writeAutoBackup(_options: { content: string }): Promise<{ saved: boolean; filename?: string }> {
+    throw new Error('writeAutoBackup is only available on Android')
+  }
+
   async readTextFile(_options: { uri: string }): Promise<{ text: string }> {
     throw new Error('readTextFile is only available on Android')
   }

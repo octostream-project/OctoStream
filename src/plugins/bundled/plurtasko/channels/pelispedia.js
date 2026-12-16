@@ -220,9 +220,9 @@ export const pelispedia = {
     return streams
   },
 
-  async search({ query, type }) {
+  async search({ query, type, signal }) {
     const url = `${HOST}?s=${encodeURIComponent(query)}`
-    const rawHtml = await fetchHtml(url)
+    const rawHtml = await fetchHtml(url, signal)
     const items = []
 
     // Extract articles (each contains a content link with title)

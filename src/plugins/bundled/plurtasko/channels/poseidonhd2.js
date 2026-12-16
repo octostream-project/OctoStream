@@ -67,7 +67,11 @@ function parsePlayerOptions(html, signal) {
       const quality = findSingleMatch(opt, '<span>[^<]*<span>([^<]*)</span>')
       for (const l of findMultipleMatches(opt, 'data-tr="([^"]+)"[\\s\\S]*?<span>([\\s\\S]*?)</span>')) {
         const url = l[1]
-        let srv = (l[2] || '').replace(/<!-- -->/g, '').replace(/<[^>]+>/g, '').trim().toLowerCase()
+        // El span trae "1. voesx - hd" (numeración + calidad): quedarse solo
+        // con el nombre del servidor.
+        let srv = (l[2] || '').replace(/<!-- -->/g, '').replace(/<[^>]+>/g, '')
+          .replace(/^\d+\.\s*/, '').replace(/\s*-\s*(hd|sd|cam|4k|1080p?|720p?)\s*$/i, '')
+          .trim().toLowerCase()
         if (!srv || SKIP_SRV.has(srv)) continue
         srv = SRV_MAP[srv] || srv
         const embed = absoluteUrl(url, HOST)
@@ -145,14 +149,22 @@ export const poseidonhd2 = {
       const episodes = []
       const seasonNums = findMultipleMatches(html, '<option value="(\\d+)"').map(m => parseInt(m[1], 10)).filter(Boolean)
       const seasons = seasonNums.length ? seasonNums : [1]
-      for (const s of seasons) {
+      // Las temporadas son independientes: se piden en paralelo (antes una
+      // por una — una serie de 10 temporadas pagaba 9 viajes en serie).
+      const seasonPages = await Promise.all(seasons.map(async (s) => {
         // Los episodios de cada temporada se cargan al cambiar el select;
         // el JSON del SSR lleva al menos la temporada 1. Pedimos /temporada/S
         // cuando hace falta.
-        let pageHtml = html
         if (s !== 1 && seasons.length > 1) {
-          pageHtml = cleanHtml(await fetchHtml(`${url.replace(/\/+$/, '')}/temporada/${s}`)) || html
+          // Si falla o viene vacía se omite la temporada: caer a `html` (la
+          // temporada 1) fabricaba episodios con el número de temporada mal.
+          return cleanHtml(await fetchHtml(`${url.replace(/\/+$/, '')}/temporada/${s}`).catch(() => '')) || ''
         }
+        return html
+      }))
+      for (const [si, s] of seasons.entries()) {
+        const pageHtml = seasonPages[si]
+        if (!pageHtml) continue
         for (const m of findMultipleMatches(pageHtml, '"title":"([^"]*)"[\\s\\S]*?"number":(\\d+)[\\s\\S]*?"image":"([^"]*)"')) {
           const epNum = parseInt(m[2], 10)
           if (!epNum) continue

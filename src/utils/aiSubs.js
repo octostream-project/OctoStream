@@ -73,7 +73,7 @@ function mediaKey(meta) {
   if (meta?.imdbId) {
     return `${meta.imdbId}:${meta.season || 0}:${meta.episode || 0}`
   }
-  // Solo URIs estables: las URLs debrid/torrent firmadas rotan entre sesiones.
+  // Solo URIs estables: las URLs de torrent firmadas rotan entre sesiones.
   const u = String(meta?.url || '')
   return /^(content|file):\/\//.test(u) ? `file:${u}` : null
 }

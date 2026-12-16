@@ -4,6 +4,7 @@ import { UA, normKey, tlog, twarn, unproxied } from './constants.js'
 import { fetchJson, fetchText, httpPostJson, httpPostText } from './http.js'
 import { getRtveHls, getU7d } from './data.js'
 import { logWarn } from '../../../utils/logger.js'
+import { resolveYouTubeStream } from '../../../utils/youtube.js'
 
 function resolveRtveHls(ch, rtveMap) {
   const chid = String(ch.id || '')
@@ -146,6 +147,26 @@ async function resolveGetUrl(ch) {
       Referer: origin + '/',
       ...(ch.headers || {}),
     })
+    // Patrón explícito del canal (radio: p.ej. COPE lista la URL mp3 dentro
+    // de un .m3u). Viene URL-encoded en el JSON; si casa, gana al genérico.
+    if (ch.patron) {
+      try {
+        const re = new RegExp(decodeURIComponent(String(ch.patron)))
+        const pm = text.match(re)
+        const pu = pm?.[1] || pm?.[0]
+        if (pu && /^https?:\/\//.test(pu)) {
+          return { url: pu, streamType: /\.m3u8?\b/i.test(pu) ? 'hls' : 'mp4', quality: 'LIVE', headers: ch.headers }
+        }
+        // Patrón que captura un TOKEN, no una URL (7RM: el JSON lleva
+        // baseurl=playlist.m3u8?auth_token= y el patron extrae el JWT de la
+        // página). Sin esta unión el canal nunca resolvía — el capture no
+        // era http y el scrape genérico de m3u8 no encontraba nada.
+        if (pu && ch.baseurl && /^https?:\/\//.test(ch.baseurl)) {
+          const full = ch.baseurl + pu
+          return { url: full, streamType: 'hls', quality: 'LIVE', headers: ch.headers }
+        }
+      } catch { /* patrón inválido → flujo genérico */ }
+    }
     try {
       const json = JSON.parse(text)
       const jsonStr = JSON.stringify(json)
@@ -157,6 +178,60 @@ async function resolveGetUrl(ch) {
     return null
   } catch (e) {
     twarn('[TDT Spain] geturl error:', e?.message, url.substring(0, 80))
+    return null
+  }
+}
+
+// stream2: aurora.enhanced.live (Marca/Enhanced). Flujo: GET urltoken → JWT →
+// GET {url}{idtoken} con Bearer → JSON con el manifest. Hoy DMAX está muerto
+// ("ha dejado de emitir directos") pero el resolver queda para futuros
+// canales del mismo tipo.
+async function resolveAurora(ch) {
+  const attrs = ch.atributtes || {}
+  const base = String(ch.url || '')
+  const idtoken = attrs.idtoken || ''
+  const urltoken = attrs.urltoken || ''
+  if (!base || !idtoken || !urltoken) return null
+  const hdr = { 'User-Agent': UA, ...(ch.headers || {}) }
+  try {
+    const t = await fetchJson(urltoken, hdr)
+    const token = t?.data?.attributes?.token
+    if (!token) return null
+    const url = base.endsWith('/') ? base + idtoken : base + '/' + idtoken
+    const res = await fetchJson(url, { ...hdr, Authorization: 'Bearer ' + token }).catch(() => null)
+    const txt = JSON.stringify(res || {})
+    const m = txt.match(/https?:\/\/[^"'\\ ]*\.m3u8[^"'\\ ]*/) || txt.match(/https?:\/\/[^"'\\ ]*\.mpd[^"'\\ ]*/)
+    if (!m) return null
+    const u = unproxied(m[0])
+    return { url: u, streamType: /\.mpd/i.test(u) ? 'dash' : 'hls', quality: 'LIVE', headers: hdr }
+  } catch (e) {
+    twarn('[TDT Spain] stream2 error:', e?.message, base.substring(0, 60))
+    return null
+  }
+}
+
+// stream14: Mediastream (Aragón TV). El streamtype trae la plantilla completa:
+// POST GraphQL (datosurltoken con $idcanal) → patron extrae accessToken →
+// playlist eu.mdstrm.com/live-stream-playlist/$idcanal.m3u8?access_token=…
+async function resolveMediastream(ch, streamTypes) {
+  const def = streamTypes.stream14 || {}
+  const attrs = def.atributtes || {}
+  const idCanal = String(ch.url || '')
+  if (!idCanal) return null
+  const urltoken = attrs.urltoken || 'https://eu.next.mediastream.co/graphql'
+  const hdr = { 'User-Agent': UA, 'Content-Type': 'application/json', ...(def.headers || {}) }
+  try {
+    const body = decodeURIComponent(attrs.datosurltoken || '').replace(/\$idcanal/g, idCanal)
+    if (!body) return null
+    const text = await httpPostText(urltoken, body, hdr)
+    const pat = attrs.patron ? decodeURIComponent(attrs.patron) : '"accessToken"\\s*:\\s*"([^"]+)"'
+    const tok = text.match(new RegExp(pat))?.[1]
+    if (!tok) return null
+    const playlist = (attrs.baseurl || 'https://eu.mdstrm.com/live-stream-playlist/$idcanal.m3u8?access_token=$idtoken')
+      .replace('$idcanal', idCanal).replace('$idtoken', tok)
+    return { url: playlist, streamType: 'hls', quality: 'LIVE', headers: { 'User-Agent': UA } }
+  } catch (e) {
+    twarn('[TDT Spain] stream14 error:', e?.message, idCanal)
     return null
   }
 }
@@ -202,8 +277,45 @@ export async function resolveLiveStream(ch, cache) {
       return null
     }
   }
+  if (st === 'stream14') {
+    return await resolveMediastream(ch, cache.streamTypes)
+  }
+  if (st === 'stream2') {
+    return await resolveAurora(ch)
+  }
+  if (st === 'youtube') {
+    try {
+      let videoUrl = url
+      // URLs de canal en directo (@handle/live, /channel/…/live) no son un
+      // videoId: NewPipe las rechaza. La app oficial saca el vídeo actual de
+      // la página con patronlive ("videoId":"xxx") — mismo patrón aquí.
+      if (!/(?:watch\?v=|youtu\.be\/|embed\/|shorts\/)[a-zA-Z0-9_-]{6,}/.test(url)) {
+        // ucbcb=1 salta el intersticial de consentimiento GDPR ("Antes de ir
+        // a YouTube") que YouTube sirve a IPs sin cookies — con él la página
+        // real trae el videoId del directo actual.
+        const liveUrl = url + (url.includes('?') ? '&' : '?') + 'ucbcb=1'
+        const html = await fetchText(liveUrl, { 'User-Agent': UA })
+        const vid = html?.match(/"videoId"\s*:\s*"([a-zA-Z0-9_-]{11})"/)?.[1]
+          || html?.match(/[?&]v=([a-zA-Z0-9_-]{11})/)?.[1]
+        if (vid) videoUrl = `https://www.youtube.com/watch?v=${vid}`
+      }
+      const r = await resolveYouTubeStream(videoUrl)
+      if (r?.url) {
+        return { url: r.url, streamType: r.streamType || 'hls', quality: r.quality || 'LIVE', subtitles: r.subtitles }
+      }
+    } catch (e) {
+      logWarn('TDT Spain YouTube resolve failed', String(e?.message || e))
+    }
+    return null
+  }
   if (st === '' || st === 'hls') {
-    if (/^https?:\/\//.test(url)) return { url: unproxied(url), streamType: 'hls', quality: 'LIVE' }
+    if (/^https?:\/\//.test(url)) {
+      // Radio: mp3/aac/icecast son progresivos, no playlists HLS.
+      if (ch.radio && !/\.m3u8?\b/i.test(url)) {
+        return { url, streamType: 'mp4', quality: 'LIVE', headers: ch.headers }
+      }
+      return { url: unproxied(url), streamType: 'hls', quality: 'LIVE' }
+    }
   }
   if (st === 'stream12') {
     try {

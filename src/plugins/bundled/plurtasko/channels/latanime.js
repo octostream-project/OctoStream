@@ -74,8 +74,8 @@ export const latanime = {
     return this._parseItems(html).slice(skip, skip + top)
   },
 
-  async search({ query, type }) {
-    const html = await fetchHtml(`${HOST}buscar?q=${encodeURIComponent(query).replace(/%20/g, '+')}`)
+  async search({ query, type, signal }) {
+    const html = await fetchHtml(`${HOST}buscar?q=${encodeURIComponent(query).replace(/%20/g, '+')}`, signal)
     const items = this._parseItems(html)
     return type && type !== CONTENT_TYPES.ANIME ? items.filter(i => i.type === type) : items
   },

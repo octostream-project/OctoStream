@@ -1,14 +1,15 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
-import { sanitizeUrl } from '../utils/sanitizeUrl.js'
+import { sanitizeUrl, sanitizeHttpUrl } from '../utils/sanitizeUrl.js'
 import { inferStreamType } from '../utils/streamType.js'
 import { parseStreamLang } from '../utils/streamMeta.js'
 import { isAndroidNative, isElectron } from '../utils/platform.js'
+import { resolveYouTubeStream } from '../utils/youtube.js'
 import { setPlayerOpen, markPlayerClosed } from '../utils/tvNavigation.js'
 import {
   playStream, stopPlayback, pausePlayback, resumePlayback, seekTo,
   isExoPlayerAvailable, isDesktopPlayerAvailable, playEmbed, playRelay,
   resolveEmbed, setChannels, setEpisodes, setNextEpisode,
-  setCastRequestListener, setBookmarkRequestListener, setLoadingText, setPlaybackStateListener,
+  setCastRequestListener, setBookmarkRequestListener, setLoadingText, setPlaybackStateListener, setZapListener,
   isMpvEmbedded, mpvOscState, mpvOscMenu, mpvMouse, mpvKey, mpvPip, mpvClick,
   isPlayerActive,
 } from '../utils/exoPlayer.js'
@@ -16,7 +17,6 @@ import { getTorrentEngine } from '../utils/torrentEngine.js'
 import { reserveDownloadsForPlayback } from '../utils/downloadQueue.js'
 import { recordStreamOutcome } from '../utils/streamReliability.js'
 import { resolveEmbed as resolveEmbedJs } from '../plugins/bundled/plurtasko/resolver.js'
-import { unlockLink as adUnlockLink } from '../plugins/bundled/alldebrid.js'
 import { pluginManager } from '../plugins/manager.js'
 import { ExoPlayer } from '@octostream/exo-player'
 import { useStore } from '../store/useStore.js'
@@ -214,7 +214,8 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
   // state variable would be frozen at its initial value (0) in that closure.
   const saveFinalProgress = () => {
     const m = currentMetaRef.current || meta
-    if (!m || m.type === 'live' || m.type === 'channel') return
+    // U7D (grabaciones 7 días) es VOD aunque type='live': guarda progreso.
+    if (!m || (!m.isU7d && (m.type === 'live' || m.type === 'channel'))) return
     const dur = durationRef.current > 0 ? durationRef.current : 0
     // When the episode actually ended, force progress to 100% so the green
     // tick is set even if the last position update was below 97% or the
@@ -371,7 +372,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
     let alternativeAsked = false
     const tryAlternativeOrFail = (msg) => {
       const ask = onRequestAlternativeRef.current
-      if (!ask || alternativeAsked || closedRef.current || cancelled || mode === 'live') {
+      if (!ask || alternativeAsked || closedRef.current || cancelled) {
         setError(msg)
         return
       }
@@ -440,6 +441,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
           setResolvingEmbed(true)
           lastPlayAt = Date.now()
           setPlaybackStateListener(onEmbedState) // stopPlayback() lo limpia
+          setZapListener(onZapChannel)
           return playEmbed(stream.url, title || '', embedReferer, true, embedWaitUntil, stream._wvOnly).then(result => {
             if (embedCancelled) return
             setResolvingEmbed(false)
@@ -467,6 +469,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
           setResolvingEmbed(true)
           lastPlayAt = Date.now()
           setPlaybackStateListener(onEmbedState)
+          setZapListener(onZapChannel)
           return playRelay(ctx.url, ctx.referer || '', title || '', mode === 'live' ? 'live' : 'vod')
             .then(r => {
               if (embedCancelled) return
@@ -519,6 +522,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
         // El resolver visible abre ExoPlayer desde nativo (sin playStream) —
         // el listener debe estar puesto antes de que lleguen sus estados.
         setPlaybackStateListener(onEmbedState)
+        setZapListener(onZapChannel)
 
         // Embeds con CDN bloqueado a no-Chromium (DLive/tiestep): la URL
         // extraída da 403 en ExoPlayer directo — ir directo al relay local
@@ -593,6 +597,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
               title: title || '',
               headers,
               mode: mode === 'live' ? 'live' : 'vod',
+              onZap: onZapChannel,
             }, onEmbedState).then(() => setResolvingEmbed(false)).catch(e => {
               console.warn('[Player] playStream after headless resolve failed:', e?.message)
               openVisibleEmbed()
@@ -658,16 +663,6 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
         try {
           const u = await stream._refreshUrl()
           if (u && u !== stream.url && /^https?:/i.test(u)) return sanitizeUrl(u)
-        } catch { /* noop */ }
-        return null
-      }
-      // Debrid: la URL firmada caduca/4xx — re-desbloquear el
-      // enlace de host original (1fichier…) para obtener una URL fresca.
-      if (stream.originalDebridUrl) {
-        try {
-          const r = await adUnlockLink(stream.originalDebridUrl, { refresh: true })
-          const u = r?.link
-          if (u && u !== stream.url) return sanitizeUrl(u)
         } catch { /* noop */ }
         return null
       }
@@ -824,7 +819,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
         }
       }
 
-      // Solo host — la URL completa puede llevar tokens firmados (debrid, CDNs).
+      // Solo host — la URL completa puede llevar tokens firmados de CDN.
       console.log('[Player] Using native player for', stream.streamType, urlHost(streamUrl))
       console.log('[Player] Headers:', Object.keys(stream.headers || {}).join(', ') || 'none')
       console.log('[Player] closedRef at playStream time:', closedRef.current)
@@ -865,7 +860,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
       if (cancelled) return
       const playArgs = {
         url: streamUrl,
-        // El tipo se deduce de la URL FINAL (post-debrid/post-resolver):
+        // El tipo se deduce de la URL FINAL (post-resolver):
         // el streamType del proveedor puede quedar obsoleto — un .mkv
         // desbloqueado llegaba como 'hls' y ExoPlayer daba 3002.
         streamType: isTorrent ? 'mp4' : inferStreamType(streamUrl, stream.streamType || 'hls'),
@@ -874,11 +869,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
         direct: stream.direct === true || isTorrent,
         // Solo los streams de TV geobloqueados evitan Aether/WARP.
         bypassVpn: stream.bypassVpn === true,
-        // Enlace desbloqueado por debrid (viaDebrid=AllDebrid): sale por el
-        // forward SSH al VPS — la URL quedó IP-bound al desbloquear y el VPS
-        // tiene cuota limitada, así que solo este tráfico lo usa.
-        vps: !!stream.viaDebrid,
-        longBuffering: isTorrent || !!stream.viaDebrid,
+        longBuffering: isTorrent,
         // CDNs rápidos y adaptativos (YouTube/googlevideo): menos buffer
         // inicial → primer frame antes. El ABR de ExoPlayer cubre el resto.
         fastStart: stream.fastStart === true,
@@ -1010,7 +1001,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
         syncPartyState(state)
         if (state.state === 'qualityCapped') {
           // Decoder saturado o rebuffer crónico: en HLS el player ya bajó a
-          // 720p; en progresivo (mp4/mkv debrid) no hay variantes y la
+          // 720p; en progresivo (mp4/mkv) no hay variantes y la
           // única salida real es otra fuente/calidad — avisar por OSD.
           const msg = state.adaptive
             ? 'Calidad limitada a 720p: el dispositivo no llega a esta fuente'
@@ -1064,7 +1055,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
             })
             return
           }
-          if (isHttpError && (stream.originalUrl || stream._fctvItem || stream._refreshUrl || stream.originalDebridUrl) && !reResolveRef.current) {
+          if (isHttpError && (stream.originalUrl || stream._fctvItem || stream._refreshUrl) && !reResolveRef.current) {
             // URL firmada caducada (los CDN devuelven 4xx al refrescar el
             // manifest tras minutos de reproducción): re-resolver y
             // reintentar en el nativo una sola vez.
@@ -1154,7 +1145,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
             // podría descartar el último tramo de progreso.
             if (currentTimeRef.current > 0) {
               const m = currentMetaRef.current || meta
-              if (m?.type !== 'live' && m?.type !== 'channel') {
+              if (m?.isU7d || (m?.type !== 'live' && m?.type !== 'channel')) {
                 updateProgress(m.id, m.type, currentTimeRef.current, durationRef.current || 0,
                   m.season != null ? { season: m.season, episode: m.episode, name: m.episodeName || '' } : null, true)
               }
@@ -1196,7 +1187,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
           // Use currentMetaRef (locked to the playing stream) to avoid saving
           // progress for the NEXT episode when onPlayNext changes meta early.
           const m = currentMetaRef.current || meta
-          if (pos > 0 && m.type !== 'live' && m.type !== 'channel') {
+          if (pos > 0 && (m.isU7d || (m.type !== 'live' && m.type !== 'channel'))) {
             updateProgress(m.id, m.type, pos, dur, m.season != null ? {
               season: m.season, episode: m.episode, name: m.episodeName || '',
             } : null)
@@ -1221,29 +1212,9 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
       // relay local los descifra a hosts espejo firmados como hace la app
       // oficial; si el relay no arranca se intenta el nativo normal.
       const launchPlayback = async () => {
-        // streamType 'debrid' = página del host (1fichier…), no un vídeo:
-        // ExoPlayer la intentaría como HLS y falla al instante. Desbloquear
-        // ANTES de lanzar el player, igual que el re-resolve tras un error.
-        if (android && playArgs.streamType === 'debrid') {
-          let fresh = await resolveFreshStreamUrl()
-          if (!fresh) {
-            const r = await adUnlockLink(stream.originalDebridUrl || stream.url, { refresh: true })
-                .catch(() => null)
-            fresh = r?.link
-          }
-          if (cancelled || closedRef.current) return
-          if (!fresh) {
-            restoreAppDom()
-            setPlayerOpen(false)
-            tryAlternativeOrFail('No se pudo desbloquear el enlace debrid — prueba con otro')
-            return
-          }
-          playArgs.url = fresh
-          playArgs.streamType = inferStreamType(fresh, 'mp4')
-          playArgs.vps = true
-        }
         if (android && stream._viaRelay) {
           setPlaybackStateListener(onPlaybackState)
+          setZapListener(onZapChannel)
           const rr = await playRelay(
             playArgs.url, stream.headers?.Referer || stream.referer || '',
             title || '', mode === 'live' ? 'live' : 'vod').catch(() => null)
@@ -1336,12 +1307,14 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
     if (closedRef.current) return
     if ((meta?.type !== 'live' && meta?.type !== 'channel') || !channels?.length) return
     const resolvedIdx = channelIndex >= 0 ? channelIndex
-      : channels.findIndex(c => (c.name || c.title) === (meta?.name || title))
-        || channels.findIndex(c => {
-          const cn = (c.name || c.title || '').toLowerCase().trim()
+      : (() => {
+          // findIndex devuelve -1 (truthy): no se puede encadenar con ||.
+          const exact = channels.findIndex(c => (c.name || c.title) === (meta?.name || title))
+          if (exact >= 0) return exact
           const mn = (meta?.name || title || '').toLowerCase().trim()
-          return cn && mn && cn === mn
-        })
+          if (!mn) return -1
+          return channels.findIndex(c => (c.name || c.title || '').toLowerCase().trim() === mn)
+        })()
     setChannels({
       channels: channels.map(c => ({
         name: c.name || c.title || '',
@@ -1353,6 +1326,12 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
       })),
       channelIndex: resolvedIdx,
     }).catch(() => {})
+    // El zap del OSD emite channelZap al listener global — hay que asignarlo
+    // aquí también porque no toda reproducción nativa pasó por playStream con
+    // onZap (embed resuelto headless, playRelay, embed promovido por el
+    // nativo): en esas rutas el panel "Canales" aparece pero el zap moría
+    // en un listener null.
+    if (onZapChannel) setZapListener(onZapChannel)
     // Re-empujar estado al OSC embebido cuando la lista llega tarde: el push
     // inicial (en 'ready') sale con canZap=false y EPG vacío. El mensaje es
     // un merge parcial — solo se actualizan los campos enviados.
@@ -1367,7 +1346,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
         canZap: channels.length > 1,
       })
     }
-  }, [channels, channelIndex, meta?.type, meta?.name, meta?.epgNow, meta?.epgNext, meta?.epgStart, meta?.epgEnd, title])
+  }, [channels, channelIndex, meta?.type, meta?.name, meta?.epgNow, meta?.epgNext, meta?.epgStart, meta?.epgEnd, title, onZapChannel])
 
   // Empujar la lista de episodios al player nativo si llega/cambia después de
   // empezar la reproducción (mismo patrón que setChannels). `season` mantiene
@@ -1897,7 +1876,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
 
       {webEmbed && isEmbed && (
         <iframe
-          src={sanitizeUrl(stream.url)}
+          src={sanitizeHttpUrl(stream.url)}
           className="w-full h-full"
           onLoad={() => setLoading(false)}
           allowFullScreen
@@ -1952,7 +1931,11 @@ export default function VideoPlayer(props) {
   const { stream, title, onClose, mode } = props
   const isElectronEnv = !!window.octostream?.isElectron
   const isEmbedStream = !!stream && (stream.streamType === 'embed' || stream.streamType === 'iframe')
-  const canResolve = isElectronEnv && isEmbedStream && !!window.octostream?.embed?.resolve
+  // YouTube nunca en iframe: siempre por el extractor (NewPipe Android /
+  // yt-dlp Electron). Cubre enlaces embed de cualquier procedencia.
+  const isYouTubeEmbed = isEmbedStream && /(?:youtube\.com|youtu\.be)\//i.test(String(stream?.url || ''))
+  const needsExtract = isYouTubeEmbed && (isAndroidNative() || isElectronEnv)
+  const canResolve = (isElectronEnv && isEmbedStream && !!window.octostream?.embed?.resolve) || needsExtract
   // resolution: {for: stream, stream: resolvedStream|null} — keyed por el
   // stream de entrada así el estado se deriva sin setState síncrono.
   const [resolution, setResolution] = useState(null)
@@ -1970,6 +1953,23 @@ export default function VideoPlayer(props) {
     const waitUntil = kickoff > Date.now() ? kickoff + 90 * 60 * 1000 : 0
 
     ;(async () => {
+      // 0) YouTube por extractor — la única vía permitida para youtube.com.
+      if (needsExtract) {
+        try {
+          const r = await resolveYouTubeStream(url)
+          if (cancelled) return
+          if (r?.url) {
+            setResolution({ for: stream, stream: {
+              ...stream, url: r.url,
+              streamType: r.streamType || inferStreamType(r.url) || 'hls',
+              subtitles: r.subtitles, headers: {},
+            } })
+            return
+          }
+        } catch { /* fallthrough */ }
+        if (!cancelled) onClose?.()
+        return
+      }
       // 1) Resolver headless — el equivalente del resolveEmbed de Android.
       let res = null
       try { res = await resolveEmbed(url, 15000, referer) } catch { /* fallthrough */ }
@@ -2041,7 +2041,7 @@ export default function VideoPlayer(props) {
         relayIdRef.current = null
       }
     }
-  }, [stream, canResolve, mode, onClose, title])
+  }, [stream, canResolve, needsExtract, mode, onClose, title])
 
   if (canResolve && resolving && !resolvedStream) {
     return (

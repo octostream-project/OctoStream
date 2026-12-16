@@ -4,7 +4,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, postHtml, decodeEntities, absoluteUrl } from '../http.js'
-import { findSingleMatch, findMultipleMatches, normalizeServer } from '../scraper.js'
+import { findSingleMatch, findMultipleMatches, normalizeServer, matchesQueryLoose } from '../scraper.js'
 import { detectLangFromText } from '../meta.js'
 
 const HOST = 'https://jkanime.net/'
@@ -395,7 +395,10 @@ export const jkanime = {
         pluginId: 'plurtasko',
       })
     }
-    return items
+    // /buscar/ devuelve resultados relacionados sin filtrar por query —
+    // podar ruido. Fallback a todo si el sitio filtró en otro idioma/alias.
+    const filtered = items.filter(it => matchesQueryLoose(query, it.title))
+    return filtered.length ? filtered : items
   },
 
   // Últimos episodios publicados: portada de jkanime.net, tarjetas

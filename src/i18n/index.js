@@ -1,19 +1,15 @@
 import { useSyncExternalStore } from 'react'
+import { setItemSync } from '../utils/storage.js'
 import { esLanguagePlugin } from '../plugins/languages/es.js'
-import { enLanguagePlugin } from '../plugins/languages/en.js'
-import { getItemSync, setItemSync } from '../utils/storage.js'
 
 const esPack = esLanguagePlugin.getLanguagePack()
-const enPack = enLanguagePlugin.getLanguagePack()
 
 const languagePacks = {
   es: esPack,
-  en: enPack,
 }
 
 const builtInTranslations = {
   es: esPack.translations,
-  en: enPack.translations,
 }
 
 let listeners = new Set()
@@ -32,7 +28,7 @@ function notifyLanguageChange() {
 let langCache = null
 export const getLanguage = () => {
   if (langCache) return langCache
-  langCache = getItemSync('octostream_language') || navigator.language?.split('-')[0] || 'es'
+  langCache = 'es'
   return langCache
 }
 
@@ -45,7 +41,6 @@ export const setLanguage = (lang) => {
 export const t = (key, fallback = key) => {
   const lang = getLanguage()
   return builtInTranslations[lang]?.[key]
-    || builtInTranslations['en']?.[key]
     || fallback
 }
 

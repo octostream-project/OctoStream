@@ -4,7 +4,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, decodeEntities, absoluteUrl } from '../http.js'
-import { findSingleMatch, findMultipleMatches, normalizeServer } from '../scraper.js'
+import { findSingleMatch, findMultipleMatches, normalizeServer, matchesQueryLoose } from '../scraper.js'
 import { detectLangFromText } from '../meta.js'
 
 const HOST = 'https://tioanime.com'
@@ -259,6 +259,10 @@ export const tioanime = {
         pluginId: 'plurtasko',
       })
     }
-    return items
+    // /directorio?q= devuelve el listado completo sin filtrar por query —
+    // podar ruido. Fallback a todo si el sitio sí filtró pero con otro
+    // idioma/alias (título japonés vs query en inglés).
+    const filtered = items.filter(it => matchesQueryLoose(query, it.title))
+    return filtered.length ? filtered : items
   },
 }

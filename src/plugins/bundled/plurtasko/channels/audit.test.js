@@ -3,7 +3,7 @@
 //   AUDIT_LIVE=1 npx vitest run src/plugins/bundled/plurtasko/channels/audit.test.js
 import { describe, it, afterAll } from 'vitest'
 import { config } from 'dotenv'
-config() // carga .env (VITE_HDFULL_USERNAME/PASSWORD)
+config() // carga .env
 
 import { animeflvone } from './animeflvone.js'
 import { animeyt } from './animeyt.js'
@@ -12,7 +12,6 @@ import { pelispedia } from './pelispedia.js'
 import { pelisplushd } from './pelisplushd.js'
 import { repelishd } from './repelishd.js'
 import { animeav1 } from './animeav1.js'
-import { hdfull } from './hdfull.js'
 import { entrepeliculasyseries } from './entrepeliculasyseries.js'
 import { serieskao } from './serieskao.js'
 import { flizzmovies } from './flizzmovies.js'
@@ -36,7 +35,7 @@ import { sololatino } from './sololatino.js'
 
 const CHANNELS = [
   animeflvone, animeyt, monoschinos, pelispedia, pelisplushd, repelishd,
-  animeav1, hdfull, entrepeliculasyseries, serieskao, flizzmovies,
+  animeav1, entrepeliculasyseries, serieskao, flizzmovies,
   pelisgratishd, gnulatv, seriesyonkissx, doramaexpress, doramasyt,
   tioanime, jkanime, dontorrent, grantorrent, subtorrents,
   estrenoscinesaa, cinemitas, bloghorror, latanime, repelis28,

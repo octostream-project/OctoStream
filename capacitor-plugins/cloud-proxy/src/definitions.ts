@@ -3,9 +3,7 @@ export interface CloudProxyStatus {
   /** True while the Aether tunnel handshake is in progress. */
   connecting?: boolean;
   error: string;
-  /** Active transport protocol for general traffic: gool | mim | remote.
-   *  (SSH/VPS mode also runs aether locally — protocol stays gool|mim; see
-   *  `vps` for whether the dedicated debrid forward is up.) */
+  /** Active transport protocol for general traffic: gool | mim. */
   protocol?: string;
   socks?: string;
   http?: string;
@@ -24,18 +22,9 @@ export interface CloudProxyStatus {
   exitIp?: string;
   exitCountry?: string;
   exitColo?: string;
-  /** Effective remote host and whether SSH mode is configured. */
-  remote?: string;
-  ssh?: boolean;
-    /** SSH forward to the VPS is live (debrid-only egress on
-     *  127.0.0.1:2819/2820). If SSH is configured but down, debrid requests
-     *  fail closed rather than switching to a different exit IP. */
-  vps?: boolean;
 }
 
 export interface CloudProxyPlugin {
-  /** Debrid exit status without a general WARP health probe. */
-  getDebridRoute(): Promise<{ ssh: boolean; vps: boolean; direct?: boolean }>;
   /**
    * Start the Aether local proxy for Cloudflare WARP.
    * Routes app traffic through the WARP tunnel (MASQUE over QUIC).
@@ -67,36 +56,9 @@ export interface CloudProxyPlugin {
   setStrictMode(options: { enabled: boolean }): Promise<{ enabled: boolean }>;
 
   /**
-   * Remote proxy host. Empty string returns to the local Aether tunnel.
-   * Android also accepts host:ssh-port / ssh://user@host:port input.
-   */
-  setRemoteHost(options: { host: string }): Promise<{ remote: string }>;
-
-  /**
-   * SSH credentials for a VPS remote (Android only). An empty user returns
-   * to the legacy plain remote-proxy mode. The password is persisted
-   * encrypted with an Android Keystore AES key — never as plaintext.
-   */
-  setRemoteSsh(options: { user?: string; pass?: string; port?: number }): Promise<{ ssh: boolean }>;
-
-  /**
-   * Saved SSH credentials for the remote (Android only). The plugin
-   * decrypts the password from its Keystore-backed store so the settings
-   * UI can repopulate without keeping it in localStorage.
-   */
-  getRemoteSsh(): Promise<{ user: string; pass: string; port: number }>;
-
-  /**
-   * Confirm the pending SSH host key for the configured remote (Android
-   * only, TOFU): pins exactly the key whose fingerprint was shown to the
-   * user. Rejects when no pending key exists for that host.
-   */
-  trustRemoteHost(): Promise<{ trusted: boolean; fingerprint?: string }>;
-
-  /**
    * Fetch a URL bound to the physical network (WiFi/cellular), bypassing
    * the local proxy. Restricted to geo-blocked hosts (TDT/RTVE/
-   * Atresmedia/Mediaset…) so live TV keeps working while the VPN is on.
+   * Atresmedia/Mediaset?) so live TV keeps working while the VPN is on.
    * Returns a CapacitorHttp-shaped {status, headers, data} response.
    */
   directFetch(options: {
@@ -107,10 +69,5 @@ export interface CloudProxyPlugin {
     responseType?: string;
     connectTimeout?: number;
     readTimeout?: number;
-    /** Debrid traffic: route via the SSH forward to the VPS (127.0.0.1:2820)
-       *  instead of the physical network or the general WARP proxy. Uses
-       *  aether only when no SSH VPS is configured; configured SSH down fails
-       *  closed. Not restricted to the geo-bypass host list. */
-    vps?: boolean;
   }): Promise<{ status: number; headers: Record<string, string>; data: unknown; url?: string }>;
 }

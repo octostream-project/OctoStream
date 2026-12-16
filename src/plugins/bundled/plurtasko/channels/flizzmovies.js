@@ -96,7 +96,7 @@ export const flizzmovies = {
       if (!dataId || seen.has(dataId)) continue
       seen.add(dataId)
 
-      // Skip download-only/debrid servers
+      // Skip download-only servers
       if (/multiup|abyss|krakenfiles|rpmvid/.test(serverName)) continue
 
       try {
@@ -166,12 +166,12 @@ export const flizzmovies = {
     return ''
   },
 
-  async search({ query, type }) {
+  async search({ query, type, signal }) {
     // Solo películas: rechaza tipos explícitos distintos, pero permite llamadas
     // sin type (el agregador busca en todos los canales sin filtrar)
     if (type && type !== CONTENT_TYPES.MOVIE) return []
     // FlizzMovies search: POST AJAX to home page with {s: query}
-    const html = await postHtml(`${HOST}`, `s=${encodeURIComponent(query)}`, null, {
+    const html = await postHtml(`${HOST}`, `s=${encodeURIComponent(query)}`, signal, {
       'Referer': HOST,
       'X-Requested-With': 'XMLHttpRequest',
     })

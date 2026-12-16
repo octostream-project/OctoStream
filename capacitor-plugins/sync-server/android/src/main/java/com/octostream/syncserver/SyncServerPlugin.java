@@ -152,7 +152,9 @@ public class SyncServerPlugin extends Plugin {
         if (devId != null && token != null) {
             loadPaired();
             JSONObject d = pairedDevices.get(devId);
-            if (d != null && token.equals(d.optString("token"))) return true;
+            if (d != null && MessageDigest.isEqual(
+                    token.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                    d.optString("token").getBytes(java.nio.charset.StandardCharsets.UTF_8))) return true;
         }
         return isAllowed(session.getRemoteIpAddress());
     }

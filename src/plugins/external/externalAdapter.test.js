@@ -132,19 +132,16 @@ describe('externalAdapter', () => {
   })
 
   it('fetches and validates a manifest URL', async () => {
-    fetch.mockResolvedValueOnce({
-      ok: true,
-      json: async () => ({
-        id: 'remote',
-        name: 'Remote',
-        version: '1.0.0',
-        types: ['movie'],
-        resources: ['meta'],
-      }),
+    httpGetJson.mockResolvedValueOnce({
+      id: 'remote',
+      name: 'Remote',
+      version: '1.0.0',
+      types: ['movie'],
+      resources: ['meta'],
     })
 
     const manifest = await fetchManifest('https://remote.example.com/manifest.json')
     expect(manifest.id).toBe('remote')
-    expect(fetch).toHaveBeenCalledWith('https://remote.example.com/manifest.json', expect.objectContaining({ signal: expect.anything() }))
+    expect(httpGetJson).toHaveBeenCalledWith('https://remote.example.com/manifest.json', {}, expect.anything())
   })
 })

@@ -4,7 +4,7 @@
 // POST {action:'generate', content_id, tabla} → challenge, then find nonce with
 // sha256(challenge+nonce) starting with '000', then POST validate → download_url
 // pointing at the .torrent file. Streams are emitted as streamType 'torrent'
-// (resolved via debrid when configured, or the local P2P engine on Android).
+// and played by the local P2P engine.
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, postHtml, postJson, absoluteUrl, decodeEntities, makeHostRotator, makeHtmlFetcher } from '../http.js'
@@ -219,8 +219,8 @@ export const dontorrent = {
     }]
   },
 
-  async search({ query, type }) {
-    const { res: html, host } = await postToHost('buscar', `valor=${encodeURIComponent(query)}`)
+  async search({ query, type, signal }) {
+    const { res: html, host } = await postToHost('buscar', `valor=${encodeURIComponent(query)}`, signal)
     if (!html) return []
 
     const items = []

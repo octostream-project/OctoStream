@@ -9,8 +9,7 @@ const PERSIST_KEY = 'octostream_download_queue'
 const MAX_PERSISTED = 20
 
 // Descriptor serializable de un trabajo: permite reencolarlo tras reabrir la
-// app. NUNCA se guardan URLs firmadas ni cabeceras: solo magnets/infoHash y
-// enlaces debrid originales (host), que se re-desbloquean al arrancar el job.
+// app. NUNCA se guardan URLs firmadas ni cabeceras: solo magnets/infoHash.
 function sanitizePersist(persist) {
   if (!persist || typeof persist !== 'object') return null
   const url = String(persist.url || '')
@@ -23,28 +22,17 @@ function sanitizePersist(persist) {
       fileIndex: Number.isFinite(persist.fileIndex) ? persist.fileIndex : undefined,
     }
   }
-  if (persist.kind === 'debrid') return { kind: 'debrid', url }
   return null
 }
 
 // Reconstruye la función start() de un descriptor persistido.
-function persistedStart(persist, name) {
-  if (persist.kind === 'torrent') {
-    return engine => engine.download({
-      url: persist.url,
-      season: persist.season,
-      episode: persist.episode,
-      fileIndex: persist.fileIndex,
-    })
-  }
-  // debrid: el enlace original (1fichier…) se re-desbloquea en el momento del
-  // arranque — la URL firmada resultante jamás toca el disco.
-  return async engine => {
-    const { unlockLink } = await import('../plugins/bundled/alldebrid.js')
-    const result = await unlockLink(persist.url)
-    if (!result?.link) throw new Error(result?.error || 'No se pudo desbloquear el enlace')
-    return engine.downloadHttp({ url: result.link, name, vps: true })
-  }
+function persistedStart(persist) {
+  return engine => engine.download({
+    url: persist.url,
+    season: persist.season,
+    episode: persist.episode,
+    fileIndex: persist.fileIndex,
+  })
 }
 
 export function createDownloadQueue({
@@ -112,11 +100,11 @@ export function createDownloadQueue({
         && job.persist.fileIndex === persist.fileIndex)
       if (dup) continue
       const name = String(entry.name || 'Descarga').slice(0, 180)
-      const start = persistedStart(persist, name)
+      const start = persistedStart(persist)
       jobs.push({
         id: globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`,
         name,
-        kind: persist.kind === 'debrid' ? 'http' : 'torrent',
+        kind: 'torrent',
         status: 'queued',
         progress: 0,
         error: '',

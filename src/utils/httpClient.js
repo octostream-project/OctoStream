@@ -15,36 +15,39 @@ async function requireWarpForNativeTraffic() {
   error.code = 'WARP_NOT_CONNECTED'
   throw error
 }
-async function requireDebridRoute() {
-  if (!isAndroidNative()) return
-  const status = await CloudProxy.getDebridRoute()
-  // Regla de producto: TODO el tráfico debrid sale por el VPS — unlock y
-  // playback comparten la IP del VPS. Sin VPS configurado/conectado no hay
-  // ruta debrid: nunca WARP ni la IP de casa (fuga + 403 por IP-binding).
-  // Excepción explícita: debrid_direct (pref de pruebas por dispositivo).
-  if (status?.direct) return
-  if (status?.vps) return
-  const error = new Error('Debrid requiere el VPS conectado; configúralo en Ajustes → WARP.')
-  error.code = 'VPS_NOT_CONNECTED'
-  throw error
+// La petición nativa no es cancelable (CapacitorHttp/directFetch ignoran el
+// AbortSignal): se corre en paralelo a la señal y el await desbloquea al
+// abortar. La conexión nativa sigue viva unos segundos hasta su propio
+// timeout — sin ella, cada host caído comía 15-20s de timeout nativo aunque
+// el caller hubiera presupuestado 7s (los resolvers encadenan varias).
+function raceSignal(promise, signal) {
+  if (!signal || signal.aborted === undefined) return promise
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      const err = new Error('aborted'); err.name = 'AbortError'
+      reject(err)
+    }
+    if (signal.aborted) return onAbort()
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      v => { signal.removeEventListener('abort', onAbort); resolve(v) },
+      e => { signal.removeEventListener('abort', onAbort); reject(e) })
+  })
 }
-async function nativeRequest(opts) {
-  if (opts.vps) {
-    // Si hay SSH configurado nunca sustituir su IP por la de WARP.
-    await requireDebridRoute()
-    const response = await CloudProxy.directFetch({ ...opts, vps: true })
-    if (response && typeof response.status === 'number') return response
-    throw new Error('La solicitud VPS no devolvió respuesta')
+
+async function nativeRequest(opts, signal) {
+  const call = async () => {
+    if (opts.bypassVpn) {
+      const response = await CloudProxy.directFetch(opts)
+      if (response && typeof response.status === 'number') return response
+      throw new Error('La solicitud directa no devolvió respuesta')
+    }
+    // WARP es siempre-activo: no se permite que CapacitorHttp salga en claro
+    // si el proxy Aether todavía no está arriba (fail-closed).
+    await requireWarpForNativeTraffic()
+    return CapacitorHttp.request(opts)
   }
-  if (opts.bypassVpn) {
-    const response = await CloudProxy.directFetch(opts)
-    if (response && typeof response.status === 'number') return response
-    throw new Error('La solicitud directa no devolvió respuesta')
-  }
-  // WARP es siempre-activo: no se permite que CapacitorHttp salga en claro
-  // si el proxy Aether todavía no está arriba (fail-closed).
-  await requireWarpForNativeTraffic()
-  return CapacitorHttp.request(opts)
+  return raceSignal(call(), signal)
 }
 
 const DEFAULT_UA = 'OctoStream/1.0'
@@ -72,7 +75,7 @@ function httpError(response) {
     try { detail = JSON.parse(detail) } catch { /* ignorado */ }
   }
   if (detail && typeof detail === 'object') {
-    detail = detail.detail || detail.message || detail.error || detail.code
+    detail = detail.detail || detail.message || detail.error_description || detail.error || detail.code
   }
   const suffix = typeof detail === 'string'
     ? `: ${detail.replace(/https?:\/\/\S+/gi, '[url]').slice(0, 180)}`
@@ -85,13 +88,27 @@ function httpError(response) {
 // Señal que aborta cuando lo hace la externa o al cumplirse `ms`.
 // Para sondas de dominio: un candidato caído no puede bloquear los demás
 // durante los 20s del timeout por defecto.
+const _shortSignalTimers = new WeakMap()
+const releaseShortSignal = (signal) => {
+  const t = signal && _shortSignalTimers.get(signal)
+  if (t) {
+    _shortSignalTimers.delete(signal)
+    clearTimeout(t)
+  }
+}
 export function shortSignal(signal, ms) {
   const ctl = new AbortController()
-  const timer = setTimeout(() => ctl.abort(new Error(`probe timeout ${ms}ms`)), ms)
   const onOuterAbort = () => {
-    clearTimeout(timer) // abort temprano: no dejar el timer vivo hasta ms
+    _shortSignalTimers.delete(ctl.signal)
+    clearTimeout(timer)
     ctl.abort(signal.reason)
   }
+  const timer = setTimeout(() => {
+    signal?.removeEventListener('abort', onOuterAbort)
+    ctl.abort(new Error(`probe timeout ${ms}ms`))
+  }, ms)
+  timer.unref?.() // en tests Node un timer pendiente no debe retener el proceso
+  _shortSignalTimers.set(ctl.signal, timer)
   if (signal?.aborted) onOuterAbort()
   else signal?.addEventListener('abort', onOuterAbort, { once: true })
   return ctl.signal
@@ -103,7 +120,15 @@ export function shortSignal(signal, ms) {
  * @param {Object} headers
  * @param {AbortSignal} [signal] - optional abort signal (web/fetch only)
  */
-export async function httpGetJson(url, headers = {}, signal, bypassVpn = false, strictNative = false, vps = false) {
+export function httpGetJson(url, headers = {}, signal, bypassVpn = false, strictNative = false) {
+  signal = effectiveSignal(signal)
+  // Si es un shortSignal, su timer se libera al terminar la petición —
+  // si no, seguiría vivo hasta cumplir su plazo aunque el fetch ya acabó.
+  return _httpGetJson(url, headers, signal, bypassVpn, strictNative)
+    .finally(() => releaseShortSignal(signal))
+}
+
+async function _httpGetJson(url, headers = {}, signal, bypassVpn = false, strictNative = false) {
   signal = effectiveSignal(signal)
   if (isAndroidNative()) {
     const isGz = url.endsWith('.gz')
@@ -116,14 +141,12 @@ export async function httpGetJson(url, headers = {}, signal, bypassVpn = false, 
         headers: { 'User-Agent': DEFAULT_UA, ...headers },
         responseType: isGz ? 'blob' : 'text',
         bypassVpn,
-        ...(vps ? { vps: true } : {}),
-      })
+      }, signal)
       if (response.status >= 400) {
         throw httpError(response)
       }
     } catch (e) {
-      if (bypassVpn || strictNative || e?.code === 'WARP_NOT_CONNECTED'
-          || e?.code === 'VPS_NOT_CONNECTED' || vps) throw e
+      if (bypassVpn || strictNative || e?.code === 'WARP_NOT_CONNECTED') throw e
       if (e?.name === 'AbortError' || e?.httpStatus) throw e
       const res = await fetch(url, { headers: { 'User-Agent': DEFAULT_UA, ...headers }, signal })
       if (!res.ok) {
@@ -173,13 +196,18 @@ export async function httpGetJson(url, headers = {}, signal, bypassVpn = false, 
 /**
  * POST JSON with platform-aware HTTP client.
  */
-export async function httpPostJson(url, body, headers = {}, form = false, signal, bypassVpn = false, vps = false) {
+export function httpPostJson(url, body, headers = {}, form = false, signal, bypassVpn = false) {
+  signal = effectiveSignal(signal)
+  return _httpPostJson(url, body, headers, form, signal, bypassVpn)
+    .finally(() => releaseShortSignal(signal))
+}
+
+async function _httpPostJson(url, body, headers = {}, form = false, signal, bypassVpn = false) {
   signal = effectiveSignal(signal)
   if (isAndroidNative()) {
     const response = await nativeRequest({
         ...NATIVE_TIMEOUTS,
       bypassVpn,
-      ...(vps ? { vps: true } : {}),
       method: 'POST',
       url,
       headers: { 'User-Agent': DEFAULT_UA, ...headers },
@@ -187,7 +215,7 @@ export async function httpPostJson(url, body, headers = {}, form = false, signal
       // texto no-JSON — antes JSON.parse() lanzaba SyntaxError con esos bodies.
       data: form ? body : parseBodyForCapacitor(body, headers),
       responseType: 'json',
-    })
+    }, signal)
     if (response.status >= 400) {
       throw httpError(response)
     }
@@ -215,11 +243,24 @@ export async function httpGetText(url, headers = {}, signal, bypassVpn = false) 
   return data
 }
 
+// CapacitorHttp auto-parsea bodies application/json a objetos aunque se pida
+// responseType:'text' — los callers de las funciones *Text esperan string
+// (JSON.parse propio, regex sobre HTML). Sin esto, en Android
+// JSON.parse(httpGetText(...)) lanzaba contra una API JSON y tragaba el
+// catch (estrenosanime st:0: el ajax de servers devolvia objeto parseado).
+const toText = (d) => (typeof d === 'string' ? d : (d == null ? '' : JSON.stringify(d)))
+
 /**
  * GET text and return both body text and response headers.
  * Used for login flows that need to capture Set-Cookie headers.
  */
-export async function httpGetWithHeaders(url, headers = {}, signal, bypassVpn = false) {
+export function httpGetWithHeaders(url, headers = {}, signal, bypassVpn = false) {
+  signal = effectiveSignal(signal)
+  return _httpGetWithHeaders(url, headers, signal, bypassVpn)
+    .finally(() => releaseShortSignal(signal))
+}
+
+async function _httpGetWithHeaders(url, headers = {}, signal, bypassVpn = false) {
   signal = effectiveSignal(signal)
   if (isAndroidNative()) {
     try {
@@ -230,20 +271,20 @@ export async function httpGetWithHeaders(url, headers = {}, signal, bypassVpn = 
         headers: { 'User-Agent': DEFAULT_UA, ...headers },
         responseType: 'text',
         bypassVpn,
-      })
+      }, signal)
       if (response.status >= 400) throw new Error(`HTTP ${response.status}`)
-      return { data: response.data || '', headers: response.headers || {} }
+      return { data: toText(response.data), headers: response.headers || {} }
     } catch (e) {
       if (bypassVpn || e?.name === 'AbortError' || e?.code === 'WARP_NOT_CONNECTED') throw e
       const res = await fetch(url, { headers: { 'User-Agent': DEFAULT_UA, ...headers }, signal })
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const text = await res.text()
       const hdrs = {}
-      res.headers.forEach((v, k) => { hdrs[k] = v })
+      res.headers?.forEach?.((v, k) => { hdrs[k] = v })
       // Los sitios Laravel/CSRF necesitan el jar completo: forEach colapsa
       // los múltiples set-cookie — preservarlos aparte sin romper a los
       // consumidores que leen 'set-cookie' como string.
-      if (typeof res.headers.getSetCookie === 'function') {
+      if (typeof res.headers?.getSetCookie === 'function') {
         const all = res.headers.getSetCookie()
         if (all.length) hdrs['set-cookie-all'] = all
       }
@@ -254,8 +295,8 @@ export async function httpGetWithHeaders(url, headers = {}, signal, bypassVpn = 
   if (!res.ok) throw new Error(`HTTP ${res.status}`)
   const text = await res.text()
   const hdrs = {}
-  res.headers.forEach((v, k) => { hdrs[k] = v })
-  if (typeof res.headers.getSetCookie === 'function') {
+  res.headers?.forEach?.((v, k) => { hdrs[k] = v })
+  if (typeof res.headers?.getSetCookie === 'function') {
   const all = res.headers.getSetCookie()
   if (all.length) hdrs['set-cookie-all'] = all
   }
@@ -274,7 +315,13 @@ function parseBodyForCapacitor(body, headers = {}) {
   try { return JSON.parse(body) } catch { return body }
 }
 
-export async function httpPostText(url, body, headers = {}, signal, bypassVpn = false) {
+export function httpPostText(url, body, headers = {}, signal, bypassVpn = false) {
+  signal = effectiveSignal(signal)
+  return _httpPostText(url, body, headers, signal, bypassVpn)
+    .finally(() => releaseShortSignal(signal))
+}
+
+async function _httpPostText(url, body, headers = {}, signal, bypassVpn = false) {
   signal = effectiveSignal(signal)
   if (isAndroidNative()) {
     // Sin fallback fetch en POSTs: reintentar reenviaría el body (doble
@@ -287,9 +334,9 @@ export async function httpPostText(url, body, headers = {}, signal, bypassVpn = 
       data: parseBodyForCapacitor(body, headers),
       responseType: 'text',
       bypassVpn,
-    })
+    }, signal)
     if (response.status >= 400) throw new Error(`HTTP ${response.status}`)
-    return response.data
+    return toText(response.data)
   }
   const res = await fetch(url, {
     method: 'POST',
@@ -305,7 +352,13 @@ export async function httpPostText(url, body, headers = {}, signal, bypassVpn = 
  * POST text/form and return both body text and response headers.
  * Used for login flows that need to capture Set-Cookie headers.
  */
-export async function httpPostWithHeaders(url, body, headers = {}, signal) {
+export function httpPostWithHeaders(url, body, headers = {}, signal) {
+  signal = effectiveSignal(signal)
+  return _httpPostWithHeaders(url, body, headers, signal)
+    .finally(() => releaseShortSignal(signal))
+}
+
+async function _httpPostWithHeaders(url, body, headers = {}, signal) {
   signal = effectiveSignal(signal)
   if (isAndroidNative()) {
     // Sin fallback fetch en POSTs: reintentar reenviaría el body (doble
@@ -317,9 +370,9 @@ export async function httpPostWithHeaders(url, body, headers = {}, signal) {
       headers: { 'User-Agent': DEFAULT_UA, ...headers },
       data: parseBodyForCapacitor(body, headers),
       responseType: 'text',
-    })
+    }, signal)
     if (response.status >= 400) throw new Error(`HTTP ${response.status}`)
-    return { data: response.data || '', headers: response.headers || {} }
+    return { data: toText(response.data), headers: response.headers || {} }
   }
   const res = await fetch(url, {
     method: 'POST',
@@ -330,8 +383,8 @@ export async function httpPostWithHeaders(url, body, headers = {}, signal) {
   if (!res.ok) throw new Error(`HTTP ${res.status}`)
   const text = await res.text()
   const hdrs = {}
-  res.headers.forEach((v, k) => { hdrs[k] = v })
-  if (typeof res.headers.getSetCookie === 'function') {
+  res.headers?.forEach?.((v, k) => { hdrs[k] = v })
+  if (typeof res.headers?.getSetCookie === 'function') {
   const all = res.headers.getSetCookie()
   if (all.length) hdrs['set-cookie-all'] = all
   }
@@ -352,7 +405,13 @@ async function fetchBlobFallback(url, headers, signal) {
 /**
  * Fetch blob/binary with platform-aware HTTP client.
  */
-export async function httpGetBlob(url, headers = {}, signal) {
+export function httpGetBlob(url, headers = {}, signal) {
+  signal = effectiveSignal(signal)
+  return _httpGetBlob(url, headers, signal)
+    .finally(() => releaseShortSignal(signal))
+}
+
+async function _httpGetBlob(url, headers = {}, signal) {
   signal = effectiveSignal(signal)
   if (isAndroidNative()) {
     try {
@@ -362,7 +421,7 @@ export async function httpGetBlob(url, headers = {}, signal) {
         url,
         headers: { 'User-Agent': DEFAULT_UA, ...headers },
         responseType: 'blob',
-      })
+      }, signal)
       if (response.status >= 400) throw new Error(`HTTP ${response.status}`)
       if (isBase64(response.data)) return response.data
       // Contenido corrupto por decodificación de texto: reintentar con fetch
@@ -387,7 +446,13 @@ export async function httpGetBlob(url, headers = {}, signal) {
  * Fetch blob/binary and return both body and response headers.
  * Needed by providers that return session tokens in headers (e.g. FCTV).
  */
-export async function httpGetBlobWithHeaders(url, headers = {}, signal, bypassVpn = false) {
+export function httpGetBlobWithHeaders(url, headers = {}, signal, bypassVpn = false) {
+  signal = effectiveSignal(signal)
+  return _httpGetBlobWithHeaders(url, headers, signal, bypassVpn)
+    .finally(() => releaseShortSignal(signal))
+}
+
+async function _httpGetBlobWithHeaders(url, headers = {}, signal, bypassVpn = false) {
   signal = effectiveSignal(signal)
   if (isAndroidNative()) {
     try {
@@ -398,18 +463,18 @@ export async function httpGetBlobWithHeaders(url, headers = {}, signal, bypassVp
         headers: { 'User-Agent': DEFAULT_UA, ...headers },
         responseType: 'blob',
         bypassVpn,
-      })
+      }, signal)
       if (response.status >= 400) throw new Error(`HTTP ${response.status}`)
       if (isBase64(response.data)) return { data: response.data, headers: response.headers || {} }
       // Mismo fallback de fetch que httpGetBlob (CORS abierto en el endpoint).
       try {
         const res = await fetchBlobFallback(url, headers, signal)
         const hdrs = { ...(response.headers || {}) }
-        res.headers.forEach((v, k) => { hdrs[k] = v })
+        res.headers?.forEach?.((v, k) => { hdrs[k] = v })
         // Los sitios Laravel/CSRF necesitan el jar completo: forEach colapsa
         // los múltiples set-cookie — preservarlos aparte sin romper a los
         // consumidores que leen 'set-cookie' como string.
-        if (typeof res.headers.getSetCookie === 'function') {
+        if (typeof res.headers?.getSetCookie === 'function') {
           const all = res.headers.getSetCookie()
           if (all.length) hdrs['set-cookie-all'] = all
         }
@@ -426,8 +491,8 @@ export async function httpGetBlobWithHeaders(url, headers = {}, signal, bypassVp
   const res = await fetch(url, { headers: { 'User-Agent': DEFAULT_UA, ...headers }, signal })
   if (!res.ok) throw new Error(`HTTP ${res.status}`)
   const hdrs = {}
-  res.headers.forEach((v, k) => { hdrs[k] = v })
-  if (typeof res.headers.getSetCookie === 'function') {
+  res.headers?.forEach?.((v, k) => { hdrs[k] = v })
+  if (typeof res.headers?.getSetCookie === 'function') {
   const all = res.headers.getSetCookie()
   if (all.length) hdrs['set-cookie-all'] = all
   }
