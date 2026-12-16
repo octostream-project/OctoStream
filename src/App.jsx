@@ -21,6 +21,7 @@ import { getTorrentEngine } from './utils/torrentEngine.js'
 import { promptStorageAccessOnce } from './utils/storageAccessOnboarding.js'
 import { toast } from './components/ui/Toast.jsx'
 import { getItemSync } from './utils/storage.js'
+import { startAutoBackupScheduler } from './utils/autoBackup.js'
 
 // Lazy-loaded pages: each route becomes its own chunk.
 const Home = lazy(() => import('./pages/Home.jsx'))
@@ -123,7 +124,7 @@ export default function App() {
     }
     // WARP siempre activado: auto-connect en cada arranque, sin opción de
     // apagarlo — toda la app sale por el túnel (doble salto Cloudflare→
-    // Cloudflare en aether, o la IP del VPS en modo remoto-SSH).
+    // Cloudflare en aether).
     const startWarp = async () => {
       CloudProxy.getStatus().then(s => {
         console.log('[App] WARP status:', s.connected)
@@ -161,6 +162,11 @@ export default function App() {
     // cachés en orden para que cada sección abra al instante. Espera a WARP
     // internamente — no compite con el primer pintado ni filtra la IP.
     startLoadPlan()
+
+    // Copia de seguridad automática diaria en Descargas/OctoStream (catch-up:
+    // si la última tiene >20h se hace al arrancar o mientras la app corre).
+    // No compite con el arranque: el scheduler espera 20s internamente.
+    startAutoBackupScheduler()
   }, [initPlugins])
 
   useEffect(() => {
@@ -415,14 +421,7 @@ export default function App() {
     setPrevBlocking(warpBlocking)
     if (!warpBlocking) { setWarpStuck(false); setWarpError('') }
   }
-  // Los códigos SSH_HOST_KEY_* se traducen: la huella del VPS se confirma
-  // desde Ajustes → Red → servidor remoto.
-  const warpErrText = (m) => {
-    const s = String(m || '')
-    if (s.includes('SSH_HOST_KEY_CHANGED')) return 'La clave SSH del VPS cambió — confírmala en Ajustes → Red'
-    if (s.includes('SSH_HOST_KEY_UNKNOWN')) return 'Confirma la huella SSH del VPS en Ajustes → Red'
-    return s
-  }
+  const warpErrText = (m) => String(m || '')
   useEffect(() => {
     if (!warpBlocking) return
     const t = setTimeout(async () => {

@@ -2,6 +2,11 @@
 process.env.FONTCONFIG_PATH = process.env.FONTCONFIG_PATH || '/etc/fonts'
 
 const { app, BrowserWindow, shell, session, ipcMain, components, dialog } = require('electron')
+
+// Anti-fuga WebRTC: el UDP de STUN/TURN no pasa por el proxy SOCKS5 —
+// sin esta política cualquier embed con RTCPeerConnection revelaría la IP
+// real aunque el renderer entero vaya por WARP. Debe ir antes de app ready.
+app.commandLine.appendSwitch('force-webrtc-ip-handling-policy', 'disable_non_proxied_udp')
 const path = require('path')
 const fs = require('fs')
 const http = require('http')
@@ -178,7 +183,6 @@ function probeTunnel(timeoutMs = 5000) {
 
 // Adopción de un aether externo: puerto vivo + túnel que pasa tráfico.
 // La caché solo amortigua el probe e2e; los puertos se comprueban siempre
-// y el host forma parte de la clave (cambiar de local a remoto/VPS no puede
 // reutilizar un resultado bueno de otro proxy).
 async function isAetherTunnelAlive() {
   const host = proxyHost()
@@ -472,67 +476,19 @@ async function ensureAetherHttpProxy() {
     await aetherConnect()
   }
   if (!aetherState.connected || !(await isAetherTunnelAlive())) {
-    throw new Error('Proxy WARP/VPS no disponible')
+    throw new Error('Proxy WARP no disponible')
   }
   return aetherHttpProxyUrl()
 }
 
 // ─── Agente SOCKS5 para las fetches Node del proxy local ────────────────────
-// Node no soporta SOCKS de serie: handshake CONNECT mínimo (RFC 1928,
-// sin auth) y TLS por encima para https. Así las requests del proxy local
-// van por WARP igual que el renderer — paridad con OkHttp/ExoPlayer.
-function socksHandshake(host, port, cb) {
-  const sock = net.connect(AETHER_SOCKS_PORT, proxyHost())
-  let done = false
-  const fail = (e) => {
-    if (done) return
-    done = true
-    try { sock.destroy() } catch {}
-    cb(e)
-  }
-  const succeed = () => {
-    if (done) return
-    done = true
-    sock.setTimeout(0) // desarmar el timer del handshake — ahora es del agente
-    sock.removeAllListeners('error')
-    sock.removeAllListeners('timeout')
-    sock.removeAllListeners('data')
-    cb(null, sock)
-  }
-  sock.setTimeout(15000, () => fail(new Error('socks5 timeout')))
-  sock.once('error', fail)
-  sock.once('connect', () => {
-    // Saludo: ver 5, 1 método, sin auth.
-    sock.write(Buffer.from([0x05, 0x01, 0x00]))
-    sock.once('data', (greet) => {
-      if (greet.length < 2 || greet[0] !== 0x05 || greet[1] !== 0x00) {
-        return fail(new Error('socks5 greeting rejected'))
-      }
-      // CONNECT host:port (domain form — el DNS lo resuelve el túnel).
-      const hostBuf = Buffer.from(host, 'ascii')
-      sock.write(Buffer.concat([
-        Buffer.from([0x05, 0x01, 0x00, 0x03, hostBuf.length]),
-        hostBuf,
-        Buffer.from([port >> 8, port & 0xff]),
-      ]))
-      let buf = Buffer.alloc(0)
-      const onReply = (d) => {
-        buf = Buffer.concat([buf, d])
-        if (buf.length < 4) return
-        if (buf[0] !== 0x05) return fail(new Error('socks5: bad reply version'))
-        if (buf[1] !== 0x00) return fail(new Error('socks5 connect failed: ' + buf[1]))
-        // Esperar a que llegue el reply completo según atyp.
-        const need = buf[3] === 0x01 ? 10 : buf[3] === 0x03 ? 5 + buf[4] + 2 : buf[3] === 0x04 ? 22 : 10
-        if (buf.length < need) return
-        succeed()
-      }
-      sock.on('data', onReply)
-    })
-  })
-}
+// El handshake RFC 1928 vive en socks.cjs (compartido con el shim de peers
+// WebTorrent). Así las requests del proxy local van por WARP igual que el
+// renderer — paridad con OkHttp/ExoPlayer.
+const { socksHandshake } = require('./socks.cjs')
 
 const warpHttpAgent = new http.Agent({ keepAlive: true })
-warpHttpAgent.createConnection = (opts, cb) => socksHandshake(opts.host, +opts.port, cb)
+warpHttpAgent.createConnection = (opts, cb) => socksHandshake(opts.host, +opts.port, cb, proxyHost(), AETHER_SOCKS_PORT)
 const warpHttpsAgent = new https.Agent({ keepAlive: true })
 warpHttpsAgent.createConnection = (opts, cb) => {
   socksHandshake(opts.host, +opts.port, (err, sock) => {
@@ -543,7 +499,7 @@ warpHttpsAgent.createConnection = (opts, cb) => {
       ALPNProtocols: opts.ALPNProtocols,
       rejectUnauthorized: opts.rejectUnauthorized !== false,
     }))
-  })
+  }, proxyHost(), AETHER_SOCKS_PORT)
 }
 
 // Agente para fetches Node: WARP cuando está conectado salvo hosts bypass.
@@ -552,6 +508,62 @@ function agentFor(target, isHttps) {
     return isHttps ? secureHttpsAgent : undefined
   }
   return isHttps ? warpHttpsAgent : warpHttpAgent
+}
+
+// fetch() del proceso principal NO hereda el proxy de sesión (esa config
+// solo cubre Chromium): sin esta envoltura esas peticiones salían directas
+// con la IP real. Rutea por WARP vía agentFor y devuelve un Response mínimo
+// (ok/status/headers.get/body iterable/text/json/arrayBuffer). Sigue
+// redirecciones 3xx como el fetch nativo (máx. 5 saltos).
+function warpFetch(url, opts = {}, redirects = 0) {
+  return new Promise((resolve, reject) => {
+    let u
+    try { u = new URL(url) } catch { return reject(new Error('URL inválida')) }
+    const isHttps = u.protocol === 'https:'
+    const req = (isHttps ? https : http).request(u, {
+      method: opts.method || 'GET',
+      headers: opts.headers,
+      agent: agentFor(u, isHttps),
+    }, (res) => {
+      const loc = res.headers.location
+      if (loc && res.statusCode >= 300 && res.statusCode < 400 && redirects < 5) {
+        res.resume()
+        warpFetch(new URL(loc, u).href, opts, redirects + 1).then(resolve, reject)
+        return
+      }
+      resolve({
+        ok: res.statusCode >= 200 && res.statusCode < 300,
+        status: res.statusCode || 0,
+        headers: { get: (n) => res.headers[String(n).toLowerCase()] ?? null },
+        body: res, // async iterable (descargas)
+        async text() { return (await consumeBody(res)).toString('utf8') },
+        async json() { return JSON.parse((await consumeBody(res)).toString('utf8')) },
+        async arrayBuffer() {
+          const b = await consumeBody(res)
+          return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength)
+        },
+      })
+    })
+    req.on('error', reject)
+    // Timeout de inactividad: sin señal del llamador una descarga colgada
+    // podría quedar para siempre (update:download no pasa AbortSignal).
+    req.setTimeout(opts.timeoutMs || 120000, () => req.destroy(new Error('timeout')))
+    const sig = opts.signal
+    if (sig) {
+      const onAbort = () => req.destroy(new Error('The operation was aborted'))
+      if (sig.aborted) onAbort()
+      else {
+        sig.addEventListener('abort', onAbort, { once: true })
+        req.on('close', () => sig.removeEventListener('abort', onAbort))
+      }
+    }
+    req.end()
+  })
+}
+async function consumeBody(res) {
+  const chunks = []
+  for await (const c of res) chunks.push(c)
+  return Buffer.concat(chunks)
 }
 
 // Get local network IP (for Chromecast access to proxy)
@@ -712,7 +724,7 @@ function proxyFetch(targetUrl, res, proxyPrefix, extraHeaders, clientHeaders) {
 
   // Headers del resolver (Referer/cookies/UA) ganan a los defaults por host.
   const headers = { ...headersForHost(target.hostname), ...sanitizeProxyHeaders(extraHeaders) }
-  // Range del player (seek en mp4 debrid): antes se descartaba → el CDN
+  // Range del player (seek en mp4 progresivo): antes se descartaba → el CDN
   // devolvía 200 con el archivo entero y el seek no funcionaba.
   if (clientHeaders?.range && !headers['Range']) {
     headers['Range'] = clientHeaders.range
@@ -1328,6 +1340,12 @@ async function getTorrentEngine() {
       },
       downloadDir: path.join(app.getPath('temp'), 'octostream-torrent'),
       offlineDir: savedDownloadDir() || path.join(app.getPath('downloads'), 'OctoStream'),
+      // P2P por el túnel: peers van por SOCKS5 (shim en el bundle), trackers
+      // HTTP por estos agentes y trackers UDP por UDP-associate. Con WARP
+      // caído el proxy es un puerto muerto → fail-closed (como Android).
+      socksAddr: () => ({ host: proxyHost(), port: AETHER_SOCKS_PORT }),
+      httpAgent: warpHttpAgent,
+      httpsAgent: warpHttpsAgent,
     })
   }
   return torrentEngine
@@ -1577,7 +1595,7 @@ ipcMain.handle('player:search-subs', async (_e, arg = {}) => {
   const isSeries = season > 0 && episode > 0
   const id = isSeries ? `${imdbId}:${season}:${episode}` : imdbId
   try {
-    const res = await fetch(
+    const res = await warpFetch(
       `https://opensubtitles-v3.strem.io/subtitles/${isSeries ? 'series' : 'movie'}/${id}.json`,
       { headers: { 'User-Agent': 'OctoStream' }, signal: AbortSignal.timeout(15000) })
     if (!res.ok) return { subs: [] }
@@ -1609,7 +1627,7 @@ ipcMain.handle('player:add-sub', async (_e, arg = {}) => {
     if (!content && typeof arg.url === 'string') {
       const u = new URL(arg.url)
       if (u.protocol !== 'https:' && u.protocol !== 'http:') return { ok: false }
-      const res = await fetch(u, {
+      const res = await warpFetch(u, {
         headers: { 'User-Agent': 'OctoStream' }, signal: AbortSignal.timeout(20000),
       })
       if (!res.ok) return { ok: false }
@@ -1647,7 +1665,7 @@ function pickUpdateAsset(assets) {
 
 ipcMain.handle('update:check', async () => {
   try {
-    const resp = await fetch('https://api.github.com/repos/octostream-project/OctoStream/releases/latest', {
+    const resp = await warpFetch('https://api.github.com/repos/octostream-project/OctoStream/releases/latest', {
       headers: { 'User-Agent': 'OctoStream', 'Accept': 'application/vnd.github+json' },
       signal: AbortSignal.timeout(10000),
     })
@@ -1697,7 +1715,7 @@ ipcMain.handle('update:download', async (e, arg) => {
       ? path.dirname(process.env.APPIMAGE)
       : app.getPath('temp')
     const dest = path.join(dir, name + '.part')
-    const resp = await fetch(url, { headers: { 'User-Agent': 'OctoStream' } })
+    const resp = await warpFetch(url, { headers: { 'User-Agent': 'OctoStream' } })
     if (!resp.ok || !resp.body) return { ok: false, error: 'HTTP ' + resp.status }
     const total = Number(resp.headers.get('content-length')) || 0
     const file = fs.createWriteStream(dest)
@@ -1793,9 +1811,10 @@ app.whenReady().then(async () => {
   // Route renderer traffic through Aether/WARP SOCKS5 if present (anti-leak)
   await configureAetherProxy()
 
-  // Also set permission request handler for media
-  session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {
-    callback(permission === 'media')
+  // Denegar permisos sensibles a cualquier documento (incl. iframes de
+  // embed): conceder 'media' permitía a un hoster pedir cámara/micrófono.
+  session.defaultSession.setPermissionRequestHandler((_wc, _permission, callback) => {
+    callback(false)
   })
 
   // La inyección de Origin/Referer/UA vive en el listener de createWindow():

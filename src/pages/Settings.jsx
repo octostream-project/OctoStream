@@ -1,20 +1,20 @@
 import { useState, useRef, useCallback, useEffect } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
-import { Settings as SettingsIcon, Key, Check, ExternalLink, AlertCircle, Film, Captions, Monitor, Play, ArrowUp, ArrowDown, Languages, Download, Globe, Image, RefreshCw, Puzzle, ChevronRight, Magnet, List, TrendingUp } from 'lucide-react'
-import { invalidateImageQuality, invalidateTmdbApiKey } from '../plugins/builtIn/tmdb.js'
+import { Settings as SettingsIcon, Key, Check, ExternalLink, AlertCircle, Captions, Monitor, Play, ArrowUp, ArrowDown, Languages, Download, Globe, Image, RefreshCw, Puzzle, ChevronRight, Magnet, List, TrendingUp } from 'lucide-react'
+import { invalidateImageQuality } from '../plugins/builtIn/tmdb.js'
 import { traktDeviceCode, traktDeviceToken, traktMe, clearTraktTokens, getTraktToken } from '../plugins/builtIn/extProviders.js'
 import OctoLoader from '../components/OctoLoader.jsx'
 import Toggle from '../components/ui/Toggle.jsx'
-import Modal from '../components/ui/Modal.jsx'
 import SyncDevices from '../components/SyncDevices.jsx'
 import { isAndroidNative, isElectron, isAndroidTv } from '../utils/platform.js'
 import { CloudProxy } from '../utils/cloudProxy.js'
-import { getPin as adGetPin, checkPin as adCheckPin, getAccountInfo as adAccountInfo, getLinkHistory as adLinkHistory, getAdKeyLog } from '../plugins/bundled/alldebrid.js'
 import { refreshWarpStatus, subscribeWarpStatus, getWarpDetails, warpStrictEnabled, checkIpLeak } from '../utils/warpStatus.js'
 import { getUiScale, setUiScale } from '../utils/uiScale.js'
 import { checkForUpdate } from '../utils/appUpdater.js'
 import { exportSettings, importSettings, BACKUP_CATEGORIES } from '../utils/configBackup.js'
+import { isAutoBackupEnabled, setAutoBackupEnabled, lastAutoBackupAt, runAutoBackupNow, maybeRunAutoBackup } from '../utils/autoBackup.js'
 import { getItemSync, setItemSync, removeItemSync } from '../utils/storage.js'
+import { httpGetJson } from '../utils/httpClient.js'
 import { invalidateLangPriority } from '../utils/streamMeta.js'
 import { getSubStyle, saveSubStyle } from '../utils/subStyle.js'
 import ProfileSettings from '../components/ProfileSettings.jsx'
@@ -34,34 +34,6 @@ function getDefaultLangPriority() {
   return ['ESP', 'LAT', 'SUB', 'ENG']
 }
 
-function parseRemoteHostInput(value) {
-  let host = (value || '').trim()
-  let port = null
-  if (!host) return { host: '', port }
-  try {
-    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(host)) {
-      const url = new URL(host)
-      host = url.hostname
-      port = url.port ? parseInt(url.port, 10) : null
-    } else {
-      host = host.slice(host.lastIndexOf('@') + 1).split(/[/?#]/, 1)[0].trim()
-      if (host.startsWith('[')) {
-        const end = host.indexOf(']')
-        const suffix = end > 1 ? host.slice(end + 1) : ''
-        if (end > 1) host = host.slice(1, end)
-        if (/^:\d{1,5}$/.test(suffix)) port = parseInt(suffix.slice(1), 10)
-      } else {
-        const hostPort = host.match(/^([^:]+):(\d{1,5})$/)
-        if (hostPort) {
-          host = hostPort[1]
-          port = parseInt(hostPort[2], 10)
-        }
-      }
-    }
-  } catch { /* ignorado */ }
-  if (!(port >= 1 && port <= 65535)) port = null
-  return { host, port }
-}
 
 // Pestañas reorganizadas: ids antiguos redirigidos para no romper enlaces
 // guardados (p.ej. el Sidebar que abre 'profiles').
@@ -78,7 +50,6 @@ const TABS = [
   { id: 'general', name: 'General', icon: Monitor },
   { id: 'playback', name: 'Reproducción', icon: Play },
   { id: 'accounts', name: 'Cuentas', icon: Key },
-  { id: 'debrid', name: 'Debrid', icon: Download },
   { id: 'red', name: 'Red', icon: Globe },
   { id: 'devices', name: 'Dispositivos', icon: RefreshCw },
   { id: 'system', name: 'Sistema', icon: SettingsIcon },
@@ -94,6 +65,8 @@ export default function Settings() {
   const [checkingUpdate, setCheckingUpdate] = useState(false)
   const [updateMsg, setUpdateMsg] = useState('')
   const [backupMsg, setBackupMsg] = useState('')
+const [autoBkEnabled, setAutoBkEnabled] = useState(() => isAutoBackupEnabled())
+const [autoBkMsg, setAutoBkMsg] = useState('')
   const [backupCats, setBackupCats] = useState(() => Object.fromEntries(BACKUP_CATEGORIES.map(c => [c.id, true])))
 
   // Móvil y Android TV: las pestañas horizontales quedan mal en pantallas
@@ -126,13 +99,6 @@ export default function Settings() {
     return () => document.removeEventListener('keydown', onBack)
   }, [menuLayout, mobileMenu])
 
-  // API keys
-  const [apiKey, setApiKey] = useState(getItemSync('octostream_tmdb_key') || '')
-  const [saved, setSaved] = useState(false)
-  const [error, setError] = useState('')
-  const [osApiKey, setOsApiKey] = useState(getItemSync('octostream_opensubs_apikey') || '')
-  const [osSaved, setOsSaved] = useState(false)
-  const [osError, setOsError] = useState('')
   const [subStyle, setSubStyle] = useState(() => getSubStyle())
   // Subtítulos en español automáticos cuando el audio no es español
   // (pipeline: OpenSubtitles → traducción IA → transcripción — duck.ai,
@@ -144,10 +110,7 @@ export default function Settings() {
     saveSubStyle(patch)
   }
 
-  // Catálogos temáticos externos (MDBList / Trakt)
-  const [mdbApiKey, setMdbApiKey] = useState(getItemSync('octostream_mdblist_key') || '')
-  const [mdbSaved, setMdbSaved] = useState(false)
-  const [mdbError, setMdbError] = useState('')
+  // Catálogos temáticos externos (Trakt)
   const [traktKey, setTraktKey] = useState(getItemSync('octostream_trakt_key') || '')
   const [traktSecret, setTraktSecret] = useState(getItemSync('octostream_trakt_secret') || '')
   const [traktLists, setTraktLists] = useState(getItemSync('octostream_trakt_lists') || '')
@@ -162,31 +125,6 @@ export default function Settings() {
   const traktPinTimerRef = useRef(null)
   const traktPinPollingRef = useRef(false)
 
-  // AllDebrid API key
-  const [adApiKey, setAdApiKey] = useState(getItemSync('octostream_alldebrid_key') || '')
-  const [adSaved, setAdSaved] = useState(false)
-  // Auditoría: cuenta AllDebrid + historial de desbloqueos + propagación.
-  const [adAudit, setAdAudit] = useState(null)
-  const [adAuditBusy, setAdAuditBusy] = useState(false)
-  const loadAdAudit = async () => {
-    setAdAuditBusy(true)
-    try {
-      const [account, history] = await Promise.all([adAccountInfo(), adLinkHistory()])
-      setAdAudit({ account, history, propagation: getAdKeyLog() })
-    } finally { setAdAuditBusy(false) }
-  }
-  // PIN flow state (AllDebrid)
-  const [adPin, setAdPin] = useState(null)
-  const [adPinLoading, setAdPinLoading] = useState(false)
-  const [adPinError, setAdPinError] = useState('')
-  const adPinTimerRef = useRef(null)
-  const adPinPollingRef = useRef(false)
-  // HDFull credentials
-  const [hdfullUser, setHdfullUser] = useState(getItemSync('octostream_hdfull_username') || '')
-  const [hdfullPass, setHdfullPass] = useState(getItemSync('octostream_hdfull_password') || '')
-  const [hdfullSaved, setHdfullSaved] = useState(false)
-  const [hdfullTesting, setHdfullTesting] = useState(false)
-  const [hdfullTestResult, setHdfullTestResult] = useState('') // 'ok' | 'fail' | ''
   const [dixmaxUser, setDixmaxUser] = useState(getItemSync('octostream_dixmax_username') || '')
   const [dixmaxPass, setDixmaxPass] = useState(getItemSync('octostream_dixmax_password') || '')
   const [dixmaxSaved, setDixmaxSaved] = useState(false)
@@ -209,13 +147,6 @@ export default function Settings() {
   const [dixmaxRescueResult, setDixmaxRescueResult] = useState('') // 'ok' | 'fail' | ''
   const [dixmaxRescueError, setDixmaxRescueError] = useState('')
 
-  // AIOStreams (agregador tipo POV/Stremio: uuid + password por Basic auth)
-  const [aioInstance, setAioInstance] = useState(getItemSync('octostream_aiostreams_instance') || 'https://aiostreams.elfhosted.com')
-  const [aioUuid, setAioUuid] = useState(getItemSync('octostream_aiostreams_uuid') || '')
-  const [aioPass, setAioPass] = useState(getItemSync('octostream_aiostreams_password') || '')
-  const [aioSaved, setAioSaved] = useState(false)
-  const [aioManifest, setAioManifest] = useState(getItemSync('octostream_aiostreams_manifest') || '')
-  const [aioTest, setAioTest] = useState(null) // null | {loading:true} | {ok,results} | {ok:false,error}
 
   // Clear PIN polling interval on unmount
   useEffect(() => {
@@ -236,35 +167,6 @@ export default function Settings() {
   // (WARP-en-WARP, otro país cualquiera); o país fijado que el propio
   // aether verifica contra el trace de Cloudflare antes de aceptar el túnel.
   const [warpExitLoc, setWarpExitLoc] = useState(getItemSync('octostream_warp_exit') || 'auto')
-  // Salida remota: IP/dominio del VPS al que se llega por túnel SSH.
-  // Vacío = WARP local doble-salto de este dispositivo.
-  const [warpRemote, setWarpRemote] = useState(getItemSync('octostream_warp_remote') || '')
-  // SSH del remoto: con usuario+clave el host se alcanza por túnel SSH al
-  // VPS (port-forward al proxy loopback) — funciona fuera de casa, sin
-  // Tailscale ni apps extra. Vacío = remoto plano en la misma WiFi.
-  const [warpSshUser, setWarpSshUser] = useState(getItemSync('octostream_warp_ssh_user') || '')
-  const [warpSshPass, setWarpSshPass] = useState('')
-  const [warpSshPort, setWarpSshPort] = useState(getItemSync('octostream_warp_ssh_port') || '22')
-  // Host key SSH pendiente de confirmación (TOFU): {fingerprint, changed}.
-  const [hostKeyPrompt, setHostKeyPrompt] = useState(null)
-  // Huella SSH pendiente: el auto-connect la rechaza sin UI y el aviso
-  // mandaba a "Ajustes → Red", pero el diálogo solo se abría si el error
-  // saltaba dentro del botón Probar. Al entrar en Red se consulta la
-  // pendiente del plugin y el diálogo aparece solo.
-  useEffect(() => {
-    let dead = false
-    CloudProxy.getPendingHostKey?.().then(pk => {
-      if (dead || !pk?.fingerprint) return
-      // Solo si la pendiente es para el remoto configurado ahora.
-      const { host } = parseRemoteHostInput(warpRemote || '')
-      if (!pk.host || !host || pk.host === host) {
-        setHostKeyPrompt(prev => prev || { fingerprint: pk.fingerprint, changed: !!pk.changed })
-      }
-    }).catch(() => {})
-    return () => { dead = true }
-  }, [activeTab])
-  const [vpsTest, setVpsTest] = useState(null)
-  const [vpsTestBusy, setVpsTestBusy] = useState(false)
   const [leakTest, setLeakTest] = useState(null) // null | {busy:true} | {tunnel, direct}
   const [leakBusy, setLeakBusy] = useState(false)
   const [imgQuality, setImgQuality] = useState(getItemSync('octostream_image_quality') || 'medium')
@@ -291,73 +193,6 @@ export default function Settings() {
     setTimeout(() => setSsSaved(false), 2000)
   }
 
-  const handleSave = async () => {
-    setError('')
-    const key = apiKey.trim()
-    if (!key) {
-      removeItemSync('octostream_tmdb_key')
-      invalidateTmdbApiKey()
-      setSaved(true)
-      setTimeout(() => setSaved(false), 2000)
-      return
-    }
-
-    try {
-      const res = await fetch(
-        `https://api.themoviedb.org/3/configuration?api_key=${key}`,
-        { signal: AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined }
-      )
-      if (!res.ok) {
-        setError('API key inválida. Verifica tu clave en themoviedb.org')
-        return
-      }
-      setItemSync('octostream_tmdb_key', key)
-      invalidateTmdbApiKey()
-      setSaved(true)
-      setTimeout(() => setSaved(false), 2000)
-    } catch {
-      setError('No se pudo verificar la API key. Revisa tu conexión.')
-    }
-  }
-
-  const handleOsSave = () => {
-    setOsError('')
-    const key = osApiKey.trim()
-    if (!key) {
-      removeItemSync('octostream_opensubs_apikey')
-      setOsSaved(true)
-      setTimeout(() => setOsSaved(false), 2000)
-      return
-    }
-    setItemSync('octostream_opensubs_apikey', key)
-    setOsSaved(true)
-    setTimeout(() => setOsSaved(false), 2000)
-  }
-
-  const handleMdbSave = async () => {
-    setMdbError('')
-    const key = mdbApiKey.trim()
-    if (!key) {
-      removeItemSync('octostream_mdblist_key')
-      setMdbSaved(true)
-      setTimeout(() => setMdbSaved(false), 2000)
-      return
-    }
-    try {
-      const res = await fetch(`https://api.mdblist.com/user?apikey=${encodeURIComponent(key)}`,
-        { signal: AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined })
-      if (!res.ok) {
-        setMdbError('API key inválida. Verifica tu clave en mdblist.com')
-        return
-      }
-      setItemSync('octostream_mdblist_key', key)
-      setMdbSaved(true)
-      setTimeout(() => setMdbSaved(false), 2000)
-    } catch {
-      setMdbError('No se pudo verificar la API key. Revisa tu conexión.')
-    }
-  }
-
   const handleTraktSave = async () => {
     setTraktError('')
     const key = traktKey.trim()
@@ -366,16 +201,16 @@ export default function Settings() {
     } else {
       // Trakt valida el Client ID consultando un endpoint público con los headers.
       try {
-        const res = await fetch('https://api.trakt.tv/movies/trending?limit=1', {
-          headers: { 'trakt-api-version': '2', 'trakt-api-key': key },
-          signal: AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined,
-        })
-        if (!res.ok) {
+        await httpGetJson('https://api.trakt.tv/movies/trending?limit=1', {
+          'trakt-api-version': '2',
+          'trakt-api-key': key,
+        }, AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined)
+      } catch (e) {
+        if (e?.httpStatus === 401 || e?.httpStatus === 403) {
           setTraktError('Client ID inválido. Verifícalo en trakt.tv/oauth/applications')
-          return
+        } else {
+          setTraktError('No se pudo verificar el Client ID. Revisa tu conexión.')
         }
-      } catch {
-        setTraktError('No se pudo verificar el Client ID. Revisa tu conexión.')
         return
       }
       setItemSync('octostream_trakt_key', key)
@@ -388,40 +223,6 @@ export default function Settings() {
     else removeItemSync('octostream_trakt_lists')
     setTraktSaved(true)
     setTimeout(() => setTraktSaved(false), 2000)
-  }
-
-  const handleHdfullSave = () => {
-    const u = hdfullUser.trim()
-    const p = hdfullPass.trim()
-    if (!u || !p) {
-      removeItemSync('octostream_hdfull_username')
-      removeItemSync('octostream_hdfull_password')
-    } else {
-      setItemSync('octostream_hdfull_username', u)
-      setItemSync('octostream_hdfull_password', p)
-    }
-    setHdfullSaved(true)
-    setTimeout(() => setHdfullSaved(false), 2000)
-  }
-
-  const handleHdfullTest = async () => {
-    setHdfullTesting(true)
-    setHdfullTestResult('')
-    try {
-      // Guardar temporalmente para que el canal lea las credenciales actualizadas
-      const u = hdfullUser.trim()
-      const p = hdfullPass.trim()
-      if (u) setItemSync('octostream_hdfull_username', u)
-      if (p) setItemSync('octostream_hdfull_password', p)
-      const { hdfull } = await import('../plugins/bundled/plurtasko/channels/hdfull.js')
-      const items = await hdfull.getCatalog({ id: 'hdfull-movies', skip: 0, top: 1 })
-      setHdfullTestResult(items.length > 0 ? 'ok' : 'fail')
-    } catch (e) {
-      setHdfullTestResult('fail')
-      console.warn('[Settings] HDFull test failed:', e?.message || e)
-    } finally {
-      setHdfullTesting(false)
-    }
   }
 
   const handleDixmaxSave = () => {
@@ -548,133 +349,12 @@ export default function Settings() {
     }
   }
 
-  const handleAdSave = () => {
-    const key = adApiKey.trim()
-    if (!key) removeItemSync('octostream_alldebrid_key')
-    else setItemSync('octostream_alldebrid_key', key)
-    setAdSaved(true)
-    setTimeout(() => setAdSaved(false), 2000)
-  }
-
-  const handleAioSave = () => {
-    const inst = aioInstance.trim().replace(/\/+$/, '')
-    if (inst) setItemSync('octostream_aiostreams_instance', inst)
-    else removeItemSync('octostream_aiostreams_instance')
-    if (aioUuid.trim()) setItemSync('octostream_aiostreams_uuid', aioUuid.trim())
-    else removeItemSync('octostream_aiostreams_uuid')
-    if (aioPass) setItemSync('octostream_aiostreams_password', aioPass)
-    else removeItemSync('octostream_aiostreams_password')
-    if (aioManifest.trim()) setItemSync('octostream_aiostreams_manifest', aioManifest.trim())
-    else removeItemSync('octostream_aiostreams_manifest')
-    setAioSaved(true)
-    setTimeout(() => setAioSaved(false), 2000)
-  }
-
-  const handleAioTest = async () => {
-    setAioTest({ loading: true })
-    try {
-      const { testAiostreamsConnection } = await import('../plugins/bundled/plurtasko/channels/aiostreams.js')
-      setAioTest(await testAiostreamsConnection({ instance: aioInstance, uuid: aioUuid, password: aioPass, manifest: aioManifest }))
-    } catch (e) {
-      setAioTest({ ok: false, error: e?.message || 'Error desconocido' })
-    }
-  }
-
-  // --- AllDebrid PIN flow ---
-  const handleAdPinStart = useCallback(async () => {
-    setAdPinError('')
-    setAdPinLoading(true)
-    setAdPin(null)
-    if (adPinTimerRef.current) clearInterval(adPinTimerRef.current)
-    try {
-      const pin = await adGetPin()
-      if (!pin) {
-        setAdPinError('No se pudo obtener el código PIN')
-        setAdPinLoading(false)
-        return
-      }
-      setAdPin(pin)
-      const startTime = Date.now()
-      adPinTimerRef.current = setInterval(async () => {
-        if (adPinPollingRef.current) return
-        if (Date.now() - startTime > pin.expires_in * 1000) {
-          clearInterval(adPinTimerRef.current)
-          setAdPinError('El código PIN ha expirado')
-          setAdPin(null)
-          setAdPinLoading(false)
-          return
-        }
-        adPinPollingRef.current = true
-        try {
-          const result = await adCheckPin(pin.pin, pin.check)
-          if (result?.activated && result.apikey) {
-            clearInterval(adPinTimerRef.current)
-            setItemSync('octostream_alldebrid_key', result.apikey)
-            setAdApiKey(result.apikey)
-            setAdPin(null)
-            setAdPinLoading(false)
-            setAdSaved(true)
-            setTimeout(() => setAdSaved(false), 2000)
-          }
-        } catch (e) {
-          setAdPinError(e?.message || 'Error al verificar el PIN')
-        } finally {
-          adPinPollingRef.current = false
-        }
-      }, 5000)
-    } catch (e) {
-      setAdPinError(e?.message || 'Error al obtener PIN')
-      setAdPinLoading(false)
-    }
-  }, [])
-
-  const handleAdPinCancel = useCallback(() => {
-    if (adPinTimerRef.current) clearInterval(adPinTimerRef.current)
-    setAdPin(null)
-    setAdPinLoading(false)
-  }, [])
-
-  useEffect(() => {
-    return () => {
-      if (adPinTimerRef.current) clearInterval(adPinTimerRef.current)
-    }
-  }, [])
-
   // Refleja el estado real del túnel WARP/Aether (también si se conecta o cae
   // desde otra pantalla). No pisa 'connecting' mientras el handshake arranca.
   useEffect(() => {
     return subscribeWarpStatus(connected => {
       setVpnStatus(prev => connected ? 'connected' : prev === 'connecting' ? prev : 'disconnected')
     })
-  }, [])
-
-  // Credenciales SSH del VPS: la clave vive cifrada en el plugin nativo
-  // (Android Keystore), no en localStorage. Al entrar se precarga para
-  // repintar el formulario y migra el valor legacy en claro si quedara.
-  useEffect(() => {
-    if (!isAndroidNative()) return
-    let dead = false
-    ;(async () => {
-      try {
-        const creds = await CloudProxy.getRemoteSsh()
-        if (dead) return
-        if (creds?.user) setWarpSshUser(creds.user)
-        if (creds?.port) setWarpSshPort(String(creds.port))
-        const legacy = getItemSync('octostream_warp_ssh_pass')
-        if (creds?.pass) {
-          setWarpSshPass(creds.pass)
-        } else if (legacy) {
-          setWarpSshPass(legacy)
-          await CloudProxy.setRemoteSsh({
-            user: creds?.user || getItemSync('octostream_warp_ssh_user') || '',
-            pass: legacy,
-            port: creds?.port || parseInt(getItemSync('octostream_warp_ssh_port') || '22', 10),
-          })
-        }
-      } catch { /* ignorado */ }
-      removeItemSync('octostream_warp_ssh_pass')
-    })()
-    return () => { dead = true }
   }, [])
 
   // Detalle del túnel para el indicador (transporte, guardián, caídas).
@@ -731,40 +411,6 @@ export default function Settings() {
     CloudProxy.setStrictMode(next).catch(() => {})
   }
 
-  const applyWarpRemote = async (host) => {
-    const { host: h, port: embeddedPort } = parseRemoteHostInput(host)
-    setWarpRemote(h)
-    setItemSync('octostream_warp_remote', h)
-    if (embeddedPort) await applyWarpRemoteSsh(warpSshUser, warpSshPass, embeddedPort)
-    try { await CloudProxy.setRemoteHost(h) } catch { /* ignorado */ }
-    // Con el túnel vivo el cambio de origen solo aplica reconectando.
-    if (vpnStatus === 'connected') {
-      try { await CloudProxy.disconnect() } catch { /* ignorado */ }
-      setVpnStatus('disconnected')
-      setVpnError(h ? 'Reconecta para usar el WARP remoto' : 'Reconecta para usar el WARP local')
-    }
-  }
-
-  const applyWarpRemoteSsh = async (u, p, port) => {
-    const user = (u || '').trim()
-    const pass = p || ''
-    const prt = parseInt(port, 10) || 22
-    setWarpSshUser(user)
-    setWarpSshPass(pass)
-    setWarpSshPort(String(prt))
-    setItemSync('octostream_warp_ssh_user', user)
-    // La clave la persiste el plugin nativo cifrada con Android Keystore —
-    // no duplicarla en claro en localStorage.
-    removeItemSync('octostream_warp_ssh_pass')
-    setItemSync('octostream_warp_ssh_port', String(prt))
-    try { await CloudProxy.setRemoteSsh({ user, pass, port: prt }) } catch { /* ignorado */ }
-    if (vpnStatus === 'connected') {
-      try { await CloudProxy.disconnect() } catch { /* ignorado */ }
-      setVpnStatus('disconnected')
-      setVpnError('Reconecta para aplicar el modo remoto')
-    }
-  }
-
   const changeWarpExit = async (id) => {
     setWarpExitLoc(id)
     setItemSync('octostream_warp_exit', id)
@@ -799,86 +445,6 @@ export default function Settings() {
       setLeakTest({ error: e?.message || 'falló la prueba' })
     }
     setLeakBusy(false)
-  }
-
-  const testVpsConnection = async () => {
-    const { host, port: embeddedPort } = parseRemoteHostInput(warpRemote)
-    const user = warpSshUser.trim()
-    const pass = warpSshPass
-    const port = embeddedPort || parseInt(warpSshPort, 10) || 22
-    if (!isAndroidNative()) {
-      setVpsTest({ ok: false, message: 'La prueba SSH del VPS está disponible en Android.' })
-      return
-    }
-    if (!host || !user || !pass) {
-      setVpsTest({ ok: false, message: 'Introduce la IP o dominio del VPS, el usuario y la contraseña SSH.' })
-      return
-    }
-
-    setWarpRemote(host)
-    setWarpSshPort(String(port))
-    setVpsTestBusy(true)
-    setVpsTest(null)
-    setVpnStatus('connecting')
-    try {
-      setItemSync('octostream_warp_remote', host)
-      setItemSync('octostream_warp_ssh_user', user)
-      // La clave la guarda el plugin cifrada — no dejar copia en claro.
-      removeItemSync('octostream_warp_ssh_pass')
-      setItemSync('octostream_warp_ssh_port', String(port))
-      await CloudProxy.setRemoteHost(host)
-      await CloudProxy.setRemoteSsh({ user, pass, port })
-      await CloudProxy.disconnect()
-      await CloudProxy.connect({ exitLoc: warpExitLoc })
-
-      const status = await CloudProxy.getStatus()
-      // vps = forward SSH al VPS vivo; el protocolo muestra el aether
-      // local (gool/mim) — ambos transportes corren a la vez.
-      if (!status?.connected || !status?.vps || status.remote !== host) {
-        throw new Error(status?.error || 'El túnel SSH o el proxy SOCKS del VPS no responde.')
-      }
-      setVpnStatus('connected')
-      setWarpDetails(await getWarpDetails())
-      setVpsTest({ ok: true, message: 'Conexión SSH correcta; el proxy del VPS responde y alcanza Internet.' })
-    } catch (e) {
-      setVpnStatus('disconnected')
-      // Clave de host nueva/cambiada → pedir confirmación de la huella
-      // (TOFU) antes de fijarla; no se confía en silencio.
-      const hk = String(e?.message || '').match(/SSH_HOST_KEY_(UNKNOWN|CHANGED):(\S+)/)
-      if (hk) {
-        setHostKeyPrompt({ fingerprint: hk[2], changed: hk[1] === 'CHANGED' })
-      } else {
-        setVpsTest({ ok: false, message: e?.message || 'No se pudo conectar con el VPS.' })
-      }
-    } finally {
-      setVpsTestBusy(false)
-    }
-  }
-
-  // El usuario aceptó la huella mostrada → fijar la host key pendiente y
-  // reintentar el túnel (ya no vuelve a preguntar para esta clave).
-  const trustPendingHostKey = async () => {
-    setHostKeyPrompt(null)
-    setVpsTestBusy(true)
-    setVpsTest(null)
-    setVpnStatus('connecting')
-    try {
-      await CloudProxy.trustRemoteHost()
-      await CloudProxy.disconnect()
-      await CloudProxy.connect({ exitLoc: warpExitLoc })
-      const status = await CloudProxy.getStatus()
-      if (!status?.connected || !status?.vps) {
-        throw new Error(status?.error || 'El túnel SSH o el proxy SOCKS del VPS no responde.')
-      }
-      setVpnStatus('connected')
-      setWarpDetails(await getWarpDetails())
-      setVpsTest({ ok: true, message: 'Clave del servidor fijada; el proxy del VPS responde y alcanza Internet.' })
-    } catch (e) {
-      setVpnStatus('disconnected')
-      setVpsTest({ ok: false, message: e?.message || 'No se pudo conectar con el VPS.' })
-    } finally {
-      setVpsTestBusy(false)
-    }
   }
 
   // --- Trakt PIN flow (OAuth device auth) ---
@@ -1140,144 +706,6 @@ export default function Settings() {
       {/* Tab: Cuentas — todas las API keys y credenciales de catálogo */}
       {activeTab === 'accounts' && (
         <div className="space-y-6">
-          <div className="bg-dark-800 rounded-xl p-5 border border-dark-700">
-            <div className="flex items-center gap-3 mb-4">
-              <div className="w-10 h-10 bg-primary-600/20 rounded-lg flex items-center justify-center">
-                <Film className="text-primary-400" size={22} />
-              </div>
-              <div>
-                <h3 className="text-white font-bold">TMDB API Key</h3>
-                <p className="text-dark-400 text-sm">
-                  Necesaria para el plugin de películas y series con datos reales
-                </p>
-              </div>
-            </div>
-
-            <div className="space-y-3">
-              <div>
-                <label className="flex items-center gap-2 text-sm text-dark-300 mb-2">
-                  <Key size={14} />
-                  API Key (v3 auth)
-                </label>
-                <input
-                  type="password"
-                  value={apiKey}
-                  onChange={e => setApiKey(e.target.value)}
-                  placeholder="Introduce tu TMDB API key"
-                  className="input w-full"
-                  onKeyDown={e => e.key === 'Enter' && handleSave()}
-                />
-              </div>
-
-              {error && (
-                <div className="flex items-center gap-2 text-red-400 text-sm bg-red-500/10 rounded-lg p-3">
-                  <AlertCircle size={16} />
-                  {error}
-                </div>
-              )}
-
-              {saved && (
-                <div className="flex items-center gap-2 text-green-400 text-sm bg-green-500/10 rounded-lg p-3">
-                  <Check size={16} />
-                  Configuración guardada correctamente
-                </div>
-              )}
-
-              <button onClick={handleSave} className="btn-primary">
-                <Check size={18} />
-                Guardar
-              </button>
-            </div>
-
-            <div className="mt-4 pt-4 border-t border-dark-700">
-              <p className="text-dark-400 text-sm mb-2">¿Cómo obtener una API key gratuita?</p>
-              <ol className="text-dark-500 text-sm space-y-1 list-decimal list-inside">
-                <li>Regístrate en themoviedb.org</li>
-                <li>Ve a Configuración → API</li>
-                <li>Solicita una API key (tipo Developer)</li>
-                <li>Copia la "API Key (v3 auth)" y pégala arriba</li>
-              </ol>
-              <a
-                href="https://www.themoviedb.org/settings/api"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 text-primary-400 text-sm mt-2 hover:text-primary-300"
-              >
-                Ir a themoviedb.org
-                <ExternalLink size={14} />
-              </a>
-            </div>
-          </div>
-
-          {/* MDBList API key */}
-          <div className="bg-dark-800 rounded-xl p-5 border border-dark-700">
-            <div className="flex items-center gap-3 mb-4">
-              <div className="w-10 h-10 bg-primary-600/20 rounded-lg flex items-center justify-center">
-                <List className="text-primary-400" size={22} />
-              </div>
-              <div>
-                <h3 className="text-white font-bold">MDBList API Key</h3>
-                <p className="text-dark-400 text-sm">
-                  Habilita catálogos temáticos (plataformas, géneros, listas curadas)
-                </p>
-              </div>
-            </div>
-
-            <div className="space-y-3">
-              <div>
-                <label className="flex items-center gap-2 text-sm text-dark-300 mb-2">
-                  <Key size={14} />
-                  API Key
-                </label>
-                <input
-                  type="password"
-                  value={mdbApiKey}
-                  onChange={e => setMdbApiKey(e.target.value)}
-                  placeholder="Introduce tu MDBList API key"
-                  className="input w-full"
-                  onKeyDown={e => e.key === 'Enter' && handleMdbSave()}
-                />
-              </div>
-
-              {mdbError && (
-                <div className="flex items-center gap-2 text-red-400 text-sm bg-red-500/10 rounded-lg p-3">
-                  <AlertCircle size={16} />
-                  {mdbError}
-                </div>
-              )}
-
-              {mdbSaved && (
-                <div className="flex items-center gap-2 text-green-400 text-sm bg-green-500/10 rounded-lg p-3">
-                  <Check size={16} />
-                  Configuración guardada correctamente
-                </div>
-              )}
-
-              <button onClick={handleMdbSave} className="btn-primary">
-                <Check size={18} />
-                Guardar
-              </button>
-            </div>
-
-            <div className="mt-4 pt-4 border-t border-dark-700">
-              <p className="text-dark-400 text-sm mb-2">¿Cómo obtener una API key gratuita?</p>
-              <ol className="text-dark-500 text-sm space-y-1 list-decimal list-inside">
-                <li>Regístrate en mdblist.com</li>
-                <li>Ve a Preferences → API Key</li>
-                <li>Copia tu API key y pégala arriba</li>
-              </ol>
-              <a
-                href="https://mdblist.com/preferences/"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 text-primary-400 text-sm mt-2 hover:text-primary-300"
-              >
-                Ir a mdblist.com
-                <ExternalLink size={14} />
-              </a>
-            </div>
-          </div>
-
           {/* Trakt Client ID */}
           <div className="bg-dark-800 rounded-xl p-5 border border-dark-700">
             <div className="flex items-center gap-3 mb-4">
@@ -1437,112 +865,6 @@ export default function Settings() {
                 className="inline-flex items-center gap-1 text-primary-400 text-sm mt-2 hover:text-primary-300"
               >
                 Ir a trakt.tv
-                <ExternalLink size={14} />
-              </a>
-            </div>
-          </div>
-
-          {/* HDFull credentials */}
-          <div className="bg-dark-800 rounded-xl p-5 border border-dark-700">
-            <div className="flex items-center gap-3 mb-4">
-              <div className="w-10 h-10 bg-primary-600/20 rounded-lg flex items-center justify-center">
-                <Key className="text-primary-400" size={22} />
-              </div>
-              <div>
-                <h3 className="text-white font-bold">HDFull</h3>
-                <p className="text-dark-400 text-sm">
-                  Cuenta necesaria para acceder al catálogo de HDFull (películas y series)
-                </p>
-              </div>
-            </div>
-
-            <div className="space-y-3">
-              <div>
-                <label className="flex items-center gap-2 text-sm text-dark-300 mb-2">
-                  <Key size={14} />
-                  Usuario
-                </label>
-                <input
-                  type="text"
-                  value={hdfullUser}
-                  onChange={e => setHdfullUser(e.target.value)}
-                  placeholder="Usuario de HDFull"
-                  className="input w-full"
-                  onKeyDown={e => e.key === 'Enter' && handleHdfullSave()}
-                  autoCapitalize="off"
-                  autoCorrect="off"
-                  spellCheck="false"
-                />
-              </div>
-              <div>
-                <label className="flex items-center gap-2 text-sm text-dark-300 mb-2">
-                  <Key size={14} />
-                  Contraseña
-                </label>
-                <input
-                  type="password"
-                  value={hdfullPass}
-                  onChange={e => setHdfullPass(e.target.value)}
-                  placeholder="Contraseña de HDFull"
-                  className="input w-full"
-                  onKeyDown={e => e.key === 'Enter' && handleHdfullSave()}
-                />
-              </div>
-
-              {hdfullSaved && (
-                <div className="flex items-center gap-2 text-green-400 text-sm bg-green-500/10 rounded-lg p-3">
-                  <Check size={16} />
-                  Configuración guardada correctamente
-                </div>
-              )}
-
-              {hdfullTestResult === 'ok' && (
-                <div className="flex items-center gap-2 text-green-400 text-sm bg-green-500/10 rounded-lg p-3">
-                  <Check size={16} />
-                  Login correcto — HDFull responde
-                </div>
-              )}
-              {hdfullTestResult === 'fail' && (
-                <div className="flex items-center gap-2 text-red-400 text-sm bg-red-500/10 rounded-lg p-3">
-                  <AlertCircle size={16} />
-                  No se pudo iniciar sesión. Verifica tus credenciales.
-                </div>
-              )}
-
-              <div className="flex gap-2">
-                <button onClick={handleHdfullSave} className="btn-primary">
-                  <Check size={18} />
-                  Guardar
-                </button>
-                <button
-                  onClick={handleHdfullTest}
-                  disabled={hdfullTesting || !hdfullUser.trim() || !hdfullPass.trim()}
-                  className="btn-secondary"
-                >
-                  {hdfullTesting ? (
-                    <><OctoLoader size={16} /> Probando...</>
-                  ) : (
-                    <><Key size={16} /> Probar login</>
-                  )}
-                </button>
-              </div>
-            </div>
-
-            <div className="mt-4 pt-4 border-t border-dark-700">
-              <p className="text-dark-400 text-sm mb-2">¿Cómo obtener una cuenta?</p>
-              <ol className="text-dark-500 text-sm space-y-1 list-decimal list-inside">
-                <li>Regístrate en hdfull.today (gratis)</li>
-                <li>Inicia sesión y ve a tu perfil</li>
-                <li>Copia tu usuario y contraseña</li>
-                <li>Pégalos arriba y pulsa "Probar login"</li>
-              </ol>
-              <a
-                href="https://hdfull.today/login"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 text-primary-400 text-sm mt-2 hover:text-primary-300"
-              >
-                Ir a hdfull.today
                 <ExternalLink size={14} />
               </a>
             </div>
@@ -1824,115 +1146,9 @@ export default function Settings() {
             </div>
           </div>
 
-          {/* OpenSubtitles API key */}
-          <div className="bg-dark-800 rounded-xl p-5 border border-dark-700">
-            <div className="flex items-center gap-3 mb-4">
-              <div className="w-10 h-10 bg-primary-600/20 rounded-lg flex items-center justify-center">
-                <Captions className="text-primary-400" size={22} />
-              </div>
-              <div>
-                <h3 className="text-white font-bold">OpenSubtitles API Key</h3>
-                <p className="text-dark-400 text-sm">
-                  Necesaria para buscar y cargar subtítulos en el reproductor
-                </p>
-              </div>
-            </div>
-
-            <div className="space-y-3">
-              <div>
-                <label className="flex items-center gap-2 text-sm text-dark-300 mb-2">
-                  <Key size={14} />
-                  API Key
-                </label>
-                <input
-                  type="password"
-                  value={osApiKey}
-                  onChange={e => setOsApiKey(e.target.value)}
-                  placeholder="Introduce tu OpenSubtitles API key"
-                  className="input w-full"
-                  onKeyDown={e => e.key === 'Enter' && handleOsSave()}
-                />
-              </div>
-
-              {osError && (
-                <div className="flex items-center gap-2 text-red-400 text-sm bg-red-500/10 rounded-lg p-3">
-                  <AlertCircle size={16} />
-                  {osError}
-                </div>
-              )}
-
-              {osSaved && (
-                <div className="flex items-center gap-2 text-green-400 text-sm bg-green-500/10 rounded-lg p-3">
-                  <Check size={16} />
-                  Configuración guardada correctamente
-                </div>
-              )}
-
-              <button onClick={handleOsSave} className="btn-primary">
-                <Check size={18} />
-                Guardar
-              </button>
-            </div>
-
-            <div className="mt-4 pt-4 border-t border-dark-700">
-              <p className="text-dark-400 text-sm mb-2">¿Cómo obtener una API key gratuita?</p>
-              <ol className="text-dark-500 text-sm space-y-1 list-decimal list-inside">
-                <li>Regístrate en opensubtitles.com</li>
-                <li>Ve a API consumers → Register</li>
-                <li>Copia tu API key</li>
-                <li>Pégala arriba</li>
-              </ol>
-              <a
-                href="https://www.opensubtitles.com/consumers"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 text-primary-400 text-sm mt-2 hover:text-primary-300"
-              >
-                Ir a opensubtitles.com
-                <ExternalLink size={14} />
-              </a>
-            </div>
-          </div>
-
           <div className="bg-dark-800/50 rounded-xl p-5 border border-dark-700">
             <h3 className="text-white font-bold mb-2">Estado de la configuración</h3>
             <div className="space-y-2 text-sm">
-              <div className="flex items-center justify-between">
-                <span className="text-dark-400">TMDB API Key</span>
-                {getItemSync('octostream_tmdb_key') ? (
-                  <span className="flex items-center gap-1 text-green-400">
-                    <Check size={14} /> Configurada
-                  </span>
-                ) : (
-                  <span className="flex items-center gap-1 text-dark-500">
-                    <AlertCircle size={14} /> No configurada
-                  </span>
-                )}
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-dark-400">OpenSubtitles API Key</span>
-                {getItemSync('octostream_opensubs_apikey') ? (
-                  <span className="flex items-center gap-1 text-green-400">
-                    <Check size={14} /> Configurada
-                  </span>
-                ) : (
-                  <span className="flex items-center gap-1 text-dark-500">
-                    <AlertCircle size={14} /> No configurada
-                  </span>
-                )}
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-dark-400">MDBList API Key</span>
-                {getItemSync('octostream_mdblist_key') ? (
-                  <span className="flex items-center gap-1 text-green-400">
-                    <Check size={14} /> Configurada
-                  </span>
-                ) : (
-                  <span className="flex items-center gap-1 text-dark-500">
-                    <AlertCircle size={14} /> No configurada
-                  </span>
-                )}
-              </div>
               <div className="flex items-center justify-between">
                 <span className="text-dark-400">Trakt Client ID</span>
                 {getItemSync('octostream_trakt_key') ? (
@@ -1954,18 +1170,6 @@ export default function Settings() {
                 ) : (
                   <span className="flex items-center gap-1 text-dark-500">
                     <AlertCircle size={14} /> No conectada
-                  </span>
-                )}
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-dark-400">HDFull</span>
-                {getItemSync('octostream_hdfull_username') ? (
-                  <span className="flex items-center gap-1 text-green-400">
-                    <Check size={14} /> Configurada
-                  </span>
-                ) : (
-                  <span className="flex items-center gap-1 text-dark-500">
-                    <AlertCircle size={14} /> No configurada
                   </span>
                 )}
               </div>
@@ -2119,293 +1323,6 @@ export default function Settings() {
         </div>
       )}
 
-      {/* Tab: Debrid */}
-      {activeTab === 'debrid' && (
-        <div className="space-y-6">
-          {isAndroidNative() && warpDetails && !warpDetails.vps && (
-            <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl p-4 flex items-start gap-3">
-              <AlertCircle size={18} className="text-amber-400 flex-shrink-0 mt-0.5" />
-              <p className="text-amber-200/90 text-sm">
-                Todo el tráfico debrid sale por el VPS. Sin el túnel SSH al VPS conectado,
-                AllDebrid no está disponible — configúralo en Ajustes → WARP → Servidor remoto.
-              </p>
-            </div>
-          )}
-          <div className="bg-dark-800/50 rounded-xl p-5 border border-dark-700">
-            <div className="flex items-start justify-between mb-3">
-              <div>
-                <h3 className="text-white font-bold">AllDebrid API Key</h3>
-                <p className="text-dark-400 text-sm mt-1">
-                  Desbloquea hosters y torrents al instante (streaming directo, sin esperar descarga)
-                </p>
-              </div>
-            </div>
-            <div className="space-y-3">
-              <input
-                type="password"
-                value={adApiKey}
-                onChange={e => setAdApiKey(e.target.value)}
-                onKeyDown={e => e.key === 'Enter' && handleAdSave()}
-                placeholder="Introduce tu AllDebrid API key"
-                className="w-full bg-dark-700 text-white rounded-lg px-4 py-3 border border-dark-600 focus:border-primary-500 focus:outline-none"
-              />
-              {adSaved && (
-                <div className="flex items-center gap-2 text-green-400 text-sm">
-                  <Check size={16} />
-                  Guardado
-                </div>
-              )}
-              <button
-                onClick={handleAdSave}
-                className="w-full bg-primary-600 hover:bg-primary-500 text-white font-medium rounded-lg px-4 py-3 transition-colors"
-              >
-                Guardar AllDebrid
-              </button>
-            </div>
-            {/* PIN flow */}
-            <div className="mt-4 pt-4 border-t border-dark-700">
-              <p className="text-dark-400 text-sm mb-3">¿O conecta tu cuenta con un código PIN:</p>
-              {!adPin && !adPinLoading && (
-                <button onClick={handleAdPinStart} className="btn-secondary">
-                  <Key size={16} />
-                  Obtener código PIN
-                </button>
-              )}
-              {adPinLoading && !adPin && (
-                <div className="flex items-center gap-2 text-dark-400 text-sm">
-                  <OctoLoader size={16} />
-                  Obteniendo código PIN...
-                </div>
-              )}
-              {adPin && (
-                <div className="bg-primary-600/10 border border-primary-600/30 rounded-lg p-4 space-y-3">
-                  <div className="flex items-center gap-3">
-                    <div className="text-3xl font-bold text-primary-400 tracking-wider">{adPin.pin}</div>
-                    <div className="flex items-center gap-1 text-dark-400 text-sm">
-                      <OctoLoader size={14} />
-                      Esperando activación...
-                    </div>
-                  </div>
-                  <a
-                    href={adPin.user_url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 text-primary-400 text-sm hover:text-primary-300"
-                  >
-                    Introduce el PIN en alldebrid.com/pin
-                    <ExternalLink size={14} />
-                  </a>
-                  <button onClick={handleAdPinCancel} className="text-dark-400 text-sm hover:text-red-400">
-                    Cancelar
-                  </button>
-                </div>
-              )}
-              {adPinError && (
-                <div className="flex items-center gap-2 text-red-400 text-sm bg-red-500/10 rounded-lg p-3 mt-2">
-                  <AlertCircle size={16} />
-                  {adPinError}
-                </div>
-              )}
-            </div>
-
-            <div className="mt-4 pt-4 border-t border-dark-700">
-              <p className="text-dark-400 text-sm mb-2">¿Cómo obtener una API key?</p>
-              <ol className="text-dark-500 text-sm space-y-1 list-decimal list-inside">
-                <li>Regístrate en alldebrid.com (servicio de pago)</li>
-                <li>Ve a alldebrid.com/apikeys</li>
-                <li>Copia tu API key y pégala arriba</li>
-              </ol>
-            </div>
-          </div>
-
-          {/* Auditoría de la clave: cuenta, uso reciente y propagación por sync */}
-          {getItemSync('octostream_alldebrid_key') && (
-            <div className="bg-dark-800/50 rounded-xl p-5 border border-dark-700">
-              <div className="flex items-start justify-between mb-3">
-                <div>
-                  <h3 className="text-white font-bold">Cuenta y actividad</h3>
-                  <p className="text-dark-400 text-sm mt-1">
-                    Quién usa esta clave — si ves desbloqueos que no son tuyos, regenera la API key
-                  </p>
-                </div>
-                <button
-                  onClick={loadAdAudit}
-                  disabled={adAuditBusy}
-                  className="btn-secondary px-3 py-1.5 text-sm flex-shrink-0"
-                >
-                  {adAuditBusy ? 'Consultando…' : 'Ver actividad'}
-                </button>
-              </div>
-              {adAudit && (
-                <div className="space-y-3 text-sm">
-                  {adAudit.account ? (
-                    <p className="text-dark-300">
-                      Cuenta
-                      {adAudit.account.isPremium
-                        ? <span className="text-emerald-400"> · premium{adAudit.account.premiumUntil
-                            ? ` hasta ${new Date((adAudit.account.premiumUntil > 1e12 ? adAudit.account.premiumUntil : adAudit.account.premiumUntil * 1000)).toLocaleDateString()}`
-                            : ''}</span>
-                        : <span className="text-amber-400"> · sin premium activo</span>}
-                    </p>
-                  ) : (
-                    <p className="text-dark-400">No se pudo leer la cuenta.</p>
-                  )}
-                  {adAudit.history.length > 0 && (
-                    <div>
-                      <p className="text-dark-400 text-xs mb-1">Últimos enlaces desbloqueados con la clave:</p>
-                      <ul className="space-y-1">
-                        {adAudit.history.slice(0, 6).map((h, i) => (
-                          <li key={i} className="flex items-center justify-between gap-2 text-xs bg-dark-700/50 rounded px-2 py-1">
-                            <span className="text-dark-200 truncate">{h.filename || h.link}</span>
-                            <span className="text-dark-500 flex-shrink-0">{h.date ? new Date(h.date > 1e12 ? h.date : h.date * 1000).toLocaleDateString() : ''}</span>
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                  )}
-                  {adAudit.propagation.length > 0 && (
-                    <div>
-                      <p className="text-dark-400 text-xs mb-1">Clave entregada por sincronización a:</p>
-                      <ul className="space-y-1">
-                        {adAudit.propagation.slice(0, 5).map((p, i) => (
-                          <li key={i} className="text-xs text-dark-300">
-                            {p.alias} — <span className="text-dark-500">{new Date(p.ts).toLocaleString()}</span>
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
-
-          <div className="bg-dark-800/50 rounded-xl p-5 border border-dark-700">
-            <div className="flex items-start justify-between mb-3">
-              <div>
-                <h3 className="text-white font-bold">AIOStreams</h3>
-                <p className="text-dark-400 text-sm mt-1">
-                  Agregador de fuentes (providers + debrid) por IMDb — como el addon POV de Kodi
-                </p>
-              </div>
-            </div>
-            <div className="space-y-3">
-              <div>
-                <label className="text-dark-400 text-xs mb-1 block">URL de manifest (recomendado — funciona en elfhosted sin contraseña)</label>
-                <input
-                  type="text"
-                  value={aioManifest}
-                  onChange={e => setAioManifest(e.target.value)}
-                  placeholder="https://aiostreams.elfhosted.com/stremio/<uuid>/<config>/manifest.json"
-                  className="w-full bg-dark-700 text-white rounded-lg px-4 py-3 border border-dark-600 focus:border-primary-500 focus:outline-none"
-                />
-              </div>
-              <div className="border-t border-dark-700 pt-3">
-                <label className="text-dark-400 text-xs mb-1 block">Alternativa (solo self-hosted con Search API activada)</label>
-                <input
-                  type="text"
-                  value={aioInstance}
-                  onChange={e => setAioInstance(e.target.value)}
-                  placeholder="https://aiostreams.elfhosted.com"
-                  className="w-full bg-dark-700 text-white rounded-lg px-4 py-3 border border-dark-600 focus:border-primary-500 focus:outline-none mb-2"
-                />
-                <input
-                  type="text"
-                  value={aioUuid}
-                  onChange={e => setAioUuid(e.target.value)}
-                  placeholder="UUID"
-                  className="w-full bg-dark-700 text-white rounded-lg px-4 py-3 border border-dark-600 focus:border-primary-500 focus:outline-none mb-2"
-                />
-                <input
-                  type="password"
-                  value={aioPass}
-                  onChange={e => setAioPass(e.target.value)}
-                  onKeyDown={e => e.key === 'Enter' && handleAioSave()}
-                  placeholder="Contraseña"
-                  className="w-full bg-dark-700 text-white rounded-lg px-4 py-3 border border-dark-600 focus:border-primary-500 focus:outline-none"
-                />
-              </div>
-              {aioSaved && (
-                <div className="flex items-center gap-2 text-green-400 text-sm">
-                  <Check size={16} />
-                  Guardado
-                </div>
-              )}
-              <button
-                onClick={handleAioSave}
-                className="w-full bg-primary-600 hover:bg-primary-500 text-white font-medium rounded-lg px-4 py-3 transition-colors"
-              >
-                Guardar AIOStreams
-              </button>
-              <button
-                onClick={handleAioTest}
-                disabled={aioTest?.loading}
-                className="w-full bg-dark-700 hover:bg-dark-600 text-white font-medium rounded-lg px-4 py-3 transition-colors flex items-center justify-center gap-2 disabled:opacity-60"
-              >
-                {aioTest?.loading ? <OctoLoader size={16} className="text-primary-300" /> : <Check size={16} />}
-                {aioTest?.loading ? 'Comprobando…' : 'Probar conexión'}
-              </button>
-              {aioTest && !aioTest.loading && (
-                <div className={`flex items-start gap-2 text-sm rounded-lg px-3 py-2 ${aioTest.ok ? 'text-green-400 bg-green-950/30' : 'text-red-400 bg-red-950/30'}`}>
-                  {aioTest.ok ? <Check size={16} className="flex-shrink-0 mt-0.5" /> : <AlertCircle size={16} className="flex-shrink-0 mt-0.5" />}
-                  <span>
-                    {aioTest.ok
-                      ? `Conexión correcta — ${aioTest.results} fuente${aioTest.results === 1 ? '' : 's'} encontrada${aioTest.results === 1 ? '' : 's'}${aioTest.hint || ''}`
-                      : aioTest.error}
-                  </span>
-                </div>
-              )}
-            </div>
-            <div className="mt-4 pt-4 border-t border-dark-700">
-              <p className="text-dark-400 text-sm mb-2">¿Cómo configurarlo?</p>
-              <ol className="text-dark-500 text-sm space-y-1 list-decimal list-inside">
-                <li>
-                  Abre{' '}
-                  <a href={`${aioInstance.trim() || 'https://aiostreams.elfhosted.com'}/stremio/configure`} target="_blank" rel="noopener noreferrer" className="text-primary-400 hover:text-primary-300">
-                    {aioInstance.trim() || 'https://aiostreams.elfhosted.com'}/stremio/configure
-                    <ExternalLink size={12} className="inline ml-1" />
-                  </a>
-                </li>
-                <li>Activa los providers que quieras (en español: Torrentio ES, MediaFusion…)</li>
-                <li>Crea una contraseña → te dará un UUID y la URL de instalación</li>
-                <li>Copia la URL de manifest (termina en <code>/manifest.json</code>) y pégala en el primer campo</li>
-                <li>UUID + contraseña solo hacen falta en instancias propias con la Search API activada (elfhosted la tiene desactivada)</li>
-              </ol>
-            </div>
-          </div>
-
-          <div className="bg-dark-800/50 rounded-xl p-5 border border-dark-700">
-            <h3 className="text-white font-bold mb-2">Estado de la configuración</h3>
-            <div className="space-y-2 text-sm">
-              <div className="flex items-center justify-between">
-                <span className="text-dark-400">AllDebrid API Key</span>
-                {getItemSync('octostream_alldebrid_key') ? (
-                  <span className="flex items-center gap-1 text-green-400">
-                    <Check size={14} /> Configurada
-                  </span>
-                ) : (
-                  <span className="flex items-center gap-1 text-dark-500">
-                    <AlertCircle size={14} /> No configurada
-                  </span>
-                )}
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-dark-400">AIOStreams (manifest o UUID + contraseña)</span>
-                {getItemSync('octostream_aiostreams_manifest') || (getItemSync('octostream_aiostreams_uuid') && getItemSync('octostream_aiostreams_password')) ? (
-                  <span className="flex items-center gap-1 text-green-400">
-                    <Check size={14} /> Configurada
-                  </span>
-                ) : (
-                  <span className="flex items-center gap-1 text-dark-500">
-                    <AlertCircle size={14} /> No configurada
-                  </span>
-                )}
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* Tab: Red */}
       {activeTab === 'red' && (
         <div className="space-y-6">
@@ -2418,7 +1335,7 @@ export default function Settings() {
               <div>
                 <h3 className="text-white font-bold">Cloudflare WARP</h3>
                 <p className="text-dark-400 text-sm">
-                  Conexión WARP propia o salida remota por VPS.
+                  Conexión WARP propia de este dispositivo.
                 </p>
               </div>
             </div>
@@ -2442,9 +1359,8 @@ export default function Settings() {
               {vpnStatus !== 'disconnected' && warpDetails && (
                 <p className="text-dark-400 text-xs">
                   {warpDetails.protocol
-                    ? `Transporte: ${warpDetails.protocol === 'masque-h2' ? 'MASQUE/HTTP2 (TCP)' : warpDetails.protocol === 'wg' ? 'WireGuard' : warpDetails.protocol === 'gool' ? 'WARP·WARP (doble salto)' : warpDetails.protocol === 'mim' ? 'MASQUE·MASQUE (doble salto)' : warpDetails.protocol === 'remote' ? `WARP remoto (${warpDetails.remote})` : warpDetails.protocol === 'remote-ssh' ? `SSH remoto (${warpDetails.remote})` : 'MASQUE (QUIC)'}`
+                    ? `Transporte: ${warpDetails.protocol === 'masque-h2' ? 'MASQUE/HTTP2 (TCP)' : warpDetails.protocol === 'wg' ? 'WireGuard' : warpDetails.protocol === 'gool' ? 'WARP·WARP (doble salto)' : warpDetails.protocol === 'mim' ? 'MASQUE·MASQUE (doble salto)' : 'MASQUE (QUIC)'}`
                     : 'Transporte: —'}
-                  {warpDetails.vps ? ` + VPS·debrid (${warpDetails.remote})` : ''}
                   {warpDetails.exitCountry ? ` · salida ${warpDetails.exitCountry}${warpDetails.exitColo ? '/' + warpDetails.exitColo : ''}` : ''}
                   {warpDetails.guard ? ' · guardián activo' : ''}
                   {warpDetails.tunnelFails > 0 ? ` · inestable (${warpDetails.tunnelFails} caídas)` : ''}
@@ -2484,104 +1400,6 @@ export default function Settings() {
                 </div>
                 </div>
               </details>
-              {isAndroidNative() && <div className="pt-2 border-t border-dark-700/50">
-                <div>
-                  <p className="text-sm text-dark-300">
-                    Servidor remoto (VPS)
-                    <span className="block text-xs text-dark-500">
-                      Déjalo vacío para usar WARP en este dispositivo.
-                    </span>
-                  </p>
-                    <input
-                      type="text"
-                      value={warpRemote}
-                    onChange={e => { setWarpRemote(e.target.value); setVpsTest(null) }}
-                    onBlur={e => applyWarpRemote(e.target.value)}
-                    onKeyDown={e => e.key === 'Enter' && applyWarpRemote(e.target.value)}
-                    placeholder="IP o dominio del VPS"
-                    className="input w-full mt-1"
-                  />
-                </div>
-                <div className="mt-3">
-                  <p className="text-sm text-dark-300">
-                    Acceso SSH al VPS
-                    <span className="block text-xs text-dark-500">
-                      Usuario, contraseña y puerto SSH del VPS.
-                    </span>
-                  </p>
-                  <div className="grid grid-cols-3 gap-2 mt-1">
-                    <input
-                      type="text"
-                      value={warpSshUser}
-                      onChange={e => { setWarpSshUser(e.target.value); setVpsTest(null) }}
-                      onBlur={e => applyWarpRemoteSsh(e.target.value, warpSshPass, warpSshPort)}
-                      placeholder="usuario (octo)"
-                      autoComplete="off"
-                      className="input w-full"
-                    />
-                    <input
-                      type="password"
-                      value={warpSshPass}
-                      onChange={e => { setWarpSshPass(e.target.value); setVpsTest(null) }}
-                      onBlur={e => applyWarpRemoteSsh(warpSshUser, e.target.value, warpSshPort)}
-                      placeholder="contraseña"
-                      autoComplete="new-password"
-                      className="input w-full"
-                    />
-                    <input
-                      type="text"
-                      value={warpSshPort}
-                      onChange={e => { setWarpSshPort(e.target.value); setVpsTest(null) }}
-                      onBlur={e => applyWarpRemoteSsh(warpSshUser, warpSshPass, e.target.value)}
-                      placeholder="22"
-                      inputMode="numeric"
-                      className="input w-full"
-                    />
-                  </div>
-                  <button
-                    type="button"
-                    onClick={testVpsConnection}
-                    disabled={vpsTestBusy}
-                    className="mt-3 rounded-lg bg-primary-600 px-3 py-2 text-sm font-medium text-white disabled:opacity-50"
-                  >
-                    {vpsTestBusy ? 'Probando conexión…' : 'Probar y conectar con el VPS'}
-                  </button>
-                  {vpsTest && (
-                    <p className={`mt-2 text-sm ${vpsTest.ok ? 'text-green-400' : 'text-red-400'}`}>
-                      {vpsTest.message}
-                    </p>
-                  )}
-                </div>
-              </div>}
-              {hostKeyPrompt && (
-                <Modal onClose={() => setHostKeyPrompt(null)} labelledBy="ssh-hostkey-title">
-                  <h3 id="ssh-hostkey-title" className="text-lg font-semibold text-dark-100 mb-2">
-                    {hostKeyPrompt.changed ? 'La clave del servidor cambió' : 'Verificar el servidor VPS'}
-                  </h3>
-                  <p className="text-sm text-dark-300">
-                    {hostKeyPrompt.changed
-                      ? 'La clave SSH que presenta el VPS es distinta de la guardada. Si reinstalaste el servidor es normal; si no, puede ser un intento de interceptar la conexión.'
-                      : 'Primera conexión con este VPS. Comprueba que la huella coincide con la clave del servidor antes de confiar.'}
-                  </p>
-                  <p className="mt-3 rounded-lg bg-dark-900 px-3 py-2 font-mono text-xs text-primary-300 break-all select-all">
-                    {hostKeyPrompt.fingerprint}
-                  </p>
-                  <div className="mt-4 flex gap-2 justify-end">
-                    <button
-                      onClick={() => setHostKeyPrompt(null)}
-                      className="rounded-lg bg-dark-700 px-4 py-2 text-sm text-dark-200 hover:bg-dark-600"
-                    >
-                      Cancelar
-                    </button>
-                    <button
-                      onClick={trustPendingHostKey}
-                      className={`rounded-lg px-4 py-2 text-sm font-medium text-white ${hostKeyPrompt.changed ? 'bg-red-600 hover:bg-red-500' : 'bg-primary-600 hover:bg-primary-500'}`}
-                    >
-                      Confiar y conectar
-                    </button>
-                  </div>
-                </Modal>
-              )}
               <details className="rounded-lg border border-dark-700 px-3 py-2">
                 <summary className="cursor-pointer text-sm text-dark-300">Protección y diagnóstico</summary>
                 <div className="space-y-3 pt-3">
@@ -2807,6 +1625,52 @@ export default function Settings() {
               </button>
             </div>
             {backupMsg && <p className="text-dark-400 text-sm mt-3">{backupMsg}</p>}
+
+            {isAndroidNative() && (
+              <div className="mt-4 pt-4 border-t border-dark-700">
+                <label className="flex items-center justify-between cursor-pointer">
+                  <div>
+                    <span className="text-sm text-dark-300 block">Copia automática diaria</span>
+                    <span className="text-xs text-dark-500">
+                      Descargas/OctoStream — conserva las 7 últimas. Apps como Autosync
+                      pueden subir esa carpeta a Google Drive por ti.
+                    </span>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={autoBkEnabled}
+                    onChange={e => {
+                      setAutoBackupEnabled(e.target.checked)
+                      setAutoBkEnabled(e.target.checked)
+                      if (e.target.checked) maybeRunAutoBackup()
+                    }}
+                    className="w-5 h-5 accent-primary-500"
+                  />
+                </label>
+                <div className="flex items-center justify-between mt-3">
+                  <span className="text-xs text-dark-500">
+                    {lastAutoBackupAt() > 0
+                      ? `Última copia: ${new Date(lastAutoBackupAt()).toLocaleString()}`
+                      : 'Aún no hay copia automática'}
+                  </span>
+                  <button
+                    onClick={async () => {
+                      setAutoBkMsg('')
+                      try {
+                        const name = await runAutoBackupNow()
+                        setAutoBkMsg(`Copia guardada: ${name}`)
+                      } catch (e) {
+                        setAutoBkMsg(`No se pudo copiar: ${e?.message || 'error'}`)
+                      }
+                    }}
+                    className="btn-secondary px-3 py-1.5 text-xs flex items-center gap-1"
+                  >
+                    <Check size={14} /> Copiar ahora
+                  </button>
+                </div>
+                {autoBkMsg && <p className="text-dark-400 text-xs mt-2">{autoBkMsg}</p>}
+              </div>
+            )}
           </div>
 
           <div className="bg-dark-800 rounded-xl p-5 border border-dark-700">

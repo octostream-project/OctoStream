@@ -80,7 +80,10 @@ export default function ContinueWatching() {
         style={{ scrollbarWidth: 'none' }}
       >
         {recent.map(item => {
-          const isLive = item.type === 'live' || item.type === 'channel'
+          // U7D ("Últimos 7 días") lleva type 'live' pero es VOD grabado:
+          // se muestra como película/episodio, no como canal en directo.
+          const isU7d = String(item.id || '').startsWith('u7d-')
+          const isLive = (item.type === 'live' || item.type === 'channel') && !isU7d
           const isSeries = item.type === 'series'
           // For movies: completed when progress >= 95%
           // For series: completed only when ALL episodes across ALL seasons are watched

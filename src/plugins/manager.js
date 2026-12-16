@@ -1,5 +1,4 @@
 import { esLanguagePlugin } from './languages/es.js'
-import { enLanguagePlugin } from './languages/en.js'
 import { builtInPlugins } from './builtIn/index.js'
 import { createExternalPlugin, fetchManifest } from './external/externalAdapter.js'
 import { getBundledPlugin, isBundledPlugin } from './bundled/index.js'
@@ -14,7 +13,7 @@ const STREAMS_TIMEOUT_MS = 15000 // resolvers pueden encadenar varios scrapes,
 // pero un plugin que no responde en 15s está muerto — no retener el batch.
 
 // Fuentes 4K/2160p/UHD descartadas: casi ningún dispositivo decodifica HEVC
-// a esa resolución en tiempo real y los archivos debrid llegan a 80 GB —
+// a esa resolución en tiempo real y los archivos llegan a 80 GB —
 // el usuario solo ve fuentes reproducibles de verdad.
 const RE_4K = /\b(4k|2160p|uhd)\b/i
 function is4kStream(s) {
@@ -104,17 +103,6 @@ const DEFAULT_BUNDLED_PLUGINS = [
       types: ['channel'],
     },
   },
-  {
-    bundled: true,
-    manifest: {
-      id: 'palantir',
-      name: 'Palantir 3',
-      version: '1.0.0',
-      description: 'Catálogo Palantir 3: películas, series, anime y documentales (requiere debrid).',
-      bundled: true,
-      types: ['movie', 'series', 'anime'],
-    },
-  },
 ]
 
 const INCLUDED_PLUGIN_IDS = new Set(DEFAULT_BUNDLED_PLUGINS.map(cfg => cfg.manifest.id))
@@ -177,7 +165,7 @@ export class PluginManager {
     )
     this.externalPlugins = []
     this.plugins = []
-    this.languagePlugins = [esLanguagePlugin, enLanguagePlugin]
+    this.languagePlugins = [esLanguagePlugin]
     this.builtInPlugins = builtInPlugins
     // Persist merged external plugins so new bundled plugins are saved
     setJsonSync(EXTERNAL_PLUGINS_KEY, this.externalPluginConfigs)
@@ -473,7 +461,7 @@ export class PluginManager {
       try {
         const streams = await withCancelTimeout(
           sig => plugin.getStreams({ type, id, name, signal: sig, genres, season, episode, originalName, originCountry, originalLanguage, englishName, year }),
-          STREAMS_TIMEOUT_MS, signal, `getStreams timeout in ${plugin.id}`)
+          plugin.streamsTimeoutMs || STREAMS_TIMEOUT_MS, signal, `getStreams timeout in ${plugin.id}`)
         const duration = Date.now() - t0
         recordPluginPerf('getStreams', plugin.id, duration, streams?.length || 0)
         console.log(`[PM perf] getStreams ${plugin.id}: ${duration}ms (${streams?.length || 0})`)
@@ -558,7 +546,7 @@ export class PluginManager {
         } : null
         const streams = await withCancelTimeout(
           sig => plugin.getStreams({ type, id, name, signal: sig, genres, season, episode, originalName, originCountry, originalLanguage, seasonsList, englishName, year, onBatch: pluginOnBatch }),
-          STREAMS_TIMEOUT_MS, signal, `getStreams timeout in ${plugin.id}`)
+          plugin.streamsTimeoutMs || STREAMS_TIMEOUT_MS, signal, `getStreams timeout in ${plugin.id}`)
         const duration = Date.now() - t0
         recordPluginPerf('getStreams*', plugin.id, duration, streams?.length || 0)
         console.log(`[PM perf] getStreams* ${plugin.id}: ${duration}ms (${streams?.length || 0})`)
@@ -688,3 +676,8 @@ PluginManager.clearStreamCache()
 
 export const pluginManager = new PluginManager()
 export default pluginManager
+
+// Hook de depuración para auditorías en vivo desde el WebView (CDP):
+// window.__pluginManager.getCatalogContent/getStreams — mismo patrón que
+// window.__plurtaskoAudit. No ejecuta nada por sí solo.
+if (typeof window !== 'undefined') window.__pluginManager = pluginManager

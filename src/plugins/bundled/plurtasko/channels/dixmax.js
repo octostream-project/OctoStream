@@ -5,14 +5,14 @@
 // "auth" estático extraído de la APK de TV (base64 de {"skk": cert-signature,
 // "auth": null}), por eso no hace falta Play Integrity como en la app móvil.
 //
-// Todas las peticiones van con bypassVpn=true (directFetch): es la API
-// oficial — la app de DixMax tampoco sale por VPN — y no es dominio del
-// bloqueo LaLiga, así evita el waitForWarp fail-closed que reventaba el
-// presupuesto de 10s del canal cuando el túnel aún no estaba arriba.
+// Todas las peticiones van por el túnel WARP (httpClient normal, sin
+// bypassVpn): el login lleva credenciales del usuario — sacarlo por la red
+// física exponía IP real + credenciales a dixmaxapp.top.
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { httpGetJson, httpPostJson } from '../../../../utils/httpClient.js'
 import { getItemSync, setItemSync, removeItemSync } from '../../../../utils/storage.js'
+import { matchesQueryLoose } from '../scraper.js'
 
 const API_BASE = 'https://dixmaxapp.top'
 const API_KEY = 'a24ff7acd3804c205ff06d45'
@@ -34,6 +34,12 @@ const DEVICE_HEADERS = {
   'x-device-source': '1',
 }
 
+// Sid de sesión horneado en build (VITE_DIXMAX_SID en .env — nunca en git).
+// Permite que la app arranque con DixMax operativo sin que el usuario meta
+// credenciales. Si caduca, el re-login cae a las credenciales de Ajustes
+// (si las hay) — la contraseña NO está en el APK.
+const BAKED_SID = import.meta.env?.VITE_DIXMAX_SID || ''
+
 function getDixmaxCredentials() {
   const lsUser = getItemSync('octostream_dixmax_username') || ''
   const lsPass = getItemSync('octostream_dixmax_password') || ''
@@ -44,6 +50,7 @@ function getDixmaxCredentials() {
 }
 
 export const hasDixmaxCredentials = () => {
+  if (BAKED_SID) return true
   const c = getDixmaxCredentials()
   return !!(c.username && c.password)
 }
@@ -70,7 +77,7 @@ export async function dixmaxRegister({ username, email, password }) {
       `${API_BASE}/api/v1/get/register/${API_KEY}`,
       `reg_data=${encodeURIComponent(regData)}`,
       { 'Content-Type': 'application/x-www-form-urlencoded' },
-      true, undefined, true,
+      true,
     )
     if (data?.code === 0) return { ok: true }
     return { ok: false, error: data?.error || `Error ${data?.code}` }
@@ -95,7 +102,7 @@ export async function dixmaxChangePassword({ username, currentPassword, newPassw
       `${API_BASE}/api/v1/get/password/change/${API_KEY}/${s.sid}`,
       `ch_data=${encodeURIComponent(chData)}`,
       { 'Content-Type': 'application/x-www-form-urlencoded', 'x-device-id': deviceId(), ...DEVICE_HEADERS },
-      true, undefined, true,
+      true,
     )
     if (data?.code === 0) return { ok: true }
     return { ok: false, error: data?.error || `Error ${data?.code}` }
@@ -115,7 +122,7 @@ export async function dixmaxRescuePassword({ email }) {
       `${API_BASE}/api/v1/get/password/rescue/${API_KEY}`,
       `email=${encodeURIComponent(toB64(email))}`,
       { 'Content-Type': 'application/x-www-form-urlencoded' },
-      true, undefined, true,
+      true,
     )
     if (data?.code === 0) return { ok: true, username: data?.result?.username }
     return { ok: false, error: data?.error || `Error ${data?.code}` }
@@ -147,6 +154,7 @@ function saveSession(s) {
 }
 
 function dropSession() {
+  if (session?.baked) bakedDead = true
   session = null
   try { removeItemSync(SESSION_KEY) } catch { /* noop */ }
 }
@@ -160,6 +168,42 @@ function deviceId() {
   return id
 }
 
+// Descubre el perfil seleccionado (el campo pr es obligatorio en search/links).
+// loginData es la respuesta del login cuando existe — su id suele coincidir
+// con el perfil por defecto y sirve de fallback.
+async function fetchProfileId(sid, loginData = null) {
+  let profileId = 0
+  try {
+    const profiles = await httpGetJson(`${API_BASE}/api/v1/get/user_profiles/${API_KEY}/${sid}`, {
+      'x-device-id': deviceId(), ...DEVICE_HEADERS,
+    })
+    const list = profiles?.result || profiles
+    const arr = Array.isArray(list) ? list : (list?.profiles || [])
+    const selected = arr.find(p => p.selected || p.main_profile || p.main || p.default) || arr[0]
+    profileId = selected?.id || 0
+  } catch (e) {
+    console.warn('[DixMax] no se pudieron leer perfiles:', e?.message || e)
+  }
+  if (!profileId && loginData) profileId = loginData?.result?.id || loginData?.id || 0
+  return profileId
+}
+
+// Sesión con el sid horneado en build: se valida descubriendo el perfil.
+// No se persiste ni lleva TTL — si el servidor la rechaza, apiCall reintenta
+// y bakedDead evita martillear con un sid muerto.
+let bakedDead = false
+async function bakedSession() {
+  if (!BAKED_SID || bakedDead) return null
+  const profileId = await fetchProfileId(BAKED_SID)
+  if (!profileId) {
+    bakedDead = true
+    console.warn('[DixMax] sid horneado rechazado o sin perfiles — cae a credenciales')
+    return null
+  }
+  console.log('[DixMax] usando sid horneado de build')
+  return { sid: BAKED_SID, profileId, baked: true }
+}
+
 // keepSession=false → login puntual (cambio de contraseña sin sesión
 // guardada): devuelve {sid, profileId} sin pisar el caché global.
 async function login({ username, password, keepSession = true } = {}) {
@@ -170,28 +214,14 @@ async function login({ username, password, keepSession = true } = {}) {
   const body = `username=${encodeURIComponent(username)}&password=${encodeURIComponent(password)}`
   const data = await httpPostJson(`${API_BASE}/api/v1/get/login/${API_KEY}`, body, {
     'Content-Type': 'application/x-www-form-urlencoded',
-  }, true, undefined, true)
+  }, true)
   const sid = data?.sid || data?.result?.sid
   if (!sid) {
     console.warn('[DixMax] login rechazado:', data?.error || `code ${data?.code}`)
     return null
   }
 
-  // Perfil seleccionado (el campo pr es obligatorio en search/links)
-  let profileId = 0
-  try {
-    const profiles = await httpGetJson(`${API_BASE}/api/v1/get/user_profiles/${API_KEY}/${sid}`, {
-      'x-device-id': deviceId(), ...DEVICE_HEADERS,
-    }, undefined, true)
-    const list = profiles?.result || profiles
-    const arr = Array.isArray(list) ? list : (list?.profiles || [])
-    const selected = arr.find(p => p.selected || p.main || p.default) || arr[0]
-    profileId = selected?.id || 0
-  } catch (e) {
-    console.warn('[DixMax] no se pudieron leer perfiles:', e?.message || e)
-  }
-  // Fallback: el id del login suele coincidir con el perfil por defecto
-  if (!profileId) profileId = data?.result?.id || data?.id || 0
+  const profileId = await fetchProfileId(sid, data)
 
   const s = { sid, profileId }
   if (keepSession) {
@@ -206,7 +236,11 @@ async function ensureSession() {
   if (!session) session = restoreSession()
   if (session?.sid) return session
   if (!loginPromise) {
-    loginPromise = login().finally(() => { loginPromise = null })
+    loginPromise = (async () => {
+      const baked = await bakedSession()
+      if (baked) { session = baked; return baked }
+      return login()
+    })().finally(() => { loginPromise = null })
   }
   return loginPromise
 }
@@ -240,7 +274,7 @@ function isAuthError(data) {
 async function apiGet(path, s, signal) {
   const data = await httpGetJson(`${API_BASE}/api/v1/get/${path}`, {
     'x-device-id': deviceId(), ...DEVICE_HEADERS,
-  }, signal, true)
+  }, signal)
   if (isAuthError(data)) throw Object.assign(new Error(data.error || 'auth'), { auth: true })
   return data
 }
@@ -321,10 +355,13 @@ export const dixmax = {
     const data = await apiCall(s =>
       apiGet(`search/${API_KEY}/${s.sid}?query=${encodeURIComponent(query)}&pr=${s.profileId}`, s, signal))
     const fichas = data?.result?.fichas || []
-    return fichas
+    const items = fichas
       .filter(it => !type || itemType(it) === type)
-      .slice(0, 20)
       .map(mapItem)
+    // La API devuelve coincidencias laxas (ruido 7/8 en auditoría móvil) —
+    // filtrar por título; si el filtro vacía (título en otro idioma), todo.
+    const filtered = items.filter(it => matchesQueryLoose(query, it.title || it.name))
+    return (filtered.length ? filtered : items).slice(0, 20)
   },
 
   async getMeta({ id }) {
@@ -380,7 +417,7 @@ export const dixmax = {
         `${API_BASE}/api/v1/get/${LINK_PATH}/${API_KEY}/${sess.sid}/${isSerie}/${fichaId}`,
         { auth: VIDEO_AUTH, season: s, episode: e, pr: sess.profileId },
         { 'Content-Type': 'application/json', 'x-device-id': deviceId(), ...DEVICE_HEADERS },
-        false, signal, true,
+        false, signal,
       )
 
     const resolve = async (fichaId, isSerie, s, e) => {

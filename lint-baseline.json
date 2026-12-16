@@ -23,9 +23,6 @@
     "react-hooks/set-state-in-effect",
     "react/no-unescaped-entities"
   ],
-  "src/pages/Settings.jsx": [
-    "react/no-unescaped-entities"
-  ],
   "src/pages/Sports.jsx": [
     "no-useless-escape",
     "react-hooks/immutability",
@@ -36,12 +33,6 @@
   "src/plugins/bundled/dlive/parse.js": [
     "no-misleading-character-class"
   ],
-  "src/plugins/bundled/plurtasko/channels/animeav1.js": [
-    "no-useless-escape"
-  ],
-  "src/plugins/bundled/plurtasko/channels/animeflvone.js": [
-    "no-useless-escape"
-  ],
   "src/plugins/bundled/plurtasko/channels/doramaexpress.js": [
     "no-useless-escape"
   ],
@@ -49,8 +40,7 @@
     "no-useless-escape"
   ],
   "src/plugins/bundled/plurtasko/index.js": [
-    "no-control-regex",
-    "no-useless-escape"
+    "no-control-regex"
   ],
   "src/plugins/bundled/plurtasko/meta.js": [
     "no-useless-escape"

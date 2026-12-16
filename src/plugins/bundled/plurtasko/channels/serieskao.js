@@ -1,6 +1,9 @@
 // SeriesKao channel - ported from Plurtasko's serieskao.py
 // Provides series in Spanish (Latino, Castellano, Vose)
 // Uses streamwish, filemoon, vidhide, voe, fastream servers
+// NOTA (auditoría dic/2026): las fichas de episodio no llevan player en el
+// HTML del sitio — solo las películas exponen server-btn data-url="/vidurl/"
+// (embed69). Las series listan episodios pero sin streams disponibles.
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, decodeEntities, absoluteUrl } from '../http.js'
@@ -110,7 +113,7 @@ export const serieskao = {
     return episodes.sort((a, b) => a.season - b.season || a.episode - b.episode)
   },
 
-  async getStreams({ id, debridEnabled }) {
+  async getStreams({ id }) {
     const url = id.replace(/^serieskao:/, '')
     const html = await fetchHtml(url)
     if (!html) return []
@@ -120,6 +123,13 @@ export const serieskao = {
     // Find player iframe
     let embedUrl = findSingleMatch(html, '<iframe[^>]*id="player-iframe"[^>]*src="(.*?)"')
     if (!embedUrl) embedUrl = findSingleMatch(html, '<iframe[^>]*src="(.*?)"')
+    // Sin iframe: los "server-btn" del player cargan data-url="/vidurl/ttXXX/"
+    // (embed69) al hacer click — extraerlos directo (caso común en películas).
+    if (!embedUrl) {
+      const btn = findSingleMatch(html, 'server-btn[^>]*data-url="([^"]+)"')
+        || findSingleMatch(html, 'data-url="([^"]*vidurl[^"]*)"')
+      if (btn) embedUrl = btn
+    }
     if (!embedUrl) return []
 
     embedUrl = absoluteUrl(embedUrl, HOST)
@@ -182,7 +192,7 @@ export const serieskao = {
             const srv = (embed.servername || '').toLowerCase().trim()
             const link = embed.link || ''
             if (!srv || !link) continue
-            if (/1fichier|plustream|embedsito|disable|xupalace|uploadfox|download|up2box/i.test(srv)) { if (!debridEnabled) continue; if (!/1fichier/i.test(srv)) continue; }
+            if (/1fichier|plustream|embedsito|disable|xupalace|uploadfox|download|up2box/i.test(srv)) continue
 
             const server = this._corregirServer(srv)
             if (server) {
@@ -206,7 +216,7 @@ export const serieskao = {
           const srv = m[1].toLowerCase().trim()
           const link = m[2]
           if (!srv || !link) continue
-          if (/1fichier|plustream|embedsito|disable|xupalace|uploadfox|download|up2box/i.test(srv)) { if (!debridEnabled) continue; if (!/1fichier/i.test(srv)) continue; }
+          if (/1fichier|plustream|embedsito|disable|xupalace|uploadfox|download|up2box/i.test(srv)) continue
 
           const server = this._corregirServer(srv)
           if (server) {
@@ -288,9 +298,9 @@ export const serieskao = {
     return ''
   },
 
-  async search({ query, type }) {
+  async search({ query, type, signal }) {
     const url = `${HOST}search?s=${encodeURIComponent(query).replace(/%20/g, '+')}`
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     if (!html) return []
 
     const items = []

@@ -66,8 +66,8 @@ export const animeav1 = {
 
     let title = findSingleMatch(html, '<h1[^>]*>(.*?)</h1>') || findSingleMatch(html, '<title>(.*?)</title>')
     title = decodeEntities(title).replace(/\s*\|.*$/, '').replace(/\s*Online.*$/i, '').trim()
-    const poster = findSingleMatch(html, 'og:image"\s*content="([^"]*)"') || findSingleMatch(html, '<img[^>]*src="([^"]*)"')
-    const description = findSingleMatch(html, 'og:description"\s*content="([^"]*)"') || findSingleMatch(html, '<p[^>]*class="[^"]*description[^"]*"[^>]*>(.*?)</p>')
+    const poster = findSingleMatch(html, 'og:image"\\s*content="([^"]*)"') || findSingleMatch(html, '<img[^>]*src="([^"]*)"')
+    const description = findSingleMatch(html, 'og:description"\\s*content="([^"]*)"') || findSingleMatch(html, '<p[^>]*class="[^"]*description[^"]*"[^>]*>(.*?)</p>')
 
     const meta = {
       id,

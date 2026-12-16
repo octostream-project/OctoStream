@@ -218,6 +218,22 @@ public class TorrentEnginePlugin extends Plugin {
             sp.setBoolean(settings_pack.bool_types.enable_lsd.swigValue(), true);
             sp.setBoolean(settings_pack.bool_types.enable_upnp.swigValue(), false);
             sp.setBoolean(settings_pack.bool_types.enable_natpmp.swigValue(), false);
+            // Anti-fuga IP: todo el tráfico P2P por el SOCKS5 de aether
+            // (127.0.0.1:1819, puertos fijos también en modo remoto). Sin
+            // proxy, swarm/DHT/trackers verían la IP real del usuario.
+            // anonymous_mode apaga DHT/LSD/UPnP/NATPMP, oculta user-agent y
+            // peer-id a trackers/peers y no acepta conexiones entrantes —
+            // el SOCKS de aether no hace UDP-associate, así que el DHT no
+            // podría tunelarse de todos modos. Con WARP caído el proxy es
+            // un puerto muerto → fail-closed, coherente con el resto.
+            sp.setInteger(settings_pack.int_types.proxy_type.swigValue(),
+                    settings_pack.proxy_type_t.socks5.swigValue());
+            sp.setString(settings_pack.string_types.proxy_hostname.swigValue(), "127.0.0.1");
+            sp.setInteger(settings_pack.int_types.proxy_port.swigValue(), 1819);
+            sp.setBoolean(settings_pack.bool_types.proxy_peer_connections.swigValue(), true);
+            sp.setBoolean(settings_pack.bool_types.proxy_tracker_connections.swigValue(), true);
+            sp.setBoolean(settings_pack.bool_types.proxy_hostnames.swigValue(), true);
+            sp.setBoolean(settings_pack.bool_types.anonymous_mode.swigValue(), true);
             session.start(new SessionParams(sp));
             // Si el SettingsPack no aplicó (listenEndpoints vacío), forzar el
             // rebinding directo sobre la sesión viva.
@@ -1115,7 +1131,6 @@ public class TorrentEnginePlugin extends Plugin {
         final String url = call.getString("url");
         final String nameArg = call.getString("name");
         final JSObject headers = call.getObject("headers");
-        final boolean debrid = call.getBoolean("vps", false);
         if (url == null || (!url.startsWith("http://") && !url.startsWith("https://"))) {
             call.reject("url http(s) requerida");
             return;
@@ -1126,25 +1141,6 @@ public class TorrentEnginePlugin extends Plugin {
             Uri partDoc = null;
             boolean finished = false;
             try {
-                java.net.Proxy downloadProxy = null;
-                // Misma salida que unlock + reproductor: ssh nativo (SOCKS, cripto
-                // en C) → forward JSch → nunca otra IP. Regla: todo debrid por
-                // VPS — sin VPS configurado o túnel caído se rechaza, nunca
-                // red física ni WARP. debrid_direct = IP de casa (override).
-                if (debrid && !CloudProxyPlugin.isDebridDirect()) {
-                    if (!CloudProxyPlugin.isDebridVpsConfigured()) {
-                        throw new Exception("Debrid requiere el VPS configurado");
-                    }
-                    String socks = CloudProxyPlugin.getVpsSocksAddr();
-                    String addr = socks != null ? socks : CloudProxyPlugin.getVpsHttpProxyAddr();
-                    if (addr == null) {
-                        throw new Exception("VPS SSH no conectado; reintenta cuando vuelva");
-                    }
-                    String[] parts = addr.split(":", 2);
-                    downloadProxy = new java.net.Proxy(
-                            socks != null ? java.net.Proxy.Type.SOCKS : java.net.Proxy.Type.HTTP,
-                            new java.net.InetSocketAddress(parts[0], Integer.parseInt(parts[1])));
-                }
                 // Mismo slot único que download(): una cosa bajando a la vez.
                 stopTorrentInternal();
                 httpDlCancel = false;
@@ -1188,8 +1184,7 @@ public class TorrentEnginePlugin extends Plugin {
                 final String originHost = new URL(url).getHost();
                 for (int hop = 0; hop <= 5; hop++) {
                     URL u = new URL(current);
-                    conn = (HttpURLConnection) (downloadProxy != null
-                            ? u.openConnection(downloadProxy) : u.openConnection());
+                    conn = (HttpURLConnection) u.openConnection();
                     // Redirects manuales: así se controlan las cabeceras de auth.
                     conn.setInstanceFollowRedirects(false);
                     conn.setConnectTimeout(15000);

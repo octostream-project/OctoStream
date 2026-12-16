@@ -46,13 +46,15 @@ function extractEmbedUrl(json, referer) {
   }
 }
 
-export function makeDooplayChannel({ id, name, host, defaultLang = 'ESP' }) {
+export function makeDooplayChannel({ id, name, host, defaultLang = 'ESP', paths = {}, playerApi = false }) {
   const HOST = host.endsWith('/') ? host : host + '/'
+  const moviesPath = paths.movies || 'movies'
+  const seriesPath = paths.series || 'tvshows'
 
   async function parseCard(block, typeFilter) {
-    const itemUrl = findSingleMatch(block, `href=["'](${HOST.replace(/\//g, '\\/')}(?:movies|tvshows)\\/[a-z0-9-]+\\/?)["']`)
+    const itemUrl = findSingleMatch(block, `href=["'](${HOST.replace(/\//g, '\\/')}(?:${moviesPath}|${seriesPath})\\/[a-z0-9-]+\\/?)["']`)
     if (!itemUrl) return null
-    const isSeries = itemUrl.includes('/tvshows/')
+    const isSeries = itemUrl.includes(`/${seriesPath}/`)
     if (typeFilter === CONTENT_TYPES.MOVIE && isSeries) return null
     if (typeFilter === CONTENT_TYPES.SERIES && !isSeries) return null
     const title = decodeEntities(
@@ -88,22 +90,16 @@ export function makeDooplayChannel({ id, name, host, defaultLang = 'ESP' }) {
       const optTitle = decodeEntities(findSingleMatch(inner, "<span class='title'>([\\s\\S]*?)</span>")).trim()
       options.push({ post, dtype, nume, optTitle })
     }
-    const embeds = await Promise.all(options.map(async ({ post, dtype, nume }) => {
-      const body = new URLSearchParams({ action: 'doo_player_ajax', post, nume, type: dtype })
-      const json = await postHtml(`${HOST}wp-admin/admin-ajax.php`, body.toString(), signal, { Referer: url })
-      return extractEmbedUrl(json, HOST)
-    }))
     const streams = []
     const seen = new Set()
-    options.forEach(({ optTitle }, i) => {
-      const videoUrl = embeds[i]
+    const push = (videoUrl, optTitle) => {
       if (!videoUrl || seen.has(videoUrl)) return
       seen.add(videoUrl)
       const lang = parseLangFromTitle(optTitle)
       const serverTitle = stripLangFromTitle(optTitle)
       const server = /uqload|filemoon|streamtape|dood|voe|mixdrop|upstream|okru|vidmoly|lulustream|mp4upload|sendvid|vidoza|supervideo|fastream|fivemanage|turbovid|streamwish|fembed|netu|waaw|youtube|mega|dailymotion|rumble|vk\.com/i.test(videoUrl)
         ? detectServerFromUrl(videoUrl)
-        : serverTitle.toLowerCase().split(/[^a-z0-9]+/)[0]
+        : serverTitle ? serverTitle.toLowerCase().split(/[^a-z0-9]+/)[0] : detectServerFromUrl(videoUrl)
       streams.push({
         name: `${server}${lang ? ` (${lang})` : ''}`,
         lang,
@@ -114,7 +110,36 @@ export function makeDooplayChannel({ id, name, host, defaultLang = 'ESP' }) {
         pluginName: name,
         pluginId: 'plurtasko',
       })
-    })
+    }
+
+    const embeds = await Promise.all(options.map(async ({ post, dtype, nume }) => {
+      const body = new URLSearchParams({ action: 'doo_player_ajax', post, nume, type: dtype })
+      const json = await postHtml(`${HOST}wp-admin/admin-ajax.php`, body.toString(), signal, { Referer: url })
+      return extractEmbedUrl(json, HOST)
+    }))
+    options.forEach(({ optTitle }, i) => push(embeds[i], optTitle))
+
+    // Fallback DooPlay v2 (fakeplayer): sin <li.dooplay_player_option> la
+    // página expone data-id del post y el embed sale de la REST API
+    // /wp-json/dooplayer/v2/{post}/{type}/{nume} → {embed_url}.
+    if (playerApi && !streams.length) {
+      const postId = findSingleMatch(rawHtml, /data-id='(\d+)'/.source)
+      if (postId) {
+        const dtype = /\/(?:episodios?|capitulos?|tvshows|series)\//i.test(url) ? 'tv' : 'movie'
+        const tries = await Promise.all([1, 2, 3, 4].map(async (nume) => {
+          try {
+            const res = await fetchHtml(`${HOST}wp-json/dooplayer/v2/${postId}/${dtype}/${nume}`, signal, { Referer: url })
+            return JSON.parse(res)?.embed_url || ''
+          } catch { return '' }
+        }))
+        for (const raw of tries) {
+          let link = raw
+          const m = link.match(/src=["'](https?:[^"']+)["']/i)
+          if (m) link = m[1]
+          push(absoluteUrl(decodeEntities(link), HOST), '')
+        }
+      }
+    }
     return streams
   }
 
@@ -131,12 +156,12 @@ export function makeDooplayChannel({ id, name, host, defaultLang = 'ESP' }) {
     ],
 
     async getCatalog({ id: catId, skip = 0, top = 50, signal }) {
-      const path = catId === `${id}-movies` ? 'movies/' : catId === `${id}-series` ? 'tvshows/' : null
+      const path = catId === `${id}-movies` ? `${moviesPath}/` : catId === `${id}-series` ? `${seriesPath}/` : null
       if (!path) return []
       const page = Math.floor(skip / 24) + 1
       const url = `${HOST}${path}${page > 1 ? `page/${page}/` : ''}`
       const html = await fetchHtml(url, signal)
-      const type = path === 'movies/' ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.SERIES
+      const type = path === `${moviesPath}/` ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.SERIES
       const items = []
       for (const m of findMultipleMatches(html, ARTICLE_RE)) {
         const item = await parseCard(m[1], type)
@@ -148,7 +173,7 @@ export function makeDooplayChannel({ id, name, host, defaultLang = 'ESP' }) {
     async getMeta({ id: metaId, signal }) {
       const url = metaId.replace(`${id}:`, '')
       const html = cleanHtml(await fetchHtml(url, signal))
-      const isSeries = url.includes('/tvshows/')
+      const isSeries = url.includes(`/${seriesPath}/`)
       let title = decodeEntities(findSingleMatch(html, '<h1[^>]*>([\\s\\S]*?)</h1>') || findSingleMatch(html, '<title>([\\s\\S]*?)</title>'))
         .replace(/\s*[|–-]\s*[^|–-]*$/, '').replace(/^Ver\s+/i, '').trim()
       const poster = findSingleMatch(html, '<div[^>]*class="poster"[^>]*>[\\s\\S]*?<img[^>]*src="([^"]*)"') ||
@@ -211,8 +236,8 @@ export function makeDooplayChannel({ id, name, host, defaultLang = 'ESP' }) {
         const urls = await googleSiteSearch(host, query, signal)
         for (const itemUrl of urls) {
           if (!itemUrl.startsWith(HOST) && !itemUrl.startsWith(HOST.replace('www.', ''))) continue
-          const isSeries = itemUrl.includes('/tvshows/')
-          const isMovie = itemUrl.includes('/movies/')
+          const isSeries = itemUrl.includes(`/${seriesPath}/`)
+          const isMovie = itemUrl.includes(`/${moviesPath}/`)
           if (!isSeries && !isMovie) continue
           if (type === CONTENT_TYPES.MOVIE && !isMovie) continue
           if (type === CONTENT_TYPES.SERIES && !isSeries) continue

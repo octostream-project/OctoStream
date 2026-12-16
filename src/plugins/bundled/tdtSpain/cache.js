@@ -17,11 +17,11 @@ export function getSharedCache() {
 function loadCache() {
   try {
     const raw = getItemSync(CACHE_KEY)
-    if (!raw) return { channels: null, streamTypes: {}, epg: {}, u7d: null, rtveHls: null, ts: 0 }
+    if (!raw) return { channels: null, streamTypes: {}, epg: {}, u7d: null, rtveHls: null, radioChannels: null, ts: 0 }
     const parsed = JSON.parse(raw)
     // Validate shape to avoid crashes on corrupt data
     if (!parsed || typeof parsed !== 'object') {
-      return { channels: null, streamTypes: {}, epg: {}, u7d: null, rtveHls: null, ts: 0 }
+      return { channels: null, streamTypes: {}, epg: {}, u7d: null, rtveHls: null, radioChannels: null, ts: 0 }
     }
     return {
       channels: parsed.channels || null,
@@ -29,14 +29,17 @@ function loadCache() {
       epg: parsed.epg || {},
       u7d: parsed.u7d || null,
       rtveHls: parsed.rtveHls || null,
+      radioChannels: parsed.radioChannels || null,
       ts: parsed.ts || 0,
       epgTs: parsed.epgTs || 0,
       channelsTs: parsed.channelsTs || 0,
       u7dTs: parsed.u7dTs || 0,
       rtveHlsTs: parsed.rtveHlsTs || 0,
+      radioChannelsTs: parsed.radioChannelsTs || 0,
+      epgRadioTs: parsed.epgRadioTs || 0,
     }
   } catch {
-    return { channels: null, streamTypes: {}, epg: {}, u7d: null, rtveHls: null, ts: 0, epgTs: 0, channelsTs: 0, u7dTs: 0, rtveHlsTs: 0 }
+    return { channels: null, streamTypes: {}, epg: {}, u7d: null, rtveHls: null, radioChannels: null, ts: 0, epgTs: 0, channelsTs: 0, u7dTs: 0, rtveHlsTs: 0, radioChannelsTs: 0, epgRadioTs: 0 }
   }
 }
 

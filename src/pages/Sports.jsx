@@ -9,7 +9,7 @@ import { useTranslation } from '../i18n/index.js'
 import { Trophy, AlertCircle, ArrowLeft, Play, Goal, Dribbble, CircleDot, Gauge, Shield, Flag, Snowflake, Zap, Swords, Bike, Hand, CalendarDays, ChevronLeft, ChevronRight, Radio } from 'lucide-react'
 import { CAL_LEAGUES, MARCA_TO_SOFA } from '../data/sportsLeagues.js'
 import { fetchMarcaCalendar, MARCA_SLUGS } from '../utils/marcaLive.js'
-import { teamsMatch, leagueKey, normTeam } from '../utils/teamMatch.js'
+import { teamsMatch, teamsMatchFuzzy, leagueKey, normTeam } from '../utils/teamMatch.js'
 import { enrichLogos, fetchLeagueEvents } from '../utils/sofascore.js'
 import { fctvEmbedFallbacks, fctvLookupItem, fctvWarmupSitemap } from '../plugins/bundled/fctv/index.js'
 import { sortLinks, isGenericLabel, rewriteToPlayer } from '../plugins/bundled/dlive/parse.js'
@@ -92,14 +92,30 @@ function closeInTime(a, b) {
 function sameMatch(a, b) {
   const ah = a._home?.name, aa = a._away?.name, bh = b._home?.name, ba = b._away?.name
   if (!ah || !aa || !bh || !ba) return false
-  const direct = teamsMatch(ah, bh) && teamsMatch(aa, ba)
-  const swapped = teamsMatch(ah, ba) && teamsMatch(aa, bh)
-  if (!direct && !swapped) return false
-  // "Real Madrid vs Barcelona" y "Real Madrid Femenino vs Barcelona Femení"
-  // casan por includes pero son partidos distintos.
+  // Descalificadores baratos primero: la mayor�a de los pares de un cat�logo
+  // difieren en horario o categor�a y caen aqu� sin tocar strings ni el DP
+  // de Levenshtein (el dedupe es O(n�) � este orden lo hace viable).
+  if (!closeInTime(a, b)) return false
   if (isWomen(a) !== isWomen(b)) return false
   if (isBTeam(a) !== isBTeam(b)) return false
-  return closeInTime(a, b)
+  const direct = teamsMatch(ah, bh) && teamsMatch(aa, ba)
+  const swapped = teamsMatch(ah, ba) && teamsMatch(aa, bh)
+  // Segundo nivel: ambos equipos casan con tolerancia a transliteración
+  // ("Al Hazm"="Al-Hazem", "Quadisiya"="Qadisiya" — Levenshtein ≤2).
+  const directF = teamsMatchFuzzy(ah, bh) && teamsMatchFuzzy(aa, ba)
+  const swappedF = teamsMatchFuzzy(ah, ba) && teamsMatchFuzzy(aa, bh)
+  if (!direct && !swapped && !directF && !swappedF) {
+    // Fallback: las fuentes transliteran distinto al mismo equipo
+    // ("Abou Qir Fertilizers SC" FCTV vs "Abu Qair Semad" DLive). Si un
+    // equipo casa y liga+hora coinciden es el mismo partido — un club
+    // solo disputa un encuentro por jornada dentro de su liga.
+    const lk = (i) => leagueKey(i._league?.name || '')
+    const oneTeam = teamsMatch(ah, bh) || teamsMatch(ah, ba) ||
+      teamsMatch(aa, ba) || teamsMatch(aa, bh)
+    if (!lk(a) || lk(a) !== lk(b) || !oneTeam) return false
+  }
+  // Horario y categoria ya validados al inicio - mismo partido.
+  return true
 }
 
 // Quita duplicados del mismo partido dentro de la lista final (pueden venir
@@ -122,7 +138,14 @@ function dedupeMatches(items) {
         for (const l of dItem._links) if (!urls.has(l.url)) dup._dliveItem._links.push(l)
       }
     }
-    if (!dup._fctvItem && item._fctvItem) dup._fctvItem = item._fctvItem
+    if (!dup._fctvItem) {
+      // Si el duplicado ES el item FCTV, adjuntarlo él mismo (antes solo se
+      // propagaba _fctvItem ya existente: cuando ganaba la tarjeta DLive la
+      // fuente FCTV se perdía y el picker solo listaba DLive).
+      const fItem = item.pluginId === DLIVE_PLUGIN ? item._fctvItem
+        : (item.type === 'marca' ? item._fctvItem : item)
+      if (fItem) dup._fctvItem = fItem
+    }
     if (!dup._isLive && item._isLive) dup._isLive = true
     for (const side of ['_home', '_away']) {
       if (dup[side] && !dup[side].logo && item[side]?.logo) dup[side].logo = item[side].logo
@@ -849,14 +872,22 @@ export default function Sports() {
           if (f._dliveItem) srcs.push(f._dliveItem)
         }
       }
-      if (item._dliveItem && !srcs.includes(item._dliveItem)) srcs.push(item._dliveItem)
+      const dItem = item._dliveItem || items.find(i =>
+        i !== item && i.pluginId === DLIVE_PLUGIN && sameMatch(i, item))
+      if (dItem && !srcs.includes(dItem)) srcs.push(dItem)
     } else {
       srcs.push(item)
-      if (item._dliveItem) srcs.push(item._dliveItem)
-      // Tarjeta solo-DLive (FCTV sin catálogo por el challenge): adjuntar el
-      // partido FCTV del índice sitemap para ofrecer ambos enlaces.
-      if (item.pluginId === DLIVE_PLUGIN && !item._fctvItem) {
-        const f = fctvLookupItem(item)
+      // Si la tarjeta no heredó _dliveItem en la fusión (catálogo DLive
+      // llegó vacío en aquella pasada), buscar su evento entre los items
+      // cargados — sin él el partido solo ofrecía fuentes FCTV.
+      const dItem = item._dliveItem || (item.pluginId !== DLIVE_PLUGIN &&
+        items.find(i => i !== item && i.pluginId === DLIVE_PLUGIN && sameMatch(i, item)))
+      if (dItem) srcs.push(dItem)
+      // Tarjeta solo-DLive: el equivalente FCTV puede venir adjunto de la
+      // fusión (_fctvItem) — antes se ignoraba y solo se buscaba cuando
+      // faltaba. Sin él el partido solo ofrecía fuentes DLive.
+      if (item.pluginId === DLIVE_PLUGIN) {
+        const f = item._fctvItem || fctvLookupItem(item)
         if (f && !srcs.includes(f)) srcs.push(f)
       }
     }
@@ -871,11 +902,20 @@ export default function Sports() {
   const isDliveSrc = (s) => s._fctvItem?.pluginId === DLIVE_PLUGIN
   const langRank = (s) => s.lang === 'Esp' ? 0 : s.lang === 'Lat' ? 1 : !s.lang ? 2 : 3
   const esFirst = (list) => [...list].sort((a, b) => langRank(a) - langRank(b))
+  // Los hls `_viaRelay` (familia dembed) compiten como hls normales: cuando
+  // el edge está vivo el relay nativo sirve playlist+segmentos en ExoPlayer;
+  // si el edge devuelve 403 (ventanas en que el proveedor cae — su propio
+  // player falla igual), el reintento pesca la variante embed del mismo
+  // canal vía triedStreams.
+  const embTier = (s) => s.streamType === 'embed'
+  // FCTV sin m3u8 → no cargar su embed: DLive pasa delante también en el
+  // tier embed (sus enlaces WebView-playable suelen ser el proveedor real;
+  // el player.html de FCTV en partidos sin HLS es un placeholder vacío).
   const orderStreams = (list) => [
-    ...esFirst(list.filter(s => !isDliveSrc(s) && s.streamType !== 'embed')),
-    ...esFirst(list.filter(s => isDliveSrc(s) && s.streamType !== 'embed')),
-    ...esFirst(list.filter(s => !isDliveSrc(s) && s.streamType === 'embed')),
-    ...esFirst(list.filter(s => isDliveSrc(s) && s.streamType === 'embed')),
+    ...esFirst(list.filter(s => !isDliveSrc(s) && !embTier(s))),
+    ...esFirst(list.filter(s => isDliveSrc(s) && !embTier(s))),
+    ...esFirst(list.filter(s => isDliveSrc(s) && embTier(s))),
+    ...esFirst(list.filter(s => !isDliveSrc(s) && embTier(s))),
   ]
 
   // Streams ya probados por partido: al volver a pulsar tras un fallo, el
@@ -908,6 +948,10 @@ export default function Sports() {
     }
     return rows
   }
+  // Nombre de fila en el panel de zapping nativo: el OSD solo recibe texto
+  // plano — sin etiqueta de proveedor no se distingue DLive de FCTV.
+  const zapName = (r) =>
+    `${channelBaseName(r.name) || r.name} · ${isDliveSrc(r) ? 'DLive' : 'FCTV'}`
 
   // Zapping nativo: el OSD del player muestra el panel "Canales" y emite el
   // zap con índice/nombre. Los streams deportivos son embeds/relay — un zap
@@ -918,9 +962,8 @@ export default function Sports() {
     if (!cl?.streams?.length) return
     const rows = channelRowsOf(cl.streams)
     let target = rows[event.index]
-    const nameOf = (r) => channelBaseName(r.name) || r.name
-    if (target && event.name && nameOf(target) !== event.name) {
-      const byName = rows.find(r => nameOf(r) === event.name)
+    if (target && event.name && zapName(target) !== event.name) {
+      const byName = rows.find(r => zapName(r) === event.name)
       if (byName) target = byName
     }
     if (!target) return
@@ -930,11 +973,44 @@ export default function Sports() {
     setPlaying({ stream: target, item: target._fctvItem || item, startedAt: Date.now() })
   }
 
+  // VideoPlayer pide otra fuente cuando el stream actual muere. En deportes
+  // se respeta el canal que eligió el usuario: se prueban las demás
+  // variantes del MISMO nombre (hls → relay → embed) marcándolas en
+  // triedStreams; si no queda ninguna devuelve false → error y al cerrar
+  // el player se abre el picker de canales.
+  const handleRequestAlternative = (stream) => {
+    const cl = channelListRef.current
+    if (!cl?.streams?.length) return false
+    const base = channelBaseName(stream?.name)
+    const prov = isDliveSrc(stream) ? 'dlive' : 'fctv'
+    const variants = orderStreams(cl.streams.filter(s =>
+      channelBaseName(s.name) === base &&
+      (isDliveSrc(s) ? 'dlive' : 'fctv') === prov))
+    if (!variants.length) return false
+    const id = cl.item.id
+    if (!triedStreamsRef.current.has(id)) triedStreamsRef.current.set(id, new Set())
+    const tried = triedStreamsRef.current.get(id)
+    const next = variants.find(s => !tried.has(s.url))
+    if (!next) return false
+    tried.add(next.url)
+    setPlaying({ stream: next, item: next._fctvItem || cl.item, startedAt: Date.now() })
+    return true
+  }
+
   const handlePlay = async (item) => {
     // Ignorar el click residual del OK que abrió la liga o del Back que
     // cerró el picker anterior (keyup tras refocus).
     if (Date.now() - leagueOpenedAtRef.current < 400) return
     if (Date.now() - pickerClosedAtRef.current < 400) return
+    // Partido aún no iniciado (>LIVE_EARLY_MS al saque): los proveedores
+    // ya exponen streams/embeds "huecos" — el HLS muere y el embed abre
+    // una página con player negro (FCTV sirve embeds del partido aunque
+    // falten horas). No resolver nada; avisar con la hora de inicio.
+    if (!item._isLive && item._matchDate
+      && item._matchDate - Date.now() > LIVE_EARLY_MS) {
+      setError(`${t('sports.not_started')} · ${formatKickoff(item._matchDate)}`)
+      return
+    }
     setError('')
     setResolvingId(item.id)
 
@@ -1338,45 +1414,21 @@ export default function Sports() {
             stream={playing.stream}
             title={playing.item.title || playing.item.name}
             meta={{ id: playing.item.id, type: 'live', name: playing.item.name, poster: playing.item.poster || '' }}
-            channels={rows ? rows.map(r => ({ name: channelBaseName(r.name) || r.name })) : null}
+            channels={rows ? rows.map(r => ({ name: zapName(r) })) : null}
             onZapChannel={handleZapChannel}
+            onRequestAlternative={handleRequestAlternative}
             onClose={() => {
               playRequestRef.current++
               playAbortRef.current?.abort()
               // Los deportes en directo no se guardan en historial: no son
               // reanudables y ensucian "Continuar viendo".
               setPlaying(null)
-              // Zap en dos toques: al salir del player la lista de canales
-              // se abre sola si el partido tiene mas de uno — elegir otro
-              // canal carga directo. (Durante la reproduccion nativa ningun
-              // boton HTML puede pintarse encima del video.)
-              const cl = channelListRef.current
-              if (cl?.streams?.length > 1) {
-                pickerOpenedAtRef.current = Date.now()
-                lastPickerItemRef.current = cl.item.id
-                setStreamPicker({ item: cl.item, streams: cl.streams, loading: false })
-              }
             }}
           />
         )
       })()}
 
-      {!playing && channelList?.streams?.length > 1 && (
-        <button
-          type="button"
-          tabIndex={0}
-          data-tv-card
-          onClick={() => {
-            pickerOpenedAtRef.current = Date.now()
-            lastPickerItemRef.current = channelList.item.id
-            setStreamPicker({ item: channelList.item, streams: channelList.streams, loading: false })
-          }}
-          className="fixed bottom-5 right-5 z-[60] inline-flex items-center gap-2 px-4 py-2.5 rounded-full bg-dark-800/90 border border-dark-600 text-sm font-medium text-white shadow-xl backdrop-blur-sm hover:bg-dark-700 transition-colors"
-        >
-          <Radio size={16} className="text-primary-400" />
-          Canales
-        </button>
-      )}
+      
 
       <div className="space-y-6">
       <div className="flex items-center gap-3">

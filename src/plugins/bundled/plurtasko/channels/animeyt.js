@@ -32,6 +32,9 @@ function hexDecode(hex) {
 function streamFromUrl(rawUrl, server, lang = 'VOSE') {
   const url = absoluteUrl(String(rawUrl || '').replace(/\\\//g, '/').replace(/&amp;/g, '&').trim(), HOST)
   if (!/^https?:/i.test(url) || /youtube\.com\/embed|trailer/i.test(url)) return null
+  // El sitio numera las pestañas ("Filemoon 1", "DoodStream 2") — quitar el
+  // dígito de opción para no ensuciar el picker.
+  server = (server || '').replace(/\s+\d+$/, '').trim()
   return {
     name: `${server || 'embed'}${lang ? ` (${lang})` : ''}`,
     url,
@@ -88,10 +91,10 @@ export const animeyt = {
     return items
   },
 
-  async search({ query, type }) {
+  async search({ query, type, signal }) {
     // El buscador del sitio es un GET a /animes?buscar=<q> que devuelve la
     // misma parrilla de tarjetas que el catálogo.
-    const html = await fetchHtml(`${HOST}animes?buscar=${encodeURIComponent(query)}`)
+    const html = await fetchHtml(`${HOST}animes?buscar=${encodeURIComponent(query)}`, signal)
     const items = await this._parseSearch(html)
     return type && type !== CONTENT_TYPES.ANIME ? items.filter(item => item.type === type) : items
   },

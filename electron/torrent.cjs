@@ -15,6 +15,15 @@ const { URL } = require('url')
 
 const META_TIMEOUT_MS = 45000
 const PROGRESS_MS = 1000
+const crypto = require('crypto')
+
+// peerId con formato qBittorrent (-qB4620- + 12 bytes random) en vez del
+// -WWxxxx- de WebTorrent: el peer-id y el user-agent van a trackers y
+// peers — el default identifica el cliente exacto.
+function makePeerId() {
+  return Buffer.concat([Buffer.from('-qB4620-'), crypto.randomBytes(12)]).toString('hex')
+}
+const SPOOF_UA = 'qBittorrent/4.6.2'
 
 // ── Port de pickTorrentEntries (src/utils/torrentPick.js) ──────────────────
 const VIDEO_EXT = /\.(?:mkv|mp4|m4v|avi|wmv|mov|ts|webm|mpg|mpeg)$/i
@@ -55,7 +64,9 @@ const MIME = {
 }
 
 // ── Fetch de .torrent (http/https con redirects) ───────────────────────────
-function fetchTorrentFile(url, depth = 0) {
+// agents: {httpAgent, httpsAgent} de WARP — sin agente la descarga del
+// .torrent saldría directa con la IP real.
+function fetchTorrentFile(url, depth = 0, agents = null) {
   return new Promise((resolve, reject) => {
     if (depth > 5) return reject(new Error('demasiados redirects'))
     let u
@@ -65,12 +76,13 @@ function fetchTorrentFile(url, depth = 0) {
       hostname: u.hostname, port: u.port || (u.protocol === 'https:' ? 443 : 80),
       path: u.pathname + u.search,
       headers: { 'User-Agent': 'OctoStream/1.0', Accept: 'application/x-bittorrent,application/octet-stream,*/*' },
+      agent: agents ? (u.protocol === 'https:' ? agents.httpsAgent : agents.httpAgent) : undefined,
       timeout: 20000,
     }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         res.resume()
         const loc = res.headers.location
-        return resolve(fetchTorrentFile(loc.startsWith('http') ? loc : new URL(loc, url).href, depth + 1))
+        return resolve(fetchTorrentFile(loc.startsWith('http') ? loc : new URL(loc, url).href, depth + 1, agents))
       }
       if (res.statusCode !== 200) { res.resume(); return reject(new Error(`HTTP ${res.statusCode}`)) }
       const chunks = []
@@ -83,11 +95,16 @@ function fetchTorrentFile(url, depth = 0) {
 }
 
 class TorrentEngine {
-  constructor({ sendEvent, downloadDir, offlineDir } = {}) {
+  constructor({ sendEvent, downloadDir, offlineDir, socksAddr, httpAgent, httpsAgent } = {}) {
     this.sendEvent = typeof sendEvent === 'function' ? sendEvent : () => {}
     this.downloadDir = downloadDir || path.join(os.tmpdir(), 'octostream-torrent')
     // Descargas offline: persistente (no temp). Main pasa ~/Downloads/OctoStream.
     this.offlineDir = offlineDir || path.join(os.homedir(), 'Downloads', 'OctoStream')
+    // socksAddr: () => {host, port} del SOCKS5 de aether — peers y trackers
+    // salen por el túnel; con WARP caído el puerto está muerto (fail-closed).
+    this.socksAddr = typeof socksAddr === 'function' ? socksAddr : () => ({ host: '127.0.0.1', port: 1819 })
+    this.httpAgent = httpAgent
+    this.httpsAgent = httpsAgent
     this.client = null
     this.torrent = null
     this.file = null
@@ -97,10 +114,38 @@ class TorrentEngine {
     this.httpReq = null
   }
 
+  _agents() {
+    return (this.httpAgent || this.httpsAgent)
+      ? { httpAgent: this.httpAgent, httpsAgent: this.httpsAgent }
+      : null
+  }
+
   async _getClient() {
     if (!this.client) {
       const { default: WebTorrent } = await import('webtorrent')
-      this.client = new WebTorrent({ maxConns: 80 })
+      const socks = this.socksAddr()
+      // El shim de peers (inyectado en el bundle) lee la dirección del
+      // proxy de aquí; en dev sin bundle peers van directos (ver AGENTS.md).
+      globalThis.__OCTO_SOCKS__ = socks
+      this.client = new WebTorrent({
+        maxConns: 80,
+        peerId: makePeerId(),
+        userAgent: SPOOF_UA,
+        // UDP no cabe por el SOCKS TCP de aether: DHT/LSD/uTP off.
+        // webSeeds off: webconn usa fetch directo — filtraría la IP real.
+        dht: false, lsd: false, utp: false, webSeeds: false,
+        tracker: {
+          userAgent: SPOOF_UA,
+          // Opción nativa de bittorrent-tracker: trackers HTTP por los
+          // agentes WARP; trackers UDP por SOCKS5 UDP-associate (si aether
+          // no lo soporta fallan a salvo, nunca caen a directo con type 5).
+          proxyOpts: {
+            httpAgent: this.httpAgent,
+            httpsAgent: this.httpsAgent,
+            socksProxy: { proxy: { host: socks.host, port: socks.port, type: 5 } },
+          },
+        },
+      })
     }
     return this.client
   }
@@ -154,7 +199,7 @@ class TorrentEngine {
       this.metaTorrent = null
     }
     let source = url
-    if (!/^magnet:/i.test(url)) source = await fetchTorrentFile(url)
+    if (!/^magnet:/i.test(url)) source = await fetchTorrentFile(url, 0, this._agents())
     const torrent = await this._addTorrent(client, source, { deselect: true })
     this.metaTorrent = torrent
     this.metaUrl = url
@@ -188,7 +233,7 @@ class TorrentEngine {
     } else {
       let source = url
       if (!/^magnet:/i.test(url)) {
-        const buf = await fetchTorrentFile(url)
+        const buf = await fetchTorrentFile(url, 0, this._agents())
         source = buf
       }
       torrent = await this._addTorrent(client, source)
@@ -210,13 +255,13 @@ class TorrentEngine {
     this.state = 'downloading'
     this._progress()
 
-    const fileIndex = torrent.files.indexOf(file)
+    const fileIdx = torrent.files.indexOf(file)
     return {
       url: `http://127.0.0.1:${this.server.address().port}/stream`,
       fileName: file.name,
       sizeBytes: file.length,
       infoHash: torrent.infoHash,
-      fileIndex,
+      fileIndex: fileIdx,
       numFiles: torrent.files.length,
     }
   }
@@ -277,7 +322,7 @@ class TorrentEngine {
     }
     const client = await this._getClient()
     let source = url
-    if (!/^magnet:/i.test(url)) source = await fetchTorrentFile(url)
+    if (!/^magnet:/i.test(url)) source = await fetchTorrentFile(url, 0, this._agents())
     const torrent = await this._addTorrent(client, source, { deselect: true, path: this.offlineDir })
     const file = (fileIndex != null && torrent.files[fileIndex])
       ? torrent.files[fileIndex]
@@ -331,7 +376,7 @@ class TorrentEngine {
     return { files }
   }
 
-  // Descarga directa http(s): vídeo progresivo (mp4/mkv, debrid). Mismo
+  // Descarga directa http(s): vídeo progresivo (mp4/mkv). Mismo
   // directorio y eventos 'torrentProgress' que la descarga torrent.
   async downloadHttp({ url, name, headers } = {}) {
     if (!url || !/^https?:\/\//i.test(url)) throw new Error('url http(s) requerida')

@@ -97,33 +97,45 @@ function reAll(text, pattern, flags = 'gi') {
 // entregan la página del player con las fuentes dentro de
 // eval(function(p,a,c,k,e,d)('...',N,M,'k1|k2|...'.split('|'))).
 // Devuelve el código desempaquetado de cada bloque.
-function unpackPackedScripts(html) {
+export function unpackPackedScripts(html) {
   if (!html || !/eval\s*\(\s*function\s*\(\s*p\s*,\s*a\s*,\s*c\s*,\s*k\s*,\s*e\s*,\s*d/.test(html)) return []
   const outputs = []
-  const blockRe = /eval\(function\(p,a,c,k,e,d\)/g
+  // Un <script> puede encadenar varios evals packer: separamos por cada
+  // posición 'eval(function' y dentro de cada slice buscamos el boundary
+  // de args con payload GREEDY (los evals internos del payload quedan
+  // dentro del grupo 1 al ser su '.split('|')' anterior al del outer).
+  const starts = []
+  const re = /eval\(function\(p,a,c,k,e,d\)/g
   let m
-  while ((m = blockRe.exec(html))) {
-    const rest = html.slice(m.index)
-    const end = rest.indexOf('</script>')
-    const block = end > 0 ? rest.slice(0, end) : rest
-    const args = block.match(/\}\('([\s\S]*)',\s*(\d+),\s*(\d+),\s*'([\s\S]*?)'\.split\('\|'\)/)
+  while ((m = re.exec(html))) starts.push(m.index)
+  for (let i = 0; i < starts.length; i++) {
+    const scriptEnd = html.indexOf('</script>', starts[i])
+    const endIdx = i + 1 < starts.length ? starts[i + 1]
+      : scriptEnd > 0 ? scriptEnd : html.length
+    const block = html.slice(starts[i], endIdx)
+    const args = block.match(/\}\('([\s\S]*)',\s*(\d+|\[\]),\s*(\d+),\s*'([\s\S]*?)'\.split\('\|'\)/)
     if (!args) continue
     const [, payload, radixStr, countStr, keysStr] = args
-    const radix = parseInt(radixStr)
+    const radix = radixStr === '[]' ? 62 : parseInt(radixStr)
     const count = parseInt(countStr)
     const keys = keysStr.split('|')
-    if (radix !== 36 || count !== keys.length) continue
-    const chars = '0123456789abcdefghijklmnopqrstuvwxyz'
+    if (radix > 62 || count !== keys.length) continue
     const dict = {}
-    for (let i = count - 1; i >= 0; i--) {
-      if (!keys[i]) continue
-      let n = i, s = ''
-      do { s = chars[n % 36] + s; n = Math.floor(n / 36) } while (n)
-      dict[s] = keys[i]
+    for (let k = count - 1; k >= 0; k--) {
+      if (keys[k]) dict[encodeSym(k, radix)] = keys[k]
     }
     outputs.push(payload.replace(/\b\w+\b/g, w => dict[w] ?? w))
   }
   return outputs
+}
+
+// Índice de símbolo en base `radix`: para >36 (p.ej. 62) el alfabeto
+// del packer es 0-9a-zA-Z; para <=36 equivale a i.toString(radix).
+function encodeSym(i, radix) {
+  const chars = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'
+  let s = ''
+  do { s = chars[i % radix] + s; i = Math.floor(i / radix) } while (i)
+  return s
 }
 
 // Helper: build absolute URL
@@ -157,72 +169,25 @@ function b64decode(str) {
 function decodePackedJs(html) {
   if (!html) return ''
 
-  // Extract the packed eval block: eval(function(p,a,c,k,e,d){...}('payload',radix,count,'symtab'.split('|')))
-  // Alfa uses: text/javascript'>(eval.*?)\s*</script>
-  // Simple approach: find eval(function and extract to the end of the split call
-  const evalIdx = html.indexOf('eval(function')
-  if (evalIdx === -1) return ''
-  // Find .split('|') - the packed JS always has this pattern
-  const splitIdx = html.indexOf(".split('|')", evalIdx)
-  if (splitIdx === -1) return ''
-  // Find the closing )) after .split('|') - may have extra args like ,0,{})
-  let endIdx = splitIdx + 10 // length of .split('|')
-  // Skip past any extra args (e.g. ,0,{} or ,0,{})
-  let parenCount = 0
-  let i = endIdx
-  while (i < html.length) {
-    if (html[i] === '(') parenCount++
-    else if (html[i] === ')') {
-      if (parenCount === 0) { endIdx = i + 1; break }
-      parenCount--
-    }
-    endIdx = i + 1
-    i++
-  }
-  let source = html.substring(evalIdx, endIdx)
+  // Delegar en unpackPackedScripts: maneja radix ≤62 (toString solo llega a
+  // 36 y rompía el decode) y varios bloques eval por página.
+  const blocks = unpackPackedScripts(html)
+  if (!blocks.length) return ''
 
-  // Extract payload, radix, count, symtab from: }('payload', radix, count, 'symtab'.split('|'))
-  // Alfa uses two regexes; radix can be a number or [] (=62)
-  const argsMatch = source.match(/\}\('([\s\S]*?)',\s*(\d+|\[\]),\s*(\d+),\s*'([\s\S]*?)'\.split\('\|'\)/)
-  if (!argsMatch) return ''
-
-  let payload = argsMatch[1]
-  let radix = argsMatch[2] === '[]' ? 62 : parseInt(argsMatch[2])
-  let count = parseInt(argsMatch[3])
-  let symtab = argsMatch[4].split('|')
-
-  if (count !== symtab.length) {
-    // Alfa raises UnpackingError; we just continue with what we have
-    console.warn('[decodePackedJs] count mismatch:', count, 'vs symtab length:', symtab.length)
-  }
-
-  // Convert base-radix numbers to integers
-  // Replace each base-radix number in payload with symtab[number]
-  let result = payload
-  // Replace from highest index to lowest (like Alfa: c-1 down to 0)
-  for (let i = count - 1; i >= 0; i--) {
-    if (symtab[i]) {
-      const numStr = i.toString(radix)
-      if (numStr) {
-        result = result.replace(new RegExp('\\b' + numStr.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b', 'g'), symtab[i])
+  // Alfa's _replacestrings: replace var _xxx=["...","..."] arrays per block
+  const clean = (result) => {
+    const varMatch = result.match(/var\s+(_\w+)\s*=\s*\["([\s\S]*?)"\];/)
+    if (varMatch) {
+      const varname = varMatch[1]
+      const strings = varMatch[2].split('","')
+      for (let i = 0; i < strings.length; i++) {
+        result = result.replace(new RegExp(varname.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\[' + i + '\\]', 'g'), '"' + strings[i] + '"')
       }
+      result = result.substring(varMatch.index + varMatch[0].length)
     }
+    return result
   }
-
-  // Alfa's _replacestrings: replace var _xxx=["...","..."] arrays
-  const varMatch = result.match(/var\s+(_\w+)\s*=\s*\["([\s\S]*?)"\];/)
-  if (varMatch) {
-    const varname = varMatch[1]
-    const strings = varMatch[2].split('","')
-    // Replace _xxx[index] with "string"
-    for (let i = 0; i < strings.length; i++) {
-      result = result.replace(new RegExp(varname.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\[' + i + '\\]', 'g'), '"' + strings[i] + '"')
-    }
-    // Remove the var declaration
-    result = result.substring(varMatch.index + varMatch[0].length)
-  }
-
-  return result
+  return blocks.map(clean).join('\n')
 }
 
 // Helper: extract m3u8 from sources:[{file:"..."}] block (Fastream style).
@@ -844,34 +809,41 @@ addResolver('streamtape', [
 
   // Pattern from Alfa: innerHTML = "//streamtape.com/get_vide" + ''+ ('...').substring(3).substring(1)
   // The last innerHTML match has the full URL construction
+  // Streamtape sirve varias líneas innerHTML decoy + la real (la última):
+  //   innerHTML = '//streamtape.'+ ('xcdcom/get_video?id=...').substring(2).substring(1)
+  //   innerHTML = '/streamtape.com/ge'+ ('xcdet_video?id=...').substring(3).substring(1)
+  // El corte puede partir "get_video" a mitad de palabra — el dominio va en
+  // literales FUERA del paréntesis y el resto en el literal ofuscado dentro.
+  // De última a primera, construir dominio+path y validar host+path real.
   const innerHTMLMatches = html.match(/innerHTML\s*=\s*([^;]+)/g) || []
-  if (innerHTMLMatches.length > 0) {
-    // Take the last match (like Alfa does)
-    const lastMatch = innerHTMLMatches[innerHTMLMatches.length - 1]
-    // Extract the get_video URL by evaluating the string operations
-    // Pattern: '//streamtape.com/get_vide' + ''+ ('xnftb?id=...&token=...').substring(3).substring(1)
-    // Or:    '//streamtape.com/get_vide'+ ('xyzao?id=...&token=...').substring(4)
-    
-    // Extract the base URL part
-    const baseUrlMatch = lastMatch.match(/["']([^"']*get_vide[^"']*)["']/)
-    // Extract the query string with substring operations
-    const queryMatch = lastMatch.match(/\((['"])([^'"]+)(['"])\)\.substring\((\d+)\)(?:\.substring\((\d+)\))?/)
-    
-    if (baseUrlMatch && queryMatch) {
-      let baseUrl = baseUrlMatch[1]
-      let query = queryMatch[2]
-      const sub1 = parseInt(queryMatch[4]) || 0
-      const sub2 = parseInt(queryMatch[5]) || 0
-      
-      // Apply substring operations
-      if (sub1 > 0) query = query.substring(sub1)
-      if (sub2 > 0) query = query.substring(sub2)
-      
-      // Build full URL
-      const fullUrl = `https:${baseUrl}${query}`
-      // StreamTape redirects to the actual video URL
-      return fullUrl
+  for (let i = innerHTMLMatches.length - 1; i >= 0; i--) {
+    const block = innerHTMLMatches[i]
+    const lits = [...block.matchAll(/(['"])([^'"]*)\1/g)].map(m => m[2]).filter(Boolean)
+    if (!lits.length) continue
+    const qm = block.match(/\((['"])([^'"]*)\1\)\.substring\((\d+)\)(?:\.substring\((\d+)\))?/)
+    if (!qm) continue
+    let path = qm[2]
+    if (+qm[3]) path = path.substring(+qm[3])
+    if (+qm[4]) path = path.substring(+qm[4])
+    // La ruta ofuscada puede traer dominio completo (xcdcom/... → com/...)
+    const pathHost = path.match(/^([\w-]+\.[\w-]+\/)/)
+    let full
+    if (pathHost) {
+      full = 'https://' + path
+    } else {
+      const domain = lits.filter(s => s !== qm[2]).join('')
+      full = (domain.startsWith('//') ? 'https:' + domain
+        : domain.startsWith('/') ? 'https:/' + domain
+          : 'https://' + domain) + path
     }
+    try {
+      const u = new URL(full)
+      if (!/get_video\?/.test(u.pathname + u.search)) continue
+      // Solo dominios streamtape conocidos — los decoys producen hosts
+      // basura (streamtape.cbom, streamtape.tbom) que hay que descartar.
+      if (!/^(?:www\.)?(?:streamtape|streamta|stpserver)\.(?:com|to|net|cc|pe|xyz|io)$/i.test(u.hostname)) continue
+      return u.href
+    } catch { continue }
   }
 
   // Fallback: get_video?id= pattern
@@ -989,10 +961,7 @@ addResolver('filelions', [
 // MDCore.wurl = "//a-deliveryNN.mxcontent.net/v2/{id}.mp4?s=…" (signed,
 // protocol-relative). The CDN 403s without Referer https://miixdrop.net/.
 addResolver('mixdrop', [
-  'mixdrop.co', 'mixdrop.to', 'mixdrop.sx', 'mixdrop.bz', 'mixdrop.ch',
-  'mixdrp.co', 'mixdrp.to', 'mixdrop.ag', 'mixdrop.club', 'mixdrop.ps',
-  'miixdrop.net', 'mixdrop23.net', 'mixdrop21.net', 'mixdrop20.net',
-  'mxdrop.net', 'mixdrop.gl', 'mixdrop.my',
+  'mixdrop', 'mixdrp', 'miixdrop', 'mxdrop',
 ], async (url) => {
   // Alfa: /f/ → /e/ (embed page has the player)
   if (/\/f\//.test(url)) url = url.replace('/f/', '/e/')
@@ -1349,24 +1318,32 @@ addResolver('okru', ['ok.ru', 'odnoklassniki.ru', 'okru.link'], async (url) => {
   // Method 3: Standard OK.ru embed parsing
   const html = await fetchPage(url)
   if (!html || html.length > 500000) return '' // Evita OOM con páginas enormes
+  const unescapeHtml = s => s.replace(/&quot;/g, '"').replace(/&amp;/g, '&').replace(/&#39;/g, "'")
+  const clean = s => s.replace(/\\u0026/g, '&').replace(/\\\//g, '/')
   // OK.ru stores data in data-options attribute
   const dataOptions = re1(html, /data-options="([^"]+)"/)
   if (dataOptions && dataOptions.length < 200000) {
     try {
-      const decoded = JSON.parse(decodeURIComponent(dataOptions.replace(/"/g, '"').replace(/&/g, '&')))
-      const videos = decoded?.flashvars?.metadata?.videos || []
+      const decoded = JSON.parse(unescapeHtml(dataOptions))
+      // metadata is a JSON-encoded *string* inside flashvars — parse twice
+      let meta = decoded?.flashvars?.metadata
+      if (typeof meta === 'string') { try { meta = JSON.parse(meta) } catch { meta = null } }
+      const videos = meta?.videos || []
       if (videos.length) {
-        // Prefer highest quality
         const sorted = videos.sort((a, b) => (b.height || 0) - (a.height || 0))
-        return sorted[0].url
+        const v = sorted[0].url || sorted[0].urlMobile
+        if (v) return clean(v)
       }
+      // st.vk embedding style: flashvars.movie / flashvars.metadataEmbed
+      const hls = meta?.hlsManifestUrl || meta?.hlsMasterPlaylistUrl || meta?.m3u8
+      if (hls) return clean(hls)
     } catch { /* ignorado */ }
   }
-  // Fallback: direct URL patterns
+  // Fallback: direct URL patterns (hls first — ok.ru sirve master.m3u8)
+  const hls = re1(html, /"(?:hlsManifestUrl|hlsMasterPlaylistUrl|m3u8)":"([^"]+)"/)
+  if (hls) return clean(hls)
   const mp4 = re1(html, /"url":"([^"]+\.mp4[^"]*)"/)
-  if (mp4) return mp4.replace(/\\u0026/g, '&').replace(/\\\//g, '/')
-  const hls = re1(html, /"hlsManifestUrl":"([^"]+)"/)
-  if (hls) return hls.replace(/\\u0026/g, '&').replace(/\\\//g, '/')
+  if (mp4) return clean(mp4)
   return ''
 })
 
@@ -1828,17 +1805,46 @@ addResolver('vimeo', ['vimeo.com', 'player.vimeo.com'], async (url) => {
 })
 
 // --- DAILYMOTION ---
+// IDs vienen en ?video= (player geo.dailymotion.com/x.html), /embed/video/,
+// /video/ y dai.ly. La metadata API del player devuelve qualities con mp4/m3u8.
 addResolver('dailymotion', ['dailymotion.com', 'dai.ly'], async (url) => {
-  const videoId = re1(url, /(?:dailymotion\.com\/video\/|dai\.ly\/)([a-zA-Z0-9]+)/)
-  if (videoId) return `https://www.dailymotion.com/embed/video/${videoId}`
-  return ''
+  const videoId = re1(url, /[?&]video=([a-zA-Z0-9]+)/)
+    || re1(url, /(?:dailymotion\.com\/(?:video|embed\/video)\/|dai\.ly\/)([a-zA-Z0-9]+)/)
+    || re1(url, /\/(?:video|embed)\/([a-zA-Z0-9]{6,})(?:[/?#]|$)/)
+  if (!videoId) return ''
+  try {
+    const metaJson = await fetchPage(
+      `https://www.dailymotion.com/player/metadata/video/${videoId}`, url)
+    const meta = JSON.parse(metaJson)
+    const qualities = meta?.qualities || {}
+    // Preferir HLS (auto) si existe; si no el mp4 de mayor resolución
+    const auto = qualities.auto || qualities.hls || []
+    for (const q of auto) {
+      if (q?.url && /\.m3u8/i.test(q.url)) return q.url
+      if (q?.url) return q.url
+    }
+    for (const key of Object.keys(qualities).sort((a, b) => parseInt(b) - parseInt(a))) {
+      for (const q of qualities[key] || []) {
+        if (q?.url && /\.mp4/i.test(q.url)) return q.url
+      }
+    }
+  } catch { /* ignorado */ }
+  return `https://www.dailymotion.com/embed/video/${videoId}`
 })
 
 // --- RUMBLE ---
+// El embed mete las fuentes en JSON escapado ("u":{"tar":{"url":"https:\/\/..."}}):
+// preferir el mp4 progresivo (.Faa.mp4/aa.mp4), luego el playlist hls-vod.
 addResolver('rumble', ['rumble.com'], async (url) => {
   const html = await fetchPage(url)
-  const sourceUrl = re1(html, /"src":"([^"]+\.mp4[^"]*)"/)
-  if (sourceUrl) return sourceUrl.replace(/\\\//g, '/')
+  const unesc = s => s.replace(/\\\//g, '/').replace(/\\u0026/g, '&')
+  // mp4 progresivo (el .Faa.mp4 es el archivo completo, no un chunk .tar)
+  const mp4 = re1(html, /"url"\s*:\s*"((?:https?:\\?\/\\?\/)[^"]+\.mp4[^"]*)"/)
+    || re1(html, /"src":"([^"]+\.mp4[^"]*)"/)
+  if (mp4) return unesc(mp4)
+  const hls = re1(html, /(https?:\\?\/\\?\/[^"'\s]*hls-vod[^"'\s]*\.m3u8[^"'\s]*)/)
+    || re1(html, /"url"\s*:\s*"((?:https?:\\?\/\\?\/)[^"]+\.m3u8[^"]*)"/)
+  if (hls) return unesc(hls)
   const sources = scrapeSources(html)
   if (sources.length) return pickSource(sources)
   return ''
@@ -2293,6 +2299,17 @@ async function genericResolve(url) {
   // Try m3u8/mp4 anywhere
   const directUrl = re1(html, /(https?:\/\/[^"'\s<>]+\.(?:m3u8|mp4)[^"'\s<>]*)/i)
   if (directUrl) return directUrl
+  // Eval-packed player configs (ghbrisk/premilkyway, vidhide-style hls2/…):
+  // el HTML crudo no expone la URL — desempaquetar cada bloque eval.
+  for (const block of unpackPackedScripts(html)) {
+    const m3u8 = block.match(/https?:\/\/[^"'\s<>]+\.m3u8[^"'\s<>]*/i)
+    if (m3u8) return m3u8[0]
+    const file = block.match(/file\s*:\s*["']([^"']+\.(?:m3u8|mp4)[^"']*)["']/i)
+    if (file) return absUrl(file[1], url)
+    // protocol-relative también (//cdn.host/...mp4 — MDCore.wurl style)
+    const mp4 = block.match(/(?:https?:)?\/\/[^"'\s<>]+\.(?:m3u8|mp4)[^"'\s<>]*/i)
+    if (mp4) return mp4[0].startsWith('//') ? 'https:' + mp4[0] : mp4[0]
+  }
   return ''
 }
 
@@ -2335,8 +2352,10 @@ export async function resolveEmbed(url, depth = 0) {
       ])
       if (result === DEAD_LINK) return DEAD_LINK
       if (result) {
-        // If the result is still an embed URL, resolve recursively
-        if (findResolver(result) && !/\.(?:m3u8|mp4|mkv)(\?|$)/i.test(result) && !/magnet:/.test(result)) {
+        // If the result is still an embed URL, resolve recursively.
+        // /get_video? (streamtape) ya es el stream final — sirve el vídeo
+        // con redirect 302; re-resolverlo lo fetchéa como página y muere.
+        if (findResolver(result) && !/\.(?:m3u8|mp4|mkv)(\?|$)/i.test(result) && !/magnet:/.test(result) && !/\/get_video\?/i.test(result)) {
           return await resolveEmbed(result, depth + 1)
         }
         return result
@@ -2350,7 +2369,7 @@ export async function resolveEmbed(url, depth = 0) {
   try {
     const result = await genericResolve(url)
     if (result) {
-      if (findResolver(result) && !/\.(?:m3u8|mp4|mkv)(\?|$)/i.test(result) && !/magnet:/.test(result)) {
+      if (findResolver(result) && !/\.(?:m3u8|mp4|mkv)(\?|$)/i.test(result) && !/magnet:/.test(result) && !/\/get_video\?/i.test(result)) {
         return await resolveEmbed(result, depth + 1)
       }
       return result

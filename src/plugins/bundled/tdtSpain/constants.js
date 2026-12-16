@@ -3,6 +3,8 @@
 export const CHANNELS_URL = 'https://www.tdtspain.com/canales/canalesv4.json'
 export const EPG_URL = 'https://www.tdtspain.com/epg/TV.json.gz'
 export const U7D_URL = 'https://www.tdtspain.com/u7d/u7dv1.json'
+export const RADIO_CHANNELS_URL = 'https://www.tdtspain.com/radio/canalesv1.json'
+export const RADIO_EPG_URL = 'https://www.tdtspain.com/epg/Radio.json.gz'
 export const TDTCHANNELS_M3U = 'https://www.tdtchannels.com/lists/tv.m3u8'
 
 export const UA =
@@ -22,8 +24,12 @@ export const RTVE_HLS_FALLBACK = {
 }
 
 // Stream types we can resolve. Channels with types not in this set are filtered out.
+// youtube → extractor nativo (NewPipe Android / yt-dlp Electron); stream2 →
+// aurora.enhanced.live (token JWT + playback); stream14 → Mediastream GraphQL
+// (getPlayerLive → accessToken → playlist mdstrm).
 export const RESOLVABLE_TYPES = new Set([
-  '', 'hls', 'stream1', 'stream10', 'stream11', 'stream12', 'geturl', 'posturl',
+  '', 'hls', 'stream1', 'stream10', 'stream11', 'stream12', 'stream14', 'stream2',
+  'geturl', 'posturl', 'youtube',
 ])
 
 export function normKey(s) {

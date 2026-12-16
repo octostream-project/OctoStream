@@ -6,6 +6,7 @@
 // detección de feature, y funciona sin ellos (sin WebRTC ni uTP).
 import { rolldown } from 'rolldown'
 import { builtinModules } from 'node:module'
+import path from 'node:path'
 
 const OPTIONAL_NATIVE = new Set([
   'utp-native', 'node-datachannel', 'bufferutil', 'utf-8-validate',
@@ -42,6 +43,28 @@ export const RTCIceCandidate = undefined
   },
 }
 
+// Parche anti-fuga IP: las conexiones salientes a peers nacen en un único
+// punto (webtorrent/lib/torrent.js → `peer.conn = net.connect(opts)`) y
+// WebTorrent no soporta proxy. Se reescribe por octoSocksConnect, un Duplex
+// que abre TCP al SOCKS5 de aether (127.0.0.1:1819) y hace el handshake
+// antes de emitir 'connect'. Trackers van por proxyOpts (opción nativa).
+const SOCKS_SHIM = path.resolve('electron/torrent-socks-peer.cjs').replace(/\\/g, '/')
+const socksPeerPatch = {
+  name: 'octostream-socks-peers',
+  transform(code, id) {
+    if (/webtorrent[/\\]lib[/\\]torrent\.js$/.test(id) && code.includes('net.connect(opts)')) {
+      return `import { connect as octoSocksConnect } from '${SOCKS_SHIM}'\n` +
+        code.replace('peer.conn = net.connect(opts)', 'peer.conn = octoSocksConnect(opts)')
+    }
+    // El CONNECT_TIMEOUT de peers (5s) es justo pasando por SOCKS+WARP —
+    // el handshake suma 1-3s y los peers sanos se descartaban en churn.
+    if (/webtorrent[/\\]lib[/\\]peer\.js$/.test(id)) {
+      return code.replace('CONNECT_TIMEOUT_TCP = 5_000', 'CONNECT_TIMEOUT_TCP = 15_000')
+    }
+    return null
+  },
+}
+
 const bundle = await rolldown({
   input: 'electron/torrent.cjs',
   platform: 'node',
@@ -50,7 +73,7 @@ const bundle = await rolldown({
     ...builtinModules,
     ...builtinModules.map(m => `node:${m}`),
   ],
-  plugins: [stubOptionalNatives],
+  plugins: [stubOptionalNatives, socksPeerPatch],
   onLog(level, log) {
     if (level === 'warn') console.warn('[rolldown]', log.message)
   },

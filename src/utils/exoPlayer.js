@@ -121,7 +121,7 @@ export async function playStream(options, onStateChange) {
     const safeUrl = sanitizeHttpUrl(options.url)
     if (!safeUrl) throw new Error('URL de stream no válida')
     stateListener = onStateChange
-    zapListener = options.onZap || null
+    if ('onZap' in options) zapListener = options.onZap || null
     ensureMpvEvents()
     const arg = {
       url: safeUrl,
@@ -149,7 +149,10 @@ export async function playStream(options, onStateChange) {
   const url = sanitizeHttpUrl(options.url)
   if (!url) throw new Error('URL de stream no válida')
   stateListener = onStateChange
-  zapListener = options.onZap || null
+  // Solo pisar el zapListener cuando el caller trae la clave: los playStream
+  // de "embed resuelto headless" no pasan onZap y no deben matar el que
+  // asignó el efecto de setChannels.
+  if ('onZap' in options) zapListener = options.onZap || null
   episodeSelectListener = options.onEpisodeSelect || null
   seasonSelectListener = options.onSeasonSelect || null
   return ExoPlayer.play({
@@ -162,10 +165,6 @@ export async function playStream(options, onStateChange) {
     // fuerza la misma ruta con esta marca.
     warpBound: isWarpConnected(),
     bypassVpn: options.bypassVpn === true,
-    // vps=true: stream debrid → el nativo lo rutea por el forward SSH al
-    // VPS (2820) en vez del proxy WARP general (1820). Solo se envía cuando
-    // aplica — los streams normales no llevan la marca.
-    ...(options.vps === true ? { vps: true } : {}),
     licenseUrl: options.licenseUrl || null,
     headers: options.headers || {},
     drmHeaders: options.drmHeaders || {},
@@ -532,6 +531,14 @@ export async function playEmbed(url, title = '', referer = '', playback = false,
 // flujo de embeds, donde ExoPlayer lo abre el propio nativo tras resolver.
 export function setPlaybackStateListener(cb) {
   stateListener = cb || null
+}
+
+// Ídem para el zap de canales: la lista llega por setChannels y el OSD nativo
+// emite channelZap aunque la reproducción la hubiera abierto el nativo por
+// dentro (playEmbed promovido, playRelay, playStream tras resolver embed —
+// rutas que nunca reciben options.onZap).
+export function setZapListener(cb) {
+  zapListener = cb || null
 }
 
 /**

@@ -1,7 +1,5 @@
 package com.octostream.cloudproxy;
 
-import android.security.keystore.KeyGenParameterSpec;
-import android.security.keystore.KeyProperties;
 import android.util.Log;
 
 import androidx.webkit.ProxyConfig;
@@ -12,8 +10,6 @@ import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
-import com.jcraft.jsch.JSch;
-import com.jcraft.jsch.Session;
 
 import java.io.BufferedReader;
 import java.io.File;
@@ -23,16 +19,10 @@ import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
-import java.security.KeyStore;
-import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.concurrent.Executor;
 
-import javax.crypto.Cipher;
-import javax.crypto.KeyGenerator;
-import javax.crypto.SecretKey;
-import javax.crypto.spec.GCMParameterSpec;
 
 /**
  * Capacitor plugin that runs the Aether binary to create a local proxy
@@ -58,12 +48,6 @@ public class CloudProxyPlugin extends Plugin {
     // Puertos locales de los forwards -L y del SOCKS nativo: efÃ­meros
     // (0 = aÃºn sin bind). AsÃ­ no quedan proxies en puertos documentados
     // alcanzables por otras apps; :2830 (CONNECT directo) exige credencial.
-    private static volatile int vpsSocksPort = 0;
-    private static volatile int vpsHttpPort = 0;
-    // Proxy directo por canales SSH "direct-tcpip": la conexion sale del VPS
-    // con su IP publica SIN pasar por el aether remoto (un tunel menos).
-    // Si el sshd no permite direct-tcpip se usa el forward 2820 de siempre.
-    private static final int VPS_DIRECT_PORT = 2830;
     // Upper bound for connect waiters and stale-connection cleanup.
     private static final long EXIT_CONNECT_MAX_MS = 180_000L;
 
@@ -144,229 +128,8 @@ public class CloudProxyPlugin extends Plugin {
         }
     }
 
-    // WARP remoto: usar un proxy externo accesible en :1819/:1820 o, con
-    // usuario SSH, el proxy del VPS alcanzado por port-forward. "" = local.
-    private static volatile String remoteIp = null;
-    // Remoto-via-SSH: si hay usuario SSH configurado, el host remoto se
-    // alcanza por un tÃºnel SSH (JSch) que hace port-forward de
-    // 127.0.0.1:1819/1820 al proxy loopback del VPS â€” sin Tailscale ni
-    // apps extra. El host remoto es entonces la IP PÃšBLICA del VPS.
-    private static volatile String remoteSshUser = null;
-    private static volatile String remoteSshPass = null;
-    private static volatile Integer remoteSshPort = null;
-    private static volatile Session sshSession = null;
-    private static volatile SshDirectProxy directProxy = null;
-    // Native OpenSSH uses C crypto; each -D listener stays on an ephemeral
-    // loopback port. java.net/OkHttp SOCKS on Android cannot do RFC1929 auth,
-    // so an authenticated front would break every debrid client — the random
-    // ports themselves are the mitigation (not documented fixed ports).
-    // NATIVE_SSH_PROCS transports in parallel: the debrid relay's range
-    // requests would otherwise share ONE TCP flow to the VPS, which collapses
-    // under latency/loss on a 1080p remux.
-    private static final int NATIVE_SSH_PROCS = 3;
-    private static final class NativeSshProc {
-        final Process proc;
-        final int port;
-        NativeSshProc(Process p, int port) { proc = p; this.port = port; }
-    }
-    private static final java.util.List<NativeSshProc> nativeSshProcs =
-            java.util.Collections.synchronizedList(new java.util.ArrayList<>());
-    private static volatile boolean nativeSshUp = false;
-    private static final java.util.concurrent.atomic.AtomicBoolean nativeSshStarting =
-            new java.util.concurrent.atomic.AtomicBoolean(false);
-    private static volatile int nativeSshRestarts = 0;
-
-    public static boolean isNativeSshUp() {
-        if (!nativeSshUp) return false;
-        synchronized (nativeSshProcs) {
-            for (NativeSshProc n : nativeSshProcs) {
-                if (processAlive(n.proc)) return true;
-            }
-        }
-        return false;
-    }
-    // Solo se anuncia si el proxy directo JSch tambiÃ©n vive: unlock/descarga
-    // (2830) y reproducciÃ³n (SOCKS efÃ­mero) comparten asÃ­ la misma salida â€” la IP
-    // pÃºblica del VPS. Sin Ã©l, el forward 2820 sale por el aether remoto y
-    // una URL desbloqueada ahÃ­ darÃ­a 403 al reproducirla por 2831.
-    public static String getVpsSocksAddr() {
-        String[] all = getVpsSocksAddrs();
-        return all.length > 0 ? all[0] : null;
-    }
-    /** All live native-SSH SOCKS endpoints ("127.0.0.1:port"): parallel TCP
-     *  transports so bulk debrid downloads are not bound to one SSH flow. */
-    public static String[] getVpsSocksAddrs() {
-        // debrid_direct: el media también sale por la IP de casa — si solo el
-        // unlock fuera directo, el mismatch IP-bound daría 403 al reproducir.
-        if (debridDirect) return new String[0];
-        // Los ssh -D nativos salen por la IP pública del VPS igual que el
-        // proxy :2830 — no hace falta que la sesión JSch siga viva.
-        if (!isNativeSshUp()) return new String[0];
-        java.util.List<String> out = new java.util.ArrayList<>();
-        synchronized (nativeSshProcs) {
-            for (NativeSshProc n : nativeSshProcs) {
-                if (processAlive(n.proc)) out.add("127.0.0.1:" + n.port);
-            }
-        }
-        return out.toArray(new String[0]);
-    }
-    // true mientras el modo remoto activo es SSH (proxyHostâ†’127.0.0.1).
-    private static volatile boolean sshMode = false;
-    // Host key SSH pendiente de confirmaciÃ³n por el usuario (TOFU con
-    // huella): la primera clave vista â€”o una que cambiaâ€” se aparca aquÃ­ y
-    // la sesiÃ³n se rechaza; trustRemoteHost() la fija tras el OK explÃ­cito.
-    private static volatile String pendingHostKeyHost = null;
-    private static volatile String pendingHostKeyB64 = null;
-    private static volatile boolean pendingHostKeyChanged = false;
-    private String warpRemote() {
-        if (remoteIp != null) return remoteIp;
-        try {
-            android.content.SharedPreferences p = getContext().getSharedPreferences(PREFS_WARP, 0);
-            remoteIp = p.getString("remote", "");
-            debridDirect = p.getBoolean("debrid_direct", false);
-        } catch (Throwable t) { remoteIp = ""; }
-        return remoteIp;
-    }
-    private void setWarpRemote(String v) {
-        remoteIp = v == null ? "" : v.trim();
-        try {
-            getContext().getSharedPreferences(PREFS_WARP, 0).edit()
-                    .putString("remote", remoteIp).apply();
-        } catch (Throwable ignored) {}
-    }
-    private String sshUser() {
-        if (remoteSshUser != null) return remoteSshUser;
-        try {
-            remoteSshUser = getContext().getSharedPreferences(PREFS_WARP, 0)
-                    .getString("remote_ssh_user", "");
-        } catch (Throwable t) { remoteSshUser = ""; }
-        return remoteSshUser;
-    }
-    // --- Secreto en reposo (Android Keystore) ---
-    // La clave AES-GCM vive en el AndroidKeyStore (TEE/hardware cuando el
-    // dispositivo lo tiene): SharedPreferences solo guarda
-    // "enc:v1:<b64(iv+ct)>" â€” el texto plano nunca toca disco. Valores
-    // legacy sin prefijo se tratan como claro y se re-cifran al leerlos.
-    private static final String KEYSTORE_ALIAS = "octo_ssh_secret";
-    private static final String ENC_PREFIX = "enc:v1:";
-
-    private static SecretKey secretKey() throws Exception {
-        KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
-        ks.load(null);
-        KeyStore.Entry e = ks.getEntry(KEYSTORE_ALIAS, null);
-        if (e instanceof KeyStore.SecretKeyEntry) {
-            return ((KeyStore.SecretKeyEntry) e).getSecretKey();
-        }
-        KeyGenerator kg = KeyGenerator.getInstance(
-                KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
-        kg.init(new KeyGenParameterSpec.Builder(KEYSTORE_ALIAS,
-                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .setKeySize(256)
-                .build());
-        return kg.generateKey();
-    }
-
-    private String encryptSecret(String plain) {
-        if (plain == null || plain.isEmpty()) return "";
-        try {
-            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
-            c.init(Cipher.ENCRYPT_MODE, secretKey());
-            byte[] iv = c.getIV();
-            byte[] ct = c.doFinal(plain.getBytes(StandardCharsets.UTF_8));
-            byte[] blob = new byte[iv.length + ct.length];
-            System.arraycopy(iv, 0, blob, 0, iv.length);
-            System.arraycopy(ct, 0, blob, iv.length, ct.length);
-            return ENC_PREFIX + android.util.Base64.encodeToString(blob, android.util.Base64.NO_WRAP);
-        } catch (Throwable t) {
-            // Keystore no disponible (dispositivo raro): guardar en claro
-            // antes que perder la credencial â€” el tÃºnel debe arrancar.
-            Log.w(TAG, "SSH secret encrypt unavailable â€” storing legacy plaintext");
-            return plain;
-        }
-    }
-
-    private String decryptSecret(String stored) {
-        if (stored == null || stored.isEmpty()) return "";
-        if (!stored.startsWith(ENC_PREFIX)) return stored; // legacy claro
-        try {
-            byte[] blob = android.util.Base64.decode(
-                    stored.substring(ENC_PREFIX.length()), android.util.Base64.NO_WRAP);
-            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
-            c.init(Cipher.DECRYPT_MODE, secretKey(),
-                    new GCMParameterSpec(128, Arrays.copyOfRange(blob, 0, 12)));
-            return new String(c.doFinal(Arrays.copyOfRange(blob, 12, blob.length)),
-                    StandardCharsets.UTF_8);
-        } catch (Throwable t) {
-            // Keystore invalidado (app restaurada en otro dispositivo): el
-            // blob ya no descifra â€” "" fuerza a re-introducir la clave.
-            Log.w(TAG, "SSH secret decrypt failed â€” credential needs re-entry");
-            return "";
-        }
-    }
-
-    private String sshPass() {
-        if (remoteSshPass != null) return remoteSshPass;
-        try {
-            String stored = getContext().getSharedPreferences(PREFS_WARP, 0)
-                    .getString("remote_ssh_pass", "");
-            remoteSshPass = decryptSecret(stored);
-            // MigraciÃ³n perezosa: el valor viejo en claro se re-cifra al
-            // leerlo â€” prefs solo conserva el blob cifrado.
-            if (!remoteSshPass.isEmpty() && stored != null && !stored.startsWith(ENC_PREFIX)) {
-                getContext().getSharedPreferences(PREFS_WARP, 0).edit()
-                        .putString("remote_ssh_pass", encryptSecret(remoteSshPass)).apply();
-            }
-        } catch (Throwable t) { remoteSshPass = ""; }
-        return remoteSshPass;
-    }
-    private int sshPort() {
-        if (remoteSshPort != null) return remoteSshPort;
-        try {
-            remoteSshPort = getContext().getSharedPreferences(PREFS_WARP, 0)
-                    .getInt("remote_ssh_port", 22);
-        } catch (Throwable t) { remoteSshPort = 22; }
-        return remoteSshPort;
-    }
-    private void setSshCreds(String user, String pass, int port) {
-        remoteSshUser = user == null ? "" : user.trim();
-        remoteSshPass = pass == null ? "" : pass;
-        remoteSshPort = port > 0 && port < 65536 ? port : 22;
-        try {
-            getContext().getSharedPreferences(PREFS_WARP, 0).edit()
-                    .putString("remote_ssh_user", remoteSshUser)
-                    .putString("remote_ssh_pass", encryptSecret(remoteSshPass))
-                    .putInt("remote_ssh_port", remoteSshPort)
-                    .apply();
-        } catch (Throwable ignored) {}
-    }
-    // El remoto es SSH si hay host + usuario configurados.
-    private boolean sshRemote() {
-        return !warpRemote().isEmpty() && !sshUser().isEmpty();
-    }
-    // Host key SSH del VPS (TOFU con confirmaciÃ³n: la primera vista queda
-    // pendiente hasta que el usuario acepta la huella; si luego cambia la
-    // conexiÃ³n se rechaza â€” MITM visible).
-    private String storedHostKey(String host) {
-        try {
-            return getContext().getSharedPreferences(PREFS_WARP, 0)
-                    .getString("remote_ssh_hostkey_" + host, "");
-        } catch (Throwable t) { return ""; }
-    }
-    private void saveHostKey(String host, String b64) {
-        try {
-            getContext().getSharedPreferences(PREFS_WARP, 0).edit()
-                    .putString("remote_ssh_hostkey_" + host, b64).apply();
-        } catch (Throwable ignored) {}
-    }
-    // Host del proxy efectivo: el remoto si hay uno configurado, localhost
-    // en modo local. Los puertos son fijos (1819 SOCKS / 1820 HTTP).
     private static String proxyHost() {
-        // Modo SSH: los forwards viven en loopback local.
-        if (sshMode) return "127.0.0.1";
-        String r = remoteIp;
-        return (r == null || r.isEmpty()) ? "127.0.0.1" : r;
+        return "127.0.0.1";
     }
     private static String proxyAddrHost() {
         String host = proxyHost();
@@ -441,33 +204,15 @@ public class CloudProxyPlugin extends Plugin {
 
     @Override
     public void load() {
-        // Credencial loopback por-arranque: disponible antes de que cualquier
-        // proxy o cliente la necesite (java.net.socks.* ya queda sembrado).
-        ProxyAuth.init();
-        Log.i(TAG, "CloudProxyPlugin loaded");
+            Log.i(TAG, "CloudProxyPlugin loaded");
     }
 
-    /** Header Proxy-Authorization para clientes OkHttp (proxyAuthenticator). */
-    public static String getProxyAuthHeader() {
-        ProxyAuth.init();
-        return ProxyAuth.basicHeader();
-    }
-
-    public static boolean isDirectVpsProxyActive() {
-        SshDirectProxy proxy = directProxy;
-        return proxy != null && proxy.isRunning();
-    }
-
-    // GuardiÃ¡n FGS solo en segundo plano: el phantom process killer mata a
-    // los hijos que queman CPU cuando la app estÃ¡ cacheada â€” en foreground
-    // la app ya tiene prioridad y el servicio solo gastaba baterÃ­a y dejaba
-    // una notificaciÃ³n permanente mientras el usuario navega.
-    @Override
+@Override
     protected void handleOnPause() {
         appInForeground = false;
         // En modo SSH el aether local tambiÃ©n corre (salida del trÃ¡fico
         // general) â€” solo el modo remoto plano se queda sin guardiÃ¡n.
-        if ((connected || connecting) && (warpRemote().isEmpty() || sshRemote())) startAetherGuard();
+        if (connected || connecting) startAetherGuard();
         super.handleOnPause();
     }
 
@@ -524,26 +269,14 @@ public class CloudProxyPlugin extends Plugin {
         // bloquearÃ­a a getStatus/getHttpProxy y al propio wait-path.
         boolean fastAlive;
         synchronized (PROCESS_LOCK) {
-            Session ssh = sshSession;
-            // Con VPS configurado el plano SSH también debe estar vivo para el
-            // fast-path — si no, un "connected" por WARP solo dejaría el VPS
-            // muerto para siempre (el plano SSH nunca se reintentaba).
-            fastAlive = connected && (sshRemote()
-                ? sshMode && ssh != null && ssh.isConnected()
-                    && aetherProcess != null && aetherProcess.isAlive()
-                : warpRemote().isEmpty()
-                    ? aetherProcess != null && aetherProcess.isAlive()
-                    : true);
+            fastAlive = connected && aetherProcess != null && aetherProcess.isAlive();
         }
         // Fast-path: no basta con que el proceso/sesiÃ³n viva â€” verifica que
         // el tÃºnel responde, si no un tÃºnel medio muerto devolverÃ­a
         // "connected" sin reconectar nada. En modo SSH ambos planos deben
         // estar arriba: el aether local (trÃ¡fico general) y el forward al
         // VPS (debrid).
-        if (fastAlive && isSocksProxyUp() && isTunnelAlive()
-                && (!sshMode
-                    || (isSocksProxyUp("127.0.0.1", vpsSocksPort, vpsHttpPort)
-                        && isTunnelAlive("127.0.0.1", vpsSocksPort)))) {
+        if (fastAlive && isSocksProxyUp() && isTunnelAlive()) {
             call.resolve(new JSObject().put("status", "connected"));
             return;
         }
@@ -589,7 +322,7 @@ public class CloudProxyPlugin extends Plugin {
         // handleOnPause lo cubre por connecting=true); en foreground no
         // hace falta y solo dejaba notificaciÃ³n permanente. En modo remoto
         // no hay proceso local que proteger.
-        if (!appInForeground && warpRemote().isEmpty()) startAetherGuard();
+        if (!appInForeground) startAetherGuard();
 
         new Thread(() -> {
             try {
@@ -601,104 +334,36 @@ public class CloudProxyPlugin extends Plugin {
                 // Igual con una sesiÃ³n SSH zombi: puede seguir viva con el
                 // estado marcado caÃ­do; si no se cierra antes, el nuevo
                 // forward choca en 127.0.0.1:1819/1820 con EADDRINUSE.
-                if (!stopSshTunnel(generation)) {
-                    throw new InterruptedException("connect cancelled");
-                }
                 // MODO REMOTO PLANO (legacy): un proxy externo ya accesible
                 // en :1819/:1820 da salida a TODO el trÃ¡fico â€” no hay
                 // aether local en este modo.
-                if (!warpRemote().isEmpty() && !sshRemote()) {
-                    currentProtocol = "remote";
-                    boolean up = false;
-                    for (int i = 0; i < 30 && !up; i++) {
-                        synchronized (PROCESS_LOCK) {
-                            if (!connecting) throw new InterruptedException("connect cancelled");
-                        }
-                        up = isSocksProxyUp() && isTunnelAlive();
-                        if (!up) Thread.sleep(500);
-                    }
-                    if (!up) {
-                        throw new RuntimeException("Proxy remoto " + warpRemote() + " no responde en :1819/:1820");
-                    }
-                    setAppProxy(() -> {
-                        synchronized (PROCESS_LOCK) {
-                            if (generation != connectionGeneration) {
-                                call.reject("WARP connection cancelled");
-                                return;
-                            }
-                            connected = true;
-                            connecting = false;
-                            connectedSince = System.currentTimeMillis();
-                        }
-                        refreshExitInfo();
-                        call.resolve(new JSObject()
-                            .put("status", "connected")
-                            .put("socks", socksAddr())
-                            .put("http", httpProxyAddr()));
-                    });
-                    return;
-                }
-                // MODO SSH (VPS con cuota limitada): forwards dedicados
-                // 127.0.0.1:2819/2820 â†’ proxy del VPS. Solo los los usa el
-                // trÃ¡fico debrid (API AllDebrid + enlaces desbloqueados,
-                // que van IP-bound a la salida que desbloqueÃ³); el resto
-                // sigue por el aether local que arranca debajo en
-                // 1819/1820 â€” el VPS no recibe el volumen de fÃºtbol,
-                // YouTube ni servidores gratuitos.
-                boolean sshPlaneUp = false;
-                if (sshRemote()) {
-                    try {
-                        sshMode = true;
-                        // Sin credenciales no insistir: una tormenta de
-                        // auth-failures dispara el fail2ban del VPS.
-                        File idKeyFile = new File(getContext().getFilesDir(), "ssh/id_rsa");
-                        boolean keyAuth = idKeyFile.exists() && idKeyFile.length() > 0;
-                        if (sshUser() == null || sshUser().isEmpty()
-                                || (!keyAuth && (sshPass() == null || sshPass().isEmpty()))) {
-                            throw new RuntimeException("SSH: falta usuario o contraseÃ±a â€” configÃºralos en Ajustes â†’ Red");
-                        }
-                        startSshTunnel(generation);
-                        boolean up = false;
-                        for (int i = 0; i < 30 && !up; i++) {
-                            synchronized (PROCESS_LOCK) {
-                                if (!connecting) throw new InterruptedException("connect cancelled");
-                            }
-                            up = isSocksProxyUp("127.0.0.1", vpsSocksPort, vpsHttpPort)
-                                    && isTunnelAlive("127.0.0.1", vpsSocksPort);
-                            if (!up) Thread.sleep(500);
-                        }
-                        if (!up) {
-                            throw new RuntimeException("TÃºnel SSH a " + warpRemote() + " caÃ­do o proxy del VPS no responde");
-                        }
-                        sshPlaneUp = true;
-                    } catch (InterruptedException ie) {
-                        throw ie;
-                    } catch (Exception e) {
-                        // Plano VPS caÃ­do no tumba el plano WARP: aether
-                        // arranca igual y el estado informa el error.
-                        Log.e(TAG, "SSH plane failed (aether continues): " + e.getMessage());
-                        lastError = "VPS: " + e.getMessage();
-                        sshMode = false;
-                        try { stopSshTunnel(generation); } catch (Exception ignored) {}
-                    }
-                }
                 // Try the remembered working protocol first, then bounded fallbacks.
                 String requestedExit = exitSpec();
                 boolean fixedExit = requestedExit != null && !requestedExit.isEmpty()
                         && !"auto".equalsIgnoreCase(requestedExit);
-                String[] chain = fixedExit
+                Exception lastErr = null;
+                boolean started = false;
+                // Una salida fijada que no levanta túnel dejaba WARP muerto
+                // para siempre (exitLoc persiste entre sesiones): si toda la
+                // cadena falla con salida fija, se vuelve a "auto" y se
+                // reintenta una vez con la cadena completa.
+                for (int exitAttempt = 0; exitAttempt < 2 && !started; exitAttempt++) {
+                if (exitAttempt == 1) {
+                    Log.w(TAG, "fixed exit '" + requestedExit + "' no validó — cayendo a auto");
+                    setWarpExitLoc("auto");
+                }
+                boolean tryFixed = fixedExit && exitAttempt == 0;
+                String[] chain = tryFixed
                         ? new String[] { "mim", "gool" }
                         : new String[] { "masque", "masque-h2", "mim", "gool" };
                 String preferred = preferredWarpProtocol();
-                if (fixedExit && ("masque".equals(preferred) || "masque-h2".equals(preferred))) preferred = "mim";
+                if (tryFixed && ("masque".equals(preferred) || "masque-h2".equals(preferred))) preferred = "mim";
                 int startIdx = 0;
                 for (int i = 0; i < chain.length; i++) {
                     if (chain[i].equals(preferred)) { startIdx = i; break; }
                 }
                 long connectionDeadline = android.os.SystemClock.elapsedRealtime()
                         + CONNECT_PROTOCOL_BUDGET_MS;
-                Exception lastErr = null;
-                boolean started = false;
                 masquePeerOverride = null;
                 protocolAttempts:
                 for (int i = 0; i < chain.length && !started; i++) {
@@ -761,20 +426,15 @@ public class CloudProxyPlugin extends Plugin {
                 }
                 // Memoria del edge interior que funcionÃ³ (salida pegajosa).
                 if (started && "gool".equals(preferredProtocol)) learnInnerPeer();
+                } // exitAttempt
                 if (!started) {
                     // Plano WARP caÃ­do con VPS vivo: sesiÃ³n degradada â€”
                     // connected por el plano SSH, error visible, el proxy
                     // del sistema queda apuntando al puerto muerto
                     // (fail-closed: las peticiones fallan, nunca salen
                     // en claro por la IP fÃ­sica).
-                    if (sshPlaneUp) {
-                        Log.e(TAG, "Aether plane failed (SSH continues): "
-                                + (lastErr != null ? lastErr.getMessage() : "?"));
-                        lastError = "WARP: " + (lastErr != null ? lastErr.getMessage() : "no aether protocol worked");
-                    } else {
-                        throw lastErr != null ? lastErr
-                                : new RuntimeException("no aether protocol worked");
-                    }
+                    throw lastErr != null ? lastErr
+                            : new RuntimeException("no aether protocol worked");
                 }
                 Process startedProcess = aetherProcess;
                 boolean cancelled;
@@ -839,7 +499,6 @@ public class CloudProxyPlugin extends Plugin {
                 // retener PROCESS_LOCK segundos congela el fast-path de
                 // connect() y las sondas de ExoPlayer.
                 if (own) {
-                    stopSshTunnel(generation);
                     stopAether(generation);
                     // Con kill-switch estricto el proxy muerto se conserva
                     // (fail-closed) â€” sin Ã©l se abre la red para no dejar
@@ -866,7 +525,6 @@ public class CloudProxyPlugin extends Plugin {
             connecting = false;
             connected = false;
         }
-        stopSshTunnel(generation);
         stopAether(generation);
         synchronized (PROCESS_LOCK) {
             if (generation != connectionGeneration) return;
@@ -922,12 +580,7 @@ public class CloudProxyPlugin extends Plugin {
         if (connecting && System.currentTimeMillis() - connectingSince > connectStale) {
             synchronized (PROCESS_LOCK) { connecting = false; }
         }
-        Session ssh = sshSession;
-        boolean processAlive = sshMode
-                ? ssh != null && ssh.isConnected()
-                    && aetherProcess != null && aetherProcess.isAlive()
-                : !warpRemote().isEmpty()
-                    || (aetherProcess != null && aetherProcess.isAlive());
+        boolean processAlive = aetherProcess != null && aetherProcess.isAlive();
         // Puerto + data-plane: un aether zombi escucha en 1819/1820 con el
         // tÃºnel muerto â€” solo el handshake SOCKS real distingue ambos casos.
         boolean probeUp = connected && processAlive && isSocksProxyUp() && isTunnelAlive();
@@ -976,11 +629,6 @@ public class CloudProxyPlugin extends Plugin {
         result.put("exitIp", sessionExitIp);
         result.put("exitCountry", sessionExitCountry);
         result.put("exitColo", sessionExitColo);
-        // Modo remoto: proxy externo legacy o VPS por tÃºnel SSH.
-        result.put("remote", warpRemote());
-        result.put("ssh", sshRemote());
-        // Forward SSH al VPS vivo (salida dedicada a trÃ¡fico debrid).
-        result.put("vps", sshMode && ssh != null && ssh.isConnected());
         call.resolve(result);
     }
 
@@ -1004,306 +652,6 @@ public class CloudProxyPlugin extends Plugin {
      * Null sin sesiÃ³n SSH viva â€” el caller cae al proxy WARP normal, nunca
      * a la red fÃ­sica (un enlace desbloqueado IP-bound a la salida del VPS
      * puede fallar por WARP, pero jamÃ¡s sale en claro).
-     */
-    public static String getVpsHttpProxyAddr() {
-        Session s = sshSession;
-        if (!(sshMode && s != null && s.isConnected())) return null;
-        SshDirectProxy dp = directProxy;
-        if (dp != null && dp.isRunning()) return "127.0.0.1:" + VPS_DIRECT_PORT;
-        return vpsHttpPort > 0 ? "127.0.0.1:" + vpsHttpPort : null;
-    }
-
-    /** A debrid URL stays bound to the VPS even while SSH reconnects. */
-    public static boolean isDebridVpsConfigured() {
-        return remoteIp != null && !remoteIp.isEmpty()
-                && remoteSshUser != null && !remoteSshUser.isEmpty();
-    }
-
-    // Pref por dispositivo: debrid directo por la IP de casa, sin VPS/WARP.
-    private static volatile boolean debridDirect = false;
-
-    public static boolean isDebridDirect() { return debridDirect; }
-
-    public static String getDebridHttpProxyAddr() {
-        // Todo debrid por VPS: sin VPS configurado no hay ruta debrid —
-        // null hace que el caller falle cerrado en vez de caer a WARP.
-        if (debridDirect || !isDebridVpsConfigured()) return null;
-        return getVpsHttpProxyAddr();
-    }
-
-    /** Cheap routing check for debrid API calls; getStatus probes WARP TLS. */
-    @PluginMethod
-    public void getDebridRoute(PluginCall call) {
-        boolean ssh = sshRemote();
-        call.resolve(new JSObject().put("ssh", ssh)
-                .put("vps", !debridDirect && ssh
-                        && (getVpsHttpProxyAddr() != null || getVpsSocksAddrs().length > 0))
-                .put("direct", debridDirect));
-    }
-
-    /** Binario openssh nativo (assets/ssh/<abi>): toda la cripto SSH pasa a
-     *  C con aceleracion ARMv8 â€” JSch sigue gestionando sesion/hostkey y
-     *  los forwards ligeros; el media debrid sale por su -D (SOCKS efÃ­mero). */
-    private void ensureNativeSsh(Session s) {
-        if (nativeSshUp || !nativeSshProcs.isEmpty()) return;
-        if (!nativeSshStarting.compareAndSet(false, true)) return;
-        new Thread(() -> {
-            java.util.List<Process> spawned = new java.util.ArrayList<>();
-            java.util.List<Integer> spawnedPorts = new java.util.ArrayList<>();
-            try {
-                // SELinux solo permite exec() desde nativeLibraryDir: el
-                // binario viaja como libssh.so en jniLibs (igual que aether).
-                File bin = new File(getContext().getApplicationInfo()
-                        .nativeLibraryDir, "libssh.so");
-                if (!bin.exists()) {
-                    Log.w(TAG, "libssh.so not bundled for this ABI");
-                    return;
-                }
-                File dir = new File(getContext().getFilesDir(), "ssh");
-                dir.mkdirs();
-                // Sus deps no pueden llamarse *.so en jniLibs (los SONAMEs
-                // son libcrypto.so.3, libkrb5.so.3...): assets -> filesDir +
-                // LD_LIBRARY_PATH. Las que acaban en .so van en jniLibs.
-                String abi = android.os.Build.SUPPORTED_ABIS[0];
-                String[] libs = getContext().getAssets().list("ssh/" + abi);
-                // Recopiar si cambiÃ³ la versiÃ³n de la app: unas libs viejas
-                // con un ssh nuevo (o al revÃ©s) no enlazan.
-                File stamp = new File(dir, ".libs-version");
-                String ver = String.valueOf(getContext().getPackageManager()
-                        .getPackageInfo(getContext().getPackageName(), 0).versionCode);
-                boolean fresh = stamp.exists() && ver.equals(readSmallFile(stamp));
-                if (libs != null) for (String l : libs) {
-                    File f = new File(dir, l);
-                    if (!fresh || !f.exists()) copyAsset("ssh/" + abi + "/" + l, f);
-                }
-                if (!fresh) {
-                    try (java.io.FileOutputStream o = new java.io.FileOutputStream(stamp)) {
-                        o.write(ver.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
-                    }
-                }
-                File key = new File(dir, "id_rsa");
-                if (!key.exists() && !installSshKey(s, key)) return;
-                // known_hosts sembrado con la clave que JSch ya fijÃ³ (TOFU
-                // confirmado por el usuario): el ssh nativo NUNCA aprende
-                // una clave por su cuenta (sin ventana MITM).
-                String hostKeyAlg = writeKnownHosts(new File(dir, "known_hosts"));
-                if (hostKeyAlg == null) {
-                    Log.w(TAG, "native ssh skipped: host key not pinned yet");
-                    return;
-                }
-                // Clients use the ephemeral SOCKS ports directly: Android's
-                // java.net/OkHttp SOCKS stack cannot answer RFC1929 auth, so
-                // a front would reject every legitimate connection. Several
-                // parallel -D transports: one ssh flow is a single TCP
-                // connection and cannot feed a 1080p remux through ~140 ms.
-                for (int n = 0; n < NATIVE_SSH_PROCS; n++) {
-                    int dPort;
-                    try (java.net.ServerSocket free = new java.net.ServerSocket(
-                            0, 1, java.net.InetAddress.getByName("127.0.0.1"))) {
-                        dPort = free.getLocalPort();
-                    }
-                    ProcessBuilder pb = new ProcessBuilder(bin.getAbsolutePath(),
-                            "-i", key.getAbsolutePath(), "-N",
-                            "-o", "BatchMode=yes",
-                            "-o", "IdentitiesOnly=yes",
-                            "-o", "StrictHostKeyChecking=yes",
-                            "-o", "HostKeyAlgorithms=" + hostKeyAlg,
-                            "-o", "UserKnownHostsFile=" + new File(dir, "known_hosts").getAbsolutePath(),
-                            "-o", "ExitOnForwardFailure=yes",
-                            "-o", "ConnectTimeout=10",
-                            "-o", "Compression=no",
-                            "-o", "ServerAliveInterval=30",
-                            "-D", "127.0.0.1:" + dPort,
-                            "-p", String.valueOf(sshPort()), sshUser() + "@" + warpRemote());
-                    pb.environment().put("LD_LIBRARY_PATH", dir.getAbsolutePath()
-                            + ":" + getContext().getApplicationInfo().nativeLibraryDir);
-                    pb.environment().put("HOME", dir.getAbsolutePath());
-                    pb.redirectErrorStream(true);
-                    Process proc = pb.start();
-                    spawned.add(proc);
-                    spawnedPorts.add(dPort);
-                    // Drenar la salida (un pipe lleno bloquearÃ­a al ssh) sin
-                    // volcarla a logcat: puede nombrar host/usuario.
-                    Thread drain = new Thread(() -> {
-                        try (InputStream in = proc.getInputStream()) {
-                            byte[] sink = new byte[1024];
-                            while (in.read(sink) >= 0) { /* descartar */ }
-                        } catch (Exception ignored) {}
-                    }, "native-ssh-drain");
-                    drain.setDaemon(true);
-                    drain.start();
-                }
-                // Esperar a que TODOS los listeners estÃ©n listos (o hasta
-                // ~12 s); los que no abran se descartan y se usa el resto.
-                long deadline = System.currentTimeMillis() + 12000;
-                for (int i = 0; i < spawned.size(); i++) {
-                    Process proc = spawned.get(i);
-                    int dPort = spawnedPorts.get(i);
-                    boolean up = false;
-                    while (System.currentTimeMillis() < deadline && !up) {
-                        if (!processAlive(proc)) {
-                            Log.w(TAG, "native ssh #" + i + " exited early (code "
-                                    + proc.exitValue() + "), JSch path kept for it");
-                            break;
-                        }
-                        try (java.net.Socket test = new java.net.Socket()) {
-                            test.connect(new java.net.InetSocketAddress("127.0.0.1", dPort), 200);
-                            up = true;
-                        } catch (Exception e) { Thread.sleep(300); }
-                    }
-                    if (up) {
-                        nativeSshProcs.add(new NativeSshProc(proc, dPort));
-                        spawned.set(i, null);
-                        spawnedPorts.set(i, -1);
-                        Log.i(TAG, "native openssh -D up on ephemeral :" + dPort + " (C crypto)");
-                        watchNativeSsh(proc, s);
-                    } else {
-                        Log.w(TAG, "native ssh #" + i + " SOCKS port never opened");
-                        proc.destroyForcibly();
-                    }
-                }
-                if (!nativeSshProcs.isEmpty()) nativeSshUp = true;
-            } catch (Exception e) {
-                Log.w(TAG, "native ssh unavailable, JSch path kept: " + e.getMessage());
-            } finally {
-                for (Process p : spawned) {
-                    if (p != null) p.destroyForcibly();
-                }
-                nativeSshStarting.set(false);
-            }
-        }, "native-ssh").start();
-    }
-
-    /** Si el ssh nativo muere (red, VPS reiniciado) deja de anunciarse su
-     *  SOCKS â€” el media cae al forward JSch, nunca a un puerto muerto â€” y se
-     *  relanza unas pocas veces mientras la sesiÃ³n JSch siga viva. */
-    private void watchNativeSsh(Process proc, Session s) {
-        Thread t = new Thread(() -> {
-            try { proc.waitFor(); } catch (InterruptedException ie) { return; }
-            boolean wasLast;
-            synchronized (nativeSshProcs) {
-                nativeSshProcs.removeIf(n -> n.proc == proc);
-                wasLast = nativeSshProcs.isEmpty();
-            }
-            if (wasLast) nativeSshUp = false;
-            Log.w(TAG, "native ssh exited (code " + proc.exitValue() + ")");
-            if (sshSession == s && s.isConnected() && nativeSshRestarts++ < 5) {
-                try { Thread.sleep(3000); } catch (InterruptedException ie) { return; }
-                if (sshSession == s && s.isConnected() && nativeSshProcs.isEmpty()) {
-                    ensureNativeSsh(s);
-                }
-            }
-        }, "native-ssh-watch");
-        t.setDaemon(true);
-        t.start();
-    }
-
-    /** Escribe known_hosts con la clave de host ya confirmada por el usuario
-     *  (la misma que usa JSch). Devuelve su algoritmo, o null si no hay. */
-    private String writeKnownHosts(File kh) {
-        try {
-            String host = warpRemote();
-            String b64 = storedHostKey(host);
-            if (b64 == null || b64.isEmpty()) return null;
-            byte[] blob = android.util.Base64.decode(b64, android.util.Base64.NO_WRAP);
-            if (blob.length < 8) return null;
-            int len = ((blob[0] & 0xff) << 24) | ((blob[1] & 0xff) << 16)
-                    | ((blob[2] & 0xff) << 8) | (blob[3] & 0xff);
-            if (len <= 0 || len > blob.length - 4) return null;
-            String type = new String(blob, 4, len, java.nio.charset.StandardCharsets.US_ASCII);
-            String field = sshPort() == 22 ? host : "[" + host + "]:" + sshPort();
-            try (java.io.FileOutputStream out = new java.io.FileOutputStream(kh, false)) {
-                out.write((field + " " + type + " " + b64 + "\n")
-                        .getBytes(java.nio.charset.StandardCharsets.US_ASCII));
-            }
-            return type;
-        } catch (Exception e) {
-            return null;
-        }
-    }
-
-    private static String readSmallFile(File f) {
-        try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
-            byte[] b = new byte[64];
-            int n = in.read(b);
-            return n > 0 ? new String(b, 0, n, java.nio.charset.StandardCharsets.US_ASCII).trim() : "";
-        } catch (Exception e) {
-            return "";
-        }
-    }
-
-    // Process.isAlive() es API 26; minSdk es 24.
-    private static boolean processAlive(Process p) {
-        try { p.exitValue(); return false; }
-        catch (IllegalThreadStateException running) { return true; }
-    }
-
-    private static void stopNativeSsh() {
-        nativeSshUp = false;
-        java.util.List<NativeSshProc> procs;
-        synchronized (nativeSshProcs) {
-            procs = new java.util.ArrayList<>(nativeSshProcs);
-            nativeSshProcs.clear();
-        }
-        for (NativeSshProc n : procs) n.proc.destroyForcibly();
-    }
-
-    private void copyAsset(String name, File dst) throws java.io.IOException {
-        try (java.io.InputStream in = getContext().getAssets().open(name);
-             java.io.FileOutputStream out = new java.io.FileOutputStream(dst)) {
-            byte[] buf = new byte[65536]; int n;
-            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-        }
-    }
-    /** Genera un par RSA local y publica la pub en authorized_keys del VPS
-     *  por la sesion JSch ya autenticada. Una sola vez por dispositivo. */
-    private boolean installSshKey(Session s, File key) {
-        try {
-            com.jcraft.jsch.KeyPair kp = com.jcraft.jsch.KeyPair.genKeyPair(
-                    new com.jcraft.jsch.JSch(), com.jcraft.jsch.KeyPair.RSA, 3072);
-            kp.writePrivateKey(key.getAbsolutePath());
-            key.setReadable(true, true);
-            String b64 = android.util.Base64.encodeToString(
-                    kp.getPublicKeyBlob(), android.util.Base64.NO_WRAP);
-            String line = "ssh-rsa " + b64 + " octostream-native";
-            com.jcraft.jsch.ChannelExec ch =
-                    (com.jcraft.jsch.ChannelExec) s.openChannel("exec");
-            ch.setCommand("mkdir -p ~/.ssh && touch ~/.ssh/authorized_keys && " +
-                    "(grep -qF '" + b64 + "' ~/.ssh/authorized_keys || " +
-                    "echo '" + line + "' >> ~/.ssh/authorized_keys) && " +
-                    "chmod 600 ~/.ssh/authorized_keys");
-            ch.connect(8000);
-            long deadline = System.currentTimeMillis() + 8000;
-            while (!ch.isClosed() && System.currentTimeMillis() < deadline) Thread.sleep(100);
-            ch.disconnect();
-            Log.i(TAG, "native ssh pubkey installed on VPS");
-            return true;
-        } catch (Exception e) {
-            Log.w(TAG, "installSshKey failed: " + e.getMessage());
-            key.delete();
-            return false;
-        }
-    }
-
-    /** Sonda end-to-end del forward SSH al VPS (SOCKS+TLS real), paralela
-     *  a {@link #isLocalProxyUp()} pero sobre los puertos dedicados. */
-    public static boolean isVpsProxyUp() {
-        Session s = sshSession;
-        if (!(sshMode && s != null && s.isConnected())) return false;
-        SshDirectProxy dp = directProxy;
-        int httpPort = (dp != null && dp.isRunning()) ? VPS_DIRECT_PORT : vpsHttpPort;
-        try (java.net.Socket sock = new java.net.Socket()) {
-            sock.connect(new java.net.InetSocketAddress("127.0.0.1", httpPort), 400);
-        } catch (Exception e) {
-            return false;
-        }
-        return isTunnelAlive("127.0.0.1", vpsSocksPort);
-    }
-
-    /**
-     * Sonda barata del puerto HTTP CONNECT local (400ms). La usa ExoPlayer
-     * antes de rutar un stream por WARP: 'connected' tiene histÃ©resis (~30s)
-     * y un tÃºnel muerto harÃ­a colgar y fallar cada servidor hasta reiniciar.
      */
     public static boolean isLocalProxyUp() {
         // Un TCP connect a loopback de 400ms puede fallar aunque el proxy
@@ -1425,185 +773,6 @@ public class CloudProxyPlugin extends Plugin {
      * ("" = modo local). Se aplica en el prÃ³ximo connect() â€” el caller debe
      * reconectar si hay tÃºnel vivo.
      */
-    @PluginMethod
-    public void setRemoteHost(PluginCall call) {
-        String raw = call.getString("host", "");
-        int embeddedPort = remotePortFromRaw(raw);
-        String host = normalizeRemoteHost(raw);
-        if (!host.isEmpty() && !isValidRemoteHost(host)) {
-            call.reject("host invÃ¡lido â€” usa la IP o dominio del VPS");
-            return;
-        }
-        setWarpRemote(host);
-        // "host:2222" / "ssh://user@host:2222" tambiÃ©n fija el puerto SSH;
-        // el puerto del proxy remoto sigue siendo el estÃ¡ndar 1819/1820.
-        if (embeddedPort > 0) setSshCreds(sshUser(), sshPass(), embeddedPort);
-        Log.i(TAG, "remote WARP host: " + (host.isEmpty() ? "(local)" : host));
-        call.resolve(new JSObject().put("remote", warpRemote()));
-    }
-
-    private static int remotePortFromRaw(String raw) {
-        String s = raw == null ? "" : raw.trim();
-        if (s.isEmpty()) return -1;
-        try {
-            if (s.contains("://")) {
-                int p = new URI(s).getPort();
-                return p > 0 && p < 65536 ? p : -1;
-            }
-            int at = s.lastIndexOf('@');
-            if (at >= 0) s = s.substring(at + 1);
-            int cut = s.length();
-            for (char c : new char[] { '/', '?', '#' }) {
-                int i = s.indexOf(c);
-                if (i >= 0 && i < cut) cut = i;
-            }
-            s = s.substring(0, cut);
-            if (s.startsWith("[")) {
-                int end = s.indexOf(']');
-                if (end < 0 || end + 1 >= s.length() || s.charAt(end + 1) != ':') return -1;
-                s = s.substring(end + 2);
-            } else {
-                int colon = s.lastIndexOf(':');
-                if (colon <= 0 || colon != s.indexOf(':')) return -1;
-                s = s.substring(colon + 1);
-            }
-            int p = Integer.parseInt(s);
-            return p > 0 && p < 65536 ? p : -1;
-        } catch (Exception e) {
-            return -1;
-        }
-    }
-
-    /** Tolera valores copiados tipo URL, user@host o host:puerto. */
-    private static String normalizeRemoteHost(String raw) {
-        String host = raw == null ? "" : raw.trim();
-        if (host.isEmpty()) return "";
-        if (host.contains("://")) {
-            try {
-                URI uri = new URI(host);
-                if (uri.getHost() != null) host = uri.getHost();
-            } catch (Exception ignored) {}
-        }
-        int at = host.lastIndexOf('@');
-        if (at >= 0) host = host.substring(at + 1);
-        int cut = host.length();
-        for (char c : new char[] { '/', '?', '#' }) {
-            int i = host.indexOf(c);
-            if (i >= 0 && i < cut) cut = i;
-        }
-        host = host.substring(0, cut).trim();
-        if (host.startsWith("[")) {
-            int end = host.indexOf(']');
-            if (end > 1) host = host.substring(1, end);
-        } else {
-            int colon = host.indexOf(':');
-            if (colon > 0 && colon == host.lastIndexOf(':')
-                    && host.substring(colon + 1).matches("\\d{1,5}")) {
-                host = host.substring(0, colon);
-            }
-        }
-        return host.endsWith(".") ? host.substring(0, host.length() - 1) : host;
-    }
-
-    private static boolean isValidRemoteHost(String host) {
-        if (host.length() > 253) return false;
-        if (host.indexOf(':') >= 0) {
-            try { return InetAddress.getByName(host) instanceof Inet6Address; }
-            catch (Exception e) { return false; }
-        }
-        if (host.matches("(?:(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)")) {
-            return true;
-        }
-        for (String label : host.split("\\.", -1)) {
-            if (!label.matches("[A-Za-z0-9](?:[A-Za-z0-9\\-]{0,61}[A-Za-z0-9])?")) return false;
-        }
-        return true;
-    }
-
-    /**
-     * Credenciales SSH del remoto: con usuario+clave el modo remoto abre un
-     * tÃºnel SSH al VPS (port-forward loopback al proxy) en vez de esperar
-     * un proxy plano en la LAN. user "" = remoto plano (LAN).
-     * La clave NO se loguea.
-     */
-    @PluginMethod
-    public void setRemoteSsh(PluginCall call) {
-        String user = call.getString("user", "");
-        user = user == null ? "" : user.trim();
-        String pass = call.getString("pass", "");
-        int port = call.getInt("port", 22);
-        if (!user.isEmpty() && !user.matches("[0-9a-zA-Z._\\-]{1,32}")) {
-            call.reject("usuario invÃ¡lido");
-            return;
-        }
-        if (port <= 0 || port > 65535) port = 22;
-        setSshCreds(user, pass == null ? "" : pass, port);
-        // Cambio de host/usuario â†’ olvidar la host key vieja es peligroso
-        // (la invalidarÃ­a un MITM); se conserva hasta que el usuario la
-        // resetee cambiando el host.
-        Log.i(TAG, "remote SSH: " + (user.isEmpty() ? "(desactivado)" : user + "@:" + port));
-        call.resolve(new JSObject().put("ssh", !user.isEmpty()));
-    }
-
-    /**
-     * Credenciales SSH guardadas del remoto. La clave sale descifrada del
-     * blob cifrado con Android Keystore â€” solo la propia app la lee (para
-     * repintar el formulario de Ajustes sin localStorage).
-     */
-    @PluginMethod
-    public void getRemoteSsh(PluginCall call) {
-        call.resolve(new JSObject()
-                .put("user", sshUser())
-                .put("pass", sshPass())
-                .put("port", sshPort()));
-    }
-
-    /**
-     * Confirma la host key SSH pendiente para el remoto actual (TOFU):
-     * la fija en prefs y devuelve su huella. Rechaza si no hay pendiente
-     * para ese host â€” nunca fija una clave distinta de la que el usuario
-     * vio en el diÃ¡logo de confirmaciÃ³n.
-     */
-    @PluginMethod
-    public void trustRemoteHost(PluginCall call) {
-        String host = warpRemote();
-        String b64;
-        synchronized (PROCESS_LOCK) {
-            if (pendingHostKeyHost == null || !pendingHostKeyHost.equals(host)
-                    || pendingHostKeyB64 == null) {
-                call.reject("no hay clave de host pendiente de confirmaciÃ³n");
-                return;
-            }
-            b64 = pendingHostKeyB64;
-            pendingHostKeyHost = null;
-            pendingHostKeyB64 = null;
-            pendingHostKeyChanged = false;
-        }
-        saveHostKey(host, b64);
-        Log.i(TAG, "SSH host key pinned by user for " + host);
-        call.resolve(new JSObject().put("trusted", true).put("fingerprint", keyFingerprint(b64)));
-    }
-
-    /**
-     * Host key SSH aparcada a la espera de confirmaciÃ³n del usuario, si
-     * existe. El auto-connect rechaza con SSH_HOST_KEY_* sin UI â€” este
-     * mÃ©todo permite a Ajustes mostrar el diÃ¡logo de aceptaciÃ³n cuando
-     * el usuario acude a "confirmar la huella" desde cualquier aviso.
-     */
-    @PluginMethod
-    public void getPendingHostKey(PluginCall call) {
-        JSObject r = new JSObject();
-        synchronized (PROCESS_LOCK) {
-            if (pendingHostKeyHost != null && pendingHostKeyB64 != null) {
-                r.put("host", pendingHostKeyHost);
-                r.put("fingerprint", keyFingerprint(pendingHostKeyB64));
-                r.put("changed", pendingHostKeyChanged);
-            }
-        }
-        call.resolve(r);
-    }
-
-    /** Marca la sesiÃ³n como caÃ­da desde fuera (sonda del puerto fallÃ³). */
     public static void markDisconnected() {
         synchronized (PROCESS_LOCK) {
             connected = false;
@@ -2011,24 +1180,15 @@ public class CloudProxyPlugin extends Plugin {
 
     /**
      * Consulta la IP de salida A TRAVÃ‰S del propio SOCKS5 del tÃºnel y la
-     * cachea para getStatus. En modo SSH se usa un endpoint IPv4 para que
-     * la UI muestre la IPv4 pÃºblica del VPS en vez de una salida IPv6.
+     * cachea para getStatus.
      */
     private void refreshExitInfo() {
         new Thread(() -> {
             java.net.HttpURLConnection c = null;
             try {
-                Session sshSess = sshSession;
-                boolean ssh = sshMode && sshSess != null && sshSess.isConnected();
-                // Con VPS activo la salida reportada es la del forward SSH
-                // (2819) â€” la IP que verÃ¡n los servicios debrid. El trÃ¡fico
-                // general sigue saliendo por el aether local (1819).
                 java.net.Proxy p = new java.net.Proxy(java.net.Proxy.Type.SOCKS,
-                        new java.net.InetSocketAddress("127.0.0.1",
-                                ssh ? vpsSocksPort : SOCKS_PORT));
-                String traceUrl = ssh
-                        ? "https://api.ipify.org?format=text"
-                        : "https://cloudflare.com/cdn-cgi/trace";
+                        new java.net.InetSocketAddress("127.0.0.1", SOCKS_PORT));
+                String traceUrl = "https://cloudflare.com/cdn-cgi/trace";
                 c = (java.net.HttpURLConnection)
                         new java.net.URL(traceUrl).openConnection(p);
                 c.setConnectTimeout(8000);
@@ -2037,11 +1197,7 @@ public class CloudProxyPlugin extends Plugin {
                 byte[] buf = new byte[8192];
                 int n = in.read(buf);
                 String body = n > 0 ? new String(buf, 0, n) : "";
-                if (ssh) {
-                    sessionExitIp = body.trim();
-                    sessionExitCountry = "";
-                    sessionExitColo = "";
-                } else {
+                {
                     for (String line : body.split("\n")) {
                         if (line.startsWith("ip=")) sessionExitIp = line.substring(3).trim();
                         else if (line.startsWith("loc=")) sessionExitCountry = line.substring(4).trim();
@@ -2085,28 +1241,13 @@ public class CloudProxyPlugin extends Plugin {
      * onTaskRemoved: el usuario cerrÃ³ la app de recents). */
     public static void killAetherProcess() {
         Process p;
-        Session ssh;
         synchronized (PROCESS_LOCK) {
             p = aetherProcess;
             aetherProcess = null;
-            ssh = sshSession;
-            sshSession = null;
-            sshMode = false;
-            SshDirectProxy dp = directProxy;
-            directProxy = null;
-            if (dp != null) dp.close();
-            stopNativeSsh();
             connectionGeneration++;
             connected = false;
             connecting = false;
             statusMisses = 0;
-        }
-        if (ssh != null) {
-            try { if (vpsSocksPort > 0) ssh.delPortForwardingL("127.0.0.1", vpsSocksPort); } catch (Throwable ignored) {}
-            try { if (vpsHttpPort > 0) ssh.delPortForwardingL("127.0.0.1", vpsHttpPort); } catch (Throwable ignored) {}
-            try { ssh.disconnect(); } catch (Throwable ignored) {}
-            vpsSocksPort = 0;
-            vpsHttpPort = 0;
         }
         if (p != null) {
             p.destroy();
@@ -2121,188 +1262,7 @@ public class CloudProxyPlugin extends Plugin {
         }
     }
 
-    /**
-     * Stops the Aether binary.
-     */
-    /**
-     * TÃºnel SSH al VPS remoto (modo remoto-via-SSH): sesiÃ³n JSch con
-     * port-forward local 127.0.0.1:1819/1820 â†’ 127.0.0.1 del VPS, donde
-     * vive el proxy compartido. Auth por contraseÃ±a + host key TOFU
-     * guardada en prefs (si la clave del servidor cambia se rechaza).
-     */
-    private void startSshTunnel(long generation) throws Exception {
-        String host = warpRemote();
-        String user = sshUser();
-        Log.i(TAG, "SSH tunnel: " + user + "@" + host + ":" + sshPort());
-        JSch jsch = new JSch();
-        jsch.setHostKeyRepository(new TofuHostKeys(host));
-        // Auth por clave si existe la identidad nativa (permite clonar la
-        // config VPS a otro dispositivo sin re-escribir la contraseÃ±a â€” la
-        // pubkey ya estÃ¡ en authorized_keys del servidor).
-        File idKey = new File(getContext().getFilesDir(), "ssh/id_rsa");
-        if (idKey.exists() && idKey.length() > 0) {
-            try { jsch.addIdentity(idKey.getAbsolutePath()); }
-            catch (Exception e) { Log.w(TAG, "ssh identity unusable: " + e.getMessage()); }
-        }
-        final Session s = jsch.getSession(user, host, sshPort());
-        s.setPassword(sshPass());
-        // promptYesNo=false â†’ ningÃºn prompt interactivo se auto-acepta: un
-        // host key distinto rechaza la conexiÃ³n en vez de pasar un MITM.
-        s.setUserInfo(new com.jcraft.jsch.UserInfo() {
-            public String getPassphrase() { return null; }
-            public String getPassword() { return sshPass(); }
-            public boolean promptPassword(String m) { return true; }
-            public boolean promptPassphrase(String m) { return false; }
-            public boolean promptYesNo(String m) { return false; }
-            public void showMessage(String m) {}
-        });
-        s.setServerAliveInterval(15000);
-        s.setServerAliveCountMax(4);
-        s.setDaemonThread(true);
-        try {
-            s.connect(12000);
-        } catch (Exception e) {
-            // Clave de host no fijada o cambiada â†’ error accionable con la
-            // huella para que la UI pida confirmaciÃ³n antes de confiar
-            // (TOFU visible â€” nunca se acepta una clave nueva en silencio).
-            String hkErr = pendingHostKeyError(host);
-            if (hkErr != null) throw new RuntimeException(hkErr);
-            throw e;
-        }
-        synchronized (PROCESS_LOCK) {
-            if (!connecting || generation != connectionGeneration) {
-                s.disconnect();
-                throw new InterruptedException("connect cancelled");
-            }
-            // Bind forwards while holding the generation lock. Otherwise a
-            // cancelled handshake could briefly claim the ports and make the
-            // replacement connection fail with EADDRINUSE.
-            // Forwards en puertos DEDICADOS (2819/2820 â†’ VPS:1819/1820):
-            // el aether local usa 1819/1820 para el trÃ¡fico general, asÃ­
-            // que ambos transportes conviven sin chocar.
-            // Forwards en puertos efímeros: no quedan proxies sin auth en
-            // puertos conocidos al alcance de otras apps del dispositivo.
-            vpsSocksPort = s.setPortForwardingL("127.0.0.1", 0, "127.0.0.1", SOCKS_PORT);
-            vpsHttpPort = s.setPortForwardingL("127.0.0.1", 0, "127.0.0.1", HTTP_PROXY_PORT);
-            sshSession = s;
-            // Debrid directo al VPS sin aether remoto: si el sshd permite
-            // direct-tcpip, todo el trafico debrid (API + streams + relay)
-            // sale con la IP publica del VPS directamente. El forward 2820
-            // queda como respaldo para sshd con forwarding restringido.
-            if (SshDirectProxy.supports(s)) {
-                try {
-                    SshDirectProxy proxy = new SshDirectProxy(s, VPS_DIRECT_PORT);
-                    proxy.start();
-                    directProxy = proxy;
-                    Log.i(TAG, "SSH direct-tcpip proxy up: debrid exits VPS IP (no remote aether)");
-                } catch (Exception e) {
-                    Log.w(TAG, "direct proxy start failed, using forward: " + e.getMessage());
-                }
-                ensureNativeSsh(s);
-            } else {
-                Log.w(TAG, "sshd denies direct-tcpip; debrid keeps VPS proxy forward");
-            }
-        }
-        // SesiÃ³n SSH muerta â†’ misma ruta que aether muerto: marca la sesiÃ³n
-        // caÃ­da y el guardiÃ¡n reconecta (fail-closed si strictKill).
-        new Thread(() -> {
-            while (sshSession == s && s.isConnected()) {
-                try { Thread.sleep(2000); } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    return;
-                }
-            }
-            if (sshSession == s && connected) {
-                Log.w(TAG, "SSH session dropped");
-                markDisconnected();
-            }
-        }, "ssh-watch").start();
-    }
-
-    private void stopSshTunnel() {
-        stopSshTunnel(-1);
-    }
-
-    private boolean stopSshTunnel(long expectedGeneration) {
-        Session s;
-        synchronized (PROCESS_LOCK) {
-            if (expectedGeneration >= 0 && expectedGeneration != connectionGeneration) return false;
-            s = sshSession;
-            sshSession = null;
-            sshMode = false;
-            SshDirectProxy dp = directProxy;
-            directProxy = null;
-            if (dp != null) dp.close();
-            nativeSshRestarts = 0;
-            stopNativeSsh();
-        }
-        if (s != null) {
-            try { if (vpsSocksPort > 0) s.delPortForwardingL("127.0.0.1", vpsSocksPort); } catch (Throwable ignored) {}
-            try { if (vpsHttpPort > 0) s.delPortForwardingL("127.0.0.1", vpsHttpPort); } catch (Throwable ignored) {}
-            try { s.disconnect(); } catch (Throwable ignored) {}
-            vpsSocksPort = 0;
-            vpsHttpPort = 0;
-        }
-        return true;
-    }
-
-    /** Huella OpenSSH-style de una clave de host b64 ("SHA256:â€¦"). */
-    private static String keyFingerprint(String b64) {
-        try {
-            byte[] key = android.util.Base64.decode(b64, android.util.Base64.NO_WRAP);
-            byte[] d = MessageDigest.getInstance("SHA-256").digest(key);
-            return "SHA256:" + android.util.Base64.encodeToString(d, android.util.Base64.NO_WRAP)
-                    .replace("=", "");
-        } catch (Exception e) { return ""; }
-    }
-
-    /**
-     * "SSH_HOST_KEY_*:<huella>" si el Ãºltimo handshake dejÃ³ una clave
-     * pendiente para este host; null en cualquier otro fallo.
-     */
-    private String pendingHostKeyError(String host) {
-        synchronized (PROCESS_LOCK) {
-            if (pendingHostKeyHost == null || !pendingHostKeyHost.equals(host)
-                    || pendingHostKeyB64 == null) return null;
-            return (pendingHostKeyChanged ? "SSH_HOST_KEY_CHANGED:" : "SSH_HOST_KEY_UNKNOWN:")
-                    + keyFingerprint(pendingHostKeyB64);
-        }
-    }
-
-    /**
-     * Host-key store TOFU en SharedPreferences. Nada se fija en silencio:
-     * una clave nueva (o distinta de la guardada) se aparca como pendiente
-     * y la conexiÃ³n se rechaza hasta que trustRemoteHost() la confirma.
-     */
-    private class TofuHostKeys implements com.jcraft.jsch.HostKeyRepository {
-        private final String host;
-        TofuHostKeys(String host) { this.host = host; }
-        public int check(String h, byte[] key) {
-            String b64 = android.util.Base64.encodeToString(key, android.util.Base64.NO_WRAP);
-            String stored = storedHostKey(host);
-            if (stored.equals(b64)) return OK;
-            synchronized (PROCESS_LOCK) {
-                pendingHostKeyHost = host;
-                pendingHostKeyB64 = b64;
-                pendingHostKeyChanged = !stored.isEmpty();
-            }
-            if (stored.isEmpty()) {
-                Log.i(TAG, "SSH host key unknown for " + host + " â€” pending user confirmation");
-                return NOT_INCLUDED;
-            }
-            Log.e(TAG, "SSH host key CHANGED for " + host + " â€” possible MITM, rejecting");
-            return CHANGED;
-        }
-        public void add(com.jcraft.jsch.HostKey hk, com.jcraft.jsch.UserInfo ui) {}
-        public void remove(String h, String type) {}
-        public void remove(String h, String type, byte[] key) {}
-        public String getKnownHostsRepositoryID() { return "octo-tofu"; }
-        public com.jcraft.jsch.HostKey[] getHostKey() { return new com.jcraft.jsch.HostKey[0]; }
-        public com.jcraft.jsch.HostKey[] getHostKey(String h, String type) {
-            return new com.jcraft.jsch.HostKey[0];
-        }
-    }
-
+    /** Stops the Aether binary. */
     private void stopAether() {
         stopAether(-1);
     }
@@ -2504,25 +1464,13 @@ public class CloudProxyPlugin extends Plugin {
         // bypassVpn (resolve TDT): URLs assinadas ligam-se ao IP que resolve â€”
         // qualquer host pode precisar de sair pela rede fÃ­sica.
         final boolean bypassVpn = call.getBoolean("bypassVpn", false);
-        // vps=true: peticiÃ³n debrid â€” sale por el forward SSH al VPS
-        // (2820). No exige host de la lista geo ni red fÃ­sica: sin VPS
-        // configurado cae al proxy por defecto (aether), nunca en claro.
-        final boolean vps = call.getBoolean("vps", false);
-        if (url == null || (!vps && !bypassVpn && !isGeoBypassHost(url))) {
+        if (url == null || (!bypassVpn && !isGeoBypassHost(url))) {
             call.reject("directFetch: host not in geo-bypass list");
             return;
         }
         new Thread(() -> {
             java.net.HttpURLConnection c = null;
             try {
-                // No silent exit-IP change for debrid: todo debrid sale por
-                // el VPS — sin SSH configurado o con el túnel caído se
-                // rechaza en vez de caer a WARP/red física (IP-binding).
-                if (vps && !debridDirect && (!sshRemote()
-                        || (getVpsHttpProxyAddr() == null && getVpsSocksAddr() == null))) {
-                    call.reject("VPS SSH no conectado; reintenta cuando vuelva");
-                    return;
-                }
                 android.net.Network net = physicalNetwork(getContext());
                 int ct = call.getInt("connectTimeout", 15000);
                 int rt = call.getInt("readTimeout", 20000);
@@ -2532,45 +1480,10 @@ public class CloudProxyPlugin extends Plugin {
                 String current = url;
                 int hops = 0;
                 int code;
-                // Proxy del VPS para vps=true: solo con sesiÃ³n SSH viva;
-                // si no, u.openConnection() usa el proxy del sistema
-                // (aether). La red fÃ­sica queda reservada al bypass geo.
-                // Prefer authenticated SOCKS for native SSH; it avoids HTTP
-                // CONNECT auth retries in HttpURLConnection on Android.
-                String vpsSocksAddr = vps && !debridDirect ? getVpsSocksAddr() : null;
-                String vpsProxyAddr = vps && !debridDirect ? getVpsHttpProxyAddr() : null;
-                java.net.Proxy vpsSocksProxy = null;
-                java.net.Proxy vpsProxy = null;
-                if (vpsSocksAddr != null) {
-                    String[] proxyParts = vpsSocksAddr.split(":", 2);
-                    vpsSocksProxy = new java.net.Proxy(java.net.Proxy.Type.SOCKS,
-                            new java.net.InetSocketAddress(proxyParts[0],
-                                    Integer.parseInt(proxyParts[1])));
-                }
-                boolean authProxy = false;
-                if (vpsProxyAddr != null) {
-                    String[] proxyParts = vpsProxyAddr.split(":", 2);
-                    vpsProxy = new java.net.Proxy(java.net.Proxy.Type.HTTP,
-                            new java.net.InetSocketAddress(proxyParts[0],
-                                    Integer.parseInt(proxyParts[1])));
-                    // SshDirectProxy (:2830) exige Proxy-Authorization; el
-                    // bridge okhttp de HttpURLConnection copia las cabeceras
-                    // de usuario en el CONNECT, así que la auth llega a la
-                    // primera sin depender del reintento 407 → Authenticator.
-                    // SOLO a :2830: en el forward aether la cabecera saldría
-                    // del túnel hacia el origen (fuga del token).
-                    authProxy = vpsSocksProxy == null && isDirectVpsProxyActive();
-                }
                 for (;;) {
                     java.net.URL u = new java.net.URL(current);
                     if (c != null) c.disconnect();
-                    if (vpsSocksProxy != null) {
-                        c = (java.net.HttpURLConnection) u.openConnection(vpsSocksProxy);
-                    } else {
-                        c = (java.net.HttpURLConnection) (vps && !debridDirect
-                                ? (vpsProxy != null ? u.openConnection(vpsProxy) : u.openConnection())
-                                : (net != null ? net.openConnection(u) : u.openConnection()));
-                    }
+                    c = (java.net.HttpURLConnection) (net != null ? net.openConnection(u) : u.openConnection());
                     c.setConnectTimeout(ct); c.setReadTimeout(rt);
                     c.setInstanceFollowRedirects(false);
                     c.setRequestMethod(method);
@@ -2581,8 +1494,6 @@ public class CloudProxyPlugin extends Plugin {
                             try { c.setRequestProperty(k, headers.getString(k)); } catch (Exception ignored) {}
                         }
                     }
-                    if (authProxy) c.setRequestProperty(
-                            "Proxy-Authorization", getProxyAuthHeader());
                     if (data != null && !"GET".equalsIgnoreCase(method)) {
                         byte[] bytes = String.valueOf(data).getBytes("UTF-8");
                         c.setDoOutput(true);

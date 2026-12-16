@@ -129,7 +129,7 @@ export const doramaexpress = {
     return episodes
   },
 
-  async getStreams({ id, debridEnabled }) {
+  async getStreams({ id }) {
     const url = id.replace(/^doramaexpress:/, '')
     const html = await fetchHtml(url)
     if (!html) return []
@@ -187,7 +187,7 @@ export const doramaexpress = {
     if (/embed69\.|\/vidurl\//.test(embedUrl)) {
       const embedHtml = await fetchHtml(embedUrl)
       if (!embedHtml) return []
-      return this._parseEmbed69(embedHtml, debridEnabled)
+      return this._parseEmbed69(embedHtml)
     }
 
     // Other embeds
@@ -236,7 +236,7 @@ export const doramaexpress = {
     return streams
   },
 
-  _parseEmbed69(html, debridEnabled = false) {
+  _parseEmbed69(html) {
     const streams = []
     let dataLink = findSingleMatch(html, 'const dataLink =(.*?);')
     if (!dataLink) dataLink = findSingleMatch(html, 'dataLink(.*?);')
@@ -259,7 +259,7 @@ export const doramaexpress = {
         const link = m[2]
         const serverName = srv.toLowerCase().trim()
         if (!serverName) continue
-        if (/1fichier|plustream|embedsito|disable|xupalace|uploadfox|streamsito/.test(serverName)) { if (!debridEnabled) continue; if (!/1fichier/i.test(serverName)) continue; }
+        if (/1fichier|plustream|embedsito|disable|xupalace|uploadfox|streamsito/.test(serverName)) continue
 
         const server = this._detectServer(link)
         if (!server) continue
@@ -306,9 +306,9 @@ export const doramaexpress = {
     return ''
   },
 
-  async search({ query, type }) {
+  async search({ query, type, signal }) {
     const url = `${HOST}?s=${encodeURIComponent(query).replace(/%20/g, '+')}`
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     if (!html) return []
 
     const items = []
@@ -359,7 +359,7 @@ export const doramaexpress = {
         const isMovie = type === CONTENT_TYPES.MOVIE
         const directUrl = `${HOST}${isMovie ? 'pelicula' : 'serie'}/${slug}/`
         try {
-          const directHtml = await fetchHtml(directUrl)
+          const directHtml = await fetchHtml(directUrl, signal)
           if (directHtml && directHtml.length > 1000 && !/not found|404/i.test(directHtml.substring(0, 500))) {
             const title = decodeEntities(findSingleMatch(directHtml, '<h1[^>]*>(.*?)</h1>') || query).replace(/\s*[|·].*$/, '').trim()
             items.push({

@@ -107,7 +107,7 @@ export const pelisgratishd = {
     return episodes.sort((a, b) => a.season - b.season || a.episode - b.episode)
   },
 
-  async getStreams({ id, debridEnabled }) {
+  async getStreams({ id }) {
     const url = id.replace(/^pelisgratishd:/, '')
     const html = await fetchHtml(url)
     if (!html) return []
@@ -152,7 +152,7 @@ export const pelisgratishd = {
     return []
   },
 
-  _parseEmbed69(html, embedUrl, debridEnabled = false) {
+  _parseEmbed69(html, embedUrl) {
     const streams = []
     let dataLink = findSingleMatch(html, 'const dataLink =(.*?);')
     if (!dataLink) dataLink = findSingleMatch(html, 'dataLink(.*?);')
@@ -176,7 +176,7 @@ export const pelisgratishd = {
         const link = m[2]
         const serverName = srv.toLowerCase().trim()
         if (!serverName) continue
-        if (/1fichier|plustream|embedsito|disable|xupalace|uploadfox|streamsito/.test(serverName)) { if (!debridEnabled) continue; if (!/1fichier/i.test(serverName)) continue; }
+        if (/1fichier|plustream|embedsito|disable|xupalace|uploadfox|streamsito/.test(serverName)) continue
         if (serverName === 'download' || serverName === 'up2box') continue
 
         const server = this._detectServer(link)
@@ -225,9 +225,9 @@ export const pelisgratishd = {
     return ''
   },
 
-  async search({ query, type }) {
+  async search({ query, type, signal }) {
     const url = `${HOST}search?s=${encodeURIComponent(query).replace(/%20/g, '+')}`
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     if (!html) return []
 
     const items = []

@@ -1,6 +1,5 @@
 import { useStore } from '../store/useStore.js'
 import { BACKUP_CATEGORIES, ALL_CATEGORIES, categoryOf, collectSettings } from './configBackup.js'
-import { sshCredsForTransfer, applyReceivedSshCreds } from './sshCreds.js'
 import { getProfiles, persistProfiles, profileDataKey } from './profiles.js'
 import { getJsonSync, setJsonSync, getItemSync, setItemSync } from './storage.js'
 
@@ -305,10 +304,6 @@ export function mergeRemoteData(remoteData, categories = null) {
     }
   }
 
-  // Credenciales SSH recién recibidas: en Android se suben al almacén
-  // cifrado del plugin y se borra la copia en claro de localStorage.
-  applyReceivedSshCreds().catch(() => {})
-
   return counts
 }
 
@@ -366,9 +361,6 @@ export async function localSyncPayload(categories = null) {
     if (Object.keys(profileData).length) payload.profileData = profileData
   }
   const settings = collectSettings(cats, settingsExcluded())
-  // La clave SSH del VPS no vive en localStorage en Android (Keystore):
-  // se pide al plugin para que viaje con las demás cuentas.
-  if (cats.includes('accounts')) Object.assign(settings, await sshCredsForTransfer())
   if (Object.keys(settings).length) payload.settings = settings
   return payload
 }

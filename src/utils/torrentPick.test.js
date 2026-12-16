@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { pickTorrentEntries } from './torrentPick.js'
+import { pickTorrentEntries, matchEpisodeEntry } from './torrentPick.js'
 
 const pack = [
   { id: 1, name: '/Show.S01E01.1080p.mkv', size: 1e9 },
@@ -52,5 +52,30 @@ describe('pickTorrentEntries', () => {
   it('ignores samples and non-video files for the fallback', () => {
     const picked = pickTorrentEntries(pack, {})
     expect(picked[0].id).toBe(3) // largest real video, not the sample
+  })
+})
+
+describe('matchEpisodeEntry', () => {
+  it('returns the confident episode match', () => {
+    const hit = matchEpisodeEntry(pack, { season: 1, episode: 3 })
+    expect(hit?.id).toBe(3)
+  })
+
+  it('returns null when no episode pattern matches (no largest-file fallback)', () => {
+    expect(matchEpisodeEntry(pack, { season: 2, episode: 1 })).toBeNull()
+    expect(matchEpisodeEntry(pack, { season: 1, episode: 99 })).toBeNull()
+  })
+
+  it('returns null without season/episode context', () => {
+    expect(matchEpisodeEntry(pack, {})).toBeNull()
+  })
+
+  it('ignores samples and prefers the largest of duplicate matches', () => {
+    const files = [
+      { id: 1, name: 'Ep.S01E02.sample.mkv', size: 10e6 },
+      { id: 2, name: 'Show.S01E02.720p.mkv', size: 7e8 },
+      { id: 3, name: 'Show.S01E02.1080p.mkv', size: 1.4e9 },
+    ]
+    expect(matchEpisodeEntry(files, { season: 1, episode: 2 })?.id).toBe(3)
   })
 })

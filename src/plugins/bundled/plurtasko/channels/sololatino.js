@@ -10,12 +10,9 @@
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, postJson, cleanHtml, decodeEntities, absoluteUrl } from '../http.js'
 import { findSingleMatch, findMultipleMatches, normalizeServer } from '../scraper.js'
-import { detectLangFromText } from '../meta.js'
 import { resolveEmbed69All } from '../resolver.js'
 
 const HOST = 'https://sololatino.net/'
-
-const LANG_BY_ID = { 0: 'LAT', 1: 'ESP', 2: 'VOSE', 3: 'JAP' }
 
 function pushItem(items, seen, url, title, poster, typeFilter) {
   if (!url || !title || seen.has(url)) return

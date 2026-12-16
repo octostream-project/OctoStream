@@ -154,10 +154,10 @@ export const grantorrent = {
     return streams
   },
 
-  async search({ query, type }) {
+  async search({ query, type, signal }) {
     const wantsSeries = type === CONTENT_TYPES.SERIES || type === CONTENT_TYPES.DORAMA || type === CONTENT_TYPES.ANIME
     const path = `?s=${encodeURIComponent(query).replace(/%20/g, '+')}${wantsSeries ? '&filtro=series' : ''}`
-    const { html, host } = await fetchHost(path)
+    const { html, host } = await fetchHost(path, signal)
     if (!html) return []
 
     const items = []

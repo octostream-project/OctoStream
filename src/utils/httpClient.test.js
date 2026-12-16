@@ -14,7 +14,6 @@ vi.mock('./platform.js', () => ({
 vi.mock('./cloudProxy.js', () => ({
   CloudProxy: {
     directFetch: vi.fn(),
-    getDebridRoute: vi.fn(),
   },
 }))
 
@@ -35,7 +34,6 @@ import { waitForWarp } from './warpStatus.js'
 
 beforeEach(() => {
   vi.clearAllMocks()
-  CloudProxy.getDebridRoute.mockResolvedValue({ ssh: false, vps: false })
   waitForWarp.mockResolvedValue(true)
 })
 
@@ -71,68 +69,6 @@ describe('httpGetJson', () => {
       readTimeout: 20000,
       bypassVpn: false,
     })
-  })
-
-  it('routes debrid API calls through the VPS forward when vps is set', async () => {
-    isAndroidNative.mockReturnValue(true)
-    CloudProxy.getDebridRoute.mockResolvedValue({ ssh: true, vps: true })
-    CloudProxy.directFetch.mockResolvedValue({ status: 200, data: '{"ok":true}' })
-
-    const data = await httpGetJson('https://alldebrid.example/api', {}, undefined, false, true, true)
-
-    expect(data).toEqual({ ok: true })
-    expect(CloudProxy.directFetch).toHaveBeenCalledWith(expect.objectContaining({
-      url: 'https://alldebrid.example/api',
-      vps: true,
-    }))
-    expect(CapacitorHttp.request).not.toHaveBeenCalled()
-  })
-
-  it('uses a live VPS even when general WARP is down', async () => {
-    isAndroidNative.mockReturnValue(true)
-    CloudProxy.getDebridRoute.mockResolvedValue({ ssh: true, vps: true })
-    waitForWarp.mockResolvedValue(false)
-    CloudProxy.directFetch.mockResolvedValue({ status: 200, data: '{"ok":true}' })
-
-    await expect(httpGetJson('https://api.alldebrid.com/v4/user', {}, undefined, false, true, true))
-      .resolves.toEqual({ ok: true })
-    expect(waitForWarp).not.toHaveBeenCalled()
-    expect(CloudProxy.directFetch).toHaveBeenCalledOnce()
-  })
-
-  it('never falls back to WARP or WebView when configured SSH is down', async () => {
-    isAndroidNative.mockReturnValue(true)
-    CloudProxy.getDebridRoute.mockResolvedValue({ ssh: true, vps: false })
-    globalThis.fetch = vi.fn()
-
-    await expect(httpGetJson('https://api.alldebrid.com/v4/user', {}, undefined, false, false, true))
-      .rejects.toMatchObject({ code: 'VPS_NOT_CONNECTED' })
-    expect(CloudProxy.directFetch).not.toHaveBeenCalled()
-    expect(CapacitorHttp.request).not.toHaveBeenCalled()
-    expect(fetch).not.toHaveBeenCalled()
-  })
-
-  it('rejects debrid calls when no VPS is configured at all (no WARP fallback)', async () => {
-    isAndroidNative.mockReturnValue(true)
-    CloudProxy.getDebridRoute.mockResolvedValue({ ssh: false, vps: false })
-    globalThis.fetch = vi.fn()
-
-    await expect(httpGetJson('https://api.alldebrid.com/v4/user', {}, undefined, false, false, true))
-      .rejects.toMatchObject({ code: 'VPS_NOT_CONNECTED' })
-    expect(waitForWarp).not.toHaveBeenCalled()
-    expect(CloudProxy.directFetch).not.toHaveBeenCalled()
-    expect(CapacitorHttp.request).not.toHaveBeenCalled()
-    expect(fetch).not.toHaveBeenCalled()
-  })
-
-  it('allows debrid calls in explicit direct mode (debrid_direct pref)', async () => {
-    isAndroidNative.mockReturnValue(true)
-    CloudProxy.getDebridRoute.mockResolvedValue({ ssh: true, vps: false, direct: true })
-    CloudProxy.directFetch.mockResolvedValue({ status: 200, data: '{"ok":true}' })
-
-    const data = await httpGetJson('https://api.alldebrid.com/v4/user', {}, undefined, false, false, true)
-    expect(data).toEqual({ ok: true })
-    expect(CloudProxy.directFetch).toHaveBeenCalledWith(expect.objectContaining({ vps: true }))
   })
 
   it('does not bypass WARP by host for non-TDT traffic to broadcaster domains', async () => {

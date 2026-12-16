@@ -210,20 +210,24 @@ export const seriesyonkissx = {
     return ''
   },
 
-  async search({ query, type }) {
+  async search({ query, type, signal }) {
     // Search across all post types or specific one
     const postTypes = type === CONTENT_TYPES.MOVIE ? ['movies']
       : type === CONTENT_TYPES.ANIME ? ['animes']
       : type === CONTENT_TYPES.SERIES ? ['tvshows']
       : ['movies', 'tvshows', 'animes']
 
-    const items = []
-    for (const postType of postTypes) {
+    // Los tipos son independientes: en paralelo (antes 3 viajes en serie
+    // cuando no hay filtro de tipo) y con el signal del caller.
+    const results = await Promise.all(postTypes.map(async (postType) => {
       const url = `${API}search?q=${encodeURIComponent(query)}&postType=${postType}&postsPerPage=50&page=1&orderBy=latest&order=desc`
-      let data
       try {
-        data = await httpGetJson(url, { 'User-Agent': 'Mozilla/5.0' })
-      } catch { continue }
+        return { postType, data: await httpGetJson(url, { 'User-Agent': 'Mozilla/5.0' }, signal) }
+      } catch { return { postType, data: null } }
+    }))
+
+    const items = []
+    for (const { postType, data } of results) {
       if (!data || data.error || !data.data || !data.data.posts) continue
 
       for (const p of data.data.posts) {

@@ -55,14 +55,53 @@ const TEAM_ALIASES = {
   'real madrid cf': 'real madrid',
 }
 
+// canonTeam se evalúa O(n²) veces por dedupe de partidos — memoizar por
+// nombre crudo (los catálogos repiten los mismos clubes constantemente).
+const canonCache = new Map()
 export const canonTeam = (s) => {
+  const hit = canonCache.get(s)
+  if (hit !== undefined) return hit
   const n = normTeam(s)
-  return TEAM_ALIASES[n] || n
+  const out = TEAM_ALIASES[n] || n
+  if (canonCache.size > 4000) canonCache.clear()
+  canonCache.set(s, out)
+  return out
 }
 
 export const teamsMatch = (a, b) => {
   const x = canonTeam(a), y = canonTeam(b)
   return !!x && !!y && (x === y || x.includes(y) || y.includes(x))
+}
+
+// Levenshtein acotado (nombres cortos, umbral 2 — sin matriz completa).
+const editDist = (a, b) => {
+  if (Math.abs(a.length - b.length) > 2) return 3
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i)
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i]
+    for (let j = 1; j <= b.length; j++) {
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1,
+        prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1))
+    }
+    prev = cur
+  }
+  return prev[b.length]
+}
+
+// Transliteraciones árabes/eslavas insertan o quitan vocales y doblan
+// consonantes: "Al Hazm" (DLive) = "Al-Hazem" (FCTV), "Al Quadisiya" =
+// "Al Qadisiya". Un Levenshtein ≤2 sobre el nombre canónico cubre esos
+// casos; "Malmö" vs "Málaga" queda a dist 3 y fuera.
+export const teamsMatchFuzzy = (a, b) => {
+  if (teamsMatch(a, b)) return true
+  const x = canonTeam(a), y = canonTeam(b)
+  // Poda barata antes de la matriz de Levenshtein: con dist ≤2 los dos
+  // primeros caracteres no pueden ser ambos distintos (una inserción los
+  // desplaza a lo sumo una posición) y el primer char es prácticamente
+  // inmutable — evita el DP en ~95% de los pares sin relación.
+  if (Math.min(x.length, y.length) < 4) return false
+  if (x[0] !== y[0] && x[0] !== y[1] && x[1] !== y[0]) return false
+  return editDist(x, y) <= 2
 }
 
 // ─── Ligas ──────────────────────────────────────────────────────────────────

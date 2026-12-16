@@ -206,9 +206,9 @@ export const pelisplushd = {
     return streams
   },
 
-  async search({ query, type }) {
+  async search({ query, type, signal }) {
     const url = `${HOST}search?s=${encodeURIComponent(query)}&page=1`
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     const items = []
 
     // Extract content links with their data-title (el sitio usa hrefs

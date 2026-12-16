@@ -124,7 +124,7 @@ export const entrepeliculasyseries = {
     return episodes
   },
 
-  async getStreams({ id, debridEnabled }) {
+  async getStreams({ id }) {
     const url = id.replace(/^entrepeliculasyseries:/, '')
     const html = await fetchHtml(url)
     if (!html) return []
@@ -170,11 +170,7 @@ export const entrepeliculasyseries = {
         if (decoded.startsWith('http')) link = decoded
       } catch { /* ignorado */ }
 
-      if (/1fichier\.|short\.|plustream\.|player-cdn\.|embedsito|disable|xupalace|uploadfox/i.test(link)) {
-        if (!debridEnabled) continue
-        // When debrid is enabled, keep 1fichier links (debrid can unlock them)
-        if (!/1fichier/i.test(link)) continue
-      }
+      if (/1fichier\.|short\.|plustream\.|player-cdn\.|embedsito|disable|xupalace|uploadfox/i.test(link)) continue
 
       // Detect server from URL
       const server = this._detectServer(link)
@@ -199,10 +195,7 @@ export const entrepeliculasyseries = {
         const srv = m[1].toLowerCase().trim()
         const link = m[2]
         if (!srv || !link) continue
-        if (/1fichier|plustream|embedsito|disable|xupalace|uploadfox|download|up2box/i.test(srv)) {
-          if (!debridEnabled) continue
-          if (!/1fichier/i.test(srv)) continue
-        }
+        if (/1fichier|plustream|embedsito|disable|xupalace|uploadfox|download|up2box/i.test(srv)) continue
 
         const server = this._corregirServer(srv)
         if (server) {
@@ -300,7 +293,7 @@ export const entrepeliculasyseries = {
     return ''
   },
 
-  async search({ query, type }) {
+  async search({ query, type, signal }) {
     // Balandro uses a simple search URL: host + 'search?s=' + texto.replace(" ", "+")
     // Cloudflare may 403 the internal search; we add a desktop User-Agent and
     // Referer to look like a real browser request.
@@ -314,7 +307,7 @@ export const entrepeliculasyseries = {
 
     let items = []
     try {
-      const html = await fetchHtml(searchUrl, undefined, desktopHeaders)
+      const html = await fetchHtml(searchUrl, signal, desktopHeaders)
       if (html) {
         items = this._parseList(html)
         // Filter by requested type when one is specified.

@@ -23,7 +23,7 @@
 // (wikisport fid → igniteandship wiki.php, blogger zdec base64). Se sigue la
 // cadena hasta 6 niveles como hace el resolver.
 
-import { httpGetText, shortSignal } from '../../../utils/httpClient.js'
+import { httpGetText, httpGetBlobWithHeaders, shortSignal } from '../../../utils/httpClient.js'
 
 // UA de navegador desktop real — las páginas de player sirven markup distinto
 // (o rechazan) según UA; el resolver usa exactamente este.
@@ -318,12 +318,18 @@ async function extractEhgembxePlayable(html, embedUrl, signal) {
   const ticketUrl = decoded.match(/"ticketUrl"\s*:\s*"([^"]+)"/)?.[1]
   if (!ticketUrl) return null
   try {
-    const res = await fetch(ticketUrl, {
-      headers: { 'User-Agent': RESOLVER_UA, Referer: embedUrl || 'https://ehgembxe.cfd/' },
-      signal: shortSignal(signal, 6000),
-    })
-    if (!res.ok) return null
-    const b = new Uint8Array(await res.arrayBuffer())
+    const { data } = await httpGetBlobWithHeaders(ticketUrl,
+      { 'User-Agent': RESOLVER_UA, Referer: embedUrl || 'https://ehgembxe.cfd/' },
+      shortSignal(signal, 6000))
+    // CapacitorHttp devuelve el blob como base64; en web/Electron es un Blob.
+    let b
+    if (typeof data === 'string') {
+      const bin = atob(data)
+      b = new Uint8Array(bin.length)
+      for (let i = 0; i < bin.length; i++) b[i] = bin.charCodeAt(i)
+    } else {
+      b = new Uint8Array(await data.arrayBuffer())
+    }
     if (b.length < 2) return null
     const tk = ticketUrl.substring(ticketUrl.lastIndexOf('/') + 1)
     const seed = b[0]

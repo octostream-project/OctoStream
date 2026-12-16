@@ -1,5 +1,5 @@
 // Backup de configuración: exporta claves octostream_* de localStorage a un
-// JSON (favoritos, historial, ajustes, claves debrid/TMDB, tokens de
+// JSON (favoritos, historial, ajustes, credenciales de
 // emparejamiento LAN, posiciones de archivos locales…) y las restaura desde
 // otro backup. El usuario elige qué secciones incluir/restaurar.
 // En Android va por SAF (Guardar como / Abrir); en web/Electron cae a
@@ -7,9 +7,8 @@
 
 import { isAndroidNative } from './platform.js'
 import { ExoPlayer } from '@octostream/exo-player'
-import { sshCredsForTransfer, applyReceivedSshCreds } from './sshCreds.js'
 import { getItemSync, setItemSync } from './storage.js'
-import { invalidateTmdbApiKey, invalidateImageQuality } from '../plugins/builtIn/tmdb.js'
+import { invalidateImageQuality } from '../plugins/builtIn/tmdb.js'
 import { invalidateLangPriority } from './streamMeta.js'
 
 const PREFIX = 'octostream_'
@@ -29,7 +28,7 @@ function backupCategoryKey(key) {
 }
 
 // Secciones seleccionables del backup. `keys` casa exacto; `prefixes` casa
-// por prefijo (posiciones localpos_<ruta>, credenciales aiostreams_*/trakt_*).
+// por prefijo (posiciones localpos_<ruta>, credenciales trakt_*).
 // Lo que no encaje en ninguna sección cae en 'settings'.
 export const BACKUP_CATEGORIES = [
   {
@@ -55,23 +54,11 @@ export const BACKUP_CATEGORIES = [
     id: 'accounts',
     label: 'Cuentas y claves',
     keys: [
-      'octostream_alldebrid_key',
-      'octostream_tmdb_key',
-      'octostream_opensubs_apikey',
-      'octostream_mdblist_key',
-      'octostream_hdfull_username',
-      'octostream_hdfull_password',
       'octostream_dixmax_username',
       'octostream_dixmax_password',
       'octostream_pair_tokens',
-      // Acceso al VPS (host + SSH): viaja con las cuentas — en Android la
-      // clave se inyecta desde el Keystore en exportSettings/localSyncPayload.
-      'octostream_warp_remote',
-      'octostream_warp_ssh_user',
-      'octostream_warp_ssh_pass',
-      'octostream_warp_ssh_port',
     ],
-    prefixes: ['octostream_aiostreams_', 'octostream_trakt_'],
+    prefixes: ['octostream_trakt_'],
   },
   {
     id: 'settings',
@@ -131,15 +118,19 @@ function buildBackup(categories, extraSettings = null) {
   }, null, 2)
 }
 
+// Serializa el backup completo como texto JSON (misma forma que exporta
+// exportSettings) sin escribirlo en ningún sitio — lo usa la copia
+// automática diaria.
+export function buildBackupJson(categories = null) {
+  return buildBackup(categories, null)
+}
+
 /**
  * Exporta la configuración. `categories` limita las secciones incluidas
  * (por defecto todas). Devuelve true si el usuario completó el guardado.
  */
 export async function exportSettings(categories = null) {
-  // La clave SSH del VPS no vive en localStorage en Android (Keystore):
-  // se pide al plugin para que viaje con las demás cuentas.
-  const extra = (!categories || categories.includes('accounts'))
-    ? await sshCredsForTransfer() : null
+  const extra = null
   const content = buildBackup(categories, extra)
   if (isAndroidNative()) {
     try {
@@ -215,12 +206,9 @@ export async function importSettings(categories = null) {
     setItemSync(k, v)
     count++
   }
-  // En Android la clave SSH recién restaurada sube al Keystore del plugin.
-  await applyReceivedSshCreds()
   // Las claves/cachés en memoria (TMDB api key, calidad de imagen, prioridad
   // de idioma de streams) no se enteran del localStorage restaurado — sin
   // esto la app seguiría usando los valores antiguos hasta reiniciar.
-  try { invalidateTmdbApiKey() } catch { /* ignorado */ }
   try { invalidateImageQuality() } catch { /* ignorado */ }
   try { invalidateLangPriority() } catch { /* ignorado */ }
   return count

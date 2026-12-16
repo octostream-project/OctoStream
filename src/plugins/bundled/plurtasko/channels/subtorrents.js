@@ -5,7 +5,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, absoluteUrl, decodeEntities, makeHostRotator, makeHtmlFetcher } from '../http.js'
-import { findSingleMatch, findMultipleMatches, baseTitle, makeTorrentStream, isSerieUrl } from '../scraper.js'
+import { findSingleMatch, findMultipleMatches, baseTitle, makeTorrentStream, isSerieUrl, matchesQueryLoose } from '../scraper.js'
 import { extractQualityFromText } from '../meta.js'
 
 const HOSTS = [
@@ -114,13 +114,14 @@ export const subtorrents = {
     return streams
   },
 
-  async search({ query, type }) {
+  async search({ query, type, signal }) {
     const wantsSeries = type === CONTENT_TYPES.SERIES || type === CONTENT_TYPES.DORAMA || type === CONTENT_TYPES.ANIME
-    const { html, host } = await fetchHost(`?s=${encodeURIComponent(query).replace(/%20/g, '+')}`)
+    const { html, host } = await fetchHost(`?s=${encodeURIComponent(query).replace(/%20/g, '+')}`, signal)
     if (!html) return []
 
     const items = []
     for (const card of parseSearchRows(html, host)) {
+      if (!matchesQueryLoose(query, card.name)) continue
       const isSeries = isSerieUrl(card.url)
       if (type === CONTENT_TYPES.MOVIE && isSeries) continue
       if (wantsSeries && !isSeries) continue
@@ -156,10 +157,14 @@ function parseSearchRows(html, host) {
     const cells = findMultipleMatches(block, /<\/td>\s*<td[^>]*>([\s\S]*?)<\/td>/)
     const quality = cells.length ? decodeEntities(cells[cells.length - 1][1].replace(/<[^>]+>/g, '').trim()) : ''
     items.push({
+      id: `subtorrents:${url}`,
+      type: isSerieUrl(url) ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE,
       url,
       name: decodeEntities(link[2]).trim(),
+      title: decodeEntities(link[2]).trim(),
       poster: null,
       quality,
+      pluginId: 'plurtasko',
     })
   }
   return items

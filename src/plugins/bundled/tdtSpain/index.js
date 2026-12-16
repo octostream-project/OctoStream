@@ -8,13 +8,16 @@ import { logWarn } from '../../../utils/logger.js'
 import { supportsProductionWidevine } from '../../../utils/platform.js'
 import { RESOLVABLE_TYPES, normKey, tlog, twarn } from './constants.js'
 import { getSharedCache } from './cache.js'
-import { getChannels, getChannelsAndEpg, getEpg, getU7d } from './data.js'
+import { getChannels, getChannelsAndEpg, getEpg, getU7d, getRadioChannels, getRadioEpg } from './data.js'
 import { fetchJson } from './http.js'
 import { resolveLiveStream, resolveU7dStream } from './resolve.js'
 import { normalizeChannel } from './normalize.js'
 import { searchU7d } from './search.js'
 
 const isHidden = channel => ['1', 'true', 'yes'].includes(String(channel?.ocultar || '').toLowerCase())
+  // Canal muerto que la app solo muestra para el msgerror ("ha dejado de
+  // emitir", p.ej. DMAX): no tiene sentido listarlo si no va a reproducir.
+  || (channel?.solomostrar && !!channel?.msgerror)
 
 export const tdtSpainFactory = (config) => {
   const manifest = new PluginManifest({
@@ -26,6 +29,7 @@ export const tdtSpainFactory = (config) => {
     catalogs: [
       { id: 'tdtspain-all', name: 'Todos los canales', type: CONTENT_TYPES.LIVE },
       { id: 'tdtspain-groups', name: 'Por grupo', type: CONTENT_TYPES.LIVE },
+      { id: 'tdtspain-radio', name: 'Radios', type: CONTENT_TYPES.LIVE },
       { id: 'u7d-tdtspain', name: 'Últimos 7 días', type: CONTENT_TYPES.LIVE },
     ],
     icon: 'tv',
@@ -74,6 +78,15 @@ export const tdtSpainFactory = (config) => {
             return g === groupName && RESOLVABLE_TYPES.has(String(ch.streamtype || ''))
           })
           return groupChannels.slice(skip, skip + top).map(ch => normalizeChannel(ch, cache.epg))
+        }
+
+        if (id === 'tdtspain-radio') {
+          cache = await getRadioChannels(cache)
+          cache = await getRadioEpg(cache)
+          return (cache.radioChannels || [])
+            .filter(ch => !isHidden(ch))
+            .slice(skip, skip + top)
+            .map(ch => ({ ...normalizeChannel(ch, cache.epg), isRadio: true }))
         }
 
         if (id === 'u7d-tdtspain') {
@@ -161,6 +174,7 @@ export const tdtSpainFactory = (config) => {
 
         const chId = id.replace(/^tdtspain-/, '')
         const ch = cache.channels?.find(c => String(c.id) === chId)
+          || (await getRadioChannels(cache), cache.radioChannels?.find(c => String(c.id) === chId))
         if (!ch) return null
         return normalizeChannel(ch, cache.epg)
       } catch (e) {
@@ -187,6 +201,7 @@ export const tdtSpainFactory = (config) => {
 
         const chId = id.replace(/^tdtspain-/, '')
         const ch = cache.channels?.find(c => String(c.id) === chId)
+          || (await getRadioChannels(cache), cache.radioChannels?.find(c => String(c.id) === chId))
         if (!ch) return []
         const stream = await resolveLiveStream(ch, cache)
         if (!stream) return []
@@ -198,6 +213,7 @@ export const tdtSpainFactory = (config) => {
           lang: 'Esp',
           headers: stream.headers,
           drm: stream.drm,
+          subtitles: stream.subtitles,
         }]
       } catch (e) {
         logWarn('TDT Spain getStreams failed', String(e?.message || e))
@@ -211,8 +227,9 @@ export const tdtSpainFactory = (config) => {
         cache = await getChannels(cache)
         cache = await getEpg(cache)
         const q = (query || '').toLowerCase()
+        cache = await getRadioChannels(cache)
         const channels = cache.channels || []
-        const channelResults = channels
+        const channelResults = [...channels, ...(cache.radioChannels || [])]
           .filter(ch => {
             const name = String(ch.name || '').toLowerCase()
             const cid = String(ch.id || '').toLowerCase()
@@ -220,7 +237,7 @@ export const tdtSpainFactory = (config) => {
             return name.includes(q) || cid.includes(q) || group.includes(q)
           })
           .filter(ch => !isHidden(ch))
-          .map(ch => normalizeChannel(ch, cache.epg))
+          .map(ch => ({ ...normalizeChannel(ch, cache.epg), isRadio: !!ch.radio }))
 
         let u7dResults = []
         if (supportsProductionWidevine()) {
@@ -246,6 +263,13 @@ export const tdtSpainFactory = (config) => {
         let searchChannels = channels
         if (channelId) {
           searchChannels = channels.filter(ch => String(ch.id) === channelId || String(ch.epgid) === channelId)
+          // Canal de radio: cargar su catálogo + EPG bajo demanda.
+          if (searchChannels.length === 0) {
+            cache = await getRadioChannels(cache)
+            cache = await getRadioEpg(cache)
+            searchChannels = (cache.radioChannels || [])
+              .filter(ch => String(ch.id) === channelId || String(ch.epgid) === channelId)
+          }
         }
         const programs = []
         for (const ch of searchChannels) {

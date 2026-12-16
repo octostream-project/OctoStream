@@ -105,18 +105,6 @@ describe('playStream', () => {
     })
   })
 
-  it('forwards the vps flag so debrid streams use the SSH forward', async () => {
-    isAndroidNative.mockReturnValue(true)
-    ExoPlayer.play.mockResolvedValue({ status: 'ok' })
-
-    await playStream({
-      url: 'https://cdn.example.com/file.mkv',
-      streamType: 'mp4',
-      vps: true,
-    })
-
-    expect(ExoPlayer.play).toHaveBeenCalledWith(expect.objectContaining({ vps: true }))
-  })
 })
 
 describe('playLocalFile', () => {

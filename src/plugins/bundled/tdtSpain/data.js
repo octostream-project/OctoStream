@@ -1,6 +1,6 @@
 // Data loading: channels, EPG, U7D, RTVE HLS map.
 
-import { CHANNELS_URL, EPG_URL, U7D_URL, TDTCHANNELS_M3U, RTVE_HLS_FALLBACK, normKey, twarn, unproxied } from './constants.js'
+import { CHANNELS_URL, EPG_URL, U7D_URL, RADIO_CHANNELS_URL, RADIO_EPG_URL, TDTCHANNELS_M3U, RTVE_HLS_FALLBACK, normKey, twarn, unproxied } from './constants.js'
 import { fetchGzJson, fetchJson, fetchText } from './http.js'
 import { saveCache } from './cache.js'
 import { logWarn } from '../../../utils/logger.js'
@@ -68,6 +68,54 @@ async function fetchEpg(cache) {
 export async function getChannelsAndEpg(cache) {
   if (!(cache.channels && Date.now() - (cache.channelsTs || cache.ts || 0) < 60 * 60 * 1000)) await getChannels(cache)
   await getEpg(cache)
+  return cache
+}
+
+// Emisoras de radio: catálogo aparte (radio/canalesv1.json) + EPG propio
+// (epg/Radio.json.gz) que se fusiona en cache.epg — los epgid `*.Radio` no
+// colisionan con los de TV, así que currentEvent/nextPlaying funcionan igual.
+export async function getRadioChannels(cache) {
+  if (cache.radioChannels && Date.now() - (cache.radioChannelsTs || 0) < 60 * 60 * 1000) return cache
+  try {
+    const data = await fetchJson(RADIO_CHANNELS_URL)
+    cache.radioChannels = data.canales || []
+  } catch (e) {
+    logWarn('TDT Spain radio channels fetch failed', String(e?.message || e))
+    cache.radioChannels = []
+  }
+  cache.radioChannelsTs = Date.now()
+  saveCache(cache)
+  return cache
+}
+
+export async function getRadioEpg(cache) {
+  if (cache._radioEpgLoaded || (cache.epgRadioTs && Date.now() - cache.epgRadioTs < 60 * 60 * 1000)) return cache
+  try {
+    const data = await fetchGzJson(RADIO_EPG_URL)
+    cache.epg = cache.epg || {}
+    if (Array.isArray(data)) {
+      for (const ch of data) {
+        if (!ch || !ch.name) continue
+        const events = (ch.events || ch.programs || ch.epg || []).map(ev => ({
+          title: ev.t || ev.title || ev.name || '',
+          description: ev.d || ev.desc || ev.description || '',
+          start: ev.hi ? new Date(ev.hi * 1000).toISOString() : (ev.start || null),
+          end: ev.hf ? new Date(ev.hf * 1000).toISOString() : (ev.end || ev.stop || null),
+          startTimestamp: ev.hi || null,
+          endTimestamp: ev.hf || null,
+          duration: ev.hi && ev.hf ? (ev.hf - ev.hi) : (ev.duration || 0),
+          genre: ev.g || ev.genre || '',
+        }))
+        cache.epg[String(ch.name)] = events
+        cache.epg[normKey(ch.name)] = events
+      }
+    }
+    cache.epgRadioTs = Date.now()
+    saveCache(cache)
+  } catch (e) {
+    logWarn('TDT Spain radio EPG fetch failed', String(e?.message || e))
+  }
+  cache._radioEpgLoaded = true
   return cache
 }
 

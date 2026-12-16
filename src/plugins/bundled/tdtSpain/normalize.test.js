@@ -77,11 +77,14 @@ describe('RESOLVABLE_TYPES', () => {
     expect(RESOLVABLE_TYPES.has('stream12')).toBe(true)
     expect(RESOLVABLE_TYPES.has('geturl')).toBe(true)
     expect(RESOLVABLE_TYPES.has('posturl')).toBe(true)
+    expect(RESOLVABLE_TYPES.has('youtube')).toBe(true)
+    expect(RESOLVABLE_TYPES.has('stream2')).toBe(true)
+    expect(RESOLVABLE_TYPES.has('stream14')).toBe(true)
     expect(RESOLVABLE_TYPES.has('')).toBe(true)
   })
 
   it('excludes unknown types', () => {
-    expect(RESOLVABLE_TYPES.has('youtube')).toBe(false)
+    expect(RESOLVABLE_TYPES.has('stream99')).toBe(false)
     expect(RESOLVABLE_TYPES.has('unknown')).toBe(false)
   })
 })

@@ -65,7 +65,7 @@ describe('previewRemoteSync', () => {
       sections: ['lists', 'accounts'],
       favorites: [{ id: 'movie-1' }],
       watchlist: [{ id: 'show-1' }, { id: 'show-2' }],
-      settings: { octostream_alldebrid_key: 'secret-key-value' },
+      settings: { octostream_trakt_key: 'secret-key-value' },
     }, ['lists', 'accounts'])
 
     expect(preview.categories).toContain('Favoritos y Mi lista')
@@ -115,14 +115,14 @@ describe('localSyncPayload categories', () => {
   })
 
   it('collects accounts/settings and excludes non-portable keys', async () => {
-    localStorage.setItem('octostream_alldebrid_key', 'ad-key')
+    localStorage.setItem('octostream_trakt_key', 'tmdb-key')
     localStorage.setItem('octostream_autoplay', 'false')
     localStorage.setItem('octostream_pair_tokens', '{"dev":"token"}')
     localStorage.setItem('octostream_last_sync', 'ayer')
 
     const payload = await localSyncPayload(['accounts', 'settings'])
 
-    expect(payload.settings.octostream_alldebrid_key).toBe('ad-key')
+    expect(payload.settings.octostream_trakt_key).toBe('tmdb-key')
     expect(payload.settings.octostream_autoplay).toBe('false')
     expect(payload.settings.octostream_pair_tokens).toBeUndefined()
     expect(payload.settings.octostream_last_sync).toBeUndefined()
@@ -168,14 +168,14 @@ describe('mergeRemoteData categories', () => {
       favorites: [{ id: 'f2', type: 'movie' }],
       settings: {
         octostream_autoplay: 'false',
-        octostream_alldebrid_key: 'remote-key',
+        octostream_trakt_key: 'remote-key',
         octostream_pair_tokens: '{"dev":"token"}',
       },
     }, ['settings'])
 
     expect(counts.settings).toBe(1)
     expect(localStorage.getItem('octostream_autoplay')).toBe('false')
-    expect(localStorage.getItem('octostream_alldebrid_key')).toBeNull()
+    expect(localStorage.getItem('octostream_trakt_key')).toBeNull()
     expect(localStorage.getItem('octostream_pair_tokens')).toBeNull()
     expect(useStore.getState().favorites).toHaveLength(1)
   })

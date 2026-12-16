@@ -190,6 +190,102 @@ export async function refreshWarpStatus() {
   return refresh()
 }
 
+// Rotación de la IP de salida ante bloqueos (ej. bloqueo LaLiga con el
+// egress quemado): reconecta el túnel pidiendo otra salida y repite con
+// países distintos hasta que el host cargue. disconnectBackground conserva
+// el proxy apuntando al puerto muerto — la ventana es fail-closed.
+//
+// Pool de salidas: 'random' primero (país cualquiera), luego países
+// concretos cercanos a España para latencia decente. La última queda
+// persistida en el plugin (pegajosa) — si funcionó, los siguientes
+// bloqueos parten de una salida sana.
+//
+// Acotación: hasta POOL.length rotaciones por ventana de 2 min (evita
+// reconexiones en bucle si un canal está simplemente muerto) y
+// single-flight (_rotating) para waiters concurrentes.
+const EXIT_POOL = ['random', 'de', 'nl', 'fr', 'gb', 'it', 'pt', 'us']
+const ROTATE_MIN_INTERVAL_MS = 2 * 60 * 1000
+let _rotateWindowStart = 0
+let _rotateIdx = 0
+let _rotating = null
+// Salidas que fallaron validación data-plane en esta sesión. Una salida
+// fija que no valida cuesta ~60s (cadena mim→gool antes del fallback a
+// auto del plugin) — quemarla evita re-pagar ese coste en cada bloqueo.
+const _burnedExits = new Set()
+// La selección de salida solo existe en mim/gool (segundo salto WARP);
+// masque no soporta exitLoc. En ventanas donde solo masque conecta, TODA
+// rotación cae al fallback 'auto' con la misma IP (~2min muertos cada
+// una). Cuando detectamos ese patrón, el pool queda inutilizado 10 min.
+let _futileUntil = 0
+
+export async function rotateWarpExit() {
+  if (!_connected) return false
+  if (_rotating) return _rotating
+  const now = Date.now()
+  if (now < _futileUntil) return false // solo masque conecta — ninguna salida fija puede validar
+  if (now - _rotateWindowStart >= ROTATE_MIN_INTERVAL_MS) {
+    _rotateWindowStart = now
+    _rotateIdx = 0
+  }
+  while (_rotateIdx < EXIT_POOL.length && _burnedExits.has(EXIT_POOL[_rotateIdx])) _rotateIdx++
+  if (_rotateIdx >= EXIT_POOL.length) return false // pool agotado — cooldown
+  const loc = EXIT_POOL[_rotateIdx++]
+  _rotating = _rotateTo(loc).then(ok => {
+    if (ok) return true
+    _burnedExits.add(loc)
+    // Una rotación fija que no valida en 30s implica mim/gool muertos
+    // (el exitLoc solo existe ahí — masque lo ignora): ninguna otra
+    // salida del pool puede conectar. Pool fútil 10 min.
+    if (loc !== 'auto') _futileUntil = Date.now() + 10 * 60 * 1000
+    return false
+  }).finally(() => { _rotating = null })
+  return _rotating
+}
+
+async function _rotateTo(exitLoc) {
+  try {
+    // Fail-closed: el proxy queda apuntando al puerto muerto durante la
+    // reconexión — ninguna petición sale por la IP física en la ventana.
+    await CloudProxy.disconnectBackground()
+    await Promise.race([
+      CloudProxy.connect({ exitLoc }),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('rotate timeout')), 30000)),
+    ])
+    await refresh()
+    if (!_connected) return false
+    // ¿La salida pedida quedó aplicada? El plugin cae a 'auto' cuando la
+    // fija no valida — entonces la rotación no cambió la IP de salida y
+    // cualquier otra salida del pool tampoco podrá (mim/gool muertos).
+    const st = await getWarpDetails().catch(() => null)
+    if (st?.exitLoc && st.exitLoc !== exitLoc) {
+      console.warn(`[WARP] salida ${exitLoc} no quedó aplicada (real: ${st.exitLoc}) — pool fútil 10 min`)
+      _futileUntil = Date.now() + 10 * 60 * 1000
+      return false
+    }
+    console.log(`[WARP] salida rotada → ${exitLoc}`)
+    return true
+  } catch {
+    return false
+  }
+}
+
+// Reintenta una operación rotando la IP de salida WARP cuando falla con el
+// túnel arriba — la salida actual puede estar quemada (bloqueo por rango,
+// CDN que veta el egress de Cloudflare, bloqueo LaLiga por país).
+// maxRotations = intentos de rotación tras el primer fallo (defecto 3 —
+// "rotar hasta que cargue", acotado por EXIT_POOL y el cooldown global).
+export async function retryWithExitRotation(fn, { signal, maxRotations = 3 } = {}) {
+  let lastErr
+  for (let i = 0; i <= maxRotations; i++) {
+    try { return await fn() } catch (e) {
+      lastErr = e
+      if (signal?.aborted || e?.name === 'AbortError') throw e
+      if (i === maxRotations || !(await rotateWarpExit())) throw e
+    }
+  }
+  throw lastErr
+}
+
 // Detalle del túnel para el indicador de Ajustes: transporte activo
 // (masque / masque-h2 / wg), guardián foreground y racha de muertes.
 // En Electron el bridge devuelve el estado del proceso aether del main.
@@ -215,9 +311,6 @@ export async function getWarpDetails() {
       exitIp: st?.exitIp || '',
       exitCountry: st?.exitCountry || '',
       exitColo: st?.exitColo || '',
-      remote: st?.remote || '',
-      // Forward SSH al VPS vivo (salida dedicada a tráfico debrid).
-      vps: !!st?.vps,
     }
   } catch {
     return null

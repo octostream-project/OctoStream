@@ -7,7 +7,7 @@
 
 import { httpGetText, httpPostText, httpPostJson, httpGetWithHeaders, httpPostWithHeaders, shortSignal } from '../../../utils/httpClient.js'
 import { isAndroidNative } from '../../../utils/platform.js'
-import { isWarpConnected, refreshWarpStatus } from '../../../utils/warpStatus.js'
+import { isWarpConnected, refreshWarpStatus, rotateWarpExit } from '../../../utils/warpStatus.js'
 import { getItemSync, setItemSync } from '../../../utils/storage.js'
 
 // Solo host:puerto para logs — las URLs pueden llevar tokens de sesión.
@@ -220,7 +220,10 @@ async function fetchViaWebView(url, timeoutMs = 12000, state = null) {
 async function raceWebViewAndProxies(url, signal) {
   const need = async (p) => { const r = await p; if (!r) throw new Error('empty'); return r }
   const state = { active: true }
-  const wvPromise = fetchViaWebView(url, 12000, state).finally(() => { state.active = false })
+  // 25s: un challenge gestionado CF en el WebView es load→JS→reload→load
+  // (mundodonghua resolvió a 47KB reales con ~15-20s; 12s cortaba a mitad).
+  // Los proxies corren en paralelo, así que un WebView lento no retrasa nada.
+  const wvPromise = fetchViaWebView(url, 25000, state).finally(() => { state.active = false })
   try {
     return await Promise.any([
       need(wvPromise),
@@ -268,16 +271,22 @@ async function retryViaWarp(url, headers, signal) {
   // Connect first if the tunnel is down; if it's already up the retry
   // goes through the app-wide proxy anyway.
   const newlyConnected = await connectWarpForBlocked()
-  // On desktop/Electron the session proxy already routes through Aether,
-  // so the first fetch attempt went through WARP. Only retry if we just
-  // brought the tunnel up (Android: native VPN was down).
-  if (!newlyConnected) return ''
-  try {
-    const result = await httpGetText(url, headers, signal)
-    return classifyResponse(result, null) === 'ok' ? result : ''
-  } catch {
-    return ''
+  // WARP ya arriba y el host siguió bloqueado a través del túnel → la IP
+  // de salida está quemada (bloqueo por rango, CDN que veta el egress CF,
+  // bloqueo LaLiga por país). Rotar y reintentar hasta 2 salidas antes de
+  // caer a proxies públicos — "rotar hasta que cargue".
+  for (let r = 0; r < 2; r++) {
+    if (r > 0 || !newlyConnected) {
+      if (!(await rotateWarpExit())) return ''
+      console.log('[Plurtasko] Exit IP rotated — retrying blocked request through new egress')
+      clearDownDomains()
+    }
+    try {
+      const result = await httpGetText(url, headers, signal)
+      if (classifyResponse(result, null) === 'ok') return result
+    } catch { /* siguiente salida */ }
   }
+  return ''
 }
 
 // Domains known to be down (403/Cloudflare) - skip entirely to speed up searches.
@@ -367,12 +376,29 @@ function classifyResponse(result, error) {
     return 'unknown'
   }
   if (!result) return 'down'
+  // CapacitorHttp auto-parsea JSON a objeto — una respuesta ya parseada es
+  // válida, no una página de bloqueo. Sin esto, `result.includes` lanzaba
+  // "e.includes is not a function" en Android (postHtml a APIs JSON).
+  if (typeof result !== 'string') return 'ok'
   // Bloqueo judicial / Sentencia LaLiga / Telefónica
   if (result.includes('ha sido bloqueado en cumplimiento de lo dispuesto en la Sentencia') || result.includes('Juzgado de lo Mercantil') || result.includes('la-liga.es') || result.includes('laliga.com/noticias')) {
     return 'blocked'
   }
   // Cloudflare challenge
   if (result.includes('Just a moment') || result.includes('cf-challenge') || result.includes('Attention Required! | Cloudflare')) return 'cloudflare'
+  // Challenge CF localizado ("Un momento…"): spinner+reload sin 'Just a
+  // moment' ni cf-chl — lo sirve CF a egress de datacenter (verificado con
+  // mundodonghua vía WARP). class="throbber" es el markup propio de esa
+  // página. Sin esto pasaba por 'ok' (12KB) y el parser devolvía 0 items.
+  if (result.includes('location.reload') && (result.includes('class="throbber"') || /Un momento|Moment bitte|Un instant|Attendere/i.test(result))) return 'cloudflare'
+  // Muro anti-VPN propio del sitio (animegratis "VPN no permitida" — página
+  // de ~1.7KB que sirve a IPs de datacenter/egress CF). No es 'ok': el
+  // parser extraería 0 items sin que nadie reintentara por otra vía.
+  if (/VPN no permitida|VPN detected|proxy detected/i.test(result)) return 'cloudflare'
+  // Shell JS-bootstrap (streamwish/hglink): "Page is loading" + /main.js —
+  // la página real la monta el script; CapacitorHttp solo ve el cascarón.
+  // Clasificarla 'cloudflare' lleva al WebView scrape, que sí la ejecuta.
+  if (result.includes('Page is loading, please wait') && result.includes('/main.js')) return 'cloudflare'
   // Anubis PoW anti-bot challenge (dontorrent.supply y otros)
   if (isAnubisChallenge(result)) return 'cloudflare'
   // Cloudflare JWT redirect (window.location.replace with JWT token)
@@ -381,14 +407,23 @@ function classifyResponse(result, error) {
   // sin fuentes de vídeo — sin usuario no se resuelve, y los proxies
   // recibirían el mismo captcha (no es bloqueo de IP). Bailar rápido.
   if (/g-recaptcha|h-captcha|cf-turnstile|grecaptcha\.render|google\.com\/recaptcha|hcaptcha\.com/i.test(result)
-    && !/sources?\s*:|jwplayer|\.m3u8|\.mp4/i.test(result)) {
+    && !/sources?\s*:|jwplayer|\.m3u8|\.mp4/i.test(result)
+    // Un intersticial de captcha es una página pequeña sin contenido; una
+    // página real puede incrustar un widget Turnstile (modal de reporte de
+    // estrenosanime) con 50KB+ de cards — no es un captcha gate.
+    && result.length < 25000) {
     return 'captcha'
   }
   // JSON de APIs internas (búsquedas wp-json, players): una respuesta corta
   // vacía (`{"results":[]}`) es válida — no es un dominio caído.
   if (/^\s*[[{]/.test(result)) return 'ok'
-  // Empty/too short = not a real page
-  if (result.length < 200) return 'down'
+  // Empty/too short = not a real page — salvo respuestas cortas legítimas:
+  // el pass_md5 de doodstream devuelve una URL de texto plano (~60-120
+  // chars). Sin esto se clasificaba 'down', marcaba el dominio caído y
+  // envenenaba el resto de peticiones del host.
+  if (result.length < 200) {
+    return /^https?:\/\/\S+$/i.test(result.trim()) ? 'ok' : 'down'
+  }
   return 'ok'
 }
 
@@ -430,7 +465,15 @@ export async function fetchHtml(url, signal, extraHeaders) {
 // WebView el challenge se resuelve una vez y la cookie cf_clearance queda
 // en el jar del WebView, así que las páginas siguientes del mismo host
 // cargan ya sin challenge (~1-2s).
-const WEBVIEW_FIRST_HOSTS = new Set(['animegratis.net'])
+const WEBVIEW_FIRST_HOSTS = new Set([])
+
+// Hosts índice cuyo Cloudflare vetó el egress de Cloudflare/WARP: por el
+// túnel sirven el challenge "Un momento…" y directo (IP residencial) cargan
+// bien — verificado en vivo: mundodonghua 310KB directo vs challenge por
+// WARP, latanime 113KB directo vs challenge por WARP. Direct-first con
+// caída al flujo normal si el ISP bloquea la salida directa (entonces da
+// igual: WARP/proxies/WebView es lo mismo que antes).
+const DIRECT_FIRST_HOSTS = new Set(['latanime.org', 'www.mundodonghua.xyz', 'doramaexpress.com', 'animegratis.net', 'cinemitas.org'])
 
 // Hosters de vídeo (embeds). NO están bloqueados por los ISP españoles — el
 // bloqueo LaLiga cae sobre las webs índice — pero sí devuelven muro de
@@ -482,6 +525,11 @@ async function fetchHtmlInner(url, signal, extraHeaders) {
       if (wv) return wv
       // Si el scrape no produjo, seguir el flujo normal como último recurso
     }
+    if (DIRECT_FIRST_HOSTS.has(host) && isAndroidNative() && isWarpConnected()) {
+      const h0 = extraHeaders ? { ...DEFAULT_HEADERS, ...extraHeaders } : DEFAULT_HEADERS
+      const direct = await tryDirectFetch(url, h0, signal)
+      if (direct && classifyResponse(direct, null) === 'ok') return direct
+    }
   } catch { /* ignorado */ }
 
   // Skip domains known to be down
@@ -498,8 +546,10 @@ async function fetchHtmlInner(url, signal, extraHeaders) {
       const direct = await tryDirectFetch(url, headers, signal)
       if (direct) return direct
     }
-    const { data: result, headers: respH } = await httpGetWithHeaders(url, withCookies(url, headers), signal)
+    const { data: raw, headers: respH } = await httpGetWithHeaders(url, withCookies(url, headers), signal)
     harvestCookies(url, respH)
+    // CapacitorHttp auto-parsea JSON a objeto — los callers esperan texto.
+    const result = raw != null && typeof raw !== 'string' ? JSON.stringify(raw) : raw
     const status = classifyResponse(result, null)
 
     if (status === 'ok') return result
@@ -603,14 +653,17 @@ export async function postHtml(url, body, signal, extraHeaders) {
     }
     const { data: result, headers: respH } = await httpPostWithHeaders(url, body, withCookies(url, headers), signal)
     harvestCookies(url, respH)
-    if (classifyResponse(result, null) === 'blocked' && await connectWarpForBlocked()) {
+    // Android: CapacitorHttp auto-parsea application/json a objeto — los
+    // callers esperan texto (regex sobre HTML o JSON.parse propio).
+    const text = typeof result === 'string' ? result : (result == null ? '' : JSON.stringify(result))
+    if (classifyResponse(text, null) === 'blocked' && await connectWarpForBlocked()) {
       try {
         const r2 = await httpPostWithHeaders(url, body, withCookies(url, headers), signal)
         harvestCookies(url, r2.headers)
-        return r2.data || result
-      } catch { return result }
+        return typeof r2.data === 'string' ? r2.data : (r2.data == null ? text : JSON.stringify(r2.data))
+      } catch { return text }
     }
-    return result
+    return text
   } catch (e) {
     if (await connectWarpForBlocked()) {
       try {
@@ -625,11 +678,12 @@ export async function postHtml(url, body, signal, extraHeaders) {
 }
 
 // POST JSON and return parsed JSON response. Used for GraphQL APIs.
+// Adjunta las cookies del jar (p.ej. sesiones Laravel/XSRF) igual que postHtml.
 export async function postJson(url, body, signal, extraHeaders) {
   try {
-    const headers = extraHeaders
+    const headers = withCookies(url, extraHeaders
       ? { ...DEFAULT_HEADERS, 'Content-Type': 'application/json', ...extraHeaders }
-      : { ...DEFAULT_HEADERS, 'Content-Type': 'application/json' }
+      : { ...DEFAULT_HEADERS, 'Content-Type': 'application/json' })
     return await httpPostJson(url, body, headers, false, signal)
   } catch (e) {
     console.warn(`[Plurtasko] postJson failed: ${hostOf(url)}`, e?.message || e)

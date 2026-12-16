@@ -19,7 +19,6 @@ export default defineConfig({
       '@octostream/cloud-proxy': path.resolve(projectRoot, 'capacitor-plugins/cloud-proxy/src/index.ts'),
       '@optopus/sync-server': path.resolve(projectRoot, 'capacitor-plugins/sync-server/src/index.js'),
       '@optopus/app-updater': path.resolve(projectRoot, 'capacitor-plugins/app-updater/src/index.js'),
-      '@octostream/palantir': path.resolve(projectRoot, 'capacitor-plugins/palantir/src/index.js'),
       '@optopus/webview-scraper': path.resolve(projectRoot, 'capacitor-plugins/webview-scraper/src/index.js'),
     },
   },
