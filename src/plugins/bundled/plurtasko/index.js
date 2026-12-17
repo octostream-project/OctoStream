@@ -57,12 +57,14 @@ import { verpelis } from './channels/verpelis.js'
 import { doramasflix } from './channels/doramasflix.js'
 import { seriesdonghua } from './channels/seriesdonghua.js'
 import { mundodonghua } from './channels/mundodonghua.js'
+import { lamovie } from './channels/lamovie.js'
+import { tubepelis } from './channels/tubepelis.js'
 import { getItemSync } from '../../../utils/storage.js'
 
 // Registry of all available channels.
 // doramedplay excluido: el sitio pasó a ser 100% VIP (páginas de contenido
 // redirigen a /vip/); catálogo y búsqueda siguen públicos pero no hay streams.
-const CHANNELS = [animegratis, animeflvone, animeyt, monoschinos, pelispedia, pelisplushd, repelishd, animeav1, entrepeliculasyseries, serieskao, flizzmovies, pelisgratishd, gnulatv, seriesyonkissx, doramaexpress, doramasyt, tioanime, jkanime, dontorrent, grantorrent, subtorrents, bloghorror, estrenoscinesaa, cinemitas, pelispanda, magistv24, documaniatv, latanime, repelis28, poseidonhd2, sololatino, doramasmp4, estrenosanime, ennovelas, verpelis, doramasflix, seriesdonghua, mundodonghua]
+const CHANNELS = [animegratis, animeflvone, animeyt, monoschinos, pelispedia, pelisplushd, repelishd, animeav1, entrepeliculasyseries, serieskao, flizzmovies, pelisgratishd, gnulatv, seriesyonkissx, doramaexpress, doramasyt, tioanime, jkanime, dontorrent, grantorrent, subtorrents, bloghorror, estrenoscinesaa, cinemitas, pelispanda, magistv24, documaniatv, latanime, repelis28, poseidonhd2, sololatino, doramasmp4, estrenosanime, ennovelas, verpelis, doramasflix, seriesdonghua, mundodonghua, lamovie, tubepelis]
 
 // Canales caídos (auditoría feb/2026): fuera del registro activo para que no
 // consuman tiempo de búsqueda ni devuelvan errores al usuario. Se conserva el
