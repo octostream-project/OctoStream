@@ -17,6 +17,8 @@ import { matchesForSportsView, preferFctvMatchDate } from '../utils/sportsMatch.
 
 const SPORTS_PLUGIN = 'fctv'
 const DLIVE_PLUGIN = 'dlive'
+const OFFSIDE_PLUGIN = 'offside'
+const MATCHORA_PLUGIN = 'matchora'
 
 // Un partido finalizado permanece 5 min marcado FINALIZADO en su liga y
 // luego se retira de la lista. Se detecta por transición: era live en la
@@ -680,8 +682,12 @@ export default function Sports() {
         // Pintado progresivo: FCTV aparece en cuanto llega; los items DLive
         // se funden/insertan cuando su catálogo resuelve, sin esperarlo.
         const dliveCat = activeCat.id.replace('fctv-', 'dlive-')
+        const offsideCat = activeCat.id.replace('fctv-', 'offside-')
+        const matchoraCat = activeCat.id.replace('fctv-', 'matchora-')
         let fctvItems = null
         let dliveItems = []
+        let offsideItems = []
+        let matchoraItems = []
         const mergeAll = () => {
           const merged = (fctvItems || []).map(i => ({ ...i, pluginId: activeCat.pluginId }))
           for (const d of dliveItems) {
@@ -695,6 +701,37 @@ export default function Sports() {
               if (f._league && !f._league.logo && d._league?.logo) f._league.logo = d._league.logo
             } else {
               merged.push({ ...d, pluginId: DLIVE_PLUGIN })
+            }
+          }
+          // Offside se funde igual: adjunto al item equivalente si casa por
+          // equipos, item propio si no (sus escudos/fecha real también
+          // enriquecen tarjetas pobres de las otras fuentes).
+          for (const o of offsideItems) {
+            const f = merged.find(i => sameMatch(i, o))
+            if (f) {
+              f._offsideItem = o
+              for (const side of ['_home', '_away']) {
+                if (f[side] && !f[side].logo && o[side]?.logo) f[side].logo = o[side].logo
+              }
+              if (f._league && !f._league.logo && o._league?.logo) f._league.logo = o._league.logo
+              if (!f._score && o._score) f._score = o._score
+            } else {
+              merged.push({ ...o, pluginId: OFFSIDE_PLUGIN })
+            }
+          }
+          // Matchora se funde igual: marcador/minuto en vivo y escudos
+          // propios; lo que no casa entra como cobertura extra.
+          for (const mo of matchoraItems) {
+            const f = merged.find(i => sameMatch(i, mo))
+            if (f) {
+              f._matchoraItem = mo
+              for (const side of ['_home', '_away']) {
+                if (f[side] && !f[side].logo && mo[side]?.logo) f[side].logo = mo[side].logo
+              }
+              if (f._league && !f._league.logo && mo._league?.logo) f._league.logo = mo._league.logo
+              if (!f._score && mo._score) f._score = mo._score
+            } else {
+              merged.push({ ...mo, pluginId: MATCHORA_PLUGIN })
             }
           }
           // DLive primero en las listas: sus canales son la fuente principal.
@@ -725,6 +762,12 @@ export default function Sports() {
           pluginManager.getCatalogContent(DLIVE_PLUGIN, dliveCat, 'channel', 0, 500)
             .then(r => { dliveItems = r; paint() })
             .catch(() => { dliveItems = []; paint() }),
+          pluginManager.getCatalogContent(OFFSIDE_PLUGIN, offsideCat, 'channel', 0, 500)
+            .then(r => { offsideItems = r; paint() })
+            .catch(() => { offsideItems = []; paint() }),
+          pluginManager.getCatalogContent(MATCHORA_PLUGIN, matchoraCat, 'channel', 0, 500)
+            .then(r => { matchoraItems = r; paint() })
+            .catch(() => { matchoraItems = []; paint() }),
           // Índice sitemap de FCTV: /api/match/live va tras un challenge de
           // Cloudflare que no se puede resolver — los sitemaps del dominio
           // web publican los matchIds del mes. Al cargar, el re-render
@@ -875,6 +918,12 @@ export default function Sports() {
       const dItem = item._dliveItem || items.find(i =>
         i !== item && i.pluginId === DLIVE_PLUGIN && sameMatch(i, item))
       if (dItem && !srcs.includes(dItem)) srcs.push(dItem)
+      const oItem0 = item._offsideItem || items.find(i =>
+        i !== item && i.pluginId === OFFSIDE_PLUGIN && sameMatch(i, item))
+      if (oItem0 && !srcs.includes(oItem0)) srcs.push(oItem0)
+      const mItem0 = item._matchoraItem || items.find(i =>
+        i !== item && i.pluginId === MATCHORA_PLUGIN && sameMatch(i, item))
+      if (mItem0 && !srcs.includes(mItem0)) srcs.push(mItem0)
     } else {
       srcs.push(item)
       // Si la tarjeta no heredó _dliveItem en la fusión (catálogo DLive
@@ -883,6 +932,14 @@ export default function Sports() {
       const dItem = item._dliveItem || (item.pluginId !== DLIVE_PLUGIN &&
         items.find(i => i !== item && i.pluginId === DLIVE_PLUGIN && sameMatch(i, item)))
       if (dItem) srcs.push(dItem)
+      // Offside: mismo criterio — fuentes embed de respaldo para el picker.
+      const oItem = item._offsideItem || (item.pluginId !== OFFSIDE_PLUGIN &&
+        items.find(i => i !== item && i.pluginId === OFFSIDE_PLUGIN && sameMatch(i, item)))
+      if (oItem && !srcs.includes(oItem)) srcs.push(oItem)
+      // Matchora: mismas fuentes embed de respaldo para el picker.
+      const mItem = item._matchoraItem || (item.pluginId !== MATCHORA_PLUGIN &&
+        items.find(i => i !== item && i.pluginId === MATCHORA_PLUGIN && sameMatch(i, item)))
+      if (mItem && !srcs.includes(mItem)) srcs.push(mItem)
       // Tarjeta solo-DLive: el equivalente FCTV puede venir adjunto de la
       // fusión (_fctvItem) — antes se ignoraba y solo se buscaba cuando
       // faltaba. Sin él el partido solo ofrecía fuentes DLive.

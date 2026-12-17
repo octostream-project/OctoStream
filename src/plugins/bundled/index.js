@@ -17,6 +17,8 @@ const bundledLoaders = {
   anilist: () => import('./kitsu/index.js').then(m => m.kitsuFactory),
   fctv: () => import('./fctv/index.js').then(m => m.fctvFactory),
   dlive: () => import('./dlive/index.js').then(m => m.dliveFactory),
+  offside: () => import('./offside/index.js').then(m => m.offsideFactory),
+  matchora: () => import('./matchora/index.js').then(m => m.matchoraFactory),
 }
 
 // Cache de factories ya resueltas para no re-importar
