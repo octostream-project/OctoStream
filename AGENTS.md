@@ -153,12 +153,32 @@ OctoStream: media center multiplataforma (web, Electron, Android) con sistema de
     (mdnemonicplayer/mdplayer/primeload/savefiles/playmogo/videoapp/vimeos,
     espejos byse* caídos, dood/dsvplay — `pass_md5` devuelve vacío tras
     ddos-guard).
-  - Los FAIL restantes sin credenciales son esperados: hdfull/dixmax
+  - Los FAIL restantes sin credenciales son esperados: hdfull
     (cuentas), doramaexpress/entrepeliculasyseries/pelisplushd/bloghorror
     (ya en `DEAD_CHANNEL_IDS`). `pelisgratishd`/`gnulatv`/`grantorrent`/
     `flizzmovies` dan ENOTFOUND por el DNS local del ISP (bloqueo de
     dominios piratas — todos resuelven vía DoH Cloudflare); en producción
     la resolución pasa por el egress WARP.
+- Auditoría plurtasko 2ª ronda dic/2026 — lección clave: **los resultados
+  locales de la auditoría NO son fiables para canales DNS-bloqueados por el
+  ISP**. fetchHtml cae al proxy r.jina.ai, que devuelve markdown/reader, no
+  HTML real: los títulos salen con prefijo "Image N:" (los alt de las imgs),
+  los vidurls/iframes desaparecen y los regex de parseo fallan en masa.
+  repelis28 parecía zombificado y en producción (vía WARP) funciona perfecto
+  (ficha 75KB con h1+67 eps, vidurl con LINK_CHALLENGE/dataLink — el esquema
+  embed69 ya soportado). Para verificar un canal bloqueado de verdad: WARP
+  arriba en el Pixel + `adb forward tcp:1820 tcp:1820` + curl
+  `-x http://127.0.0.1:1820` (proxy HTTP del túnel — esa es la ruta real
+  de producción).
+  - tioanime: bug real corregido — los arrays `var anime_info` ya vienen en
+    JSON válido con comillas dobles; el `.replace(/'/g,'"')` corrompía
+    títulos con apóstrofe ("Demons' Crest") y el catch conjunto devolvía 0
+    episodios para esos animes. El slug se deriva de la URL como fallback.
+  - pelispedia/magistv24: ruido de búsqueda filtrado con matchesQueryLoose.
+  - animegratis redirige a vpn-no-permitida por egress Cloudflare — ya estaba
+    en DIRECT_FIRST_HOSTS, verificado funcionando (220 eps Naruto, 51 streams).
+  - DixMax eliminado del proyecto (sistema de puntos anti-scraping: 1 vídeo =
+    1 punto ganado viendo anuncios en su app — inviable como fuente).
 - Refuerzo de `src/utils/storage.js` con helpers JSON (`getJson`/`setJson`/`getJsonSync`/
   `setJsonSync`) y lista centralizada `SYNCED_KEYS` (incluye claves `optopus_*`).
 - `PluginManager` ahora usa `storage.js` en vez de `localStorage` directo, evitando
@@ -196,6 +216,10 @@ OctoStream: media center multiplataforma (web, Electron, Android) con sistema de
   `ERR_LIB_SSL :` de boring-sys 5.3, `BORING_BSSL_RUST_CPPLIB=c++_static`).
   Verificar tras compilar: `file` debe decir "for Android 24" y
   `readelf -d` NO debe listar `libc++_shared.so`.
+  `scripts/rebuild-libaether-debian.sh` es la versión auto-contenida para
+  Debian/Ubuntu limpia (instala rustup+NDK+deps, clona, compila y verifica) —
+  incluye `-z max-page-size=16384` obligatorio: sin él la lib no carga en
+  kernels de 16 KB (Android 15+, requisito Google Play desde nov/2025).
 - WebView de embeds por WARP (`warpWebViewGet` en ExoPlayerPlugin): los
   WebViews de Android ignoran el proxy de la app y durante el bloqueo LaLiga
   los hosts de embed morían por timeout aunque WARP estuviera arriba. Ahora
@@ -502,7 +526,7 @@ OctoStream: media center multiplataforma (web, Electron, Android) con sistema de
   `warpFetch` (helper con `agentFor`, redirects 3xx y AbortSignal).
   (3) `main.cjs` añade `force-webrtc-ip-handling-policy=
   disable_non_proxied_udp` y deniega el permiso `media` a cualquier
-  documento (antes se concedía mic/cam a embeds). DixMax y el calendario
+  documento (antes se concedía mic/cam a embeds). El calendario
   Marca dejaron `bypassVpn` (iban por red física: credenciales + IP real)
   y ya van por WARP. La sesión libtorrent4j sale por el SOCKS5 de aether
   (127.0.0.1:1819) con `anonymous_mode` — oculta fingerprint y apaga
@@ -544,35 +568,10 @@ OctoStream: media center multiplataforma (web, Electron, Android) con sistema de
 - ESLint usa baseline (`lint-baseline.json` + `scripts/lint-check.mjs`):
   errores legacy permitidos, cero nuevos. Tras corregir errores viejos,
   regenerar con `node scripts/lint-check.mjs --update`.
-- Canal DixMax (`plurtasko/channels/dixmax.js`): sesión horneada en build
-  vía `VITE_DIXMAX_SID` en `.env` (gitignored — NUNCA commitear): la app
-  arranca logueada sin que el usuario meta credenciales. Flujo en
-  `ensureSession`: sesión guardada → sid horneado (sin TTL, validado
-  descubriendo perfil; `bakedDead` evita martillear si muere) → login con
-  credenciales de Ajustes/env. Cuando el sid caduque (fecha desconocida —
-  medido vivo a las 49h y con sesiones concurrentes permitidas), regenerar
-  `.env` con un login fresco y recompilar, o el usuario mete credenciales.
-  API oficial de la app
-  (`dixmaxapp.top`, `api_key` hardcodeada) con cuenta del usuario
-  (`octostream_dixmax_username/password`, o `VITE_DIXMAX_*`). Streams HLS
-  directos del CDN propio `sNN.odistream.com` (HTTP plano). El link se pide a
-  `POST /api/v1/get/tv_hash_link_v7/{key}/{sid}/{isSerie}/{fichaId}` con body
-  `{auth, season, episode, pr}` — `auth` es base64 de
-  `{"skk":"<cert-signature>","auth":null}` (skk = SHA-1 b64 del certificado de
-  la APK de TV con sustitución 2→. 3→: 4→- 6→? M→! N→_; valor fijo público
-  dentro de la APK). El path móvil `hash_link_v6` exige Play Integrity — el
-  de TV no, por eso se usa `tv_hash_link_v7`. Respuesta `{"data":"<m3u8>"}`;
-  el sentinel `forbidden.mp4` = petición rechazada (auth o sesión mal).
-  `dixmaxRegister` crea cuentas (`reg_data` = b64 JSON),
-  `dixmaxChangePassword` cambia la contraseña (`ch_data` = b64 JSON —
-  abre sesión al vuelo con usuario+actual, no hace falta estar logueado)
-  y `dixmaxRescuePassword` recupera por email SIN sesión
-  (`POST /password/rescue/{key}`, campo `email` = b64(email); OJO:
-  invalida la contraseña actual al momento). Cambiar contraseña caduca
-  el sid, el canal re-logea solo. OJO: cuentas recién registradas por API
-  pueden recibir `{"error":"Error desconocido","code":-1}` en el link
-  hasta que el backend las activa (cuentas existentes/verificadas
-  funcionan). Live test con `LIVE=1` + cuenta octotest9989.
+  - ~~Canal DixMax~~ ELIMINADO (dic/2026): DixMax introdujo un sistema de
+  puntos (1 vídeo = 1 punto, solo se ganan viendo anuncios en su app oficial,
+  con límites anti-abuso) — inviable como fuente automatizada y más aún con
+  cuenta compartida. No reintroducir: la API exige puntos por reproducción.
 
 ## Dependencias de Electron
 

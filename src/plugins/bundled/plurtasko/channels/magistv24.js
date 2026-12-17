@@ -11,7 +11,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, postHtml } from '../http.js'
-import { findSingleMatch, findMultipleMatches, normalizeServer, detectServerFromUrl } from '../scraper.js'
+import { findSingleMatch, findMultipleMatches, normalizeServer, detectServerFromUrl, matchesQueryLoose } from '../scraper.js'
 import { detectLangFromText } from '../meta.js'
 
 const HOST = 'https://magistv24.com/'
@@ -184,7 +184,11 @@ export const magistv24 = {
 
   async search({ query, signal }) {
     const html = await fetchHtml(`${HOST}?s=${encodeURIComponent(query)}`, signal).catch(() => '')
-    return parseCards(html)
+    const items = parseCards(html)
+    // Mismo ruido de WordPress que pelispedia (11/18 en auditoría): filtrar
+    // por título; si el filtro vacía, devolver todo por si acaso.
+    const filtered = items.filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
+    return filtered.length ? filtered : items
   },
 }
 

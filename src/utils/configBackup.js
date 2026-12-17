@@ -54,8 +54,6 @@ export const BACKUP_CATEGORIES = [
     id: 'accounts',
     label: 'Cuentas y claves',
     keys: [
-      'octostream_dixmax_username',
-      'octostream_dixmax_password',
       'octostream_pair_tokens',
     ],
     prefixes: ['octostream_trakt_'],

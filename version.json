@@ -1,18 +1,18 @@
 {
-  "versionCode": 21100,
-  "versionName": "2.11.0",
+  "versionCode": 21101,
+  "versionName": "2.11.1",
   "minCode": 0,
-  "apkUrl": "https://github.com/octostream-project/OctoStream/releases/download/v2.11.0/octostream-2.11.0-arm64-v8a.apk",
-  "sha256": "e277792b95798546070e04addaa6c3d34fca6379900eeeebb01f9c152099f09f",
+  "apkUrl": "https://github.com/octostream-project/OctoStream/releases/download/v2.11.1/octostream-2.11.1-arm64-v8a.apk",
+  "sha256": "bdd4902feea17ca0528cffd66258c028e701cc3aef0cd3647ab22041aa2a98a1",
   "notes": "",
   "apkUrls": {
-    "arm64-v8a": "https://github.com/octostream-project/OctoStream/releases/download/v2.11.0/octostream-2.11.0-arm64-v8a.apk",
-    "armeabi-v7a": "https://github.com/octostream-project/OctoStream/releases/download/v2.11.0/octostream-2.11.0-armeabi-v7a.apk",
-    "x86_64": "https://github.com/octostream-project/OctoStream/releases/download/v2.11.0/octostream-2.11.0-x86_64.apk"
+    "arm64-v8a": "https://github.com/octostream-project/OctoStream/releases/download/v2.11.1/octostream-2.11.1-arm64-v8a.apk",
+    "armeabi-v7a": "https://github.com/octostream-project/OctoStream/releases/download/v2.11.1/octostream-2.11.1-armeabi-v7a.apk",
+    "x86_64": "https://github.com/octostream-project/OctoStream/releases/download/v2.11.1/octostream-2.11.1-x86_64.apk"
   },
   "sha256s": {
-    "arm64-v8a": "e277792b95798546070e04addaa6c3d34fca6379900eeeebb01f9c152099f09f",
-    "armeabi-v7a": "87a324c47d87a4950cc3d65772c59a5baedd53bd0dc134bab54c8e5678879447",
-    "x86_64": "ab748b3821019e32fb5771dd93e681e922afa1ce75442a7fb04f7fb75077958c"
+    "arm64-v8a": "bdd4902feea17ca0528cffd66258c028e701cc3aef0cd3647ab22041aa2a98a1",
+    "armeabi-v7a": "36d16057e94d9392489f3194312c7501f824e349c3c4920e474a10571c26be83",
+    "x86_64": "2f7a118fa0c0d62ceb9793f2c1335293ab6a46b15d09b0711e6d3e93c1e77734"
   }
 }

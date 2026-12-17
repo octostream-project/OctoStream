@@ -150,10 +150,10 @@ export const estrenosanime = {
           pluginId: 'plurtasko',
         })
       }
-      if (items.length) return items.filter(it => matchesQueryLoose(query, it.title || it.name))
+      if (items.length) return items.filter(it => (matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title)))
     } catch { /* cae a SSR */ }
     const html = cleanHtml(await fetchHtml(`${HOST}search?keyword=${encodeURIComponent(query)}`, signal, DESKTOP_HEADERS))
-    return this._parseCards(html, { typeFilter: type }).filter(it => matchesQueryLoose(query, it.title || it.name))
+    return this._parseCards(html, { typeFilter: type }).filter(it => (matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title)))
   },
 
   // Devuelve la URL /ver/{slug}/episodio-1 de la ficha /anime/{slug}.

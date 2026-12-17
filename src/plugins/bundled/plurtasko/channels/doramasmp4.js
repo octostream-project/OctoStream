@@ -108,7 +108,7 @@ export const doramasmp4 = {
   async search({ query, type, signal }) {
     const html = cleanHtml(await fetchHtml(`${HOST}series/?s=${encodeURIComponent(query)}`, signal, DESKTOP_HEADERS))
     const items = this._parseCards(html, type)
-    return items.filter(it => matchesQueryLoose(query, it.title || it.name))
+    return items.filter(it => (matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title)))
   },
 
   async getMeta({ id, signal }) {

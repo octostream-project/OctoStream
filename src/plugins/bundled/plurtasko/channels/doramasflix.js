@@ -113,7 +113,7 @@ export const doramasflix = {
     const movies = (data?.data?.searchFullMovies?.items || []).map(it => itemFromGql(it, 'movie'))
     return [...series, ...movies].filter(Boolean)
       .filter(it => !type || it.type === type)
-      .filter(it => matchesQueryLoose(q, it.title || it.name))
+      .filter(it => (matchesQueryLoose(q, it.name) || matchesQueryLoose(q, it.title)))
   },
 
   async getMeta({ id, signal }) {

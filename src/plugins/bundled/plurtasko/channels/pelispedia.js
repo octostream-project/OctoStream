@@ -3,7 +3,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, postHtml, cleanHtml, decodeEntities, absoluteUrl } from '../http.js'
-import { findSingleMatch, findMultipleMatches, detectType, normalizeServer, detectServerFromUrl } from '../scraper.js'
+import { findSingleMatch, findMultipleMatches, detectType, normalizeServer, detectServerFromUrl, matchesQueryLoose } from '../scraper.js'
 import { detectLangFromText } from '../meta.js'
 
 const HOST = 'https://pelispedia.is/'
@@ -256,11 +256,17 @@ export const pelispedia = {
 
     // Deduplicate
     const seen = new Set()
-    return items.filter(item => {
+    const deduped = items.filter(item => {
       if (seen.has(item.url)) return false
       seen.add(item.url)
       return true
     })
+
+    // El ?s= de WordPress matchea por contenido y no solo por título — el
+    // ruido superaba al acierto en auditoría (7/14). Filtrar por título;
+    // si el filtro vacía, devolver todo por si el título difiere mucho.
+    const filtered = deduped.filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
+    return filtered.length ? filtered : deduped
   },
 }
 
