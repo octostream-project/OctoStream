@@ -120,6 +120,30 @@ OctoStream: media center multiplataforma (web, Electron, Android) con sistema de
   verpelis solo publica streams en películas (episodios = embed_url:null
   del servidor, comprobado en muestra de 10). Sonda:
   `LIVE=1 npx vitest run src/plugins/bundled/plurtasko/_liveNew.test.js`.
+- Tanda FMHY dic/2026 — canales nuevos `lamovie.js` y `tubepelis.js`:
+  - `lamovie` (lamovie.org): SPA React pero con API JSON propia abierta
+    (`window.siteConfig.fastApi` = `/wp-api/v1`). Endpoints: `search?q=`,
+    `listing/{movies|tvshows|animes|novels}`, `single/episodes/list?_id=`
+    (paginacion por season), `player?postId=&demo=0` → embeds[] con
+    language/quality/url. Sin scraping. Sonda:
+    `LIVE=1 npx vitest run src/plugins/bundled/plurtasko/channels/lamovie.live.test.js`
+  - `tubepelis` (tubepelis.com): server-rendered, `/pelicula/{id}/{slug}.html`.
+    Busqueda real en `/buscar/?q=` (el `/buscar.html?q=` es decorativo y
+    devuelve novedades sin filtrar). Los iframes del player llevan
+    `data-src="reproductor.php?v={base64}"` donde el base64 decodifica
+    DIRECTO al embed del hoster (doodstream, byse*) — no cargar
+    reproductor.php. El slug de la ficha da igual: cualquier slug con
+    el id correcto redirige a la canonica.
+  - Descartados tras sonda profunda (no reintentar sin motivo):
+    `seriesperu` (paywall de membresia — los videos van detras de login),
+    `tiodonghua.lat` (episodios vacios en el payload — contenido locked
+    en Google Drive, es de descargas no streaming), `dw-anime` (posts de
+    descarga con protector disentes.com tipo soralink — cadena JS cara),
+    `sphinxanime` (Mega/Drive), `dramahood.mom` (clon dramacool sub ingles),
+    `pelisforte.se`/`crisanimex`/`cinezo.st` (bloqueados por el ISP —
+    "Pagina prohibida" de la CPI; analizar solo via tunel WARP o proxy).
+    Ninguno de los candidatos FMHY es DooPlay real — cada uno lleva tema
+    propio o ni siquiera WordPress, y WP REST esta capado en todos.
 - Auditoría plurtasko dic/2026 (sondas `_auditFull.test.js` +
   `_auditSrv.test.js`, `CHANNEL_AUDIT=1` — catalogos/búsqueda/meta/streams
   por canal y resolución real de un embed por servidor):
