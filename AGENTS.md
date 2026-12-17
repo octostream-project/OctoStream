@@ -573,6 +573,57 @@ OctoStream: media center multiplataforma (web, Electron, Android) con sistema de
   con límites anti-abuso) — inviable como fuente automatizada y más aún con
   cuenta compartida. No reintroducir: la API exige puntos por reproducción.
 
+## Plugin Offside (deportes, dic/2026)
+
+- `src/plugins/bundled/offside/index.js` — deportes en directo desde
+  offside.st. La portada es un blob base64 ("OFFSIDE SECURE RUNTIME",
+  ofuscación trivial de `atob`+document.write) pero la API REST va en claro
+  same-origin: `GET /api/v1/events` devuelve 200-300 eventos con equipos,
+  escudos thesportsdb, fecha UNIX real, marcador y **fuentes ya embebidas**
+  (`sources[].url` = /embed/aura/… | /embed/ppv/…). Sin tokens ni firmas.
+- Fusión dual-front (dic/2026): **1waves.gd es la MISMA red ppvservices**
+  que offside (mismos ids de evento, mismos hosters taifood-blog.asia).
+  Su API abierta `db.1waves.gd/api/sports/streams` se funde en el plugin:
+  los streams que casan por par de equipos (normTeam) aportan los iframes
+  taifood DIRECTOS como fuentes preferentes (un salto de redirect menos que
+  el wrapper /embed/ppv); los que no casan entran como cobertura extra —
+  sobre todo canales deportivos 24/7 (NFL Network, NHL Network, Tennis
+  Channel, Sky Sports Darts, Willow, Fox Cricket/League) que offside no
+  lista (su /api/v1/channels está vacío). La categoría "24/7 Streams" de
+  waves se excluye (entretenimiento: South Park, Simpsons — no deportes).
+  Los embeds taifood llevan referer www.1waves.gd; los de offside offside.st.
+- Players de la red (dic/2026, verificado en Pixel con partido live):
+  la cadena aura (/embed/aura/ → frame.embedme.cfd) usa clappr+HLS y
+  **funciona en WebView playback**. La cadena ppv/taifood (taifood-blog.asia)
+  usa un player con motor P2P-WebRTC (cdnbye HlsSwP2pEngine) que lanza
+  "Error: webrtc is not supported" — en el bundle jwplayer (defecto) es
+  FATAL: ni siquiera pide el stream, pantalla negra permanente. FIX: el
+  bootstrap del embed lee el hash — con `#player=clappr` carga
+  /js/bundle.js donde el fallo webrtc es NO fatal y cae a HTTP puro
+  (verificado: playlist+segmentos PNG fluyendo y vídeo en pantalla).
+  Los embeds taifood del plugin llevan ese hash siempre. Además getStreams
+  ordena aura primero y ppv/taifood al final. El decode PNG→vídeo usa
+  WebAssembly (el bundle carga un .wasm — servirlo con content-type
+  application/wasm da warning de instantiateStreaming pero funciona).
+- OJO: la API de offside devuelve cada evento DUPLICADO (269/270 slugs
+  repetidos — una copia por agrupación). flattenEvents dedupea por slug
+  fundiendo fuentes; sin eso el lookup por id y el merge se contradicen.
+- Integración en Sports.jsx como tercera fuente: carga en paralelo
+  (`offside-X` espejo de `fctv-X`), merge `_offsideItem` por equipos
+  (normTeam ya casa "FC Andorra"="Andorra" — verificado), inclusion en
+  `sourcesOf` para el picker. Los escudos offside tapan el agujero del CDN
+  muerto de FCTV y el bloqueo Cloudflare de sofascore.
+- Cadenas de embed: aura → frame.embedme.cfd (player clappr con el m3u8
+  literal en `<script id="player-options">` JSON); ppv → hosters rotativos
+  (taifood-blog.asia…, ISP-bloqueados localmente). OJO: los m3u8 de
+  hls.embedme.cfd sirven segmentos que son **PNGs legítimos de ~3.7MB**
+  (esteganografía o señuelo — mismo bytes con cualquier cabecera) — ni
+  ExoPlayer ni el relay pueden con ellos. Las fuentes se emiten con
+  `_wvPlayback`+`_wvOnly`: reproducen en WebView con el player propio
+  del sitio, que es quien sabe decodificarlas.
+- El embed aura mete popunders aclib (runPop zoneId) — ruido normal de
+  hoster pirata, mismo comportamiento que los embeds de plurtasko.
+
 ## Dependencias de Electron
 
 - Player de escritorio (`electron/main.cjs` + `preload.cjs`):
@@ -858,6 +909,30 @@ OctoStream: media center multiplataforma (web, Electron, Android) con sistema de
   (scrapers best-effort) se eliminaron por completo de extProviders.js.
 - El idioma de la UI es solo castellano: se borró languages/en.js y
   getLanguage() devuelve siempre 'es'. No reintroducir el pack inglés.
+
+## Matchora (dic/2026)
+
+- Plugin `src/plugins/bundled/matchora/index.js`: cuarta fuente de deportes,
+  API REST abierta `matchora.st/api/v1/live` (eventos live con canales
+  embebidos: nombre/calidad/idioma/dead/embed_url) + `/api/v1/schedule`
+  (agenda completa ~1.500 eventos, sin canales). Fusión por id en
+  `fetchAllEvents` con TTLs distintos (live 90s / schedule 10min).
+- Resolución de eventos sin canales embebidos: la página
+  `matchora.pro/embed/match/{id}` trae el picker server-rendered
+  (`<div class="chan">` + `?ch={id}` por variante de calidad — SD/HD/FHD
+  son ids de canal distintos del mismo feed).
+- Anti-extracción del sitio: cada página sella un "page pass" (PP) que
+  /api/play exige y rota en cada respuesta — no hay atajo API-only, hay que
+  cargar el embed de verdad. Además detectan WebViews por "; wv)" en el UA
+  y muestran un gate — INOCUO porque los WebViews de la app ya van con UA de
+  Chrome desktop (ExoPlayerPlugin.java:751/2449/3439).
+- Por tanto las fuentes se emiten como embeds `_wvPlayback`+`_wvOnly`
+  igual que offside, y se fusionan en Sports.jsx como `_matchoraItem`
+  (cuarto proveedor en el merge: fctv/dlive/offside/matchora).
+- Verificado en vivo: Ávila vs Real Madrid con ~20 fuentes Matchora en el
+  picker conviviendo con las otras tres fuentes.
+- OJO al compilar: `npm run build` solo genera dist/ — hace falta
+  `npx cap sync android` antes del gradlew o el APK lleva assets viejos.
 
 ## Posibles próximos pasos
 

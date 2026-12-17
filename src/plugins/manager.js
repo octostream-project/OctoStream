@@ -103,6 +103,28 @@ const DEFAULT_BUNDLED_PLUGINS = [
       types: ['channel'],
     },
   },
+  {
+    bundled: true,
+    manifest: {
+      id: 'offside',
+      name: 'Offside Deportes',
+      version: '1.0.0',
+      description: 'Deportes en directo desde offside.st.',
+      bundled: true,
+      types: ['channel'],
+    },
+  },
+  {
+    bundled: true,
+    manifest: {
+      id: 'matchora',
+      name: 'Matchora Deportes',
+      version: '1.0.0',
+      description: 'Deportes en directo desde matchora.st.',
+      bundled: true,
+      types: ['channel'],
+    },
+  },
 ]
 
 const INCLUDED_PLUGIN_IDS = new Set(DEFAULT_BUNDLED_PLUGINS.map(cfg => cfg.manifest.id))
