@@ -256,7 +256,7 @@ export function makeDooplayChannel({ id, name, host, defaultLang = 'ESP', paths 
       const seen = new Set()
       // La búsqueda de estos temas hace OR por palabra — fuera ruido.
       return items.filter(it => (seen.has(it.url) ? false : seen.add(it.url)))
-        .filter(it => matchesQueryLoose(query, it.title || it.name))
+        .filter(it => (matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title)))
     },
   }
 }

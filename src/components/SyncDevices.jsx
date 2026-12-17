@@ -355,7 +355,7 @@ export default function SyncDevices() {
           ))}
         </div>
         <p className="text-xs text-dark-500 mt-3">
-          «Cuentas y claves» y «Ajustes» pueden incluir credenciales/API (DixMax, TMDB…): actívalas solo con dispositivos tuyos.
+          «Cuentas y claves» y «Ajustes» pueden incluir credenciales/API (TMDB…): actívalas solo con dispositivos tuyos.
         </p>
       </div>
 

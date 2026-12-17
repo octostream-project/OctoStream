@@ -76,7 +76,7 @@ export const mundodonghua = {
 
   async search({ query, signal }) {
     const html = cleanHtml(await fetchHtml(`${HOST}busquedas/${encodeURIComponent(query)}`, signal, HEADERS))
-    return parseItems(html).filter(it => matchesQueryLoose(query, it.title || it.name))
+    return parseItems(html).filter(it => (matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title)))
   },
 
   async getMeta({ id, signal }) {

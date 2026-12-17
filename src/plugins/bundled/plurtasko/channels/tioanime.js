@@ -85,18 +85,24 @@ export const tioanime = {
     const episMatch = findSingleMatch(html, 'var episodes = (\\[.*?\\])')
     if (!infoMatch || !episMatch) return []
 
-    let info, epis
-    try {
-      info = JSON.parse(infoMatch.replace(/'/g, '"'))
-      epis = JSON.parse(episMatch)
-    } catch { return [] }
+    // Los arrays ya vienen con comillas dobles (JSON válido). El replace
+    // ingenuo de apóstrofes corrompía títulos como "Demons' Crest" y el
+    // catch conjunto devolvía 0 episodios para esos animes.
+    let epis = null
+    try { epis = JSON.parse(episMatch) } catch { return [] }
+    let slug = null
+    try { slug = JSON.parse(infoMatch)[1] } catch { /* título con apóstrofe */ }
+    if (!slug) {
+      try { slug = JSON.parse(infoMatch.replace(/'/g, '"'))[1] } catch { /* irrecuperable */ }
+    }
+    if (!slug) slug = url.replace(/\/+$/, '').split('/').pop()
 
-    if (!info || !info[1] || !epis) return []
+    if (!slug || !epis) return []
 
     // Episodes are in reverse order
     const sortedEpis = [...epis].reverse()
     for (const ep of sortedEpis) {
-      const epUrl = `${HOST}/ver/${info[1]}-${ep}`
+      const epUrl = `${HOST}/ver/${slug}-${ep}`
       episodes.push({
         id: `tioanime:${epUrl}`,
         name: `S1E${ep}`,

@@ -68,7 +68,7 @@ export const seriesdonghua = {
 
   async search({ query, signal }) {
     const html = cleanHtml(await fetchHtml(`${HOST}buscar.php?s=${encodeURIComponent(query)}`, signal, HEADERS))
-    return parseCards(html).filter(it => matchesQueryLoose(query, it.title || it.name))
+    return parseCards(html).filter(it => (matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title)))
   },
 
   async getMeta({ id, signal }) {

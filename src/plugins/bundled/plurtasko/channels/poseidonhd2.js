@@ -123,7 +123,7 @@ export const poseidonhd2 = {
     const html = await fetchHtml(`${HOST}search?q=${encodeURIComponent(query).replace(/%20/g, '+')}`, signal)
     // Su búsqueda es OR por palabra (29-31 items para cualquier query) —
     // filtrar el ruido aquí en vez de pagar el matching downstream.
-    return parseCards(html, type).filter(it => matchesQueryLoose(query, it.title || it.name))
+    return parseCards(html, type).filter(it => (matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title)))
   },
 
   async getMeta({ id }) {

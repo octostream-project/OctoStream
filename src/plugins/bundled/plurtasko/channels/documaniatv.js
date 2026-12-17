@@ -173,7 +173,7 @@ export const documaniatv = {
   async search({ query, signal }) {
     const html = await fetchHtml(`${HOST}/search.php?keywords=${encodeURIComponent(query)}`, signal)
     const items = parseCards(html)
-    const filtered = items.filter(it => matchesQueryLoose(query, it.title || it.name))
+    const filtered = items.filter(it => (matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title)))
     return filtered.length ? filtered : items
   },
 }

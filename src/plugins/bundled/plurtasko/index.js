@@ -1,5 +1,5 @@
 // Plurtasko bundled plugin for OctoStream.
-// Aggregates multiple channel implementations (dixmax, animeflvone, etc.)
+// Aggregates multiple channel implementations (animeflvone, animegratis, etc.)
 // into a single OctoStream plugin. Each channel handles its own scraping logic.
 //
 // This plugin is "completely external" in the sense that it is loaded via an
@@ -28,7 +28,6 @@ import { repelis28 } from './channels/repelis28.js'
 import { poseidonhd2 } from './channels/poseidonhd2.js'
 import { sololatino } from './channels/sololatino.js'
 import { animeav1 } from './channels/animeav1.js'
-import { dixmax, hasDixmaxCredentials } from './channels/dixmax.js'
 import { entrepeliculasyseries } from './channels/entrepeliculasyseries.js'
 import { serieskao } from './channels/serieskao.js'
 import { flizzmovies } from './channels/flizzmovies.js'
@@ -63,7 +62,7 @@ import { getItemSync } from '../../../utils/storage.js'
 // Registry of all available channels.
 // doramedplay excluido: el sitio pasó a ser 100% VIP (páginas de contenido
 // redirigen a /vip/); catálogo y búsqueda siguen públicos pero no hay streams.
-const CHANNELS = [dixmax, animegratis, animeflvone, animeyt, monoschinos, pelispedia, pelisplushd, repelishd, animeav1, entrepeliculasyseries, serieskao, flizzmovies, pelisgratishd, gnulatv, seriesyonkissx, doramaexpress, doramasyt, tioanime, jkanime, dontorrent, grantorrent, subtorrents, bloghorror, estrenoscinesaa, cinemitas, pelispanda, magistv24, documaniatv, latanime, repelis28, poseidonhd2, sololatino, doramasmp4, estrenosanime, ennovelas, verpelis, doramasflix, seriesdonghua, mundodonghua]
+const CHANNELS = [animegratis, animeflvone, animeyt, monoschinos, pelispedia, pelisplushd, repelishd, animeav1, entrepeliculasyseries, serieskao, flizzmovies, pelisgratishd, gnulatv, seriesyonkissx, doramaexpress, doramasyt, tioanime, jkanime, dontorrent, grantorrent, subtorrents, bloghorror, estrenoscinesaa, cinemitas, pelispanda, magistv24, documaniatv, latanime, repelis28, poseidonhd2, sololatino, doramasmp4, estrenosanime, ennovelas, verpelis, doramasflix, seriesdonghua, mundodonghua]
 
 // Canales caídos (auditoría feb/2026): fuera del registro activo para que no
 // consuman tiempo de búsqueda ni devuelvan errores al usuario. Se conserva el
@@ -1142,17 +1141,6 @@ export const plurtaskoFactory = (config) => {
           console.log(`[Plurtasko] ${type} search → ${candidates.length} channels (anime excluded)`)
         }
 
-        // DixMax primero: fuente configurada por el usuario, streams HLS directos.
-        const dixmaxFirst = hasDixmaxCredentials()
-        if (dixmaxFirst) {
-          const dx = candidates.findIndex(c => c.id === 'dixmax')
-          if (dx > 0) candidates.unshift(candidates.splice(dx, 1)[0])
-        }
-        const sortHdfull = (list) => dixmaxFirst
-          ? [...list].sort((a, b) =>
-            (b._channelId === 'dixmax' ? 1 : 0) -
-            (a._channelId === 'dixmax' ? 1 : 0))
-          : list
 
         // Título normalizado para fallback (sin artículos como "The", "El", etc.)
         const strippedName = name.replace(/^(The|El|La|Los|Las|Un|Una|A|An)\s+/i, '')
@@ -1572,14 +1560,14 @@ export const plurtaskoFactory = (config) => {
               allStreams = allStreams.filter(s => s._channelId !== ch.id)
               allStreams = allStreams.concat(batch.map(tagStream))
               allStreams = dedupeTorrentStreams(allStreams)
-              onBatch(sortHdfull(allStreams))
+              onBatch(allStreams)
             } : null
             const resolved = await resolveStreams(rawStreams, channelOnBatch, { season, episode, defaultLang: ch.defaultLang })
             if (resolved && resolved.length > 0) {
               allStreams = allStreams.filter(s => s._channelId !== ch.id)
               allStreams = allStreams.concat(resolved.map(tagStream))
               allStreams = dedupeTorrentStreams(allStreams)
-              if (onBatch) onBatch(sortHdfull(allStreams))
+              if (onBatch) onBatch(allStreams)
             }
           } catch (e) {
             noteChannelError(ch.id)
@@ -1621,14 +1609,14 @@ export const plurtaskoFactory = (config) => {
               allStreams = allStreams.filter(s => s._channelId !== 'torrentio')
               allStreams = allStreams.concat(batch.map(tagTio))
               allStreams = dedupeTorrentStreams(allStreams)
-              onBatch(sortHdfull(allStreams))
+              onBatch(allStreams)
             } : null
             const resolved = await resolveStreams(rawStreams, tioOnBatch, { season, episode, defaultLang: 'Esp' })
             if (resolved && resolved.length > 0) {
               allStreams = allStreams.filter(s => s._channelId !== 'torrentio')
               allStreams = allStreams.concat(resolved.map(tagTio))
               allStreams = dedupeTorrentStreams(allStreams)
-              if (onBatch) onBatch(sortHdfull(allStreams))
+              if (onBatch) onBatch(allStreams)
             }
           } catch (e) {
             logWarn('[Plurtasko] Torrentio failed:', String(e?.message || e))
@@ -1638,7 +1626,7 @@ export const plurtaskoFactory = (config) => {
         await Promise.all([...channelPromises, torrentioPromise])
 
         // Limpiar el marcador interno _channelId antes de devolver
-        allStreams = sortHdfull(dedupeTorrentStreams(allStreams))
+        allStreams = dedupeTorrentStreams(allStreams)
         allStreams = allStreams.map(s => {
           const { _channelId, ...rest } = s
           return rest

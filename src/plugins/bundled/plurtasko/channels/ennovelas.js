@@ -118,7 +118,7 @@ export const ennovelas = {
     const html = cleanHtml(await fetchHtml(`${HOST}search/${encodeURIComponent(query)}/`, signal, DESKTOP_HEADERS))
     // En búsqueda se mezclan fichas y episodios sueltos; el tipo episodio se
     // colapsa a su ficha si existe una entrada /capitulos/ equivalente.
-    return this._parseCards(html, { conEps: true }).filter(it => matchesQueryLoose(query, it.title || it.name))
+    return this._parseCards(html, { conEps: true }).filter(it => (matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title)))
   },
 
   async getMeta({ id, signal }) {
