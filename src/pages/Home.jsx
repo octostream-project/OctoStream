@@ -139,7 +139,10 @@ export default function Home() {
   const [platformCatalogError, setPlatformCatalogError] = useState('')
   const [platformCatalogReload, setPlatformCatalogReload] = useState(0)
   const [homeTheme, setHomeThemeState] = useState(() => getHomeTheme())
-  useEffect(() => subscribeAppearance(() => setHomeThemeState(getHomeTheme())), [])
+  useEffect(() => subscribeAppearance(() => {
+    setHomeThemeState(getHomeTheme())
+    setHomePrefs(readHomePrefs())
+  }), [])
 
   // Candidatos del hero: un titulo por fila (cada fila es otra categoria/tipo),
   // solo con backdrop, maximo 6 para que rote variado.

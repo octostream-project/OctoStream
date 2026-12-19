@@ -5,6 +5,7 @@ import { useEffect, useState } from 'react'
 import {
   getBackground, getBackgroundShown, getBackgroundIntensity, subscribeAppearance,
 } from '../utils/appearance.js'
+import { subscribeDynamicBackdrop } from '../utils/dynamicBg.js'
 
 const REDUCED = typeof window !== 'undefined'
   && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
@@ -18,6 +19,8 @@ export default function AppBackground() {
   const shown = getBackgroundShown()
   const intensity = getBackgroundIntensity() / 100
   const [hidden, setHidden] = useState(document.hidden)
+  const [dynUrl, setDynUrl] = useState('')
+  useEffect(() => subscribeDynamicBackdrop(setDynUrl), [])
   useEffect(() => {
     const onVis = () => setHidden(document.hidden)
     document.addEventListener('visibilitychange', onVis)
@@ -30,6 +33,23 @@ export default function AppBackground() {
   // Fondos lisos: se pintan con color, sin capa animada.
   if (bg === 'dark') return <div aria-hidden className="app-bg" style={{ background: '#020617' }} />
   if (bg === 'onyx') return <div aria-hidden className="app-bg" style={{ background: '#000000' }} />
+
+  // Fondo dinamico: backdrop del destacado, desenfocado y tenue.
+  if (bg === 'dynamic') {
+    return (
+      <div aria-hidden className="app-bg" data-bg="dynamic" style={{ background: '#020617' }}>
+        {dynUrl && (
+          <img
+            src={dynUrl}
+            alt=""
+            className="app-bg-dynamic-img"
+            style={{ opacity: shown ? Math.min(1, intensity + 0.15) : 0 }}
+            draggable={false}
+          />
+        )}
+      </div>
+    )
+  }
 
   return (
     <div aria-hidden className="app-bg" data-bg={bg}>
