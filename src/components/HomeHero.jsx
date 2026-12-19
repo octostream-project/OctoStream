@@ -41,6 +41,10 @@ function HomeHero({ items }) {
   useEffect(() => {
     if (current?.backdrop) setDynamicBackdrop(current.backdrop.replace('/w780/', '/w1280/'))
   }, [current])
+  // Al desmontar el hero (cambio de tema de portada o salir de Inicio) se
+  // limpia el fondo dinamico: sin esto quedaba congelado con la ultima
+  // imagen del carrusel para siempre.
+  useEffect(() => () => setDynamicBackdrop(''), [])
 
   if (list.length === 0) return null
   const item = list[index % list.length]
@@ -120,6 +124,8 @@ function HomeHero({ items }) {
               <button
                 key={`${it.type}-${it.id}`}
                 type="button"
+                data-tv-card
+                tabIndex={0}
                 aria-label={it.name}
                 onClick={() => setIndex(i)}
                 className={`h-1.5 rounded-full transition-all duration-300 ${
