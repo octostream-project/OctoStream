@@ -2,6 +2,8 @@ import { memo } from 'react'
 import { NavLink } from 'react-router-dom'
 import { Home, Search, Heart, Antenna, Clock, Settings as SettingsIcon, Youtube, Calendar as CalendarIcon, Trophy, Link2, PlaySquare } from 'lucide-react'
 import { useStore } from '../store/useStore.js'
+import { useEffect, useState } from 'react'
+import { getNavLayout, subscribeAppearance } from '../utils/appearance.js'
 
 function BottomNav() {
   const favoritesCount = useStore(s => s.favorites.length)
@@ -11,6 +13,11 @@ function BottomNav() {
   const hasSeries = useStore(s =>
     s.favorites.some(i => i?.type === 'series' && i.id?.startsWith('tmdb-')) ||
     s.watchHistory.some(i => i?.type === 'series' && i.id?.startsWith('tmdb-')))
+
+  // Re-render al cambiar el layout de la barra en Apariencia
+  const [, force] = useState(0)
+  useEffect(() => subscribeAppearance(() => force(v => v + 1)), [])
+  const navLayout = getNavLayout()
 
   const items = [
     { to: '/', icon: Home, label: 'Inicio' },
@@ -24,7 +31,20 @@ function BottomNav() {
     ...(hasSeries ? [{ to: '/calendar', icon: CalendarIcon, label: 'Calendario' }] : []),
     { to: '/add-stream', icon: Link2, label: 'Enlaces' },
     { to: '/settings', icon: SettingsIcon, label: 'Ajustes' },
-  ]
+    ]
+
+  // Layout personalizado (Ajustes > Apariencia > Barra de navegacion):
+  // ordenar segun el orden guardado y ocultar las secciones desactivadas.
+  // Inicio y Ajustes no se pueden ocultar.
+  let visibleItems = items
+  if (navLayout.order.length) {
+    const byTo = new Map(items.map(i => [i.to, i]))
+    const ordered = navLayout.order.filter(to => byTo.has(to)).map(to => byTo.get(to))
+    const rest = items.filter(i => !navLayout.order.includes(i.to))
+    visibleItems = [...ordered, ...rest]
+  }
+  const hiddenSet = new Set(navLayout.hidden)
+  visibleItems = visibleItems.filter(i => i.to === '/' || i.to === '/settings' || !hiddenSet.has(i.to))
 
   return (
     <nav
@@ -32,7 +52,7 @@ function BottomNav() {
       data-tv-row
       className="flex-shrink-0 bg-dark-900 border-b border-dark-800 flex items-center justify-around px-1 py-1.5 z-50"
     >
-      {items.map(item => (
+      {visibleItems.map(item => (
         <NavLink
           key={item.to}
           to={item.to}

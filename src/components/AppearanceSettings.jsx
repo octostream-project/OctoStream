@@ -2,7 +2,7 @@
 // visual del tema/fondo en vez de listas de texto. Los fondos se previsualizan
 // con la misma capa CSS animada real a tamaño mini.
 import { useEffect, useState } from 'react'
-import { Palette, LayoutTemplate, Image as ImageIcon, Play, LayoutGrid } from 'lucide-react'
+import { Palette, LayoutTemplate, Image as ImageIcon, Play, LayoutGrid, Sparkles, Type, Navigation, ArrowUp, ArrowDown, Eye, EyeOff } from 'lucide-react'
 import Toggle from './ui/Toggle.jsx'
 import {
   HOME_THEMES, BACKGROUNDS, ACCENTS,
@@ -10,6 +10,10 @@ import {
   getHeroAutoplay, setHeroAutoplay,
   getHeroInterval, setHeroInterval,
   getReduceMotion, setReduceMotion,
+  PRESETS, applyPreset,
+  FONTS, getFont, setFont,
+  RADII, getRadius, setRadius,
+  getNavLayout, setNavLayout,
   getHomeTheme, setHomeTheme,
   getBackground, setBackground,
   getBackgroundShown, setBackgroundShown,
@@ -64,6 +68,26 @@ function CardSizePreview({ cols }) {
     </div>
   )
 }
+
+// Secciones ocultables/reordenables de la barra. Inicio y Ajustes quedan
+// fuera: no se pueden ocultar. Las claves son las rutas de BottomNav.
+const NAV_SECTIONS = [
+  { to: '/platforms', label: 'Plataformas' },
+  { to: '/live-tv', label: 'TV' },
+  { to: '/sports', label: 'Deportes' },
+  { to: '/search', label: 'Buscar' },
+  { to: '/youtube', label: 'YouTube' },
+  { to: '/favorites', label: 'Mi lista' },
+  { to: '/history', label: 'Historial' },
+  { to: '/calendar', label: 'Calendario' },
+  { to: '/add-stream', label: 'Enlaces' },
+]
+const START_PAGES = [
+  { to: '/', label: 'Inicio' },
+  { to: '/live-tv', label: 'TV' },
+  { to: '/sports', label: 'Deportes' },
+  { to: '/favorites', label: 'Mi lista' },
+]
 
 // Miniatura del tema de portada: wireframe mini del layout en cuestión.
 function ThemePreview({ id }) {
@@ -173,6 +197,115 @@ function PickerCard({ selected, onClick, label, desc, children }) {
   )
 }
 
+// Reordenar/ocultar secciones de la barra + página de arranque.
+// Inicio y Ajustes no aparecen: son fijos. El orden por defecto es el de
+// NAV_SECTIONS; getNavLayout devuelve {order, hidden, startPage} y BottomNav
+// filtra/ordena con ello (claves desconocidas se ignoran por si la lista
+// de secciones cambia entre versiones).
+function NavSection() {
+  const layout = getNavLayout()
+  // Orden efectivo: el guardado, rellenando con las que falten al final.
+  const effective = [
+    ...layout.order.filter(to => NAV_SECTIONS.some(s => s.to === to)),
+    ...NAV_SECTIONS.map(s => s.to).filter(to => !layout.order.includes(to)),
+  ]
+  const save = (order, hidden, startPage) => setNavLayout({ order, hidden, startPage })
+  const move = (to, dir) => {
+    const next = [...effective]
+    const i = next.indexOf(to)
+    const j = i + dir
+    if (i < 0 || j < 0 || j >= next.length) return
+    ;[next[i], next[j]] = [next[j], next[i]]
+    save(next, layout.hidden, layout.startPage)
+  }
+  const toggleHidden = (to) => {
+    const hidden = layout.hidden.includes(to)
+      ? layout.hidden.filter(x => x !== to)
+      : [...layout.hidden, to]
+    save(effective, hidden, layout.startPage)
+  }
+
+  return (
+    <div className="bg-dark-800 rounded-xl p-5 border border-dark-700 mt-4">
+      <div className="flex items-center gap-3 mb-1">
+        <div className="w-10 h-10 bg-primary-600/20 rounded-lg flex items-center justify-center">
+          <Navigation className="text-primary-400" size={22} />
+        </div>
+        <div>
+          <h3 className="text-white font-bold">Barra de navegación</h3>
+          <p className="text-dark-400 text-sm">Oculta secciones que no uses y reordénalas</p>
+        </div>
+      </div>
+      <ul className="mt-4 space-y-2">
+        {effective.map((to, idx) => {
+          const sec = NAV_SECTIONS.find(s => s.to === to)
+          if (!sec) return null
+          const hidden = layout.hidden.includes(to)
+          return (
+            <li key={to} className={`flex items-center gap-2 rounded-lg border border-dark-700 bg-dark-900/50 px-3 py-2 ${hidden ? 'opacity-50' : ''}`}>
+              <span className="flex-1 text-sm text-dark-200">{sec.label}</span>
+              <button
+                type="button"
+                data-tv-card
+                tabIndex={0}
+                aria-label={`Subir ${sec.label}`}
+                disabled={idx === 0}
+                onClick={() => move(to, -1)}
+                className="p-1.5 rounded-md text-dark-400 hover:text-white hover:bg-dark-700 disabled:opacity-30 disabled:pointer-events-none focus:outline-none"
+              >
+                <ArrowUp size={15} />
+              </button>
+              <button
+                type="button"
+                data-tv-card
+                tabIndex={0}
+                aria-label={`Bajar ${sec.label}`}
+                disabled={idx === effective.length - 1}
+                onClick={() => move(to, 1)}
+                className="p-1.5 rounded-md text-dark-400 hover:text-white hover:bg-dark-700 disabled:opacity-30 disabled:pointer-events-none focus:outline-none"
+              >
+                <ArrowDown size={15} />
+              </button>
+              <button
+                type="button"
+                data-tv-card
+                tabIndex={0}
+                aria-label={hidden ? `Mostrar ${sec.label}` : `Ocultar ${sec.label}`}
+                onClick={() => toggleHidden(to)}
+                className={`p-1.5 rounded-md focus:outline-none ${hidden ? 'text-dark-500 hover:text-dark-300' : 'text-primary-400 hover:bg-dark-700'}`}
+              >
+                {hidden ? <EyeOff size={15} /> : <Eye size={15} />}
+              </button>
+            </li>
+          )
+        })}
+      </ul>
+
+      <div className="mt-5 border-t border-dark-700 pt-4">
+        <span className="text-sm text-dark-300 block mb-2">Al abrir la app, empezar en</span>
+        <div className="flex flex-wrap gap-2">
+          {START_PAGES.map(p => {
+            const active = layout.startPage === p.to
+            return (
+              <button
+                key={p.to}
+                type="button"
+                data-tv-card
+                tabIndex={0}
+                aria-pressed={active}
+                onClick={() => save(effective, layout.hidden, p.to)}
+                className={`rounded-lg px-4 py-2 text-sm font-medium transition-colors focus:outline-none ${active ? 'bg-primary-600 text-white' : 'bg-dark-900 text-dark-300 hover:text-white border border-dark-700'}`}
+              >
+                {p.label}
+              </button>
+            )
+          })}
+        </div>
+      </div>
+    </div>
+  )
+}
+
 export default function AppearanceSettings() {
   const { theme, bg, bgShown, intensity } = useAppearance()
 
@@ -200,6 +333,37 @@ export default function AppearanceSettings() {
             >
               <ThemePreview id={t.id} />
             </PickerCard>
+          ))}
+        </div>
+      </div>
+
+      {/* Temas predefinidos */}
+      <div className="bg-dark-800 rounded-xl p-5 border border-dark-700 mb-4">
+        <div className="flex items-center gap-3 mb-1">
+          <div className="w-10 h-10 bg-primary-600/20 rounded-lg flex items-center justify-center">
+            <Sparkles className="text-primary-400" size={22} />
+          </div>
+          <div>
+            <h3 className="text-white font-bold">Temas predefinidos</h3>
+            <p className="text-dark-400 text-sm">Aplica fondo, acento, tema y densidad de una vez</p>
+          </div>
+        </div>
+        <div className="grid grid-cols-2 gap-3 mt-4 lg:grid-cols-4">
+          {PRESETS.map(p => (
+            <button
+              key={p.id}
+              type="button"
+              data-tv-card
+              tabIndex={0}
+              onClick={() => applyPreset(p.id)}
+              className="group text-left rounded-xl border-2 border-dark-700 bg-dark-900/50 p-1.5 transition-colors hover:border-dark-500 focus:border-primary-500 focus:outline-none"
+            >
+              <div className="relative h-20 w-full overflow-hidden rounded-lg" style={{ background: `linear-gradient(120deg, ${p.swatch[0]} 0%, ${p.swatch[1]} 100%)` }}>
+                <span className="absolute bottom-1.5 right-1.5 h-4 w-4 rounded-full shadow-lg" style={{ background: p.swatch[2] }} />
+              </div>
+              <p className="mt-1.5 text-sm font-semibold text-center text-dark-200">{p.name}</p>
+              <p className="text-[11px] text-dark-500 text-center leading-tight px-1 pb-0.5">{p.desc}</p>
+            </button>
           ))}
         </div>
       </div>
@@ -371,6 +535,75 @@ export default function AppearanceSettings() {
           )}
         </div>
       </div>
+
+      {/* Tipografia */}
+      <div className="bg-dark-800 rounded-xl p-5 border border-dark-700 mt-4">
+        <div className="flex items-center gap-3 mb-1">
+          <div className="w-10 h-10 bg-primary-600/20 rounded-lg flex items-center justify-center">
+            <Type className="text-primary-400" size={22} />
+          </div>
+          <div>
+            <h3 className="text-white font-bold">Tipografía</h3>
+            <p className="text-dark-400 text-sm">La fuente de toda la app</p>
+          </div>
+        </div>
+        <div className="grid grid-cols-2 gap-3 mt-4 lg:grid-cols-4">
+          {FONTS.map(f => {
+            const active = getFont() === f.id
+            return (
+              <button
+                key={f.id}
+                type="button"
+                data-tv-card
+                tabIndex={0}
+                aria-pressed={active}
+                onClick={() => setFont(f.id)}
+                className={`rounded-xl border-2 p-3 text-center transition-colors focus:outline-none ${active ? 'border-primary-500 bg-primary-600/10' : 'border-dark-700 bg-dark-900/50 hover:border-dark-500'}`}
+              >
+                <span className={`block text-lg leading-tight ${f.id === 'sistema' ? 'font-sans' : f.id === 'redondeada' ? '[font-family:\'Nunito_Variable\',system-ui]' : f.id === 'serif' ? 'font-serif' : ''} ${active ? 'text-white font-semibold' : 'text-dark-200'}`}>Aa</span>
+                <span className={`block text-sm mt-1 ${active ? 'text-primary-300 font-medium' : 'text-dark-300'}`}>{f.name}</span>
+                <span className="block text-[11px] text-dark-500">{f.desc}</span>
+              </button>
+            )
+          })}
+        </div>
+      </div>
+
+      {/* Radio de bordes */}
+      <div className="bg-dark-800 rounded-xl p-5 border border-dark-700 mt-4">
+        <div className="flex items-center gap-3 mb-1">
+          <div className="w-10 h-10 bg-primary-600/20 rounded-lg flex items-center justify-center">
+            <LayoutGrid className="text-primary-400" size={22} />
+          </div>
+          <div>
+            <h3 className="text-white font-bold">Esquinas de las tarjetas</h3>
+            <p className="text-dark-400 text-sm">Más redondeadas o más cuadradas</p>
+          </div>
+        </div>
+        <div className="flex gap-3 mt-4">
+          {RADII.map(r => {
+            const active = getRadius() === r.id
+            const shape = r.id === 'cuadrado' ? 'rounded-sm' : r.id === 'redondeado' ? 'rounded-3xl' : 'rounded-xl'
+            return (
+              <button
+                key={r.id}
+                type="button"
+                data-tv-card
+                tabIndex={0}
+                aria-pressed={active}
+                onClick={() => setRadius(r.id)}
+                className={`flex-1 border-2 p-1.5 transition-colors focus:outline-none ${shape} ${active ? 'border-primary-500 bg-primary-600/10' : 'border-dark-700 bg-dark-900/50 hover:border-dark-500'}`}
+              >
+                <div className={`h-10 w-full bg-dark-600 ${shape}`} />
+                <span className={`block text-sm mt-1.5 text-center ${active ? 'text-primary-300 font-medium' : 'text-dark-300'}`}>{r.name}</span>
+              </button>
+            )
+          })}
+        </div>
+      </div>
+
+      {/* Barra de navegacion */}
+      <NavSection />
 
       {/* Movimiento */}
       <div className="bg-dark-800 rounded-xl p-5 border border-dark-700 mt-4">

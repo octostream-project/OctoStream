@@ -103,6 +103,8 @@ export function applyReduceMotion() {
 if (typeof document !== 'undefined') {
   applyAccent()
   applyReduceMotion()
+  applyFont()
+  applyRadius()
 }
 
 export function getHomeTheme() {
@@ -138,6 +140,107 @@ export function getBackgroundIntensity() {
 }
 export function setBackgroundIntensity(pct) {
   setItemSync(BG_INTENSITY_KEY, String(Math.min(100, Math.max(0, Math.round(pct)))))
+  window.dispatchEvent(new CustomEvent('octostream-appearance'))
+}
+
+// ---- Temas predefinidos: combos fondo+acento+tema+densidad de un tap ----
+export const PRESETS = [
+  {
+    id: 'cine', name: 'Cine nocturno', desc: 'Destacado + dinámico + violeta',
+    theme: 'destacado', bg: 'dynamic', accent: 'violeta', cardSize: 'normal',
+    swatch: ['#312e81', '#0f172a', '#6366f1'],
+  },
+  {
+    id: 'oled', name: 'OLED puro', desc: 'Rejilla + ónix + cyan',
+    theme: 'rejilla', bg: 'onyx', accent: 'cyan', cardSize: 'compact',
+    swatch: ['#000000', '#164e63', '#06b6d4'],
+  },
+  {
+    id: 'nebulosa', name: 'Nebulosa', desc: 'Destacado + ánimo + rosa',
+    theme: 'destacado', bg: 'mood', accent: 'rosa', cardSize: 'normal',
+    swatch: ['#4c0519', '#1e1b4b', '#f43f5e'],
+  },
+  {
+    id: 'clasico-azul', name: 'Clásico azul', desc: 'Clásico + oscuro + azul',
+    theme: 'clasico', bg: 'dark', accent: 'azul', cardSize: 'normal',
+    swatch: ['#020617', '#1e3a8a', '#3b82f6'],
+  },
+]
+
+export function applyPreset(id) {
+  const p = PRESETS.find(x => x.id === id)
+  if (!p) return
+  // Una sola escritura por clave y un solo evento al final.
+  const { setItemSync: set } = { setItemSync }
+  set(THEME_KEY, p.theme)
+  set(BG_KEY, p.bg)
+  set(ACCENT_KEY, p.accent)
+  applyAccent()
+  // Densidad vive en las preferencias de portada de Home.
+  try {
+    const prefs = JSON.parse(getItemSync('octostream_home_layout') || '{}') || {}
+    set('octostream_home_layout', JSON.stringify({ ...prefs, cardSize: p.cardSize }))
+  } catch { /* storage lleno */ }
+  window.dispatchEvent(new CustomEvent('octostream-appearance'))
+}
+
+// ---- Tipografia ----
+export const FONTS = [
+  { id: 'inter', name: 'Inter', desc: 'La de siempre' },
+  { id: 'sistema', name: 'Sistema', desc: 'La del dispositivo' },
+  { id: 'redondeada', name: 'Redondeada', desc: 'Nunito, mas amable' },
+  { id: 'serif', name: 'Serif', desc: 'Elegante en títulos' },
+]
+const FONT_KEY = 'octostream_appearance_font'
+export function getFont() {
+  const v = getItemSync(FONT_KEY)
+  return FONTS.some(f => f.id === v) ? v : 'inter'
+}
+export function setFont(id) {
+  setItemSync(FONT_KEY, id)
+  applyFont()
+  window.dispatchEvent(new CustomEvent('octostream-appearance'))
+}
+export function applyFont() {
+  const id = getFont()
+  if (id === 'inter') delete document.documentElement.dataset.font
+  else document.documentElement.dataset.font = id
+}
+
+// ---- Radio de bordes ----
+export const RADII = [
+  { id: 'normal', name: 'Normal' },
+  { id: 'redondeado', name: 'Redondeado' },
+  { id: 'cuadrado', name: 'Cuadrado' },
+]
+const RADIUS_KEY = 'octostream_appearance_radius'
+export function getRadius() {
+  const v = getItemSync(RADIUS_KEY)
+  return RADII.some(r => r.id === v) ? v : 'normal'
+}
+export function setRadius(id) {
+  setItemSync(RADIUS_KEY, id)
+  applyRadius()
+  window.dispatchEvent(new CustomEvent('octostream-appearance'))
+}
+export function applyRadius() {
+  const id = getRadius()
+  if (id === 'normal') delete document.documentElement.dataset.radius
+  else document.documentElement.dataset.radius = id
+}
+
+// ---- Barra de navegacion y arranque ----
+const NAV_LAYOUT_KEY = 'octostream_nav_layout'
+export function getNavLayout() {
+  try {
+    const v = JSON.parse(getItemSync(NAV_LAYOUT_KEY) || '{}') || {}
+    return { order: v.order || [], hidden: v.hidden || [], startPage: v.startPage || '/' }
+  } catch {
+    return { order: [], hidden: [], startPage: '/' }
+  }
+}
+export function setNavLayout(next) {
+  setItemSync(NAV_LAYOUT_KEY, JSON.stringify(next))
   window.dispatchEvent(new CustomEvent('octostream-appearance'))
 }
 

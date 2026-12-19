@@ -13,6 +13,7 @@ import LogoLoader from './components/LogoLoader.jsx'
 import { ToastHost } from './components/ui/Toast.jsx'
 import { useStore } from './store/useStore.js'
 import { isAndroidNative, isElectron } from './utils/platform.js'
+import { getNavLayout } from './utils/appearance.js'
 import { initTvNavigation, refocusAfterPageChange, isPlayerOpen, getPlayerClosedAt } from './utils/tvNavigation.js'
 import { CloudProxy } from './utils/cloudProxy.js'
 import { refreshWarpStatus, resetWarpReady, subscribeWarpStatus, startNetWatchdog } from './utils/warpStatus.js'
@@ -107,6 +108,16 @@ export default function App() {
   const initPlugins = useStore(s => s.initPlugins)
   const location = useLocation()
   const navigate = useNavigate()
+  const bootRedirectDone = useRef(false)
+  useEffect(() => {
+    if (bootRedirectDone.current) return
+    bootRedirectDone.current = true
+    const start = getNavLayout().startPage
+    if (start && start !== '/' && location.pathname === '/') {
+      navigate(start, { replace: true })
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
   const { active: screensaverActive, dismiss: dismissScreensaver } = useIdleScreensaver()
   const locationPathRef = useRef(location.pathname)
   const locationKeyRef = useRef(location.key)
