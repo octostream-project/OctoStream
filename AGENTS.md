@@ -1249,3 +1249,15 @@ controles ya existentes:
   Acepta X.Y o X.Y.Z. ump-version.mjs queda solo para el version.json final.
 - checkForUpdate lleva cache-buster (?t=) porque raw.githubusercontent
   (Fastly) cachea version.json varios minutos tras cada push.
+﻿
+## Apariencia (dic/2026, modelo cinelite.st)
+
+- `src/utils/appearance.js`: tema de portada + fondo + toggle + intensidad en
+  localStorage, con evento `octostream-appearance` para re-render al instante.
+- Temas de Home: clasico (filas), destacado (`HomeHero.jsx` — hero backdrop
+  estilo Marquee), rejilla (parrilla densa). Solo afectan a la vista "Todas".
+- Fondos CSS generativos (sin imagenes): la capa vive en `AppBackground.jsx`
+  fija en z-index -1 — el contenedor raiz de App.jsx NO debe pintar bg-dark-950
+  o la tapa (el color base lo da body en index.css). Animados pausados con
+  pestaña oculta y prefers-reduced-motion. Las miniaturas del picker reutilizan
+  las clases `app-bg-*` a tamaño mini.
