@@ -45,6 +45,15 @@ function BottomNav() {
   }
   const hiddenSet = new Set(navLayout.hidden)
   visibleItems = visibleItems.filter(i => i.to === '/' || i.to === '/settings' || !hiddenSet.has(i.to))
+  // Inicio siempre el primero y Ajustes el ultimo: no participan en el
+  // orden configurable, pero sin esto acababan al final al reordenar.
+  const home = visibleItems.find(i => i.to === '/')
+  const settings = visibleItems.find(i => i.to === '/settings')
+  visibleItems = [
+    ...(home ? [home] : []),
+    ...visibleItems.filter(i => i !== home && i !== settings),
+    ...(settings ? [settings] : []),
+  ]
 
   return (
     <nav
