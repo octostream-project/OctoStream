@@ -1239,3 +1239,13 @@ controles ya existentes:
 - OJO con `bump-version.mjs`: el versionCode son los dígitos concatenados
   ("2.13" → 213). Para versiones de dos componentes hay que fijar el code
   manualmente (21300) o pasar "2.13.0" — si no, el updater vería un downgrade.
+
+## Versionado (lección dic/2026)
+
+- La fuente de verdad de la versión es package.json — prepare-android.mjs
+  deriva versionCode (mayor*10000+menor*100+parche) y versionName y los
+  ESCREBE en ndroid/app/build.gradle en cada build, machacando cualquier
+  edición manual del gradle. Para subir versión: editar package.json y ya.
+  Acepta X.Y o X.Y.Z. ump-version.mjs queda solo para el version.json final.
+- checkForUpdate lleva cache-buster (?t=) porque raw.githubusercontent
+  (Fastly) cachea version.json varios minutos tras cada push.
