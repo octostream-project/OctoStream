@@ -111,6 +111,14 @@
             android:textSize="13sp"
             android:textStyle="bold" />
 
+        <!-- Duración pegada a la posición estilo flystream ("0:13 / 2:21:39") -->
+        <TextView
+            android:id="@+id/octo_duration"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:textColor="#B3FFFFFF"
+            android:textSize="13sp" />
+
         <!-- Delta acumulado del seek: "+1:20" mientras se adelanta/retrocede -->
         <TextView
             android:id="@+id/octo_seek_delta"
@@ -127,23 +135,25 @@
             android:layout_weight="1" />
 
         <TextView
-            android:id="@+id/octo_duration"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:textColor="#B3FFFFFF"
-            android:textSize="13sp" />
-
-        <TextView
             android:id="@+id/octo_epg_end"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:textColor="#B3FFFFFF"
             android:textSize="13sp" />
+
+        <!-- Hora de finalización estimada estilo flystream: "Termina 21:02" -->
+        <TextView
+            android:id="@+id/octo_ends_at"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:textColor="#99FFFFFF"
+            android:textSize="12sp" />
     </LinearLayout>
 
     <!-- Seek de progreso (solo VOD; en directo se oculta). Alto fijo para que
          el scaleY de foco no deforme el layout. -->
-    <SeekBar
+    <com.octostream.exoplayer.MarkedSeekBar
         android:id="@+id/octo_seek"
         android:layout_width="match_parent"
         android:layout_height="20dp"
@@ -191,12 +201,16 @@
             android:src="@drawable/ic_episodes"
             android:visibility="gone" />
 
+        <!-- Transporte estilo flystream: rew/play/ffwd viven en el cluster
+             central de la pantalla, no en la fila. Se mantienen aquí ocultos
+             para conservar ids/cableado existente. -->
         <ImageButton
             android:id="@+id/octo_rew"
             android:layout_width="48dp"
             android:layout_height="48dp"
             android:background="@android:color/transparent"
             android:contentDescription="Retroceder"
+            android:visibility="gone"
             android:src="@drawable/exo_styled_controls_rewind" />
 
         <ImageButton
@@ -209,6 +223,7 @@
             android:contentDescription="Reproducir o pausar"
             android:scaleType="fitCenter"
             android:padding="10dp"
+            android:visibility="gone"
             android:src="@drawable/exo_styled_controls_play" />
 
         <ImageButton
@@ -217,8 +232,10 @@
             android:layout_height="48dp"
             android:background="@android:color/transparent"
             android:contentDescription="Avanzar"
+            android:visibility="gone"
             android:src="@drawable/exo_styled_controls_fastforward" />
 
+        <!-- Stop: solo en el menú de ajustes ("Finalizar reproducción"). -->
         <ImageButton
             android:id="@+id/octo_stop"
             android:layout_width="40dp"
@@ -226,18 +243,21 @@
             android:layout_marginStart="8dp"
             android:background="@android:color/transparent"
             android:contentDescription="Finalizar reproducción"
+            android:visibility="gone"
             android:src="@drawable/ic_stop_square" />
 
         <Space
             android:layout_width="16dp"
             android:layout_height="1dp" />
 
+        <!-- Volumen: solo en el menú de ajustes (abre el slider popup). -->
         <ImageButton
             android:id="@+id/octo_volume"
             android:layout_width="44dp"
             android:layout_height="44dp"
             android:background="@android:color/transparent"
             android:contentDescription="Volumen"
+            android:visibility="gone"
             android:src="@android:drawable/ic_lock_silent_mode_off" />
 
         <LinearLayout
@@ -259,12 +279,14 @@
                 android:contentDescription="Volumen" />
         </LinearLayout>
 
+        <!-- Brillo: solo en el menú de ajustes. -->
         <ImageButton
             android:id="@+id/octo_brightness"
             android:layout_width="44dp"
             android:layout_height="44dp"
             android:background="@android:color/transparent"
             android:contentDescription="Brillo"
+            android:visibility="gone"
             android:src="@drawable/ic_brightness" />
 
         <LinearLayout
@@ -290,14 +312,15 @@
             android:layout_width="12dp"
             android:layout_height="1dp" />
 
-        <!-- El amplificador permanece en la fila para acceder al ajuste
-             de ganancia directamente con el mando. -->
+        <!-- Amplificador: solo en el menú de ajustes (fila "Amplificador
+             de volumen") — la fila queda limpia estilo flystream. -->
         <ImageButton
             android:id="@+id/octo_boost"
             android:layout_width="44dp"
             android:layout_height="44dp"
             android:background="@android:color/transparent"
             android:contentDescription="Amplificador de volumen"
+            android:visibility="gone"
             android:src="@drawable/ic_volume_boost" />
 
         <LinearLayout
@@ -334,12 +357,14 @@
             android:layout_width="16dp"
             android:layout_height="1dp" />
 
+        <!-- Subtítulos: solo en el menú de ajustes (tile "Subtítulos"). -->
         <ImageButton
             android:id="@+id/octo_subtitle"
             android:layout_width="48dp"
             android:layout_height="48dp"
             android:background="@android:color/transparent"
             android:contentDescription="Subtítulos"
+            android:visibility="gone"
             android:src="@drawable/exo_styled_controls_subtitle_on" />
 
         <TextView
@@ -396,6 +421,7 @@
             android:contentDescription="Ajustes de reproducción"
             android:src="@drawable/ic_settings" />
 
+        <!-- Temporizador: solo en el menú de ajustes. -->
         <ImageButton
             android:id="@+id/octo_sleep"
             android:layout_width="44dp"
@@ -405,8 +431,10 @@
             android:contentDescription="Temporizador de apagado"
             android:clickable="true"
             android:focusable="true"
+            android:visibility="gone"
             android:src="@drawable/ic_sleep" />
 
+        <!-- Cast: permanece en la fila, junto al engranaje de ajustes. -->
         <ImageButton
             android:id="@+id/octo_cast"
             android:layout_width="44dp"
@@ -419,6 +447,7 @@
             android:focusableInTouchMode="true"
             android:src="@drawable/ic_cast" />
 
+        <!-- PiP: eliminado por petición del usuario. -->
         <ImageButton
             android:id="@+id/octo_pip"
             android:layout_width="44dp"
@@ -429,6 +458,7 @@
             android:clickable="true"
             android:focusable="true"
             android:focusableInTouchMode="true"
+            android:visibility="gone"
             android:src="@drawable/ic_pip" />
 
         <ImageButton

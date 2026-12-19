@@ -1,0 +1,139 @@
+﻿// Cinezo (cinezo.st) — agregador de embeds por TMDB id (peliculas, tv,
+// seccion /kdrama). Anti-bot de cookie+reload trivial: basta enviar la
+// cookie czh que la propia pagina de challenge fija. Next.js SPA para
+// search (client-side, no scrapeable) pero home/movies/kdrama server-
+// rendered con tarjetas completas. Integracion:
+//
+//   catalogo  /movies y /kdrama — <a aria-label="Titulo" href="/movie|tv/{tmdbId}">
+//             con rating/year en el markup
+//   meta tv   pagina /tv/{id} — el payload RSC trae "episode_count":N por
+//             season junto al nombre "Season N"
+//   streams   /watch/movie/{id} o /watch/tv/{id} llevan iframe
+//             player.cinezo.live/embed/movie/{id} | /embed/tv/{id}/{s}/{e}
+//             — se emite como embed WebView (el player es JS-ofuscado,
+//             devuelve 403 sin referer de cinezo.st)
+//
+//   SIN busqueda server-side (SPA client-side) — solo catalogo.
+
+import { CONTENT_TYPES } from '../../../base.js'
+import { fetchHtml } from '../http.js'
+
+const HOST = 'https://cinezo.st'
+const PLAYER = 'https://player.cinezo.live'
+
+// la cookie anti-bot la fija el propio challenge; si rota basta con
+// re-leerla — el formato es estable (czh=hex)
+const CZ_HEADERS = { Cookie: 'czh=1a2655a2ca' }
+
+async function czFetch(url, signal) {
+  const html = await fetchHtml(url, signal, CZ_HEADERS)
+  // si el challenge cambio la cookie, extraerla del propio challenge y reintentar
+  if (html && html.length < 3000 && html.includes('document.cookie')) {
+    const k = html.match(/var k = "(czh=[a-f0-9]+)"/)?.[1]
+    if (k) return fetchHtml(url, signal, { Cookie: k })
+  }
+  return html
+}
+
+function parseCards(html) {
+  const items = []
+  const seen = new Set()
+  const re = /<a aria-label="([^"]+)" class="[^"]*" href="\/(movie|tv)\/(\d+)">/gi
+  let m
+  while ((m = re.exec(html))) {
+    const [, title, kind, tmdbId] = m
+    if (seen.has(tmdbId)) continue
+    seen.add(tmdbId)
+    const isMovie = kind === 'movie'
+    items.push({
+      id: `cinezo:${isMovie ? 'movie' : 'tv'}:${tmdbId}`,
+      type: isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.SERIES,
+      name: title,
+      title,
+      pluginId: 'plurtasko',
+    })
+  }
+  return items
+}
+
+export const cinezo = {
+  id: 'cinezo',
+  name: 'Cinezo',
+  defaultLang: 'VOSE',
+  types: [CONTENT_TYPES.MOVIE, CONTENT_TYPES.SERIES],
+  host: HOST,
+  catalogs: [
+    { id: 'cinezo-movies', name: 'Cinezo: Películas', type: CONTENT_TYPES.MOVIE },
+    { id: 'cinezo-kdrama', name: 'Cinezo: KDrama', type: CONTENT_TYPES.SERIES },
+  ],
+
+  async getCatalog({ id, skip = 0, top = 50, signal }) {
+    const url = id === 'cinezo-kdrama' ? `${HOST}/kdrama` : `${HOST}/movies`
+    const html = await czFetch(url, signal)
+    if (!html) return []
+    return parseCards(html).slice(skip, skip + top)
+  },
+
+  async search() {
+    // search es SPA client-side sin endpoints server-side — sin soporte
+    return []
+  },
+
+  async getMeta({ id, signal }) {
+    const m = String(id).match(/^cinezo:(movie|tv):(\d+)$/)
+    if (!m) return null
+    const [, kind, tmdbId] = m
+    if (kind === 'movie') return { id, type: CONTENT_TYPES.MOVIE, pluginId: 'plurtasko' }
+    const html = await czFetch(`${HOST}/tv/${tmdbId}`, signal)
+    const meta = { id, type: CONTENT_TYPES.SERIES, pluginId: 'plurtasko', episodes: [] }
+    if (!html) return meta
+    // RSC payload: episode_count\":N ... name\":\"Season M — pares por orden
+    const seasons = []
+    const re = /episode_count\\":(\d+)[\s\S]{0,200}?name\\":\\"Season (\d+)\\"/g
+    let sM
+    while ((sM = re.exec(html))) {
+      seasons.push({ count: parseInt(sM[1], 10), num: parseInt(sM[2], 10) })
+    }
+    // fallback orden inverso (name antes que count)
+    if (!seasons.length) {
+      const re2 = /Season (\d+)\\"[\s\S]{0,300}?episode_count\\":(\d+)/g
+      while ((sM = re2.exec(html))) {
+        seasons.push({ num: parseInt(sM[1], 10), count: parseInt(sM[2], 10) })
+      }
+    }
+    const episodes = []
+    for (const s of seasons) {
+      if (!s.num || !s.count || s.count > 200) continue
+      for (let e = 1; e <= s.count; e++) {
+        episodes.push({
+          id: `cinezo:tv:${tmdbId}:${s.num}x${e}`,
+          name: `T${s.num} E${e}`,
+          season: s.num,
+          episode: e,
+        })
+      }
+    }
+    meta.episodes = episodes
+    return meta
+  },
+
+  async getStreams({ id }) {
+    const raw = String(id)
+    let embedUrl = null
+    let m = raw.match(/^cinezo:movie:(\d+)$/)
+    if (m) embedUrl = `${PLAYER}/embed/movie/${m[1]}`
+    else {
+      m = raw.match(/^cinezo:tv:(\d+):(\d+)x(\d+)$/)
+      if (m) embedUrl = `${PLAYER}/embed/tv/${m[1]}/${m[2]}/${m[3]}`
+    }
+    if (!embedUrl) return []
+    return [{
+      name: 'Cinezo (embed)',
+      url: embedUrl,
+      streamType: 'embed',
+      server: 'cinezo',
+      pluginName: 'Cinezo',
+      pluginId: 'plurtasko',
+    }]
+  },
+}

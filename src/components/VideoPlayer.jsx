@@ -20,7 +20,7 @@ import { resolveEmbed as resolveEmbedJs } from '../plugins/bundled/plurtasko/res
 import { pluginManager } from '../plugins/manager.js'
 import { ExoPlayer } from '@octostream/exo-player'
 import { useStore } from '../store/useStore.js'
-import { addBookmark, mediaKeyFor } from '../utils/bookmarks.js'
+import { addBookmark, getBookmarks, mediaKeyFor } from '../utils/bookmarks.js'
 import { playbackHelpForError, sanitizePlaybackError } from '../utils/playbackDiagnostics.js'
 import { X, ExternalLink, Captions, Bookmark } from 'lucide-react'
 import CastIcon from './CastIcon.jsx'
@@ -598,6 +598,10 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
               headers,
               mode: mode === 'live' ? 'live' : 'vod',
               onZap: onZapChannel,
+              // Misma clave que saveBookmarkAtCurrentPos: sin meta la URL
+              // del enlace original (no la resuelta) es la clave estable.
+              bookmarks: getBookmarks(
+                mediaKeyFor(meta) || `url|${stream.url}`).map(b => b.t),
             }, onEmbedState).then(() => setResolvingEmbed(false)).catch(e => {
               console.warn('[Player] playStream after headless resolve failed:', e?.message)
               openVisibleEmbed()
@@ -927,6 +931,9 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
         seasons: meta?.seasonsList?.length
           ? meta.seasonsList.map(s => s.seasonNumber).filter(n => n > 0)
           : null,
+        // Marcadores guardados del medio → puntos en la seekbar nativa.
+        // Sin meta (enlaces directos) la clave es la propia URL del stream.
+        bookmarks: getBookmarks(mediaKeyFor(meta) || (stream?.url ? `url|${stream.url}` : '')).map(b => b.t),
         onEpisodeSelect: (ev) => {
           // El panel puede estar mostrando otra temporada — buscar el ep por
           // índice en la lista QUE EL PANEL tiene, no en la prop episodes.
@@ -1641,7 +1648,8 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
   const saveBookmarkAtCurrentPos = useCallback((posMs = null) => {
     if (mode === 'live') return false
     const m = currentMetaRef.current || meta
-    const key = mediaKeyFor(m)
+    // Enlaces directos/guardados no traen meta — la URL es la clave estable.
+    const key = mediaKeyFor(m) || (stream?.url ? `url|${stream.url}` : '')
     if (!key) return false
     const t = posMs != null ? posMs / 1000 : currentTimeRef.current
     return !!addBookmark(key, {

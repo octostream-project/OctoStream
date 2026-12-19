@@ -120,6 +120,73 @@ OctoStream: media center multiplataforma (web, Electron, Android) con sistema de
   verpelis solo publica streams en películas (episodios = embed_url:null
   del servidor, comprobado en muestra de 10). Sonda:
   `LIVE=1 npx vitest run src/plugins/bundled/plurtasko/_liveNew.test.js`.
+- Tanda FMHY segunda oleada (dic/2026) — canales `dramahood.js`,
+  `pelisforte.js`, `cinezo.js`:
+  - `dramahood` (dramahood.mom): clon dramacool sub ingles. WP REST
+    abierto (`/wp-json/wp/v2/posts?search=`) para busqueda; episodios
+    cross-linked en cualquier pagina de episodio; player unico vidnest
+    (SPA Next.js multi-fuente — embed WebView). El search AJAX del tema
+    carga por JS — usar WP REST, no `/?s=`.
+  - `pelisforte` (www2.pelisforte.se): tema torofilm, home señuelo — el
+    sitio real arranca en `/portal003/`. Players por idioma: divs #ln0
+    latino/ln1 castellano/ln2 sub con `<a href="#options-N">` +
+    `span.server`; el iframe de options-N es mp4.nu/?h={hash} click-gate,
+    pero `mp4.nu/r.php?h={hash}` devuelve 302 directo al embed real
+    (vidara…) — se emite r.php como embed y la redireccion ocurre sola
+    en el WebView. OJO: parsear los grupos lnN por posiciones, no por
+    regex acotada en caracteres (falla cuando hay un solo idioma).
+    Series en `/serie/{slug}`, episodios `/episodio/{slug}-{S}x{E}`.
+    crisanimex descartado: enlaces de descarga mediafire/mp4upload
+    protegidos, cero streaming.
+  - `cinezo` (cinezo.st): agregador embeds por TMDB id con /kdrama.
+    Anti-bot cookie+reload trivial (`czh=hex` — la fija el propio
+    challenge, releerla si rota). Search es SPA client-side — canal
+    solo de catalogo. Meta tv: `episode_count` por season en el payload
+    RSC de Next. Streams: player.cinezo.live/embed/movie|tv/{id}/{s}/{e}
+    (403 sin referer — embed WebView).
+- DixMax APK 2.4.1 decompilada (dic/2026) — NO es scrapeable:
+  backend propio crowdsourced (los enlaces los suben usuarios, campo
+  `autor_name`), no scrapea otras webs. API `{host}/api/v1/get/` con
+  endpoints `ficha|links|search|episodes/a24ff7acd3804c205ff06d45/`
+  (api key estatica compartida) + login con sid obligatorio.
+  Host vivo dictado por Firebase Firestore collection `endpoint`
+  (proyecto dixmax-270f5, api key en strings.xml de la apk); fallback
+  hardcoded dixmax.co ya NXDOMAIN. El doc actual apunta a google.com:
+  kill-switch — la v2.4.1 esta muerta server-side ("soporte version
+  antigua llego a su fin", Telegram @dixmaxappsoficial). La extraccion
+  de streams la hace una app compañera aparte (com.asizesoft.pvp.android)
+  que no va en la APK. Enlaces cifrados que se abren via dixmax.cc/rl/?c=.
+  Conclusion: integracion inviable sin cuenta registrada + reverse
+  de la version nueva + extractor externo — descartada definitivamente.
+- Tanda FMHY 2ª parte dic/2026 — canales `subtituladas.js` y `kisskh.js`:
+  - `subtituladas` (subtituladas.com): DooPlay puro via factory
+    (paths movies=`pelicula`), contenido VOSE subtitulado castellano.
+    Solo peliculas — /series/ y /tvshows/ existen pero vacias.
+    Live test 3/3: `LIVE=1 npx vitest run src/plugins/bundled/plurtasko/channels/subtituladas.live.test.js`
+  - `kisskh` (kisskh.co): EL grande de doramas sub ingles (kdrama/jdrama/
+    cdrama+anime). SPA Angular pero API JSON abierta en /api/DramaList/:
+    `MostView?ispc=true&c=N` (20/pag, el param es c no page), `LastUpdate`,
+    `Search?q=`, `Drama/{id}` (episodes[] {id,number,sub}). Streams: el
+    endpoint Episode/{id}.png exige kkey de fingerprint AES client-side —
+    ni kisskh-dl (debakarr) lo revirtio, usa playwright. Se emite la watch
+    page `/Drama/{slug}/Episode-{N}?id={dramaId}&ep={epId}&page=0&pageSize=100`
+    (slug cosmetico, valen los params) como embed WebView; el video final
+    es mp4/m3u8 directo en CDN videodelivery (.top/.shop) sniffeable.
+    Subtitulos EN via /api/Sub/{epId}?kkey= — AES key 8056483646328763
+    iv 6852612370185273 (99% titulos, kisskh-dl) por si algun dia se
+    quieren bajar para traducir con IA.
+  - Descartados en la sonda (no reintentar): cinubo (login-wall),
+    vysetv.cc (es una app, no web), fukou-da (foro SMF), zonaleros/
+    seireshd/relampagomovies (Cloudflare 403 incluso por tunel WARP),
+    mirandopeliculas (NXDOMAIN), retrocanal/ivanime/az-animex/daemonanime/
+    cine24h/latinomegahd/japanpaw/hackstore/descargasdd (DDL Mega/Mediafire/
+    Drive/1fichier — mismo motivo que dw-anime/sphinxanime), myasiantv
+    (challenge JWT js en cada carga), dramacool.com.tr → ww5 mirror vivo
+    pero contenido ya cubierto por dramahood.
+  - 1fichier definitivamente muerto como fuente (sonda de 3 proyectos
+    bypass): detecta IPs profesionales/proxy/VPN y exige CDN credits;
+    los proxies publicos que rotan esas tools son justo lo que bloquea.
+    Unica via real: debrid (AllDebrid/Real-Debrid lo soportan).
 - Tanda FMHY dic/2026 — canales nuevos `lamovie.js` y `tubepelis.js`:
   - `lamovie` (lamovie.org): SPA React pero con API JSON propia abierta
     (`window.siteConfig.fastApi` = `/wp-api/v1`). Endpoints: `search?q=`,
@@ -139,11 +206,173 @@ OctoStream: media center multiplataforma (web, Electron, Android) con sistema de
     `tiodonghua.lat` (episodios vacios en el payload — contenido locked
     en Google Drive, es de descargas no streaming), `dw-anime` (posts de
     descarga con protector disentes.com tipo soralink — cadena JS cara),
-    `sphinxanime` (Mega/Drive), `dramahood.mom` (clon dramacool sub ingles),
-    `pelisforte.se`/`crisanimex`/`cinezo.st` (bloqueados por el ISP —
-    "Pagina prohibida" de la CPI; analizar solo via tunel WARP o proxy).
+    `sphinxanime` (Mega/Drive), `crisanimex` ("Anime x MEGA x MediaFire" —
+    enlaces protegidos de descarga, cero streaming).
     Ninguno de los candidatos FMHY es DooPlay real — cada uno lleva tema
     propio o ni siquiera WordPress, y WP REST esta capado en todos.
+- Tanda FMHY dic/2026 (2a parte, a peticion del usuario) — `dramahood.js`,
+  `pelisforte.js`, `cinezo.js` (los dos ultimos DNS-bloqueados por el ISP:
+  analisis via WARP-en-PC o tunel del Pixel; en produccion pasan por el
+  egress WARP del cloud-proxy):
+  - `dramahood` (dramahood.mom): clon dramacool, doramas/movies/shows SUB
+    INGLES (el usuario lo pidio igualmente). WP REST abierto:
+    `/wp-json/wp/v2/search` + `/posts/{id}` para busqueda/meta. Episodios:
+    pagina propia por episodio con iframe `vidnest.fun/tv/{tmdb}/{s}/{e}`;
+    vidnest es SPA Next.js — se emite como embed/WebView.
+  - `pelisforte` (www2.pelisforte.se — OJO: la home raiz es portal señuelo,
+    el sitio real vive bajo `/portal003/`; las rutas de contenido
+    `/pelicula/{slug}` y `/episodio/{slug}-{s}x{e}` cuelgan de la raiz).
+    Players server-rendered: iframes `mp4.nu/?h={b64}` por `#options-N`;
+    tabs de idioma `<span tab="lnN">` (Latino/Castellano/Subtitulado) mapean
+    a grupos `<div id="lnN">` con etiquetas `<span class="server">`.
+    Cadena: mp4.nu click-gate → `r.php?h=` → 302 directo al hoster
+    (vidara.to etc.) — se emiten las URLs `r.php` como embed WebView sin
+    resolver. parsePlayers va por posiciones (un capture de ventana fija
+    truncaba paginas de un solo idioma).
+  - `cinezo` (cinezo.st): anti-bot cookie `czh=1a2655a2ca` + reload —
+    bypass mandando la cookie en extraHeaders de fetchHtml. Agregador por
+    TMDB id: `/movie/{tmdb}`, `/watch/tv/{tmdb}/{s}/{e}` con embed
+    `player.cinezo.live/embed/...` (JS-ofuscado → embed WebView). Seasons/
+    episode_count parseables del payload RSC (`episode_count":N` en
+    `self.__next_f`). Tiene seccion /kdrama.
+  - BUG FIX plurtasko `index.js`: el filtro de candidatos para movie/series
+    excluia TODO canal que declarara ANIME en types — lamovie (movies+series
+    +anime+novelas) nunca participaba en busquedas de peliculas/series.
+    Ahora solo se excluyen canales anime-centricos (types ⊆ {ANIME,DORAMA}).
+- Plano fallback psiphon (dic/2026) — cuando TODA la cadena WARP
+  (masque/h2/mim/gool) falla, CloudProxyPlugin levanta psiphon-tunnel-core
+  como ultimo egress. Mismo modelo userspace y MISMOS puertos 1819/1820,
+  asi que ProxyController/isSocksProxyUp/reporte a JS no cambian.
+  Verificado end-to-end en Pixel: tunel en ~3s y trafico real por el proxy.
+  - Binario: compilado de Psiphon-Labs/psiphon-tunnel-core (ConsoleClient)
+    con Go 1.26.11, `GOOS=android GOARCH=arm64 CGO_ENABLED=0 -ldflags="-s -w"`
+    (23MB), a `jniLibs/arm64-v8a/libpsiphon.so`. SOLO arm64: android/arm y
+    android/amd64 exigen enlazado externo CGO (sin NDK local); en esas ABIs
+    startPsiphon lanza "binary not found" y se comporta como antes.
+    Parches en fuente necesarios (documentados, replicar al actualizar):
+    1. vendor anet v0.0.5 `interface_android.go`: extirpar los
+       `//go:linkname zoneCache net.zoneCache` — la muralla linkname de
+       Go 1.23+ rechaza la referencia y no linka (anet esta abandonado,
+       v0.0.5 es la ultima). Los .update() al cache de zonas IPv6 son
+       prescindibles para un cliente proxy.
+    2. `psiphon/common/parameters/parameters.go`: default de
+       `DNSResolverAlternateServers` a 8.8.8.8/1.1.1.1/9.9.9.9/8.8.4.4 —
+       Android no tiene /etc/resolv.conf y el resolver Go sin CGO no lee
+       net.dns1, sin el parche psiphon no resuelve NADA (verificado).
+  - Config en startPsiphon: canal generico FFFFFFFFFFFFFFFF (el mismo que
+    usa Aether para --handshake-via), server_list publica firmada de
+    Psiphon, protocolos vigentes (los CDN/TAPDANCE/CONJURE ya no existen
+    upstream — los quitan del LimitTunnelProtocols o la config no carga).
+  - `psi-servers.txt` (asset, 1.1MB): 423 server entries extraidas de la
+    server_list firmada — zlib inflate → JSON → el campo `data` ES la
+    lista (hex-lines, NO base64). Arranque sin depender de la descarga
+    remota, que en contexto de app llegaba corrupta al disco ("illegal
+    base64 data at input byte 731", determinista — sospecha: resume
+    download; nunca root-caused porque las embedded lo hacen irrelevante).
+    Para refrescarla: descargar
+    `https://s3.amazonaws.com//psiphon/web/mjr4-p23r-puwl/server_list_compressed`,
+    zlib.inflate → JSON.parse → volcar `data` verbatim al asset.
+  - Deteccion de tunel: el listener sube al instante pero el data-plane
+    solo vive tras `"noticeType":"Tunnels"` con count>=1 (hilo de logs).
+  - OpenVPN quedo descartado como fallback: es imposible en userspace
+    (exige tun/VpnService) y Aether no lo soporta — psiphon es la respuesta
+    que el propio Aether endosa (lo compila en psiphon-build.sh y lo usa
+    para --handshake-via).
+  - BUG FIXES verificados en Pixel (dic/2026, build de test con cadena WARP
+    vaciada para forzar el fallback):
+    1. getStatus miraba solo aetherProcess para processAlive — con psiphon
+       activo reportaba connected=false permanente aunque el tunel pasara
+       trafico. Ahora mira psiphonProcess cuando psiphonActive.
+    2. killAetherProcess (onTaskRemoved del guardian) no mataba el proceso
+       psiphon — huerfano vivo tras cerrar la app.
+    Verificacion e2e en la app: connected:true protocol:psiphon, scraping
+    de canales por el tunel (fuentes vidhide/voe/streamwish listadas en
+    ficha), HLS real reproducido en ExoPlayer (test-streams mux) con
+    conexiones ESTABLISHED al 1820 en netstat. ~5 Mbps throughput
+    (speed.cloudflare.com) — suficiente para 1080p. Salidas psiphon rotan
+    solas (visto ES/MAD y GB/LHR en la misma sesion). OJO: voe/vidhide
+    fallaban igual por el tunel que en directo — hosters caidos, no culpa
+    del plano (el embed de vidhidepre daba el mismo 301 en ambos).
+- Pipeline plurtasko — lección clave (dic/2026): los items de search
+  DEBEN emitir `url` — sin ella `if (!match || !match.url) return` descarta
+  el match en silencio y el canal nunca aporta streams en fichas TMDB aunque
+  busque perfecto. Además: para que un canal de doramas participe en fichas
+  TMDB de series asiáticas debe declarar SERIES en types (el filtro dorama
+  exige types.includes(SERIES) && !ANIME) — DORAMA solo no basta. kisskh y
+  dramahood corregidos con ambos fixes; verificado end-to-end en Pixel:
+  Revenged Love E1 → embed WebView kisskh computa el kkey → sniffa
+  hls.cdnvideo11.shop/.../Ep1_index.m3u8 → reproducción real en ExoPlayer.
+- Canal kissasian (dic/2026) — kissasian.com.gr, rebuild WordPress del
+  kissasian clásico (kdrama/cdrama/jdrama sub EN). Lo mejor de la tanda FMHY:
+  streams HLS DIRECTOS sin WebView ni crypto — la página de episodio lleva
+  `player_embed.php?episode={numId}` en catalog.dramavibe.cfd y
+  `player_source.php?episode={numId}` (mismo host, referer del embed)
+  devuelve {"src":m3u8,"list":[mirrors]} en CDN propio (cdn.dramav2.xyz /
+  cdn.drama3.click). Ojo: el `?s=` del tema es decorativo (devuelve el home
+  para cualquier query) — la búsqueda real es la API REST de WP
+  `/wp-json/wp/v2/series?search=`, precisa y con entradas separadas por
+  temporada ("Squid Game Season 3 (2025)"). Las series viven en
+  `/series/{slug}/` pero los episodios son posts raíz
+  `/{slug-con-year}-episode-{N}/` listados en la ficha. Verificado en Pixel:
+  cascada nombre ES → original coreano → inglés funciona, pipeline completo
+  hasta player_source 200.
+  - Descartados de la misma tanda (no reintentar sin motivo): myasiantv.com.bz
+    (parece clon de la misma red pero NO — usa embeds zumivids.com de terceros
+    y las fichas no listan episodios server-side), kissneo.co (episodios por
+    JS, server-rendered pero sin markup de episodios), dramanice.boo (lento/
+    no responde), dramahq/kissbae/asiaflix/dramafren (Cloudflare challenge
+    duro), goplay.su (404 muerto), einthusan (contenido indio, fuera de
+    alcance).
+- Canal cuevana3 (dic/2026) — cuevana3.eu (wv3.cuevana3.eu tras redirect),
+  EL portal grande de peliculas/series en castellano/latino. Next.js SSR
+  SIN Cloudflare challenge — todo el contenido viaja en el JSON
+  `__NEXT_DATA__` de cada pagina, cero JS necesario:
+  - busqueda `/search?q=` → pageProps.movies[] MEZCLA peliculas y series
+    (se distinguen por el prefijo de url.slug: `series/{tmdb}/{name}` vs
+    `movies/{tmdb}/{name}`). Catalogos `/peliculas?page=N` (24/pag, ~800
+    paginas) y `/series` — OJO: el catalogo de series tambien usa la key
+    `movies` en el payload.
+  - ficha `/ver-pelicula/{slug}` → thisMovie con videos.{latino,spanish,
+    english,japanese}[] {cyberlocker,result,quality}; serie `/ver-serie/
+    {slug}` → thisSerie con seasons[] y episodes[] completos (number+slug).
+  - episodio `/episodio/{name}-temporada-{T}-episodio-{E}` → episode.videos
+    mismo esquema. El slug publico es el ULTIMO segmento de url.slug.
+  - streams: entry.result es `player.cuevana3.eu/player.php?h={token}` —
+    pagina intermedia de 10KB que contiene la URL real del hoster
+    (voe.sx/e/, doodstream, streamwish) extraible por regex SIN JS; los
+    hosters los resuelve el motor habitual. Se emiten como embed con lang
+    Lat/Esp/ENG.
+  - validacion por TMDB id: los items llevan `#tmdb-{id}` en la url
+    (fragmento, no llega al servidor) y el canal implementa extractId —
+    validateById confirma el match por id, el tier mas fuerte.
+  - Live test 5/5: `LIVE=1 npx vitest run src/plugins/bundled/plurtasko/channels/cuevana.live.test.js`
+  - Descartados en la misma sonda: ivanime.com (parecia streaming pero es
+    sitio de DESCARGAS — fichas sin episodios/players, links /descargar-*),
+    cinecalidad.to (dominio muerto; ademas ya cubierto como provider torrent
+    via torrentio), zonaleros (dominio en venta en GoDaddy).
+- Re-scan FMHY non-english/español dic/2026 (a peticion del usuario):
+  - LECCION: antes de implementar un canal "nuevo" comprobar si ya existe en
+    plurtasko/channels — pelispedia.is y doramasyt.com YA estaban portados
+    (y siguen vivos, verificados live 4/4 en `originals-verify.live.test.js`);
+    una reescritura descuidada casi los destruye. Restaurados de git.
+  - NUEVO canal `cinecalidad.js` (cinecalidad.am — el dominio .to murio):
+    tema dooplay custom sin CF. Los embeds de hoster van LITERALES en la ficha:
+    `<li class="dooplay_player_option" data-option="https://vimeos.net/embed-…">`
+    — sin ajax ni cifrado; el "server" Trailer/youtube se descarta. Catalogo
+    peliculas = home paginada `/page/N/`; series `/ver-serie/page/N/`;
+    fichas `/ver-pelicula|ver-serie/{slug}/`, episodios `/episodio/{slug}-{S}x{E}/`.
+    Live test 2/2.
+  - Estructuras documentadas por si interesa retomar (sin implementar):
+    pelispedia.is trembed = shell enana con <IFRAME SRC=hoster> en MAYUSCULAS
+    (fastream.to…) — el canal original ya lo cubre; 7movies.la y
+    pelispedia.mov/entrepeliculasyseries.nz (mismo sitio mirror, slugs con
+    hash `#sN-eN`) son SPA Vue/JS-heavy sin players server-side — esfuerzo
+    alto, retorno incierto.
+  - Descartados: cinehdplus/verpeliculasonline/pelisgo/asialiveaction/
+    compucalitv (CF challenge), detodopeliculas (403 pelado), fuegocine
+    (muerto), infinityanime (timeout), streamxhd (deportes — ya cubierto),
+    veranimes/animed23/lacartoons (vivos pero anime/cartoons — la app ya
+    esta saturada de canales de ese tipo).
 - Auditoría plurtasko dic/2026 (sondas `_auditFull.test.js` +
   `_auditSrv.test.js`, `CHANNEL_AUDIT=1` — catalogos/búsqueda/meta/streams
   por canal y resolución real de un embed por servidor):
@@ -596,6 +825,28 @@ OctoStream: media center multiplataforma (web, Electron, Android) con sistema de
   puntos (1 vídeo = 1 punto, solo se ganan viendo anuncios en su app oficial,
   con límites anti-abuso) — inviable como fuente automatizada y más aún con
   cuenta compartida. No reintroducir: la API exige puntos por reproducción.
+
+## Reproductor nativo estilo flystream (dic/2026)
+
+A petición del usuario, el OSD del reproductor nativo (`ExoPlayerPlugin.java`
++ `octo_controls.xml`) copia la forma del player de flystream.net usando los
+controles ya existentes:
+
+- **Botón central de play**: triángulo grande centrado (`centerPlayBtn`,
+  creado programatically en el ensamblado del rootLayout) — visible solo en
+  pausa + controles visibles + STATE_READY. No roba foco D-pad en TV.
+- **"· Termina HH:mm"** (`octo_ends_at` en la fila de tiempos): hora estimada
+  de fin = now + (dur-pos)/velocidad actual — se recalcula en el tick y se
+  ajusta sola si cambia la velocidad. Solo VOD.
+- **Título centrado** en la top bar (flystream lo centra; antes iba a la
+  izquierda junto al botón atrás).
+- **Settings menu reordenado** al orden flystream: Calidad → Subtítulos →
+  Idioma de audio → Velocidad → resto (el case del switch se reordenó
+  acordemente — cuidado al añadir entradas).
+- Lo que flystream tiene y NO se copió (decisión consciente): lock de
+  controles, report-issue, estilos de subtítulo (fuente/color/halo), upload
+  de subs custom, cambio de servidor mid-playback (en OctoStream la
+  selección de fuente vive en la capa JS antes del playback), clip/screenshot.
 
 ## Plugin Offside (deportes, dic/2026)
 

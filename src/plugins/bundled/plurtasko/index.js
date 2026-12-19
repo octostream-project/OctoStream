@@ -54,17 +54,25 @@ import { doramasmp4 } from './channels/doramasmp4.js'
 import { estrenosanime } from './channels/estrenosanime.js'
 import { ennovelas } from './channels/ennovelas.js'
 import { verpelis } from './channels/verpelis.js'
+import { subtituladas } from './channels/subtituladas.js'
+import { kisskh } from './channels/kisskh.js'
+import { kissasian } from './channels/kissasian.js'
+import { cuevana } from './channels/cuevana.js'
+import { cinecalidad } from './channels/cinecalidad.js'
 import { doramasflix } from './channels/doramasflix.js'
 import { seriesdonghua } from './channels/seriesdonghua.js'
 import { mundodonghua } from './channels/mundodonghua.js'
 import { lamovie } from './channels/lamovie.js'
 import { tubepelis } from './channels/tubepelis.js'
+import { dramahood } from './channels/dramahood.js'
+import { pelisforte } from './channels/pelisforte.js'
+import { cinezo } from './channels/cinezo.js'
 import { getItemSync } from '../../../utils/storage.js'
 
 // Registry of all available channels.
 // doramedplay excluido: el sitio pasó a ser 100% VIP (páginas de contenido
 // redirigen a /vip/); catálogo y búsqueda siguen públicos pero no hay streams.
-const CHANNELS = [animegratis, animeflvone, animeyt, monoschinos, pelispedia, pelisplushd, repelishd, animeav1, entrepeliculasyseries, serieskao, flizzmovies, pelisgratishd, gnulatv, seriesyonkissx, doramaexpress, doramasyt, tioanime, jkanime, dontorrent, grantorrent, subtorrents, bloghorror, estrenoscinesaa, cinemitas, pelispanda, magistv24, documaniatv, latanime, repelis28, poseidonhd2, sololatino, doramasmp4, estrenosanime, ennovelas, verpelis, doramasflix, seriesdonghua, mundodonghua, lamovie, tubepelis]
+const CHANNELS = [animegratis, animeflvone, animeyt, monoschinos, pelispedia, pelisplushd, repelishd, animeav1, entrepeliculasyseries, serieskao, flizzmovies, pelisgratishd, gnulatv, seriesyonkissx, doramaexpress, doramasyt, tioanime, jkanime, dontorrent, grantorrent, subtorrents, bloghorror, estrenoscinesaa, cinemitas, pelispanda, magistv24, documaniatv, latanime, repelis28, poseidonhd2, sololatino, doramasmp4, estrenosanime, ennovelas, verpelis, doramasflix, seriesdonghua, mundodonghua, lamovie, tubepelis, dramahood, pelisforte, cinezo, subtituladas, kisskh, kissasian, cuevana, cinecalidad]
 
 // Canales caídos (auditoría feb/2026): fuera del registro activo para que no
 // consuman tiempo de búsqueda ni devuelvan errores al usuario. Se conserva el
@@ -1136,11 +1144,14 @@ export const plurtaskoFactory = (config) => {
           )
           console.log(`[Plurtasko] Dorama search → ${candidates.length} series channels`)
         } else {
-          // Movie o Series normal: excluir canales que soportan anime
+          // Movie o Series normal: excluir solo canales centrados en anime/dorama.
+          // Un canal generalista que también publica anime (lamovie) sí debe
+          // participar en búsquedas de películas/series.
+          const isAnimeCentric = (ch) => ch.types.every(t => t === CONTENT_TYPES.ANIME || t === CONTENT_TYPES.DORAMA)
           candidates = activeChannels().filter(ch =>
-            ch.types.includes(type) && !ch.types.includes(CONTENT_TYPES.ANIME)
+            ch.types.includes(type) && !isAnimeCentric(ch)
           )
-          console.log(`[Plurtasko] ${type} search → ${candidates.length} channels (anime excluded)`)
+          console.log(`[Plurtasko] ${type} search → ${candidates.length} channels (anime-centric excluded)`)
         }
 
 
