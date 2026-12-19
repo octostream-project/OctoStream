@@ -27,8 +27,14 @@ export async function checkForUpdate({ manifestUrl = UPDATE_MANIFEST_URL, force 
   if (lastCheck && Date.now() - lastCheck < 60 * 60 * 1000) return null
   lastCheck = Date.now()
   try {
+    // Cache-buster: raw.githubusercontent.com va detrás de Fastly con varios
+    // minutos de caché — tras publicar una release el CDN seguía sirviendo el
+    // manifiesto viejo y la app decía "ya estás en la última" con la nueva
+    // ya subida. El query param no altera el archivo servido pero sí la clave
+    // de caché del CDN.
+    const bustedUrl = `${manifestUrl}${manifestUrl.includes('?') ? '&' : '?'}t=${Date.now()}`
     const [manifest, app] = await Promise.all([
-      httpGetJson(manifestUrl, { Accept: 'application/json' }),
+      httpGetJson(bustedUrl, { Accept: 'application/json' }),
       AppUpdater.getAppVersion(),
     ])
     if (!manifest || !app) return null

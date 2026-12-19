@@ -4,9 +4,9 @@ import { join, resolve } from 'node:path'
 const root = resolve(process.argv[2] || process.cwd())
 const app = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
 const version = app.version
-const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(version)
+const match = /^(\d+)\.(\d+)(?:\.(\d+))?$/.exec(version)
 if (!match) throw new Error(`Expected numeric Android version, got ${version}`)
-const versionCode = Number(match[1]) * 10000 + Number(match[2]) * 100 + Number(match[3])
+const versionCode = Number(match[1]) * 10000 + Number(match[2]) * 100 + Number(match[3] || 0)
 const androidDir = join(root, 'android', 'app')
 const gradlePath = join(androidDir, 'build.gradle')
 const manifestPath = join(androidDir, 'src', 'main', 'AndroidManifest.xml')
