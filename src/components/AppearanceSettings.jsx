@@ -47,11 +47,21 @@ function ThemePreview({ id }) {
     )
   }
   if (id === 'rejilla') {
+    // Posters mini de tamano fijo (como las filas de clasico): con aspect-ratio
+    // en columnas de grid se hacian enormes en pantallas anchas y se desbordaban.
+    const cell = { width: '1.1rem', height: '1.65rem' }
     return (
-      <div className="h-full w-full rounded-lg bg-dark-900 p-1.5 grid grid-cols-4 gap-1 content-start">
-        {Array.from({ length: 8 }).map((_, i) => (
-          <span key={i} className="aspect-[2/3] rounded-sm bg-dark-700" />
-        ))}
+      <div className="h-full w-full overflow-hidden rounded-lg bg-dark-900 p-1.5">
+        <div className="flex gap-1 mb-1">
+          {Array.from({ length: 8 }).map((_, i) => (
+            <span key={i} className="flex-none rounded-sm bg-dark-700" style={cell} />
+          ))}
+        </div>
+        <div className="flex gap-1">
+          {Array.from({ length: 8 }).map((_, i) => (
+            <span key={i} className="flex-none rounded-sm bg-dark-700/70" style={cell} />
+          ))}
+        </div>
       </div>
     )
   }
