@@ -246,3 +246,209 @@ body {
   padding: 12px 12px 12px 4px;
   margin: -8px -8px -8px 0;
 }
+﻿
+/* ---- Fondos animados de la app (apariencia estilo cinelite) ----
+   La capa vive fija detrás del contenido; el contenido usa fondos
+   semitransparentes en las cards para que se perciba sin molestar. */
+.app-bg {
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  overflow: hidden;
+  pointer-events: none;
+  background: #020617;
+}
+.app-bg-layer {
+  position: absolute;
+  inset: -10%;
+  transition: opacity 0.4s ease;
+}
+.app-bg-layer[data-paused] *,
+.app-bg-layer[data-paused] {
+  animation-play-state: paused !important;
+}
+
+/* Medianoche: degradado azul profundo estático con viñeta */
+.app-bg-midnight {
+  background:
+    radial-gradient(ellipse 90% 60% at 20% 0%, rgba(49, 46, 129, 0.55), transparent 60%),
+    radial-gradient(ellipse 70% 50% at 90% 100%, rgba(30, 58, 138, 0.4), transparent 60%),
+    linear-gradient(180deg, #0a0f24 0%, #020617 100%);
+}
+
+/* Ánimo: manchas de color grandes que derivan despacio */
+.app-bg-mood {
+  background: #020617;
+}
+.app-bg-mood::before,
+.app-bg-mood::after {
+  content: '';
+  position: absolute;
+  width: 55vmax;
+  height: 55vmax;
+  border-radius: 50%;
+  filter: blur(90px);
+  opacity: 0.5;
+}
+.app-bg-mood::before {
+  background: radial-gradient(circle, #7b5bf5 0%, transparent 70%);
+  top: -15%;
+  left: -10%;
+  animation: mood-drift-a 38s ease-in-out infinite alternate;
+}
+.app-bg-mood::after {
+  background: radial-gradient(circle, #0ea5e9 0%, transparent 70%);
+  bottom: -20%;
+  right: -10%;
+  animation: mood-drift-b 46s ease-in-out infinite alternate;
+}
+@keyframes mood-drift-a {
+  0% { transform: translate(0, 0) scale(1); }
+  100% { transform: translate(18vw, 22vh) scale(1.25); }
+}
+@keyframes mood-drift-b {
+  0% { transform: translate(0, 0) scale(1.1); }
+  100% { transform: translate(-16vw, -18vh) scale(0.9); }
+}
+
+/* Galaxia: estrellas en box-shadow con parpadeo por capas */
+.app-bg-galaxy {
+  background:
+    radial-gradient(ellipse 80% 55% at 60% 20%, rgba(49, 46, 129, 0.35), transparent 65%),
+    linear-gradient(180deg, #05070f 0%, #020617 100%);
+}
+.app-bg-galaxy::before,
+.app-bg-galaxy::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background-repeat: repeat;
+}
+.app-bg-galaxy::before {
+  background-image:
+    radial-gradient(1.5px 1.5px at 25px 35px, rgba(255,255,255,0.9), transparent),
+    radial-gradient(1px 1px at 120px 80px, rgba(255,255,255,0.6), transparent),
+    radial-gradient(1.5px 1.5px at 200px 150px, rgba(255,255,255,0.8), transparent),
+    radial-gradient(1px 1px at 60px 190px, rgba(255,255,255,0.5), transparent),
+    radial-gradient(1px 1px at 160px 30px, rgba(255,255,255,0.7), transparent);
+  background-size: 240px 240px;
+  animation: stars-twinkle 5s ease-in-out infinite alternate;
+}
+.app-bg-galaxy::after {
+  background-image:
+    radial-gradient(1px 1px at 45px 120px, rgba(255,255,255,0.55), transparent),
+    radial-gradient(1.5px 1.5px at 170px 60px, rgba(200,210,255,0.8), transparent),
+    radial-gradient(1px 1px at 90px 210px, rgba(255,255,255,0.45), transparent);
+  background-size: 300px 300px;
+  animation: stars-twinkle 7s ease-in-out infinite alternate-reverse;
+}
+@keyframes stars-twinkle {
+  0% { opacity: 0.35; }
+  100% { opacity: 1; }
+}
+
+/* Seda: bandas diagonales de luz que ondean */
+.app-bg-silk {
+  background: linear-gradient(180deg, #0b0d1a 0%, #020617 100%);
+  overflow: hidden;
+}
+.app-bg-silk::before {
+  content: '';
+  position: absolute;
+  inset: -60%;
+  background: repeating-linear-gradient(
+    115deg,
+    transparent 0px,
+    transparent 90px,
+    rgba(148, 163, 184, 0.06) 140px,
+    rgba(148, 163, 184, 0.12) 190px,
+    rgba(148, 163, 184, 0.06) 240px,
+    transparent 300px
+  );
+  animation: silk-flow 26s linear infinite;
+}
+.app-bg-silk::after {
+  content: '';
+  position: absolute;
+  inset: -60%;
+  background: repeating-linear-gradient(
+    115deg,
+    transparent 0px,
+    transparent 160px,
+    rgba(123, 91, 245, 0.05) 240px,
+    transparent 340px
+  );
+  animation: silk-flow 38s linear infinite reverse;
+}
+@keyframes silk-flow {
+  0% { transform: translateX(-8%) skewX(-4deg); }
+  50% { transform: translateX(6%) skewX(3deg); }
+  100% { transform: translateX(-8%) skewX(-4deg); }
+}
+
+/* Nieve: copos diminutos cayendo en dos capas de velocidad */
+.app-bg-snow {
+  background: linear-gradient(180deg, #070a18 0%, #020617 100%);
+}
+.app-bg-snow::before,
+.app-bg-snow::after {
+  content: '';
+  position: absolute;
+  inset: -100% 0 0 0;
+  background-repeat: repeat;
+}
+.app-bg-snow::before {
+  background-image:
+    radial-gradient(2px 2px at 20px 30px, rgba(255,255,255,0.8), transparent),
+    radial-gradient(1.5px 1.5px at 130px 90px, rgba(255,255,255,0.6), transparent),
+    radial-gradient(2px 2px at 70px 160px, rgba(255,255,255,0.7), transparent),
+    radial-gradient(1.5px 1.5px at 190px 200px, rgba(255,255,255,0.5), transparent);
+  background-size: 220px 220px;
+  animation: snow-fall 14s linear infinite;
+}
+.app-bg-snow::after {
+  background-image:
+    radial-gradient(1px 1px at 60px 50px, rgba(255,255,255,0.5), transparent),
+    radial-gradient(1.5px 1.5px at 160px 140px, rgba(255,255,255,0.65), transparent),
+    radial-gradient(1px 1px at 100px 220px, rgba(255,255,255,0.4), transparent);
+  background-size: 280px 280px;
+  animation: snow-fall 22s linear infinite;
+}
+@keyframes snow-fall {
+  0% { transform: translateY(0); }
+  100% { transform: translateY(50%); }
+}
+
+/* Rayos de luz: haces diagonales suaves que respiran */
+.app-bg-rays {
+  background: linear-gradient(180deg, #090b16 0%, #020617 100%);
+  overflow: hidden;
+}
+.app-bg-rays::before {
+  content: '';
+  position: absolute;
+  inset: -40%;
+  background:
+    linear-gradient(105deg, transparent 42%, rgba(148, 163, 184, 0.10) 48%, rgba(148, 163, 184, 0.02) 55%, transparent 62%),
+    linear-gradient(105deg, transparent 60%, rgba(123, 91, 245, 0.08) 66%, rgba(123, 91, 245, 0.02) 72%, transparent 78%);
+  animation: rays-sweep 20s ease-in-out infinite alternate;
+}
+@keyframes rays-sweep {
+  0% { transform: translateX(-6%); opacity: 0.7; }
+  100% { transform: translateX(6%); opacity: 1; }
+}
+
+/* Topografía: curvas de nivel tenues dibujadas con radial repeats */
+.app-bg-topo {
+  background:
+    repeating-radial-gradient(circle at 18% 30%, transparent 0px, transparent 34px, rgba(148, 163, 184, 0.055) 35px, transparent 36px),
+    repeating-radial-gradient(circle at 82% 70%, transparent 0px, transparent 42px, rgba(148, 163, 184, 0.045) 43px, transparent 44px),
+    repeating-radial-gradient(circle at 60% 10%, transparent 0px, transparent 55px, rgba(123, 91, 245, 0.04) 56px, transparent 57px),
+    linear-gradient(180deg, #080a15 0%, #020617 100%);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app-bg-layer, .app-bg-layer::before, .app-bg-layer::after {
+    animation: none !important;
+  }
+}

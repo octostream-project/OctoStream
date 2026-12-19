@@ -3,6 +3,7 @@ import { Routes, Route, useLocation, useNavigate } from 'react-router-dom'
 import { App as CapacitorApp } from '@capacitor/app'
 import { Menu } from 'lucide-react'
 import ErrorBoundary from './components/ErrorBoundary.jsx'
+import AppBackground from './components/AppBackground.jsx'
 import Sidebar from './components/Sidebar.jsx'
 import BottomNav from './components/BottomNav.jsx'
 import Screensaver from './components/Screensaver.jsx'
@@ -469,7 +470,11 @@ export default function App() {
 
   return (
     <ErrorBoundary>
-      <div className={android ? 'flex flex-col h-screen bg-dark-950' : 'flex min-h-screen bg-dark-950'}>
+      <div className={android ? 'flex flex-col h-screen' : 'flex min-h-screen'}>
+        {/* Fondo animado de la app (Apariencia): z-index -1, queda sobre el
+            color base de <body> (#020617) y bajo todo el contenido. Por eso
+            este contenedor ya no pinta bg-dark-950 — taparía la capa. */}
+        <AppBackground />
         {/* WARP connecting overlay: blocks ALL interaction while WARP is down */}
         {warpBlocking && android && (
           <div className="fixed inset-0 z-[100] bg-black/95 flex flex-col items-center justify-center px-8" data-warp-overlay>
