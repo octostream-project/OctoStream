@@ -1209,6 +1209,26 @@ controles ya existentes:
 - OJO al compilar: `npm run build` solo genera dist/ — hace falta
   `npx cap sync android` antes del gradlew o el APK lleva assets viejos.
 
+## Apariencia — presets, nav configurable, tipografia (dic/2026)
+
+- `src/utils/appearance.js` es la fuente de verdad de toda la apariencia:
+  tema de portada, fondo, acento, densidad, hero, fuente, radio de esquinas
+  y layout de la barra. Todo escribe en localStorage via storage.js y emite
+  el evento `octostream-appearance` (suscribirse con subscribeAppearance).
+- OJO TDZ: el bloque init que aplica lo guardado al cargar el modulo debe ir
+  AL FINAL del archivo — las const de claves no estan hoisted y si el init
+  queda antes, la app entera no monta (splash CARGANDO eterno).
+- Barra configurable: `octostream_nav_layout` = {order, hidden, startPage}.
+  BottomNav ordena/filtra con ello; Inicio (/) y Ajustes (/settings) son
+  fijos primero/ultimo y no ocultables. La UI esta en NavSection dentro de
+  AppearanceSettings.jsx — NAV_SECTIONS duplica las rutas de BottomNav
+  (claves desconocidas se ignoran, drift seguro).
+- Salvapantallas (Screensaver.jsx): rota backdrops de favorites+watchHistory
+  (max 10, memoizado — no devolver arrays nuevos desde useStore o re-renderiza
+  con cada cambio del store). Sin backdrops cae al logo con drift CSS.
+- Presets: applyPreset escribe tema+fondo+acento y la densidad dentro de
+  octostream_home_layout.cardSize (misma clave que el Personalizar de Home).
+
 ## Posibles próximos pasos
 
 - CI compila Android en un proyecto Capacitor generado; `scripts/prepare-android.mjs`
