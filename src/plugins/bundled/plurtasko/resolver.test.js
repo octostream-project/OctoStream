@@ -128,3 +128,30 @@ describe('packed-js generic hosts', () => {
     expect(out).toBe('https://cdn.test/v.m3u8')
   })
 })
+
+describe('doodstream resolver', () => {
+  it('assembles pass_md5 link with dcplaytoken and ms expiry', async () => {
+    const page = `<script>window.dcplaytoken = {"token":"AbCdEf123"};
+      $.get('/pass_md5/abc/123', function(data){})</script>`
+    fetchHtml
+      .mockResolvedValueOnce(page) // embed page
+      .mockResolvedValueOnce('https://cdn.dood.test/video/xyz/') // pass_md5 response
+    const out = await resolveEmbed('https://dood.re/e/abc123')
+    // expiry must be milliseconds (Date.now()), not seconds � Alfa: int(time*1000)
+    const m = out.match(/expiry=(\d+)/)
+    expect(out).toMatch(/token=AbCdEf123/)
+    expect(m).toBeTruthy()
+    expect(m[1].length).toBe(13)
+    expect(out.startsWith('https://cdn.dood.test/video/xyz/')).toBe(true)
+  })
+
+  it('returns X-Amz signed pass_md5 responses as-is', async () => {
+    const page = `<script>window.dcplaytoken = {"token":"t1"};
+      $.get('/pass_md5/x/y', cb)</script>`
+    fetchHtml
+      .mockResolvedValueOnce(page)
+      .mockResolvedValueOnce('https://cdn.dood.test/v.mp4?X-Amz-Signature=abc')
+    const out = await resolveEmbed('https://dood.re/e/xyz')
+    expect(out).toBe('https://cdn.dood.test/v.mp4?X-Amz-Signature=abc')
+  })
+})
