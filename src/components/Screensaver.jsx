@@ -44,7 +44,7 @@ export default function Screensaver({ onDismiss }) {
   }, [backdrops.length])
 
   useEffect(() => {
-    const t = setInterval(() => setNow(new Date()), 15000)
+    const t = setInterval(() => setNow(new Date()), 5000)
     return () => clearInterval(t)
   }, [])
 
@@ -130,7 +130,7 @@ export default function Screensaver({ onDismiss }) {
       )}
 
       {/* Hint at bottom center */}
-      <div className="absolute bottom-8 left-0 right-0 text-center pointer-events-none">
+      <div className="absolute top-8 left-0 right-0 text-center pointer-events-none">
         <p className="text-dark-600 text-sm animate-pulse">
           Toca la pantalla o pulsa una tecla para continuar
         </p>
