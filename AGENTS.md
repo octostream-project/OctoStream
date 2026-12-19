@@ -1261,3 +1261,14 @@ controles ya existentes:
   o la tapa (el color base lo da body en index.css). Animados pausados con
   pestaña oculta y prefers-reduced-motion. Las miniaturas del picker reutilizan
   las clases `app-bg-*` a tamaño mini.
+﻿
+### Acento de color y theming runtime (dic/2026)
+
+- La paleta `primary` vive en `@theme` de index.css, NO en tailwind.config.js:
+  Tailwind v4 solo emite variables CSS (`--color-primary-*`) para lo definido
+  en @theme, y las utilidades las referencian — asi `:root[data-accent=X]`
+  las sobrescribe en runtime sin rebuild. No devolver primary al config.
+- Las utilidades con /alpha compilan a hex estatico como fallback + color-mix
+  con la var dentro de @supports (lo genera compat-css con lightningcss): en
+  WebViews modernos el acento se aplica tambien a los tintes; en TVs viejos
+  (Chrome 66) quedan violeta — degradacion aceptable, no un bug.
