@@ -482,7 +482,7 @@ const DIRECT_FIRST_HOSTS = new Set(['latanime.org', 'www.mundodonghua.xyz', 'dor
 // 4.5KB vía WARP). Para estos dominios el fetch va direct-first: si la
 // salida directa funciona nos ahorramos el captcha; si el ISP los bloquea
 // (TCP timeout/TLS reset), se cae al flujo normal vía WARP.
-const EMBED_HOSTER_RE = /(?:^|\.)(?:dood[a-z0-9]*\.|doo\.lat|my3cloud|voe|voex|allison[a-z]+|streamtape|streamwish|uqload|mp4upload|mixdrop|mxdrop|upstream|waaw|netu|filelions|vidhide|vidmoly|lulustream|luluvdo|fastream|turbovid|supervideo|vidoza|okru|fembed|sendvid|fivemanage|filemoon|streamvid|d-s\.io|dooodster|embed69|player4u|vidmoly|vidora|vidara|turbovid|vidxen|hdmoli|ruanwen|movearnpre|smoothpre|kinoger|strmup|strm8)/i
+const EMBED_HOSTER_RE = /(?:^|\.)(?:dood[a-z0-9]*\.|doo\.lat|my3cloud|voe|voex|allison[a-z]+|streamtape|streamwish|uqload|mp4upload|mixdrop|mxdrop|upstream|waaw|netu|filelions|vidhide|vidmoly|lulustream|luluvdo|fastream|turbovid|supervideo|vidoza|okru|fembed|sendvid|fivemanage|filemoon|streamvid|d-s\.io|dooodster|embed69|player4u|vidmoly|vidora|vidara|turbovid|vidxen|hdmoli|ruanwen|movearnpre|smoothpre|kinoger|strmup|strm8|byse|dsvplay|ds2play|ds2video|do7go|vidply|all3do|myvidplay|dooood|doply|vvide0|vide0|playmogo|savefiles|streamhls|bigwings|youdbox|youdboox)/i
 
 function isEmbedHoster(url) {
   try { return EMBED_HOSTER_RE.test(new URL(url).hostname) } catch { return false }
