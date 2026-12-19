@@ -1255,6 +1255,14 @@ alfaresolver*.py estan ofuscados en base64, usar los .py individuales).
   contador uint32-BE) -> ficha -> json+LUT voeDecode. Verificado vivo 20/12.
 - findResolver: dominios con "." matchean host exacto/sufijo; sin "."
   matchean cualquier label por igualdad o startsWith (patrones eliota*).
+- Mirrors: 'byse' prefix -> filemoon (toda la familia Byse comparte API),
+  'vidara' prefix -> vidara, 'my3cloud' -> doodstream; resolvers nuevos
+  savefiles/streamhls/bigwings y youdbox/youdboox (puertos de Alfa).
+  vidhide canonical = vidhidevip.com (normalizacion de Alfa; vidhide.com 522).
+- OJO test vivo desde PC: por el egress WARP, hosters como doodstream sirven
+  captcha-player y CF mira a WARP con 403 � esos FALLO son artefacto del PC;
+  en Android van direct-first via EMBED_HOSTER_RE (mantener esa regex al dia
+  con los mirrors nuevos de cada resolver).
 - Sonda de dominios: .tmpcache/srvprobe.mjs; test vivo:
   LIVE=1 npx vitest run src/plugins/bundled/plurtasko/_probeSrv.test.js
 
