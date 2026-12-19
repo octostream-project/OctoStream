@@ -6,6 +6,8 @@
 import { memo, useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Play, Star, Info } from 'lucide-react'
+import { getHeroAutoplay, getHeroInterval, subscribeAppearance } from '../utils/appearance.js'
+import { setDynamicBackdrop } from '../utils/dynamicBg.js'
 
 const TYPE_LABEL = {
   movie: 'Película',
@@ -21,11 +23,24 @@ function HomeHero({ items }) {
   const [index, setIndex] = useState(0)
   const list = (items || []).filter(Boolean)
 
+  // Re-render al cambiar preferencias (autoplay/intervalo del carrusel)
+  const [, force] = useState(0)
+  useEffect(() => subscribeAppearance(() => force(v => v + 1)), [])
+
+  const autoplay = getHeroAutoplay()
+  const intervalSec = getHeroInterval()
+
   useEffect(() => {
-    if (list.length < 2) return undefined
-    const t = setInterval(() => setIndex(i => (i + 1) % list.length), ROTATE_MS)
+    if (!autoplay || list.length < 2) return undefined
+    const t = setInterval(() => setIndex(i => (i + 1) % list.length), intervalSec * 1000)
     return () => clearInterval(t)
-  }, [list.length])
+  }, [list.length, autoplay, intervalSec])
+
+  // Publica el backdrop actual para el fondo dinamico de la app
+  const current = list.length ? list[index % list.length] : null
+  useEffect(() => {
+    if (current?.backdrop) setDynamicBackdrop(current.backdrop.replace('/w780/', '/w1280/'))
+  }, [current])
 
   if (list.length === 0) return null
   const item = list[index % list.length]

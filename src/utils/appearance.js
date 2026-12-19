@@ -7,6 +7,10 @@ const THEME_KEY = 'octostream_appearance_theme'
 const BG_KEY = 'octostream_appearance_bg'
 const BG_SHOW_KEY = 'octostream_appearance_bg_show'
 const BG_INTENSITY_KEY = 'octostream_appearance_bg_intensity'
+const ACCENT_KEY = 'octostream_appearance_accent'
+const HERO_AUTOPLAY_KEY = 'octostream_appearance_hero_autoplay'
+const HERO_INTERVAL_KEY = 'octostream_appearance_hero_interval'
+const REDUCE_MOTION_KEY = 'octostream_appearance_reduce_motion'
 
 // Temas de portada. 'clasico' es el layout actual (filas de pósters).
 // 'destacado' añade un héroe a pantalla completa con el backdrop del primer
@@ -30,8 +34,76 @@ export const BACKGROUNDS = [
   { id: 'silk', name: 'Seda', desc: 'Ondas suaves de luz en diagonal' },
   { id: 'snow', name: 'Nieve', desc: 'Copos diminutos cayendo' },
   { id: 'rays', name: 'Rayos de luz', desc: 'Haces de luz en diagonal' },
+  { id: 'dynamic', name: 'Dinámico', desc: 'Backdrop del destacado desenfocado' },
   { id: 'topo', name: 'Topografía', desc: 'Curvas de nivel tenues' },
 ]
+
+// Fondo especial: usa el backdrop del titulo destacado, desenfocado y tenue.
+// La URL la publica HomeHero via dynamicBg.js — sin trafico extra porque la
+// imagen ya se descarga para el hero.
+// Colores de acento de la app. El primero es el violeta/indigo de siempre.
+// Se aplican sobrescribiendo las variables --color-primary-* de Tailwind v4
+// en :root via data-accent (ver index.css).
+export const ACCENTS = [
+  { id: 'violeta', name: 'Violeta', dot: '#6366f1' },
+  { id: 'azul', name: 'Azul', dot: '#3b82f6' },
+  { id: 'cyan', name: 'Cyan', dot: '#06b6d4' },
+  { id: 'verde', name: 'Verde', dot: '#10b981' },
+  { id: 'rosa', name: 'Rosa', dot: '#f43f5e' },
+  { id: 'ambar', name: 'Ámbar', dot: '#f59e0b' },
+]
+
+export function getAccent() {
+  const v = getItemSync(ACCENT_KEY)
+  return ACCENTS.some(a => a.id === v) ? v : 'violeta'
+}
+export function setAccent(id) {
+  setItemSync(ACCENT_KEY, id)
+  applyAccent()
+  window.dispatchEvent(new CustomEvent('octostream-appearance'))
+}
+export function applyAccent() {
+  const id = getAccent()
+  if (id === 'violeta') delete document.documentElement.dataset.accent
+  else document.documentElement.dataset.accent = id
+}
+
+// Carrusel del hero del tema destacado.
+export function getHeroAutoplay() {
+  return getItemSync(HERO_AUTOPLAY_KEY) !== 'false'
+}
+export function setHeroAutoplay(on) {
+  setItemSync(HERO_AUTOPLAY_KEY, on ? 'true' : 'false')
+  window.dispatchEvent(new CustomEvent('octostream-appearance'))
+}
+// Segundos entre titulos (5/8/12). Por defecto 8.
+export function getHeroInterval() {
+  const v = parseInt(getItemSync(HERO_INTERVAL_KEY) || '8', 10)
+  return [5, 8, 12].includes(v) ? v : 8
+}
+export function setHeroInterval(sec) {
+  setItemSync(HERO_INTERVAL_KEY, String(sec))
+  window.dispatchEvent(new CustomEvent('octostream-appearance'))
+}
+
+// Reducir animaciones globalmente (zooms, transiciones, fondos animados).
+export function getReduceMotion() {
+  return getItemSync(REDUCE_MOTION_KEY) === 'true'
+}
+export function setReduceMotion(on) {
+  setItemSync(REDUCE_MOTION_KEY, on ? 'true' : 'false')
+  applyReduceMotion()
+  window.dispatchEvent(new CustomEvent('octostream-appearance'))
+}
+export function applyReduceMotion() {
+  document.documentElement.classList.toggle('reduce-motion', getReduceMotion())
+}
+
+// Aplicar lo guardado nada mas cargar el modulo (antes del primer paint).
+if (typeof document !== 'undefined') {
+  applyAccent()
+  applyReduceMotion()
+}
 
 export function getHomeTheme() {
   const v = getItemSync(THEME_KEY)
