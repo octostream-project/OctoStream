@@ -3,7 +3,7 @@
   "versionName": "2.13",
   "minCode": 0,
   "apkUrl": "https://github.com/octostream-project/OctoStream/releases/download/v2.13/octostream-2.13-arm64-v8a.apk",
-  "sha256": "e6675402cdb111bb352fadb6f6e61f7c305c9d86e24495e8ec935c1872b8b892",
+  "sha256": "a93c0be1c5fecebd16fc4aa3d785212d6e2c0d0c56d092f8042d0b4fc3b32c7e",
   "notes": "",
   "apkUrls": {
     "arm64-v8a": "https://github.com/octostream-project/OctoStream/releases/download/v2.13/octostream-2.13-arm64-v8a.apk",
@@ -11,8 +11,8 @@
     "x86_64": "https://github.com/octostream-project/OctoStream/releases/download/v2.13/octostream-2.13-x86_64.apk"
   },
   "sha256s": {
-    "arm64-v8a": "e6675402cdb111bb352fadb6f6e61f7c305c9d86e24495e8ec935c1872b8b892",
-    "armeabi-v7a": "35d2a8c19a822e12da9df788bd5fc594ffb5967eb08f9ce98c09298e90c93aac",
-    "x86_64": "4f0b212633252052302c4bfebf604ad1a724ff5dd849eec62e78b85ab1f1cc61"
+    "arm64-v8a": "a93c0be1c5fecebd16fc4aa3d785212d6e2c0d0c56d092f8042d0b4fc3b32c7e",
+    "armeabi-v7a": "bce18eb0b308629e20a829ca9af70670b0ed69780bb288b19667fa33ada7a37c",
+    "x86_64": "7c22dd18a71b33bd593214211df05206d9705b17b80009a0bfb27995419c5382"
   }
 }
