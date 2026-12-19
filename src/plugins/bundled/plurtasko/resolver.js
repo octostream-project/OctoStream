@@ -730,6 +730,7 @@ addResolver('doodstream', [
   'd0000d.com', 'd0o0d.com', 'do0od.com', 'dsvplay.com', 'doply.net',
   'vide0.net', 'vvide0.com', 'dood.video', 'd-s.io', 'playmogo.com',
   'ds2play.com', 'ds2video.com', 'do7go.com', 'vidply.com', 'all3do.com', 'myvidplay.com', 'dooood.com',
+  'my3cloud.com',
 ], async (url) => {
   console.log('[Doodstream] Resolving:', url)
   const headers = {
@@ -993,6 +994,8 @@ addResolver('filemoon', [
   'bf0skv.com', 'klcams.com', 'g9r6.com', 'abyssplayer.com', 'abyss.to', 'moonembed.com', 'moonembed.to',
   'moonstream.pro', 'moonplayer.pro', '9n8o.com', 'bysefujedu.com',
   'byseweb.com', 'bysexo.com', 'byses.org', 'kerapoxy.co', 'bysewihe.com',
+  // Prefijo: los mirrors Byse rotan (bysebuho, byseqekaho...) � misma API.
+  'byse',
 ], async (url) => {
   const code = re1(url, /\/(?:e|d)\/([A-Za-z0-9]+)/)
     || re1(url, /\/(?:es|v)\/([A-Za-z0-9]{8,16})(?:$|[/?])/)
@@ -1726,6 +1729,55 @@ addResolver('vidmoly', ['vidmoly.me', 'vidmoly.to', 'vidmoly.net', 'vidmoly.biz'
   return ''
 })
 
+// --- SAVEFILES ---
+// Port de Alfa savefiles.py (conector "streamhide"): sources:[{file:"..."}]
+addResolver('savefiles', [
+  'savefiles', 'streamhls', 'bigwings',
+], async (url) => {
+  const html = await fetchPage(url)
+  if (!html) return ''
+  const src = re1(html, /sources\s*:\s*\[\s*\{file\s*:\s*"([^"]+)"/)
+  if (src) return absUrl(src, url)
+  const decoded = decodePackedJs(html)
+  if (decoded) {
+    const f = re1(decoded, /file\s*:\s*"([^"]+\.(?:m3u8|mp4)[^"]*)"/)
+    if (f) return absUrl(f, url)
+    const m = decoded.match(/https?:\/\/[^\s"']+\.(?:m3u8|mp4)[^\s"']*/i)
+    if (m) return m[0]
+  }
+  const sources = scrapeSources(html)
+  if (sources.length) return pickSource(sources)
+  return ''
+})
+
+// --- YOUDBOX ---
+// Port de Alfa youdbox.py: var urK4Ta4 = ["hex",...] unido en orden inverso
+// y hex-decodificado da el HTML del player con <source src>.
+addResolver('youdbox', [
+  'youdbox', 'youdboox',
+], async (url) => {
+  const html = await fetchPage(url)
+  if (!html) return ''
+  const hexBlock = re1(html, /var\s+urK4Ta4\s*=\s*([^\]]+)/)
+  if (hexBlock) {
+    const parts = hexBlock.replace(/[\[\]"]/g, '').replace(/\\x/gi, '')
+      .split(/[\s,]+/).filter(Boolean).reverse()
+    let bytes = []
+    for (const h of parts) {
+      if (!/^[0-9a-f]+$/i.test(h) || h.length % 2) continue
+      for (let i = 0; i < h.length; i += 2) bytes.push(parseInt(h.substr(i, 2), 16))
+    }
+    const decoded = new TextDecoder().decode(new Uint8Array(bytes))
+    const src = re1(decoded, /<source\s+src="([^"]+)"/)
+    if (src) return absUrl(src, url)
+  }
+  const src = re1(html, /<source\s+src="([^"]+)"/)
+  if (src) return absUrl(src, url)
+  const sources = scrapeSources(html)
+  if (sources.length) return pickSource(sources)
+  return ''
+})
+
 // --- LULUSTREAM ---
 addResolver('lulustream', [
   'lulustream.com', 'lulustream.to', 'luluvid.com', 'luluvdo.com',
@@ -2159,6 +2211,7 @@ addResolver('gostream', ['gostream.to', 'gostream.site'], async (url) => {
 // /api/stream con {filecode, device}; la respuesta JSON trae streaming_url.
 addResolver('vidara', [
   'vidara.to', 'vidara.so', 'vidara.su', 'vidara.io', 'vidara.net',
+  'vidara',
 ], async (url) => {
   const filecode = re1(url, /\/e\/([^\/?#]+)/i) || re1(url, /\/([A-Za-z0-9]+)(?:[?#]|$)/)
   if (!filecode) return ''
@@ -2559,7 +2612,7 @@ const CANONICAL_HOST = {
   mp4upload: 'mp4upload.com',
   yourupload: 'yourupload.com',
   streamwish: 'streamwish.com',
-  vidhide: 'vidhide.com',
+  vidhide: 'vidhidevip.com',
   okru: 'ok.ru',
   kwik: 'kwik.cx',
   vidmoly: 'vidmoly.me',
@@ -2586,6 +2639,8 @@ const CANONICAL_HOST = {
   vudeo: 'vudeo.co',
   wolfstream: 'wolfstream.se',
   vidguard: 'vidguard.to',
+  savefiles: 'savefiles.com',
+  youdbox: 'youdbox.com',
 }
 
 // Reintenta el MISMO resolver con el host cambiado al canonical vivo.
