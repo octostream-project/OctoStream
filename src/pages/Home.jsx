@@ -19,6 +19,8 @@ import {
   STREAMING_GENRES,
 } from '../plugins/bundled/streamingCatalogs.js'
 import { getItemSync, setItemSync } from '../utils/storage.js'
+import { getHomeTheme, subscribeAppearance } from '../utils/appearance.js'
+import HomeHero from '../components/HomeHero.jsx'
 
 // Only TMDB catalogs are shown on the Home page.
 // Plurtasko channels are accessible from the Search and Details pages.
@@ -136,6 +138,8 @@ export default function Home() {
   const [platformCatalogsLoading, setPlatformCatalogsLoading] = useState(true)
   const [platformCatalogError, setPlatformCatalogError] = useState('')
   const [platformCatalogReload, setPlatformCatalogReload] = useState(0)
+  const [homeTheme, setHomeThemeState] = useState(() => getHomeTheme())
+  useEffect(() => subscribeAppearance(() => setHomeThemeState(getHomeTheme())), [])
   const reqIdRef = useRef(0)
 
   useEffect(() => {
@@ -456,13 +460,30 @@ export default function Home() {
           </MediaGrid>
         )
       ) : (
-        // "Todas": horizontal rows
+        // "Todas": horizontal rows (clasico), hero+rows (destacado) o
+        // parrilla densa (rejilla) según el tema de Apariencia.
         rows.length === 0 ? (
           <EmptyState icon={Clapperboard}>No hay contenido disponible</EmptyState>
-        ) : (
+        ) : homeTheme === 'rejilla' ? (
           rows.map((row) => (
-            <ContentRow key={row.key} title={row.title} items={row.items} cardSize={cardSize} />
+            <section key={row.key} className="mb-8">
+              <h2 className="text-xl font-bold text-white mb-3 px-1">{row.title}</h2>
+              <MediaGrid size={cardSize}>
+                {row.items.map(item => (
+                  <ContentCard key={`${item.type}-${item.id}`} item={item} />
+                ))}
+              </MediaGrid>
+            </section>
           ))
+        ) : (
+          <>
+            {homeTheme === 'destacado' && rows[0]?.items?.length > 0 && (
+              <HomeHero item={rows[0].items[0]} />
+            )}
+            {rows.map((row) => (
+              <ContentRow key={row.key} title={row.title} items={row.items} cardSize={cardSize} />
+            ))}
+          </>
         )
       )}
     </div>

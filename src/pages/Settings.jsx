@@ -1,6 +1,6 @@
 import { useState, useRef, useCallback, useEffect } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
-import { Settings as SettingsIcon, Key, Check, ExternalLink, AlertCircle, Captions, Monitor, Play, ArrowUp, ArrowDown, Languages, Download, Globe, Image, RefreshCw, Puzzle, ChevronRight, Magnet, List, TrendingUp } from 'lucide-react'
+import { Palette, Settings as SettingsIcon, Key, Check, ExternalLink, AlertCircle, Captions, Monitor, Play, ArrowUp, ArrowDown, Languages, Download, Globe, Image, RefreshCw, Puzzle, ChevronRight, Magnet, List, TrendingUp } from 'lucide-react'
 import { invalidateImageQuality } from '../plugins/builtIn/tmdb.js'
 import { traktDeviceCode, traktDeviceToken, traktMe, clearTraktTokens, getTraktToken } from '../plugins/builtIn/extProviders.js'
 import OctoLoader from '../components/OctoLoader.jsx'
@@ -18,6 +18,14 @@ import { httpGetJson } from '../utils/httpClient.js'
 import { invalidateLangPriority } from '../utils/streamMeta.js'
 import { getSubStyle, saveSubStyle } from '../utils/subStyle.js'
 import ProfileSettings from '../components/ProfileSettings.jsx'
+import AppearanceSettings from '../components/AppearanceSettings.jsx'
+import {
+  HOME_THEMES, BACKGROUNDS,
+  getHomeTheme, setHomeTheme,
+  getBackground, setBackground,
+  getBackgroundShown, setBackgroundShown,
+  getBackgroundIntensity, setBackgroundIntensity, subscribeAppearance,
+} from '../utils/appearance.js'
 
 const LANG_LABELS = {
   ESP: 'Castellano',
@@ -48,6 +56,7 @@ const LEGACY_TAB_IDS = {
 
 const TABS = [
   { id: 'general', name: 'General', icon: Monitor },
+  { id: 'appearance', name: 'Apariencia', icon: Palette },
   { id: 'playback', name: 'Reproducción', icon: Play },
   { id: 'accounts', name: 'Cuentas', icon: Key },
   { id: 'red', name: 'Red', icon: Globe },
@@ -454,6 +463,10 @@ const [autoBkMsg, setAutoBkMsg] = useState('')
       <div className="settings-content">
       {/* Tab: Reproducción — autoplay e idioma (los ajustes de
           subtítulos de la pestaña 'subs' se renderizan también aquí) */}
+      {activeTab === 'appearance' && (
+        <AppearanceSettings />
+      )}
+
       {activeTab === 'playback' && (
         <div className="space-y-6">
           <div className="bg-dark-800 rounded-xl p-5 border border-dark-700">
