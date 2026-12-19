@@ -56,3 +56,4 @@ id_rsa
 
 # Configs de aether con wg_private_key/access_token de WARP: nunca al repo
 aether*.toml
+`ngradlog.txt
