@@ -99,14 +99,6 @@ export function applyReduceMotion() {
   document.documentElement.classList.toggle('reduce-motion', getReduceMotion())
 }
 
-// Aplicar lo guardado nada mas cargar el modulo (antes del primer paint).
-if (typeof document !== 'undefined') {
-  applyAccent()
-  applyReduceMotion()
-  applyFont()
-  applyRadius()
-}
-
 export function getHomeTheme() {
   const v = getItemSync(THEME_KEY)
   return HOME_THEMES.some(t => t.id === v) ? v : 'clasico'
@@ -248,4 +240,12 @@ export function setNavLayout(next) {
 export function subscribeAppearance(cb) {
   window.addEventListener('octostream-appearance', cb)
   return () => window.removeEventListener('octostream-appearance', cb)
+}
+
+// Aplicar lo guardado nada mas cargar el modulo (antes del primer paint).
+if (typeof document !== 'undefined') {
+  applyAccent()
+  applyReduceMotion()
+  applyFont()
+  applyRadius()
 }
