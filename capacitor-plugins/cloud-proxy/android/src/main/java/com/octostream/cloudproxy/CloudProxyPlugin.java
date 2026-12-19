@@ -52,6 +52,17 @@ public class CloudProxyPlugin extends Plugin {
     private static final long EXIT_CONNECT_MAX_MS = 180_000L;
 
     private static volatile Process aetherProcess = null;
+    // Plano fallback psiphon-tunnel-core (userspace, mismo modelo que
+    // aether): cuando TODA la cadena WARP (masque/h2/mim/gool) falla — red
+    // que bloquea Cloudflare entero — se levanta psiphon en los MISMOS
+    // puertos 1819/1820, así el ProxyController, isSocksProxyUp y el
+    // reporte a JS no cambian. Solo arm64-v8a lleva el binario
+    // (psiphon-tunnel-core en Go: android/arm y android/amd64 exigen
+    // enlazado externo CGO — sin NDK no se compilan; en esas ABIs el
+    // fallback simplemente no existe y se comporta como antes).
+    private static volatile Process psiphonProcess = null;
+    private static volatile boolean psiphonActive = false;
+    private static volatile boolean psiphonTunnelUp = false;
     private static volatile boolean connected = false;
     private static volatile boolean connecting = false;
     private static volatile long connectingSince = 0;
@@ -269,7 +280,9 @@ public class CloudProxyPlugin extends Plugin {
         // bloquearÃ­a a getStatus/getHttpProxy y al propio wait-path.
         boolean fastAlive;
         synchronized (PROCESS_LOCK) {
-            fastAlive = connected && aetherProcess != null && aetherProcess.isAlive();
+            fastAlive = connected && (psiphonActive
+                    ? psiphonProcess != null && psiphonProcess.isAlive() && psiphonTunnelUp
+                    : aetherProcess != null && aetherProcess.isAlive());
         }
         // Fast-path: no basta con que el proceso/sesiÃ³n viva â€” verifica que
         // el tÃºnel responde, si no un tÃºnel medio muerto devolverÃ­a
@@ -343,6 +356,7 @@ public class CloudProxyPlugin extends Plugin {
                         && !"auto".equalsIgnoreCase(requestedExit);
                 Exception lastErr = null;
                 boolean started = false;
+                boolean psiphonTried = false;
                 // Una salida fijada que no levanta túnel dejaba WARP muerto
                 // para siempre (exitLoc persiste entre sesiones): si toda la
                 // cadena falla con salida fija, se vuelve a "auto" y se
@@ -362,12 +376,21 @@ public class CloudProxyPlugin extends Plugin {
                 for (int i = 0; i < chain.length; i++) {
                     if (chain[i].equals(preferred)) { startIdx = i; break; }
                 }
+                // Orden efectivo: preferido primero, psiphon SEGUNDO (si el
+                // WARP preferido cae, psiphon suele levantar antes que el
+                // scan del resto de la cadena), después el resto de
+                // protocolos WARP en orden.
+                java.util.List<String> order = new java.util.ArrayList<>();
+                for (int i = 0; i < chain.length; i++) {
+                    order.add(chain[(startIdx + i) % chain.length]);
+                }
+                if (!tryFixed) order.add(1, "psiphon");
                 long connectionDeadline = android.os.SystemClock.elapsedRealtime()
                         + CONNECT_PROTOCOL_BUDGET_MS;
                 masquePeerOverride = null;
                 protocolAttempts:
-                for (int i = 0; i < chain.length && !started; i++) {
-                    String proto = chain[(startIdx + i) % chain.length];
+                for (int oi = 0; oi < order.size() && !started; oi++) {
+                    String proto = order.get(oi);
                     boolean unpinnedRetry = false;
                     int masquePeerIdx = 0;
                     // masque-h2 comparte el pool de peers MASQUE (mismo TCP 443).
@@ -385,13 +408,18 @@ public class CloudProxyPlugin extends Plugin {
                         long protocolDeadline = Math.min(connectionDeadline,
                                 android.os.SystemClock.elapsedRealtime() + protocolBudgetMs);
                         try {
-                            startAether(proto, generation, protocolDeadline);
+                            if ("psiphon".equals(proto)) {
+                                psiphonTried = true;
+                                startPsiphon(generation);
+                            } else {
+                                startAether(proto, generation, protocolDeadline);
+                                rememberWarpProtocol(proto);
+                            }
                             started = true;
-                            rememberWarpProtocol(proto);
                             break;
                 } catch (Exception err) {
                     lastErr = err;
-                    Log.w(TAG, "Aether " + proto + " failed (" + err.getMessage() + ") â€” trying next");
+                    Log.w(TAG, "egress " + proto + " failed (" + err.getMessage() + ") â€” trying next");
                     if (!stopAether(generation)) {
                         throw new InterruptedException("connect cancelled");
                     }
@@ -427,16 +455,20 @@ public class CloudProxyPlugin extends Plugin {
                 // Memoria del edge interior que funcionÃ³ (salida pegajosa).
                 if (started && "gool".equals(preferredProtocol)) learnInnerPeer();
                 } // exitAttempt
-                if (!started) {
-                    // Plano WARP caÃ­do con VPS vivo: sesiÃ³n degradada â€”
-                    // connected por el plano SSH, error visible, el proxy
-                    // del sistema queda apuntando al puerto muerto
-                    // (fail-closed: las peticiones fallan, nunca salen
-                    // en claro por la IP fÃ­sica).
-                    throw lastErr != null ? lastErr
-                            : new RuntimeException("no aether protocol worked");
+                if (!started && !psiphonTried) {
+                    // Salida fijada (tryFixed): psiphon no va en la cadena
+                    // corta mim/gool — se conserva como ultimo plano aqui.
+                    Log.w(TAG, "WARP chain exhausted — trying psiphon fallback plane");
+                    try {
+                        startPsiphon(generation);
+                        started = true;
+                    } catch (Exception perr) {
+                        Log.e(TAG, "psiphon fallback failed: " + perr.getMessage());
+                        throw lastErr != null ? lastErr
+                                : new RuntimeException("no aether protocol worked");
+                    }
                 }
-                Process startedProcess = aetherProcess;
+                Process startedProcess = psiphonActive ? psiphonProcess : aetherProcess;
                 boolean cancelled;
                 synchronized (PROCESS_LOCK) {
                     cancelled = generation != connectionGeneration;
@@ -470,7 +502,7 @@ public class CloudProxyPlugin extends Plugin {
                             call.reject("WARP connection cancelled");
                             return;
                         }
-                        connected = aetherProcess != null && aetherProcess.isAlive();
+                        connected = psiphonActive ? (psiphonProcess != null && psiphonProcess.isAlive()) : (aetherProcess != null && aetherProcess.isAlive());
                         connecting = false;
                         if (connected) connectedSince = System.currentTimeMillis();
                     }
@@ -580,7 +612,9 @@ public class CloudProxyPlugin extends Plugin {
         if (connecting && System.currentTimeMillis() - connectingSince > connectStale) {
             synchronized (PROCESS_LOCK) { connecting = false; }
         }
-        boolean processAlive = aetherProcess != null && aetherProcess.isAlive();
+        boolean processAlive = psiphonActive
+                ? psiphonProcess != null && psiphonProcess.isAlive()
+                : aetherProcess != null && aetherProcess.isAlive();
         // Puerto + data-plane: un aether zombi escucha en 1819/1820 con el
         // tÃºnel muerto â€” solo el handshake SOCKS real distingue ambos casos.
         boolean probeUp = connected && processAlive && isSocksProxyUp() && isTunnelAlive();
@@ -1020,6 +1054,9 @@ public class CloudProxyPlugin extends Plugin {
             try {
                 new ProcessBuilder("killall", "-9", "libaether.so").start()
                     .waitFor(3, java.util.concurrent.TimeUnit.SECONDS);
+                // Un psiphon huerfano tambien retiene los mismos puertos.
+                new ProcessBuilder("killall", "-9", "libpsiphon.so").start()
+                    .waitFor(3, java.util.concurrent.TimeUnit.SECONDS);
             } catch (Exception e) {
                 Log.w(TAG, "killall libaether failed: " + e.getMessage());
             }
@@ -1215,6 +1252,172 @@ public class CloudProxyPlugin extends Plugin {
     }
 
     /** Sube el guardiÃ¡n foreground â€” inmune a phantom-kill de aether. */
+    /**
+     * Plano fallback psiphon-tunnel-core: userspace SOCKS5+HTTP CONNECT en
+     * los mismos puertos que aether (1819/1820), disenado para redes que
+     * bloquean Cloudflare entero. Red publica de Psiphon con el canal
+     * generico FFFF (el mismo que usa Aether para --handshake-via) y su
+     * server_list firmada. El binario va parcheado en fuente:
+     * DNSResolverAlternateServers = 8.8.8.8/1.1.1.1/9.9.9.9/8.8.4.4 porque
+     * Android no tiene /etc/resolv.conf y el resolver Go sin CGO no lee
+     * net.dns1 — sin el parche no resuelve nada (verificado en dispositivo).
+     */
+    private void startPsiphon(long generation) throws Exception {
+        synchronized (PROCESS_LOCK) {
+            if (!connecting || generation != connectionGeneration) {
+                throw new InterruptedException("connect cancelled");
+            }
+        }
+        // Limpieza de huefanos: mismo patron que con libaether.
+        try {
+            new ProcessBuilder("killall", "-9", "libpsiphon.so").start()
+                .waitFor(3, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (Exception e) {
+            Log.w(TAG, "killall libpsiphon failed: " + e.getMessage());
+        }
+
+        String nativeLibDir = getContext().getApplicationInfo().nativeLibraryDir;
+        File executable = new File(nativeLibDir, "libpsiphon.so");
+        if (!executable.isFile()) {
+            throw new IllegalStateException("psiphon binary not found: " + executable.getAbsolutePath());
+        }
+
+        // Config JSON — replica de la que genera Aether (aether/src/psiphon.rs),
+        // con protocolos vigentes (los CDN/TAPDANCE/CONJURE ya no existen
+        // upstream) y los puertos compartidos del plano de egress.
+        File stateDir = new File(getContext().getFilesDir(), "psi-state");
+        stateDir.mkdirs();
+        String listUrl = "https://s3.amazonaws.com//psiphon/web/mjr4-p23r-puwl/server_list_compressed";
+        String listUrlB64 = android.util.Base64.encodeToString(
+                listUrl.getBytes(StandardCharsets.UTF_8), android.util.Base64.NO_WRAP);
+        org.json.JSONObject cfg = new org.json.JSONObject();
+        cfg.put("PropagationChannelId", "FFFFFFFFFFFFFFFF");
+        cfg.put("SponsorId", "FFFFFFFFFFFFFFFF");
+        cfg.put("ClientPlatform", "Android_octostream");
+        cfg.put("ClientVersion", "1");
+        cfg.put("RemoteServerListURLs", new org.json.JSONArray()
+                .put(new org.json.JSONObject().put("URL", listUrlB64)));
+        cfg.put("RemoteServerListSignaturePublicKey",
+            "MIICIDANBgkqhkiG9w0BAQEFAAOCAg0AMIICCAKCAgEAt7Ls+/39r+T6zNW7GiVpJfzq/xvL9SBH"
+            + "5rIFnk0RXYEYavax3WS6HOD35eTAqn8AniOwiH+DOkvgSKF2caqk/y1dfq47Pdymtwzp9ikpB1C5"
+            + "OfAysXzBiwVJlCdajBKvBZDerV1cMvRzCKvKwRmvDmHgphQQ7WfXIGbRbmmk6opMBh3roE42Kcot"
+            + "LFtqp0RRwLtcBRNtCdsrVsjiI1Lqz/lH+T61sGjSjQ3CHMuZYSQJZo/KrvzgQXpkaCTdbObxHqb6"
+            + "+i1qaVOfEsvjoiyzTxJADvSytVtcTjijhPEV6XskJVHE1Zgl+7rATr/pDQkw6DPCNBS1+Y6fy7G"
+            + "stZALQXwEDN/qhQI9kWkHijT8ns+i1vGg00Mk/6J75arLhqcodWsdeG/M/moWgqQAnlZAGVtJI1O"
+            + "geF5fsPpXu4kctOfuZlGjVZXQNW34aOzm8r8S0eVZitPlbhcPiR4gT/aSMz/wd8lZlzZYsje/Jr8"
+            + "u/YtlwjjreZrGRmG8KMOzukV3lLmMppXFMvl4bxv6YFEmIuTsOhbLTwFgh7KYNjodLj/LsqRVfwz"
+            + "31PgWQFTEPICV7GCvgVlPRxnofqKSjgTWI4mxDhBpVcATvaoBl1L/6WLbFvBsoAUBItWwctO2xal"
+            + "KxF5szhGm8lccoc5MZr8kfE0uxMgsxz4er68iCID+rsCAQM=");
+        cfg.put("InproxyTunnelProtocolPreferProbability", 0.0);
+        cfg.put("InproxyTunnelProtocolSelectionProbability", 0.0);
+        cfg.put("LimitTunnelProtocols", new org.json.JSONArray()
+                .put("SSH").put("OSSH").put("TLS-OSSH")
+                .put("UNFRONTED-MEEK-OSSH").put("UNFRONTED-MEEK-HTTPS-OSSH")
+                .put("UNFRONTED-MEEK-SESSION-TICKET-OSSH").put("QUIC-OSSH")
+                .put("SHADOWSOCKS-OSSH").put("FRONTED-MEEK-OSSH")
+                .put("FRONTED-MEEK-HTTP-OSSH").put("FRONTED-MEEK-QUIC-OSSH"));
+        cfg.put("DataRootDirectory", stateDir.getAbsolutePath());
+        cfg.put("LocalSocksProxyPort", SOCKS_PORT);
+        cfg.put("LocalHttpProxyPort", HTTP_PROXY_PORT);
+        cfg.put("EmitDiagnosticNotices", true);
+        File cfgFile = new File(getContext().getFilesDir(), "psi-config.json");
+        try (java.io.FileOutputStream fos = new java.io.FileOutputStream(cfgFile)) {
+            fos.write(cfg.toString().getBytes(StandardCharsets.UTF_8));
+        }
+
+        // Server entries embebidas (extraidas de la server_list firmada de
+        // la red publica): arranque en ~3s sin depender de la descarga
+        // remota — que ademas en contexto de app llegaba corrupta
+        // (base64 ilegal, resume download) y nunca validaba. La descarga
+        // remota sigue corriendo en background y actualiza las entries.
+        File serversFile = new File(getContext().getFilesDir(), "psi-servers.txt");
+        try (java.io.InputStream in = getContext().getAssets().open("psi-servers.txt");
+             java.io.FileOutputStream out = new java.io.FileOutputStream(serversFile)) {
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+        } catch (Exception e) {
+            Log.w(TAG, "psi-servers asset copy failed: " + e.getMessage());
+        }
+
+        Log.i(TAG, "Starting psiphon: " + executable.getAbsolutePath());
+        ProcessBuilder builder = new ProcessBuilder(
+                executable.getAbsolutePath(), "-config", cfgFile.getAbsolutePath(),
+                "-serverList", serversFile.getAbsolutePath());
+        builder.directory(getContext().getFilesDir());
+        builder.redirectErrorStream(true);
+        Map<String, String> env = builder.environment();
+        env.put("TMPDIR", getContext().getCacheDir().getAbsolutePath());
+
+        psiphonTunnelUp = false;
+        final Process spawned = builder.start();
+        synchronized (PROCESS_LOCK) {
+            if (!connecting || generation != connectionGeneration) {
+                spawned.destroy();
+                throw new InterruptedException("connect cancelled");
+            }
+            psiphonProcess = spawned;
+        }
+
+        // Drenar logs + detectar el tunel: el listener local sube al
+        // instante pero el data-plane solo vive tras "Tunnels count >= 1"
+        // (iteracion de servidores: 30-120s la primera vez, menos con el
+        // cache de psi-state ya poblado).
+        new Thread(() -> {
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(spawned.getInputStream()))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    if (line.contains("\"noticeType\":\"Tunnels\"")) {
+                        if (!line.contains("\"count\":0")) {
+                            if (!psiphonTunnelUp) Log.i(TAG, "psiphon tunnel established");
+                            psiphonTunnelUp = true;
+                        } else {
+                            psiphonTunnelUp = false;
+                        }
+                    } else if (line.contains("\"noticeType\":\"Error\"")
+                            || line.contains("\"noticeType\":\"Warning\"")) {
+                        Log.d(TAG, "psiphon: " + line.substring(0, Math.min(900, line.length())));
+                    }
+                }
+            } catch (Exception e) {
+                Log.e(TAG, "psiphon log reader error: " + e.getMessage());
+            }
+        }, "psiphon-logs").start();
+
+        new Thread(() -> {
+            try {
+                int code = spawned.waitFor();
+                Log.w(TAG, "psiphon process exited, code=" + code);
+                psiphonTunnelUp = false;
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+        }, "psiphon-exit-watch").start();
+
+        long deadline = android.os.SystemClock.elapsedRealtime() + 150_000L;
+        while (!psiphonTunnelUp && android.os.SystemClock.elapsedRealtime() < deadline) {
+            synchronized (PROCESS_LOCK) {
+                if (!connecting || generation != connectionGeneration) {
+                    throw new InterruptedException("connect cancelled");
+                }
+            }
+            Process p = psiphonProcess;
+            if (p == null || !p.isAlive()) break;
+            Thread.sleep(500);
+        }
+        if (!psiphonTunnelUp) {
+            throw new RuntimeException("psiphon tunnel not established in 150s");
+        }
+        if (!isSocksProxyUp()) {
+            throw new RuntimeException("psiphon proxy ports not listening");
+        }
+        psiphonActive = true;
+        currentProtocol = "psiphon";
+        tunnelFailStreak = 0;
+        Log.i(TAG, "psiphon fallback plane ACTIVE on " + socksAddr() + " / " + httpProxyAddr());
+    }
+
     private void startAetherGuard() {
         try {
             android.content.Context ctx = getContext();
@@ -1241,9 +1444,14 @@ public class CloudProxyPlugin extends Plugin {
      * onTaskRemoved: el usuario cerrÃ³ la app de recents). */
     public static void killAetherProcess() {
         Process p;
+        Process psi;
         synchronized (PROCESS_LOCK) {
             p = aetherProcess;
+            psi = psiphonProcess;
             aetherProcess = null;
+            psiphonProcess = null;
+            psiphonActive = false;
+            psiphonTunnelUp = false;
             connectionGeneration++;
             connected = false;
             connecting = false;
@@ -1260,6 +1468,17 @@ public class CloudProxyPlugin extends Plugin {
                 p.destroyForcibly();
             }
         }
+        if (psi != null) {
+            psi.destroy();
+            try {
+                if (!psi.waitFor(3, java.util.concurrent.TimeUnit.SECONDS) && psi.isAlive()) {
+                    psi.destroyForcibly();
+                }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                psi.destroyForcibly();
+            }
+        }
     }
 
     /** Stops the Aether binary. */
@@ -1269,11 +1488,20 @@ public class CloudProxyPlugin extends Plugin {
 
     private boolean stopAether(long expectedGeneration) {
         Process process;
+        Process psiProcess;
         synchronized (PROCESS_LOCK) {
             if (expectedGeneration >= 0 && expectedGeneration != connectionGeneration) return false;
             process = aetherProcess;
             aetherProcess = null;
+            psiProcess = psiphonProcess;
+            psiphonProcess = null;
+            psiphonActive = false;
+            psiphonTunnelUp = false;
             connected = false;
+        }
+        if (psiProcess != null) {
+            Log.i(TAG, "Stopping psiphon process");
+            psiProcess.destroy();
         }
         if (process != null) {
             Log.i(TAG, "Stopping Aether process");
@@ -1376,7 +1604,7 @@ public class CloudProxyPlugin extends Plugin {
                         android.os.SystemClock.elapsedRealtime() + CONNECT_PROTOCOL_BUDGET_MS);
                 rememberWarpProtocol(next);
                 synchronized (PROCESS_LOCK) {
-                    connected = aetherProcess != null && aetherProcess.isAlive();
+                    connected = psiphonActive ? (psiphonProcess != null && psiphonProcess.isAlive()) : (aetherProcess != null && aetherProcess.isAlive());
                     connecting = false;
                 }
                 if (connected) {

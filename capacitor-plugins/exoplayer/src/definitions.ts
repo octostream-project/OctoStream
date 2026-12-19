@@ -38,6 +38,8 @@ export interface PlayOptions {
   /** Series: catálogo de temporadas — chips T1/T2… en el panel; tocar un
    *  chip emite 'seasonSelected' y JS recarga episodios vía setEpisodes */
   seasons?: Array<number | { season?: number; seasonNumber?: number }>
+  /** Marcadores guardados del medio (segundos) — puntos en la seekbar */
+  bookmarks?: number[]
   /** Fuentes lentas (P2P/torrent): amplía el timeout de buffering a 90s y los reintentos */
   longBuffering?: boolean
   /** Texto de la pantalla de carga inicial (por defecto "Cargando enlace…") */

@@ -1,0 +1,152 @@
+// cinecalidad.am — peliculas y series latino/castellano, tema dooplay custom.
+// Verificado live dic/2026: sin Cloudflare. Los embeds de los hosters van
+// LITERALES en el markup de la ficha: <li class="dooplay_player_option"
+// data-option="https://vimeos.net/embed-….html"> — no hay ajax ni cifrado.
+// Rutas: /ver-pelicula/{slug}/ — busqueda real ?s= (server-side).
+// OJO: el primer "server" suele ser un trailer de youtube — se descarta.
+
+import { CONTENT_TYPES } from '../../../base.js'
+import { fetchHtml } from '../http.js'
+
+const HOST = 'https://www.cinecalidad.am'
+
+function parseItems(html) {
+  // cards con link /ver-pelicula/ o /ver-serie/
+  const items = []
+  const seen = new Set()
+  const re = /<a[^>]+href="(https:\/\/www\.cinecalidad\.am\/(ver-pelicula|ver-serie)\/([a-z0-9-]+)\/?)"[^>]*>([\s\S]{0,900}?)<\/a>/g
+  let m
+  while ((m = re.exec(html))) {
+    const key = m[3]
+    if (seen.has(key)) continue
+    seen.add(key)
+    const inner = m[4]
+    const alt = inner.match(/alt="([^"]{2,90})"/)?.[1]
+    const text = inner.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
+    const name = (alt || text || m[3].replace(/-/g, ' ')).replace(/\s*online gratis.*$/i, '').trim()
+    if (!name || name.length < 2) continue
+    const poster = inner.match(/(?:data-src|src)="(https:\/\/www\.cinecalidad\.am\/[^"]*\.(?:jpg|webp|png)[^"]*)"/i)?.[1] || null
+    const isSerie = m[2] === 'ver-serie'
+    items.push({
+      id: `cinecalidad:${isSerie ? 'serie' : 'movie'}:${m[3]}`,
+      url: m[1],
+      type: isSerie ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE,
+      name,
+      title: name,
+      poster,
+      pluginId: 'plurtasko',
+    })
+  }
+  return items
+}
+
+function parsePlayers(html) {
+  const players = []
+  const re = /class="dooplay_player_option[^"]*"[^>]*data-option="([^"]+)"[^>]*>([^<]{1,30})/g
+  let m
+  while ((m = re.exec(html))) {
+    const url = m[1]
+    const name = m[2].trim().toLowerCase()
+    if (/youtube\.com|youtu\.be/.test(url)) continue // trailers
+    players.push({ url, name })
+  }
+  return players
+}
+
+export const cinecalidad = {
+  id: 'cinecalidad',
+  name: 'Cinecalidad',
+  defaultLang: 'ESP',
+  types: [CONTENT_TYPES.MOVIE, CONTENT_TYPES.SERIES],
+  host: HOST,
+  catalogs: [
+    { id: 'cinecalidad-movies', name: 'Cinecalidad: Películas', type: CONTENT_TYPES.MOVIE },
+    { id: 'cinecalidad-series', name: 'Cinecalidad: Series', type: CONTENT_TYPES.SERIES },
+  ],
+
+  async getCatalog({ id: catId, skip = 0, top = 48, signal }) {
+    const page = Math.floor(skip / 20) + 1
+    // peliculas: la home pagina como /page/N/ — series: /ver-serie/page/N/
+    const base = catId === 'cinecalidad-series' ? '/ver-serie' : ''
+    const path = page > 1 ? `${base}/page/${page}/` : `${base}/`
+    const html = await fetchHtml(`${HOST}${path}`, signal)
+    if (!html) return []
+    return parseItems(html).slice(skip % 20, skip % 20 + top)
+  },
+
+  async search({ query, type, signal }) {
+    if (type && type !== CONTENT_TYPES.MOVIE && type !== CONTENT_TYPES.SERIES) return []
+    const html = await fetchHtml(`${HOST}/?s=${encodeURIComponent(query)}`, signal)
+    if (!html) return []
+    const items = parseItems(html)
+    if (!type) return items
+    return items.filter(i => i.type === type)
+  },
+
+  async getMeta({ id, signal }) {
+    const m = String(id).match(/^cinecalidad:(movie|serie):([a-z0-9-]+)$/)
+    if (!m) return null
+    const [, kind, slug] = m
+    const html = await fetchHtml(`${HOST}/ver-${kind === 'serie' ? 'serie' : 'pelicula'}/${slug}/`, signal)
+    if (!html) return null
+    const name = (html.match(/<h1[^>]*>([^<]{2,90})<\/h1>/)?.[1] || slug.replace(/-/g, ' '))
+      .replace(/\s*online gratis.*$/i, '').trim()
+    const poster = html.match(/<img[^>]+src="(https:\/\/www\.cinecalidad\.am\/[^"]*\.(?:jpg|webp|png)[^"]*)"[^>]+class="[^"]*poster/i)?.[1]
+      || html.match(/(?:data-src|src)="(https:\/\/www\.cinecalidad\.am\/[^"]*\/uploads\/[^"]*\.(?:jpg|webp|png)[^"]*)"/i)?.[1] || null
+    const desc = html.match(/<meta name="description" content="([^"]{10,300})"/)?.[1] || ''
+    const episodes = []
+    if (kind === 'serie') {
+      // episodios: links /episodio/ en la ficha
+      const epRe = /href="(https:\/\/www\.cinecalidad\.am\/episodio\/[a-z0-9-]*?-(\d+)x(\d+)\/?)"/g
+      const seen = new Set()
+      let em
+      while ((em = epRe.exec(html))) {
+        const key = `${em[2]}x${em[3]}`
+        if (seen.has(key)) continue
+        seen.add(key)
+        episodes.push({
+          id: `cinecalidad:ep:${em[1].replace(/\/$/, '').split('/').pop()}`,
+          name: `Episodio ${em[3]}`,
+          season: parseInt(em[2], 10),
+          episode: parseInt(em[3], 10),
+        })
+      }
+      episodes.sort((a, b) => a.season - b.season || a.episode - b.episode)
+    }
+    return {
+      id,
+      type: kind === 'serie' ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE,
+      name,
+      title: name,
+      poster,
+      backdrop: poster,
+      description: desc,
+      episodes,
+      pluginId: 'plurtasko',
+    }
+  },
+
+  async getStreams({ id, signal }) {
+    const raw = String(id)
+    let pageUrl = null
+    const epM = raw.match(/^cinecalidad:ep:([a-z0-9-]+)$/)
+    if (epM) {
+      pageUrl = `${HOST}/episodio/${epM[1]}/`
+    } else {
+      const m = raw.match(/^cinecalidad:(movie|serie):([a-z0-9-]+)$/)
+      if (!m) return []
+      pageUrl = `${HOST}/ver-${m[1] === 'serie' ? 'serie' : 'pelicula'}/${m[2]}/`
+    }
+    const html = await fetchHtml(pageUrl, signal)
+    if (!html) return []
+    return parsePlayers(html).map(p => ({
+      name: `${p.name} (Lat)`,
+      url: p.url,
+      streamType: 'embed',
+      server: p.name,
+      lang: 'Lat',
+      pluginName: 'Cinecalidad',
+      pluginId: 'plurtasko',
+    }))
+  },
+}

@@ -1,7 +1,0 @@
-peer = "162.159.198.1:443"
-profile = "aggressive"
-carrier = "masque-h3"
-recent = [
-    "162.159.198.1:443",
-    "162.159.198.2:443",
-]

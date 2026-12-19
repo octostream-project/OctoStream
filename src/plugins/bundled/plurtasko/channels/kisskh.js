@@ -1,0 +1,129 @@
+﻿// kisskh.co — el grande de doramas asiaticos subtitulados en ingles
+// (kdrama/jdrama/cdrama + anime + peliculas). SPA Angular pero con API
+// JSON abierta — verificado live dic/2026:
+//
+//   catalogo  GET /api/DramaList/MostView?ispc=true&c=N  (20/pagina)
+//             tambien /LastUpdate /TopRating /Upcoming (mismo shape)
+//   busqueda  GET /api/DramaList/Search?q={q}  (type=1 series / 2 pelis)
+//   ficha     GET /api/DramaList/Drama/{id} — description, country,
+//             status, type ("TVSeries"/"Movie"), episodes[] {id,number,sub}
+//   streams   el endpoint /api/DramaList/Episode/{epId}.png exige un kkey
+//             de fingerprint de navegador (AES client-side — ni kisskh-dl
+//             lo revirtio, usa playwright). Se emite la watch page como
+//             embed WebView: la propia pagina computa el kkey y el
+//             resolver sniffa el {"Video": m3u8/mp4} final (CDN
+//             videodelivery, mp4/m3u8 directo reproducible en ExoPlayer).
+//   watch url /Drama/{slug}/Episode-{N}?id={dramaId}&ep={epId}&page=0&pageSize=100
+//             — el slug es cosmetico, los params id/ep son los que valen.
+
+import { CONTENT_TYPES } from '../../../base.js'
+import { fetchHtml } from '../http.js'
+
+const HOST = 'https://kisskh.co'
+const API = `${HOST}/api/DramaList`
+
+const slugify = (title) => String(title || '')
+  .replace(/[^\w\s-]/g, '')
+  .trim()
+  .replace(/[\s_]+/g, '-')
+  .replace(/-+/g, '-')
+  .replace(/^-|-$/g, '') || 'Item'
+
+function toItem(entry) {
+  const title = (entry.title || '').trim()
+  return {
+    id: `kisskh:${entry.id}`,
+    url: `${HOST}/Drama/${slugify(title)}?id=${entry.id}`,
+    type: CONTENT_TYPES.DORAMA,
+    name: title,
+    title,
+    poster: entry.thumbnail || null,
+    pluginId: 'plurtasko',
+  }
+}
+
+export const kisskh = {
+  id: 'kisskh',
+  name: 'KissKH',
+  defaultLang: 'ENG',
+  types: [CONTENT_TYPES.DORAMA, CONTENT_TYPES.SERIES, CONTENT_TYPES.MOVIE],
+  host: HOST,
+  catalogs: [
+    { id: 'kisskh-popular', name: 'KissKH: Populares', type: CONTENT_TYPES.DORAMA },
+    { id: 'kisskh-recent', name: 'KissKH: Actualizados', type: CONTENT_TYPES.DORAMA },
+  ],
+
+  async getCatalog({ id: catId, skip = 0, top = 50, signal }) {
+    const perPage = 20
+    const page = Math.floor(skip / perPage) + 1
+    const url = catId === 'kisskh-recent'
+      ? `${API}/LastUpdate?ispc=true`
+      : `${API}/MostView?ispc=true&c=${page}`
+    const data = JSON.parse((await fetchHtml(url, signal)) || "null")
+    if (!Array.isArray(data)) return []
+    const items = data.filter(e => e && e.id && e.title).map(toItem)
+    return items.slice(skip % perPage, skip % perPage + top)
+  },
+
+  async search({ query, type, signal }) {
+    if (type && type !== CONTENT_TYPES.DORAMA && type !== CONTENT_TYPES.SERIES && type !== CONTENT_TYPES.MOVIE) return []
+    const data = JSON.parse((await fetchHtml(`${API}/Search?q=${encodeURIComponent(query)}`, signal)) || "null")
+    if (!Array.isArray(data)) return []
+    return data.filter(e => e && e.id && e.title).map(toItem)
+  },
+
+  async getMeta({ id, signal }) {
+    const dramaId = String(id).replace(/^kisskh:/, '').split(':')[0]
+    const d = JSON.parse((await fetchHtml(`${API}/Drama/${dramaId}`, signal)) || "null")
+    if (!d || !d.title) return null
+    const episodes = (Array.isArray(d.episodes) ? d.episodes : [])
+      .filter(e => e && e.id)
+      .sort((a, b) => (a.number || 0) - (b.number || 0))
+      .map(e => ({
+        id: `kisskh:${dramaId}:ep${e.id}`,
+        name: `Episodio ${e.number}`,
+        season: 1,
+        episode: e.number,
+      }))
+    return {
+      id,
+      type: CONTENT_TYPES.DORAMA,
+      name: d.title,
+      title: d.title,
+      poster: d.thumbnail || null,
+      backdrop: d.thumbnail || null,
+      description: (d.description || '').trim(),
+      year: d.releaseDate ? parseInt(String(d.releaseDate).slice(0, 4), 10) : null,
+      pluginId: 'plurtasko',
+      episodes,
+      // el slug titulo se conserva para componer la watch url en streams
+      _slug: slugify(d.title),
+    }
+  },
+
+  async getStreams({ id, signal }) {
+    const m = String(id).replace(/^kisskh:/, '').match(/^(\d+):ep(\d+)$/)
+    if (!m) return []
+    const [, dramaId, episodeId] = m
+    // numero de episodio: la watch page lo lleva en el path — lo sacamos
+    // de la ficha (episodes[].number por id). Sin el, el SPA carga el 1.
+    let epNum = '1'
+    let slug = 'Item'
+    const d = JSON.parse((await fetchHtml(`${API}/Drama/${dramaId}`, signal)) || "null")
+    if (d && d.title) {
+      slug = slugify(d.title)
+      const ep = (d.episodes || []).find(e => String(e.id) === episodeId)
+      if (ep && ep.number != null) epNum = String(ep.number)
+    }
+    const watchUrl = `${HOST}/Drama/${slug}/Episode-${epNum}?id=${dramaId}&ep=${episodeId}&page=0&pageSize=100`
+    return [{
+      name: 'KissKH (ENG sub)',
+      url: watchUrl,
+      streamType: 'embed',
+      server: 'kisskh',
+      lang: 'ENG',
+      pluginName: 'KissKH',
+      pluginId: 'plurtasko',
+    }]
+  },
+}

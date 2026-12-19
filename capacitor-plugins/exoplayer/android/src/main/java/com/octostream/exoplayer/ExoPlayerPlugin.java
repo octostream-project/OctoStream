@@ -360,12 +360,24 @@ public class ExoPlayerPlugin extends Plugin {
     // de navegación/gestos puede dibujarse sobre los controles inferiores.
     private int systemInsetTop = 0;
     private int systemInsetBottom = 0;
+    private int systemInsetLeft = 0;
+    private int systemInsetRight = 0;
     // Pantalla completa "forzada": las barras del sistema permanecen
     // ocultas incluso con los controles visibles (toggle del botón).
     private boolean immersiveMode = false;
     private SeekBar octoSeek = null;
+    // Marcadores guardados del medio actual (segundos) — se dibujan como
+    // puntos en la seekbar cuando se conoce la duración.
+    private final List<Long> bookmarkSecs = new ArrayList<>();
+    private long bookmarksAppliedForDur = -1;
     private TextView octoPosition = null;
     private TextView octoDuration = null;
+    private TextView octoEndsAt = null;
+    private LinearLayout centerTransport = null;
+    private ImageButton centerPlayBtn = null;
+    private ImageButton centerRewBtn = null;
+    private ImageButton centerFfwdBtn = null;
+    private ImageButton centerStopBtn = null;
     private TextView octoLiveBadge = null;
     private ImageButton octoPlayBtn = null;
     private ImageButton octoStopBtn = null;
@@ -5005,6 +5017,17 @@ public class ExoPlayerPlugin extends Plugin {
         // cambiar de temporada sin salir del player (evento seasonSelected).
         JSONArray seasons = call.getArray("seasons", null);
 
+        // Marcadores guardados (segundos) → puntos en la seekbar.
+        bookmarkSecs.clear();
+        bookmarksAppliedForDur = -1;
+        JSONArray bookmarks = call.getArray("bookmarks", null);
+        if (bookmarks != null) {
+            for (int i = 0; i < bookmarks.length(); i++) {
+                bookmarkSecs.add(Math.max(0, bookmarks.optLong(i, -1)));
+            }
+            bookmarkSecs.removeIf(s -> s < 0);
+        }
+
         boolean longBuf = call.getBoolean("longBuffering", false);
         // CDNs rápidos/adaptativos (YouTube): arrancar con menos buffer
         // para adelantar el primer frame.
@@ -6057,6 +6080,79 @@ public class ExoPlayerPlugin extends Plugin {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM);
         rootLayout.addView(controlsOverlay, controlsLp);
+        // Cluster de transporte central estilo flystream: rew · play/pause ·
+        // ffwd grandes en el centro de la pantalla (la fila inferior queda
+        // solo con utilidades). Son focusables: en TV son el transporte
+        // principal al que llega el D-pad.
+        centerTransport = new LinearLayout(context);
+        centerTransport.setOrientation(LinearLayout.HORIZONTAL);
+        centerTransport.setGravity(Gravity.CENTER);
+        FrameLayout.LayoutParams clusterLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER);
+        rootLayout.addView(centerTransport, clusterLp);
+
+        centerRewBtn = new ImageButton(context);
+        centerRewBtn.setId(View.generateViewId());
+        centerRewBtn.setImageResource(androidx.media3.ui.R.drawable.exo_styled_controls_rewind);
+        centerRewBtn.setBackgroundColor(Color.TRANSPARENT);
+        centerRewBtn.setColorFilter(Color.WHITE);
+        centerRewBtn.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        centerRewBtn.setContentDescription("Retroceder");
+        centerRewBtn.setOnClickListener(v -> seekByStep(-1));
+        centerRewBtn.setOnLongClickListener(v -> { seekByMs(-60000); return true; });
+        centerTransport.addView(centerRewBtn, new LinearLayout.LayoutParams(dp(64), dp(64)));
+
+        centerPlayBtn = new ImageButton(context);
+        centerPlayBtn.setId(View.generateViewId());
+        centerPlayBtn.setImageResource(androidx.media3.ui.R.drawable.exo_styled_controls_play);
+        centerPlayBtn.setBackgroundColor(Color.TRANSPARENT);
+        centerPlayBtn.setColorFilter(Color.WHITE);
+        centerPlayBtn.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        centerPlayBtn.setPadding(dp(16), dp(16), dp(12), dp(16));
+        centerPlayBtn.setContentDescription("Reproducir o pausar");
+        centerPlayBtn.setAlpha(0.92f);
+        centerPlayBtn.setOnClickListener(v -> {
+            if (player == null) return;
+            if (player.getPlayWhenReady()) player.pause();
+            else player.play();
+            updateControlsUi();
+            resetControlsTimer();
+        });
+        LinearLayout.LayoutParams playLp = new LinearLayout.LayoutParams(dp(92), dp(92));
+        playLp.setMargins(dp(20), 0, dp(20), 0);
+        centerTransport.addView(centerPlayBtn, playLp);
+
+        centerFfwdBtn = new ImageButton(context);
+        centerFfwdBtn.setId(View.generateViewId());
+        centerFfwdBtn.setImageResource(androidx.media3.ui.R.drawable.exo_styled_controls_fastforward);
+        centerFfwdBtn.setBackgroundColor(Color.TRANSPARENT);
+        centerFfwdBtn.setColorFilter(Color.WHITE);
+        centerFfwdBtn.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        centerFfwdBtn.setContentDescription("Avanzar");
+        centerFfwdBtn.setOnClickListener(v -> seekByStep(1));
+        centerFfwdBtn.setOnLongClickListener(v -> { seekByMs(60000); return true; });
+        centerTransport.addView(centerFfwdBtn, new LinearLayout.LayoutParams(dp(64), dp(64)));
+
+        centerStopBtn = new ImageButton(context);
+        centerStopBtn.setId(View.generateViewId());
+        centerStopBtn.setImageResource(R.drawable.ic_stop_square);
+        centerStopBtn.setBackgroundColor(Color.TRANSPARENT);
+        centerStopBtn.setColorFilter(Color.WHITE);
+        centerStopBtn.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        centerStopBtn.setPadding(dp(16), dp(16), dp(16), dp(16));
+        centerStopBtn.setContentDescription("Finalizar reproducción");
+        centerStopBtn.setAlpha(0.92f);
+        centerStopBtn.setOnClickListener(v -> closePlayer());
+        LinearLayout.LayoutParams stopLp = new LinearLayout.LayoutParams(dp(64), dp(64));
+        centerTransport.addView(centerStopBtn, 2, stopLp);
+
+        centerTransport.setVisibility(View.GONE);
+        applyFocusScale(centerRewBtn);
+        applyFocusScale(centerPlayBtn);
+        applyFocusScale(centerFfwdBtn);
+        applyFocusScale(centerStopBtn);
         rootLayoutRef = rootLayout;
         // Panel lateral de lista de canales (estilo Netfly), solo en directo
         if (liveChannels != null && liveChannels.length() > 1) {
@@ -6082,6 +6178,8 @@ public class ExoPlayerPlugin extends Plugin {
         rootLayout.setOnApplyWindowInsetsListener((v, insets) -> {
             systemInsetTop = insets.getSystemWindowInsetTop();
             systemInsetBottom = insets.getSystemWindowInsetBottom();
+            systemInsetLeft = insets.getSystemWindowInsetLeft();
+            systemInsetRight = insets.getSystemWindowInsetRight();
             applySystemInsets();
             return insets;
         });
@@ -7060,6 +7158,7 @@ public class ExoPlayerPlugin extends Plugin {
         octoSeek = controlsOverlay.findViewById(R.id.octo_seek);
         octoPosition = controlsOverlay.findViewById(R.id.octo_position);
         octoDuration = controlsOverlay.findViewById(R.id.octo_duration);
+        octoEndsAt = controlsOverlay.findViewById(R.id.octo_ends_at);
         octoSeekDelta = controlsOverlay.findViewById(R.id.octo_seek_delta);
         octoSeek.getProgressDrawable().setColorFilter(ACCENT_COLOR, android.graphics.PorterDuff.Mode.SRC_IN);
         octoSeek.getThumb().setColorFilter(ACCENT_COLOR, android.graphics.PorterDuff.Mode.SRC_IN);
@@ -7353,12 +7452,37 @@ public class ExoPlayerPlugin extends Plugin {
         }
         if (octoSeek != null) {
             if (canZap && octoLogo != null) octoSeek.setNextFocusUpId(octoLogo.getId());
-            if (octoPlayBtn != null) octoSeek.setNextFocusDownId(octoPlayBtn.getId());
+            if (centerPlayBtn != null) octoSeek.setNextFocusDownId(centerPlayBtn.getId());
         }
         if (octoLogo != null) {
             View down = (octoSeek != null && octoSeek.getVisibility() == View.VISIBLE)
-                    ? octoSeek : octoPlayBtn;
+                    ? octoSeek : centerPlayBtn;
             if (down != null) octoLogo.setNextFocusDownId(down.getId());
+        }
+        // Cluster central: arriba va al seek (o logo en directo), abajo a la
+        // primera utilidad visible de la fila.
+        if (centerTransport != null) {
+            View up = (octoSeek != null && octoSeek.getVisibility() == View.VISIBLE)
+                    ? octoSeek
+                    : (canZap ? octoLogo : null);
+            View down = null;
+            for (View v : row) {
+                if (v != null && v.getVisibility() == View.VISIBLE && v.isFocusable()) {
+                    down = v;
+                    break;
+                }
+            }
+            View[] cluster = {centerRewBtn, centerPlayBtn, centerStopBtn, centerFfwdBtn};
+            for (int i = 0; i < cluster.length; i++) {
+                View b = cluster[i];
+                if (b == null) continue;
+                if (up != null) b.setNextFocusUpId(up.getId());
+                if (down != null) b.setNextFocusDownId(down.getId());
+                View left = i > 0 ? cluster[i - 1] : null;
+                View right = i < cluster.length - 1 ? cluster[i + 1] : null;
+                b.setNextFocusLeftId(left != null && left.getVisibility() == View.VISIBLE ? left.getId() : View.NO_ID);
+                b.setNextFocusRightId(right != null && right.getVisibility() == View.VISIBLE ? right.getId() : View.NO_ID);
+            }
         }
     }
 
@@ -7571,13 +7695,19 @@ public class ExoPlayerPlugin extends Plugin {
         mainHandler.removeCallbacks(controlsTickRunnable);
         mainHandler.post(controlsTickRunnable);
         applySystemBarVisibility();
-        // Foco en play
-        if (octoPlayBtn != null) octoPlayBtn.requestFocus();
+        // Foco en el play central (transporte flystream); si aún no es
+        // visible porque el player no llegó a READY, cae la fila inferior.
+        if (centerPlayBtn != null && centerPlayBtn.getVisibility() == View.VISIBLE) {
+            centerPlayBtn.requestFocus();
+        } else if (octoStopBtn != null) {
+            octoStopBtn.requestFocus();
+        }
     }
 
     private void hideControls() {
         if (controlsOverlay != null) controlsOverlay.setVisibility(View.GONE);
         if (topBar != null) topBar.setVisibility(View.GONE);
+        if (centerTransport != null) centerTransport.setVisibility(View.GONE);
         mainHandler.removeCallbacks(hideControlsRunnable);
         mainHandler.removeCallbacks(controlsTickRunnable);
         applySystemBarVisibility();
@@ -7592,18 +7722,33 @@ public class ExoPlayerPlugin extends Plugin {
     private void applySystemInsets() {
         if (controlsOverlay != null) {
             ViewGroup.LayoutParams lp = controlsOverlay.getLayoutParams();
-            if (lp instanceof FrameLayout.LayoutParams
-                    && ((FrameLayout.LayoutParams) lp).bottomMargin != systemInsetBottom) {
-                ((FrameLayout.LayoutParams) lp).bottomMargin = systemInsetBottom;
-                controlsOverlay.setLayoutParams(lp);
+            if (lp instanceof FrameLayout.LayoutParams) {
+                FrameLayout.LayoutParams flp = (FrameLayout.LayoutParams) lp;
+                // En landscape la barra de navegación puede quedar a un lado:
+                // sin marginStart/End los textos de los extremos ("Termina")
+                // quedan cortados bajo ella.
+                if (flp.bottomMargin != systemInsetBottom
+                        || flp.leftMargin != systemInsetLeft
+                        || flp.rightMargin != systemInsetRight) {
+                    flp.bottomMargin = systemInsetBottom;
+                    flp.leftMargin = systemInsetLeft;
+                    flp.rightMargin = systemInsetRight;
+                    controlsOverlay.setLayoutParams(flp);
+                }
             }
         }
         if (topBar != null) {
             ViewGroup.LayoutParams lp = topBar.getLayoutParams();
-            if (lp instanceof FrameLayout.LayoutParams
-                    && ((FrameLayout.LayoutParams) lp).topMargin != systemInsetTop) {
-                ((FrameLayout.LayoutParams) lp).topMargin = systemInsetTop;
-                topBar.setLayoutParams(lp);
+            if (lp instanceof FrameLayout.LayoutParams) {
+                FrameLayout.LayoutParams flp = (FrameLayout.LayoutParams) lp;
+                if (flp.topMargin != systemInsetTop
+                        || flp.leftMargin != systemInsetLeft
+                        || flp.rightMargin != systemInsetRight) {
+                    flp.topMargin = systemInsetTop;
+                    flp.leftMargin = systemInsetLeft;
+                    flp.rightMargin = systemInsetRight;
+                    topBar.setLayoutParams(flp);
+                }
             }
         }
     }
@@ -7648,7 +7793,7 @@ public class ExoPlayerPlugin extends Plugin {
         if (octoPosition != null && !controlsSeeking) {
             octoPosition.setText(live ? "" : formatMs(pos));
         }
-        if (octoDuration != null) octoDuration.setText(live ? "" : (dur > 0 ? formatMs(dur) : "--:--"));
+        if (octoDuration != null) octoDuration.setText(live ? "" : (dur > 0 ? " / " + formatMs(dur) : " / --:--"));
         // EPG start/end times (directo)
         if (octoEpgStartTv != null) {
             octoEpgStartTv.setText((live && epgNowStart > 0) ? formatClock(epgNowStart) : "");
@@ -7663,6 +7808,12 @@ public class ExoPlayerPlugin extends Plugin {
                 octoSeek.setVisibility(View.VISIBLE);
                 if (!controlsSeeking) {
                     octoSeek.setProgress((int) (pos * 1000 / Math.max(1, dur)));
+                }
+                if (dur > 0 && bookmarksAppliedForDur != dur && octoSeek instanceof MarkedSeekBar) {
+                    List<Float> fractions = new ArrayList<>();
+                    for (long s : bookmarkSecs) fractions.add((s * 1000f) / dur);
+                    ((MarkedSeekBar) octoSeek).setMarkers(fractions);
+                    bookmarksAppliedForDur = dur;
                 }
             }
         }
@@ -7681,6 +7832,34 @@ public class ExoPlayerPlugin extends Plugin {
             octoPlayBtn.setImageResource(player.isPlaying()
                     ? androidx.media3.ui.R.drawable.exo_styled_controls_pause
                     : androidx.media3.ui.R.drawable.exo_styled_controls_play);
+        }
+        // Cluster de transporte central flystream: rew · play/pause · ffwd,
+        // visible siempre que los controles estén visibles y el player listo
+        // (reproduciendo muestra pausa; en directo solo play/pause).
+        if (centerTransport != null) {
+            boolean showCenter = isControlsVisible()
+                    && player.getPlaybackState() == Player.STATE_READY;
+            centerTransport.setVisibility(showCenter ? View.VISIBLE : View.GONE);
+            if (showCenter) {
+                centerPlayBtn.setImageResource(player.isPlaying()
+                        ? androidx.media3.ui.R.drawable.exo_styled_controls_pause
+                        : androidx.media3.ui.R.drawable.exo_styled_controls_play);
+                centerRewBtn.setVisibility(live ? View.GONE : View.VISIBLE);
+                centerFfwdBtn.setVisibility(live ? View.GONE : View.VISIBLE);
+            }
+        }
+        // "Termina HH:mm" — hora estimada de fin ajustada por la velocidad
+        // de reproducción actual (flystream: "Ends 9:02 PM")
+        if (octoEndsAt != null) {
+            if (!live && dur > 0 && dur > pos) {
+                float spd = currentSpeed > 0 ? currentSpeed : 1f;
+                long remainRealMs = (long) ((dur - pos) / spd);
+                long endEpoch = System.currentTimeMillis() + remainRealMs;
+                octoEndsAt.setText("· Termina " + clockFormat.format(new java.util.Date(endEpoch)));
+                octoEndsAt.setVisibility(View.VISIBLE);
+            } else {
+                octoEndsAt.setVisibility(View.GONE);
+            }
         }
 
         if (octoLiveBadge != null) {
@@ -8885,16 +9064,22 @@ public class ExoPlayerPlugin extends Plugin {
 
         ImageButton back = new ImageButton(context);
         back.setImageResource(R.drawable.ic_arrow_back);
-        back.setBackgroundColor(Color.TRANSPARENT);
+        // Círculo translúcido del acento con chevron blanco (paleta OctoStream)
+        back.setBackgroundResource(R.drawable.circle_dim);
+        back.setColorFilter(Color.WHITE);
+        back.setScaleType(ImageView.ScaleType.FIT_CENTER);
         back.setContentDescription("Atrás");
-        back.setPadding(dp(8), dp(8), dp(8), dp(8));
+        back.setPadding(dp(9), dp(9), dp(9), dp(9));
         // En TV el botón de atrás del mando ya cierra; evitar robar el foco D-pad
         back.setFocusable(false);
         back.setOnClickListener(v -> closePlayer());
         bar.addView(back, new LinearLayout.LayoutParams(dp(44), dp(44)));
 
+        // Título centrado estilo flystream: el bloque de textos ocupa el
+        // centro de la barra y alinea su contenido al centro horizontal.
         LinearLayout texts = new LinearLayout(context);
         texts.setOrientation(LinearLayout.VERTICAL);
+        texts.setGravity(Gravity.CENTER_HORIZONTAL);
         texts.setPadding(dp(8), 0, 0, 0);
 
         playerTitleView = new TextView(context);
@@ -8903,6 +9088,7 @@ public class ExoPlayerPlugin extends Plugin {
         playerTitleView.setTypeface(null, android.graphics.Typeface.BOLD);
         playerTitleView.setMaxLines(1);
         playerTitleView.setEllipsize(TextUtils.TruncateAt.END);
+        playerTitleView.setTextAlignment(View.TEXT_ALIGNMENT_CENTER);
         playerTitleView.setText(title != null ? title : "");
         texts.addView(playerTitleView);
 
@@ -8911,6 +9097,7 @@ public class ExoPlayerPlugin extends Plugin {
         playerSubtitleView.setTextSize(13f);
         playerSubtitleView.setMaxLines(1);
         playerSubtitleView.setEllipsize(TextUtils.TruncateAt.END);
+        playerSubtitleView.setTextAlignment(View.TEXT_ALIGNMENT_CENTER);
         texts.addView(playerSubtitleView);
 
         bar.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -8966,25 +9153,45 @@ public class ExoPlayerPlugin extends Plugin {
         backdrop.setClickable(true);
         backdrop.setOnClickListener(v -> dismissOverlay());
 
-        // Popup estilo Stremio: centrado horizontalmente, encima de la fila de controles
+        // Panel lateral derecho estilo flystream: tarjeta navy redondeada
+        // que ocupa toda la altura, con título + ✕ y lista scrolleable.
         LinearLayout popup = new LinearLayout(context);
         popup.setOrientation(LinearLayout.VERTICAL);
+        int panelW = settingsPanelWidth(context);
         FrameLayout.LayoutParams popupParams = new FrameLayout.LayoutParams(
-                dp(280), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL | Gravity.BOTTOM);
-        popupParams.setMargins(dp(24), 0, dp(24), dp(110));
+                panelW, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.END);
+        // +inset derecho: la barra de navegación lateral no tape el panel
+        popupParams.setMargins(0, dp(18), dp(14) + systemInsetRight, dp(18));
         popup.setLayoutParams(popupParams);
-        popup.setBackgroundResource(R.drawable.seekbar_popup_bg);
-        popup.setPadding(dp(16), dp(16), dp(16), dp(16));
+        android.graphics.drawable.GradientDrawable panelBg = new android.graphics.drawable.GradientDrawable();
+        // Slate oscuro de las cards de OctoStream (no el navy de flystream)
+        panelBg.setColor(0xF2161C33);
+        panelBg.setCornerRadius(dp(16));
+        popup.setBackground(panelBg);
+        popup.setPadding(dp(18), dp(14), dp(18), dp(14));
         popup.setFocusable(false);
 
-        // Título
+        // Cabecera: título + botón de cierre
+        LinearLayout header = new LinearLayout(context);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
         TextView titleView = new TextView(context);
         titleView.setText(title);
         titleView.setTextColor(Color.WHITE);
-        titleView.setTextSize(16);
+        titleView.setTextSize(17);
         titleView.setTypeface(null, android.graphics.Typeface.BOLD);
-        titleView.setPadding(dp(8), 0, dp(8), dp(12));
-        popup.addView(titleView);
+        titleView.setPadding(dp(4), 0, dp(8), dp(10));
+        header.addView(titleView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView closeBtn = new TextView(context);
+        closeBtn.setText("✕");
+        closeBtn.setTextColor(0xCCFFFFFF);
+        closeBtn.setTextSize(18);
+        closeBtn.setPadding(dp(10), 0, dp(4), dp(10));
+        closeBtn.setClickable(true);
+        closeBtn.setFocusable(true);
+        closeBtn.setOnClickListener(v -> dismissOverlay());
+        header.addView(closeBtn);
+        popup.addView(header);
 
         // Lista de opciones scrolleable
         ScrollView scroll = new ScrollView(context);
@@ -9044,22 +9251,29 @@ public class ExoPlayerPlugin extends Plugin {
                 } else if (optionViews.length > 0) {
                     optionViews[0].requestFocus();
                 }
+                armMenuAutoHide();
             }
         }
     }
 
     private android.graphics.drawable.Drawable menuOptionBackground(boolean selected) {
         android.graphics.drawable.GradientDrawable background = new android.graphics.drawable.GradientDrawable();
-        background.setColor(selected ? ACCENT_COLOR : 0x22333333);
+        background.setColor(selected ? ACCENT_COLOR : 0x14FFFFFF);
         background.setCornerRadius(dp(12));
-        background.setStroke(dp(1), selected ? 0x99FFFFFF : 0x22333333);
+        background.setStroke(dp(1), selected ? 0x99FFFFFF : 0x14FFFFFF);
         return background;
     }
 
     private GestureDetector swipeGestureDetector = null;
     private View overlayView = null;
+    // Auto-cierre del panel de menú si el usuario no interactúa (igual que
+    // los controles se ocultan solos a los 7 s).
+    private final Runnable menuHideRunnable = () -> {
+        if (overlayView != null) dismissOverlay();
+    };
 
     private void dismissOverlay() {
+        mainHandler.removeCallbacks(menuHideRunnable);
         if (overlayView != null && overlayView.getParent() instanceof ViewGroup) {
             ((ViewGroup) overlayView.getParent()).removeView(overlayView);
             overlayView = null;
@@ -9067,30 +9281,287 @@ public class ExoPlayerPlugin extends Plugin {
         showControls();
     }
 
+    private void armMenuAutoHide() {
+        mainHandler.removeCallbacks(menuHideRunnable);
+        mainHandler.postDelayed(menuHideRunnable, 12000);
+    }
+
     interface OnMenuSelect {
         void onSelect(int index);
     }
 
+    // Panel de ajustes estilo flystream: tarjeta lateral derecha navy con
+    // grid 2×2 de tiles (icono + nombre + valor actual) y debajo filas con
+    // icono + etiqueta + chevron para los ajustes menos frecuentes.
     private void showSettingsMenu() {
         if (player == null) return;
-        // Controles poco frecuentes plegados aquí — la fila principal queda
-        // solo con iconos (estilo Stremio): CC±/1x/Fit/boost viven en este menú.
-        String[] options = {"Calidad", "Idioma de audio", "Subtítulos", "Velocidad",
-                "Relación de aspecto", "Sincronía de subtítulos", "Amplificador de volumen",
-                "Temporizador de apagado", "Guardar marcador"};
-        showInPlayerMenu("Ajustes de reproducción", options, -1, (which) -> {
-            switch (which) {
-                case 0: showQualityMenu(); break;
-                case 1: showAudioMenu(); break;
-                case 2: showSubtitleMenu(); break;
-                case 3: showPlaybackSpeedMenu(); break;
-                case 4: showAspectRatioMenu(); break;
-                case 5: showSubtitleDelayMenu(); break;
-                case 6: showBoostMenu(); break;
-                case 7: showSleepTimerMenu(); break;
-                case 8: saveBookmarkHere(); break;
+        dismissOverlay();
+        Context context = getContext();
+
+        FrameLayout backdrop = new FrameLayout(context);
+        backdrop.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        backdrop.setBackgroundColor(0x66000000);
+        backdrop.setClickable(true);
+        backdrop.setOnClickListener(v -> dismissOverlay());
+
+        LinearLayout panel = new LinearLayout(context);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        int panelW = settingsPanelWidth(context);
+        FrameLayout.LayoutParams panelLp = new FrameLayout.LayoutParams(
+                panelW, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.END);
+        // +inset derecho: la barra de navegación lateral no tape el panel
+        panelLp.setMargins(0, dp(18), dp(14) + systemInsetRight, dp(18));
+        panel.setLayoutParams(panelLp);
+        android.graphics.drawable.GradientDrawable panelBg = new android.graphics.drawable.GradientDrawable();
+        // Slate oscuro de las cards de OctoStream (no el navy de flystream)
+        panelBg.setColor(0xF2161C33);
+        panelBg.setCornerRadius(dp(16));
+        panel.setBackground(panelBg);
+        panel.setPadding(dp(18), dp(12), dp(18), dp(12));
+        panel.setClickable(true);
+
+        // Cabecera: "Ajustes" + ✕
+        LinearLayout header = new LinearLayout(context);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = new TextView(context);
+        title.setText("Ajustes");
+        title.setTextColor(Color.WHITE);
+        title.setTextSize(18);
+        title.setTypeface(null, android.graphics.Typeface.BOLD);
+        header.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView closeBtn = new TextView(context);
+        closeBtn.setText("✕");
+        closeBtn.setTextColor(0xCCFFFFFF);
+        closeBtn.setTextSize(18);
+        closeBtn.setPadding(dp(10), 0, dp(2), dp(10));
+        closeBtn.setClickable(true);
+        closeBtn.setFocusable(true);
+        closeBtn.setOnClickListener(v -> dismissOverlay());
+        header.addView(closeBtn);
+        panel.addView(header);
+
+        // Tiles 2×2: Calidad · Subtítulos · Audio · Velocidad (con valor actual)
+        String subLabel = selectedTrackLabel(C.TRACK_TYPE_TEXT);
+        String audioLabel = selectedTrackLabel(C.TRACK_TYPE_AUDIO);
+        String videoLabel = selectedTrackLabel(C.TRACK_TYPE_VIDEO);
+        LinearLayout gridRow1 = settingsTileRow(context);
+        gridRow1.addView(settingsTile(context, R.drawable.ic_monitor, "Calidad",
+                videoLabel != null ? videoLabel : "Auto", this::showQualityMenu));
+        gridRow1.addView(settingsTile(context, androidx.media3.ui.R.drawable.exo_styled_controls_subtitle_on,
+                "Subtítulos", subLabel != null ? subLabel : "Desactivados", this::showSubtitleMenu));
+        LinearLayout gridRow2 = settingsTileRow(context);
+        gridRow2.addView(settingsTile(context, android.R.drawable.ic_lock_silent_mode_off, "Audio",
+                audioLabel != null ? audioLabel : "Original", this::showAudioMenu));
+        gridRow2.addView(settingsTile(context, R.drawable.ic_gauge, "Velocidad",
+                formatSpeed(currentSpeed), this::showPlaybackSpeedMenu));
+        panel.addView(gridRow1);
+        panel.addView(gridRow2);
+
+        // Filas: ajustes menos frecuentes con icono + chevron (estilo flystream)
+        LinearLayout rows = new LinearLayout(context);
+        rows.setOrientation(LinearLayout.VERTICAL);
+        SeekBar volSlider = new SeekBar(context);
+        volSlider.setMax(100);
+        volSlider.setProgress(player != null ? Math.round(player.getVolume() * 100f) : 100);
+        volSlider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
+                if (fromUser && player != null) player.setVolume(progress / 100f);
+                if (fromUser) armMenuAutoHide();
             }
+            @Override public void onStartTrackingTouch(SeekBar sb) {}
+            @Override public void onStopTrackingTouch(SeekBar sb) { armMenuAutoHide(); }
         });
+        rows.addView(settingsSliderRow(context, android.R.drawable.ic_lock_silent_mode_off, "Volumen", volSlider));
+
+        SeekBar briSlider = new SeekBar(context);
+        briSlider.setMax(100);
+        briSlider.setProgress(brightnessPercent);
+        briSlider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
+                if (!fromUser) return;
+                brightnessPercent = Math.max(1, progress);
+                applyScreenBrightness();
+                try {
+                    context.getSharedPreferences("octo_player", Context.MODE_PRIVATE)
+                            .edit().putInt("brightness", brightnessPercent).apply();
+                } catch (Exception ignored) {}
+                armMenuAutoHide();
+            }
+            @Override public void onStartTrackingTouch(SeekBar sb) {}
+            @Override public void onStopTrackingTouch(SeekBar sb) { armMenuAutoHide(); }
+        });
+        rows.addView(settingsSliderRow(context, R.drawable.ic_brightness, "Brillo", briSlider));
+        rows.addView(settingsRow(context, R.drawable.ic_aspect, "Relación de aspecto", this::showAspectRatioMenu));
+        rows.addView(settingsRow(context, androidx.media3.ui.R.drawable.exo_styled_controls_subtitle_on,
+                "Sincronía de subtítulos", this::showSubtitleDelayMenu));
+        rows.addView(settingsRow(context, R.drawable.ic_volume_boost, "Amplificador de volumen", this::showBoostMenu));
+        rows.addView(settingsRow(context, R.drawable.ic_sleep, "Temporizador de apagado", this::showSleepTimerMenu));
+        rows.addView(settingsRow(context, R.drawable.ic_bookmark, "Guardar marcador", this::saveBookmarkHere));
+        ScrollView scroll = new ScrollView(context);
+        scroll.setVerticalScrollBarEnabled(false);
+        scroll.addView(rows);
+        panel.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        backdrop.addView(panel);
+        if (dialog != null) {
+            ViewGroup root = (ViewGroup) dialog.getWindow().getDecorView();
+            if (root != null) {
+                root.addView(backdrop);
+                overlayView = backdrop;
+                gridRow1.getChildAt(0).requestFocus();
+                armMenuAutoHide();
+            }
+        }
+    }
+
+    // Ancho del panel de ajustes estilo flystream (~42% de la pantalla),
+    // acotado para que quede usable en móvil portrait y proporcionado en TV.
+    private int settingsPanelWidth(Context context) {
+        int w = context.getResources().getDisplayMetrics().widthPixels;
+        return Math.min(Math.max(dp(300), (int) (w * 0.42f)),
+                Math.min(dp(520), (int) (w * 0.92f)));
+    }
+
+    private LinearLayout settingsTileRow(Context context) {
+        LinearLayout row = new LinearLayout(context);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setPadding(0, dp(4), 0, dp(4));
+        return row;
+    }
+
+    private View settingsTile(Context context, int iconRes, String label, String value, Runnable action) {
+        LinearLayout tile = new LinearLayout(context);
+        tile.setOrientation(LinearLayout.VERTICAL);
+        android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+        // Tinte sutil del acento violeta de OctoStream
+        bg.setColor(0x2E7B5BF5);
+        bg.setCornerRadius(dp(12));
+        tile.setBackground(bg);
+        tile.setPadding(dp(14), dp(12), dp(12), dp(12));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        lp.setMargins(dp(4), 0, dp(4), 0);
+        tile.setLayoutParams(lp);
+        tile.setClickable(true);
+        tile.setFocusable(true);
+        tile.setFocusableInTouchMode(true);
+
+        LinearLayout iconRow = new LinearLayout(context);
+        iconRow.setOrientation(LinearLayout.HORIZONTAL);
+        iconRow.setGravity(Gravity.CENTER_VERTICAL);
+        ImageView icon = new ImageView(context);
+        icon.setImageResource(iconRes);
+        icon.setColorFilter(0xFFA8A0D8);
+        iconRow.addView(icon, new LinearLayout.LayoutParams(dp(18), dp(18)));
+        TextView name = new TextView(context);
+        name.setText(label);
+        name.setTextColor(0xFFA8A0D8);
+        name.setTextSize(12);
+        name.setPadding(dp(8), 0, 0, 0);
+        iconRow.addView(name);
+        tile.addView(iconRow);
+
+        TextView val = new TextView(context);
+        val.setText(value);
+        val.setTextColor(Color.WHITE);
+        val.setTextSize(14);
+        val.setTypeface(null, android.graphics.Typeface.BOLD);
+        val.setMaxLines(1);
+        val.setEllipsize(TextUtils.TruncateAt.END);
+        val.setPadding(0, dp(4), 0, 0);
+        tile.addView(val);
+
+        tile.setOnClickListener(v -> { dismissOverlay(); action.run(); });
+        tile.setOnFocusChangeListener((v, hasFocus) ->
+                v.animate().scaleX(hasFocus ? 1.06f : 1f).scaleY(hasFocus ? 1.06f : 1f).setDuration(100).start());
+        return tile;
+    }
+
+    private View settingsRow(Context context, int iconRes, String label, Runnable action) {
+        LinearLayout row = new LinearLayout(context);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(8), dp(13), dp(8), dp(13));
+        row.setClickable(true);
+        row.setFocusable(true);
+        row.setFocusableInTouchMode(true);
+
+        ImageView icon = new ImageView(context);
+        icon.setImageResource(iconRes);
+        icon.setColorFilter(0xFFA8A0D8);
+        row.addView(icon, new LinearLayout.LayoutParams(dp(20), dp(20)));
+
+        TextView name = new TextView(context);
+        name.setText(label);
+        name.setTextColor(Color.WHITE);
+        name.setTextSize(15);
+        name.setPadding(dp(14), 0, 0, 0);
+        row.addView(name, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        ImageView chevron = new ImageView(context);
+        chevron.setImageResource(R.drawable.ic_chevron);
+        chevron.setColorFilter(0x80A8A0D8);
+        row.addView(chevron, new LinearLayout.LayoutParams(dp(18), dp(18)));
+
+        row.setOnClickListener(v -> { dismissOverlay(); action.run(); });
+        row.setOnFocusChangeListener((v, hasFocus) -> {
+            name.setTextColor(hasFocus ? ACCENT_COLOR : Color.WHITE);
+            v.animate().scaleX(hasFocus ? 1.04f : 1f).scaleY(hasFocus ? 1.04f : 1f).setDuration(100).start();
+        });
+        return row;
+    }
+
+    // Fila de ajustes con slider inline (volumen/brillo) — el SeekBar es
+    // el elemento enfocable; en TV responde a izquierda/derecha del D-pad.
+    private View settingsSliderRow(Context context, int iconRes, String label, SeekBar seek) {
+        LinearLayout row = new LinearLayout(context);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(8), dp(4), dp(8), dp(4));
+
+        ImageView icon = new ImageView(context);
+        icon.setImageResource(iconRes);
+        icon.setColorFilter(0xFFA8A0D8);
+        row.addView(icon, new LinearLayout.LayoutParams(dp(20), dp(20)));
+
+        TextView name = new TextView(context);
+        name.setText(label);
+        name.setTextColor(Color.WHITE);
+        name.setTextSize(15);
+        name.setPadding(dp(14), 0, 0, 0);
+        row.addView(name, new LinearLayout.LayoutParams(dp(96), ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        seek.setFocusable(true);
+        seek.setFocusableInTouchMode(true);
+        if (seek.getProgressDrawable() != null) {
+            seek.getProgressDrawable().setColorFilter(ACCENT_COLOR, android.graphics.PorterDuff.Mode.SRC_IN);
+        }
+        if (seek.getThumb() != null) {
+            seek.getThumb().setColorFilter(ACCENT_COLOR, android.graphics.PorterDuff.Mode.SRC_IN);
+        }
+        row.addView(seek, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        return row;
+    }
+
+    // Etiqueta de la pista seleccionada de un tipo (video/audio/texto) —
+    // para mostrar el valor actual en los tiles del panel de ajustes.
+    private String selectedTrackLabel(int trackType) {
+        if (player == null) return null;
+        for (Tracks.Group group : player.getCurrentTracks().getGroups()) {
+            if (group.getType() != trackType || !group.isSelected()) continue;
+            for (int i = 0; i < group.length; i++) {
+                if (!group.isTrackSelected(i)) continue;
+                Format f = group.getTrackFormat(i);
+                if (f.label != null && !f.label.isEmpty()) return f.label;
+                if (f.language != null && !f.language.isEmpty() && !"und".equals(f.language))
+                    return f.language.toUpperCase(java.util.Locale.ROOT);
+                if (trackType == C.TRACK_TYPE_VIDEO && f.height > 0) return f.height + "p";
+                return "Pista " + (i + 1);
+            }
+        }
+        return null;
     }
 
     // Marcador: JS guarda la posición en el perfil activo — el nativo solo
@@ -9103,6 +9574,13 @@ public class ExoPlayerPlugin extends Plugin {
         ev.put("position", pos);
         ev.put("duration", dur);
         notifyListeners("bookmarkRequested", ev);
+        // Punto inmediato en la seekbar — no hay que esperar al próximo play.
+        if (dur > 0) {
+            bookmarkSecs.add(pos / 1000);
+            if (octoSeek instanceof MarkedSeekBar) {
+                ((MarkedSeekBar) octoSeek).addMarker((float) pos / dur);
+            }
+        }
         long s = pos / 1000;
         Toast.makeText(getContext(),
                 "Marcador guardado en " + (s / 60) + ":" + String.format(java.util.Locale.US, "%02d", s % 60),
@@ -11903,6 +12381,11 @@ public class ExoPlayerPlugin extends Plugin {
         octoLiveBadge = null;
         octoPlayBtn = null;
         octoStopBtn = null;
+        centerTransport = null;
+        centerPlayBtn = null;
+        centerRewBtn = null;
+        centerFfwdBtn = null;
+        centerStopBtn = null;
         octoChannelsBtn = null;
         octoLogo = null;
         currentLogoUrl = null;
