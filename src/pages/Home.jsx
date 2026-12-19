@@ -140,6 +140,16 @@ export default function Home() {
   const [platformCatalogReload, setPlatformCatalogReload] = useState(0)
   const [homeTheme, setHomeThemeState] = useState(() => getHomeTheme())
   useEffect(() => subscribeAppearance(() => setHomeThemeState(getHomeTheme())), [])
+
+  // Candidatos del hero: un titulo por fila (cada fila es otra categoria/tipo),
+  // solo con backdrop, maximo 6 para que rote variado.
+  const heroItems = []
+  for (const row of rows) {
+    const cand = row.items.find(it => it.backdrop)
+    if (cand && !heroItems.some(h => h.id === cand.id)) heroItems.push(cand)
+    if (heroItems.length >= 6) break
+  }
+  if (heroItems.length === 0 && rows[0]?.items?.length) heroItems.push(rows[0].items[0])
   const reqIdRef = useRef(0)
 
   useEffect(() => {
@@ -468,7 +478,7 @@ export default function Home() {
           rows.map((row) => (
             <section key={row.key} className="mb-8">
               <h2 className="text-xl font-bold text-white mb-3 px-1">{row.title}</h2>
-              <MediaGrid size={cardSize}>
+              <MediaGrid size="dense">
                 {row.items.map(item => (
                   <ContentCard key={`${item.type}-${item.id}`} item={item} />
                 ))}
@@ -477,8 +487,8 @@ export default function Home() {
           ))
         ) : (
           <>
-            {homeTheme === 'destacado' && rows[0]?.items?.length > 0 && (
-              <HomeHero item={rows[0].items[0]} />
+            {homeTheme === 'destacado' && heroItems.length > 0 && (
+              <HomeHero items={heroItems} />
             )}
             {rows.map((row) => (
               <ContentRow key={row.key} title={row.title} items={row.items} cardSize={cardSize} />

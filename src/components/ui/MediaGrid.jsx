@@ -5,6 +5,10 @@ const GRID_SIZES = {
     columns: 'grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-7 xl:grid-cols-8',
     min: '6rem',
   },
+  dense: {
+    columns: 'grid-cols-4 sm:grid-cols-5 md:grid-cols-6 lg:grid-cols-8 xl:grid-cols-10',
+    min: '4.5rem',
+  },
   normal: {
     columns: 'grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6',
     min: '9rem',
