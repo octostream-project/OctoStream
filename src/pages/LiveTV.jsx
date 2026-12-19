@@ -91,18 +91,18 @@ export default function LiveTV() {
       try {
         const installed = pluginManager.getInstalledPlugins()
         const allCatalogs = await pluginManager.getAllCatalogs()
-        // Los plugins de deportes (FCTV, DLive) tienen su propia página
+        // Los plugins de deportes (FCTV, DLive, Offside) tienen su propia página
         // (Deportes): no mezclarlos con canales TV.
         const channelCatalogs = allCatalogs.filter(c =>
           (c.type === CONTENT_TYPES.CHANNEL || c.type === CONTENT_TYPES.LIVE) &&
           !c.id?.startsWith('u7d-') &&
-          c.pluginId !== 'fctv' && c.pluginId !== 'dlive'
+          c.pluginId !== 'fctv' && c.pluginId !== 'dlive' && c.pluginId !== 'offside'
         )
         const u7dCatalogs = allCatalogs.filter(c => c.id?.startsWith('u7d-'))
         if (cancelled) return
         setTvCatalogs(channelCatalogs)
         setU7dCatalogs(u7dCatalogs)
-        setTvPlugins(installed.filter(p => p.id !== 'fctv' && p.id !== 'dlive' && (p.manifest.types?.includes(CONTENT_TYPES.CHANNEL) || p.manifest.types?.includes(CONTENT_TYPES.LIVE))))
+        setTvPlugins(installed.filter(p => p.id !== 'fctv' && p.id !== 'dlive' && p.id !== 'offside' && (p.manifest.types?.includes(CONTENT_TYPES.CHANNEL) || p.manifest.types?.includes(CONTENT_TYPES.LIVE))))
         if (channelCatalogs.length === 0) {
           setError(t('live.no_plugins'))
           setLoading(false)
