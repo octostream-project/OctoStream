@@ -1229,6 +1229,35 @@ controles ya existentes:
 - Presets: applyPreset escribe tema+fondo+acento y la densidad dentro de
   octostream_home_layout.cardSize (misma clave que el Personalizar de Home).
 
+## Resolvers de video (plurtasko/resolver.js, dic/2026)
+
+Fuente de verdad para dominios/logica: los servers de Kodi Alfa locales
+(%APPDATA%\Kodi\addons\plugin.video.alfa\servers\*.py|*.json — los
+json traen los dominios canonicos del dia en find_videos.patterns; los
+alfaresolver*.py estan ofuscados en base64, usar los .py individuales).
+
+- Canonical fallback: CANONICAL_HOST + toCanonicalUrl() — cuando el
+  host del embed esta DNS-muerto, resolveEmbed reintenta el MISMO video id
+  en el dominio canonico vivo (los ids se comparten entre mirrors).
+- filemoon = plataforma "Byse" (NO es el filemoon viejo): API REST
+  /api/videos/<id>/{settings,embed/captcha,embed/captcha/verify,playback}.
+  El playback exige POST con header X-Captcha-Token + body fingerprint, y
+  va cifrado AES-256-GCM (key_parts: ~30, solo [version-1] y [31-version-1]
+  1-based son reales). El captcha es PoW con hash PROPIO (fmHashPow — port
+  verificado bit a bit contra _JS_HASH de Alfa; SHA-256 da pow_failed).
+  Token ~30 min valido entre dominios: cacheado en localStorage.
+- doodstream: makePlay() del sitio genera expiry con Date.now() en
+  MILISEGUNDOS — en segundos el link nace caducado. Token en
+  window.dcplaytoken JSON; respuestas X-Amz de pass_md5 van tal cual.
+- vidmoly: /w/{id} es el endpoint sin captcha (Alfa: embed-*.html -> /w/).
+- streamwish: hls2 > hls3 > hls4 (hls4 no es video — Alfa lo evita).
+- VOE: cadena mirror->redirect->puerta ALTCHA (PBKDF2-HMAC-SHA256,
+  contador uint32-BE) -> ficha -> json+LUT voeDecode. Verificado vivo 20/12.
+- findResolver: dominios con "." matchean host exacto/sufijo; sin "."
+  matchean cualquier label por igualdad o startsWith (patrones eliota*).
+- Sonda de dominios: .tmpcache/srvprobe.mjs; test vivo:
+  LIVE=1 npx vitest run src/plugins/bundled/plurtasko/_probeSrv.test.js
+
 ## Posibles próximos pasos
 
 - CI compila Android en un proyecto Capacitor generado; `scripts/prepare-android.mjs`
