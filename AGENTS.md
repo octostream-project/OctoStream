@@ -1227,3 +1227,15 @@ controles ya existentes:
   progresivos por `setExternalCues`). `src/utils/duckAi.js` implementa el
   challenge VQD (eval del JS anti-bot en el DOM real), dictation y chat con
   reintento ante 418/429. En directo no se ofrece.
+﻿
+## Releases de GitHub
+
+- A petición del usuario (dic/2026) se borraron TODAS las releases anteriores a
+  v2.13 — el repo solo conserva la última. No asumir que existen assets de
+  versiones viejas ni enlaces de descarga históricos.
+- La publicación se hace por API REST con el token PAT (`ghp_…`) que git
+  credential manager guarda para `octostream-project` (no hay `gh` CLI):
+  `git credential fill` → POST /releases → POST assets a uploads.github.com.
+- OJO con `bump-version.mjs`: el versionCode son los dígitos concatenados
+  ("2.13" → 213). Para versiones de dos componentes hay que fijar el code
+  manualmente (21300) o pasar "2.13.0" — si no, el updater vería un downgrade.
