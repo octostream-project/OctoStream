@@ -1668,6 +1668,85 @@ alfaresolver*.py estan ofuscados en base64, usar los .py individuales).
     500ms). `Log.w` si `clearProxyOverride` lanza (provider no listo =
     override muerto silencioso).
   - Compila `:octostream-cloud-proxy` — BUILD SUCCESSFUL.
+- Cuarta auditoría dedicada de CloudProxyPlugin (5 agentes, revisión
+  manual caso a caso — ~20 fixes; los agentes confirman que las rondas
+  anteriores son correctas):
+  - **Muerte declarada reconcilia el plano proxy** (convergente ×3): los
+    paths `connected && !processAlive` y `statusMisses>=3` de getStatusSync
+    flipaban `connected=false` y PARABAN — props+override wedged a puerto
+    muerto + `getHttpProxy()=null` → ExoPlayer/OkHttp EN CLARO (leak) o
+    app wedgeada. Ahora llaman `markDisconnected()` (strict→fail-closed,
+    si no→clear), igual que el resto de paths de caída.
+  - **Sweep stale mata el proceso registrado**: el barrido de
+    EXIT_CONNECT_MAX_MS bumpaba la generación pero dejaba el proceso
+    (aether/psiphon) registrado vivo con puertos y túnel arriba — el
+    worker barrido solo se autolimpia si aún corre. Ahora captura+nulle
+    los campos bajo lock y destroy+waitFor fuera.
+  - **Sondas stale no contaminan la sesión nueva**: `getStatusSync`
+    captura `connectionGeneration` antes de sondear (~5-19s) — los
+    misses/resets solo aplican si la generación sigue siendo la suya
+    (3 sondas viejas aterrizando tras un connect exitoso flipaban
+    connected=false sobre un túnel sano).
+  - **getStatus single-flight**: un solo hilo de sonda a la vez — los
+    callers concurrentes reciben snapshot sin sondas (antes ~15-20 hilos
+    `warp-status` en episodios de túnel muerto, y los misses iban POR
+    SONDA no por ronda: 3 sondas en un stall de 8s alcanzaban el umbral).
+  - **`load()` strict**: la rama "nunca retenido" llamaba
+    `markDisconnected()` → `holdDeadProxy()` → rearmaba proxy muerto en
+    CADA arranque tras un disconnect limpio (la puerta del pref proxyHeld
+    quedaba anulada). Ahora `clearAppProxy()`.
+  - **`disconnect(keepProxy)`**: `setProxyHeld(true)` dentro del primer
+    lock ANTES del teardown — durante los ~10s de stopAether,
+    getHttpProxy() devolvía null = consumidores Java en claro justo en la
+    ventana que keepProxy prometía bloquear.
+  - **Watchdog `setProxyOverride` con gen-check**: un watchdog stale
+    escribía `webViewProxyFailed` sobre la generación nueva → su onReady
+    rechazaba un connect sano y luego clearAppProxy = fail-open.
+  - **Waiter `aether-connect-wait` con generación**: espera solo al
+    connect que vio (`connectionGeneration` ahora volatile — el poll lo
+    lee fuera del lock); evalúa el estado final con isAlive del proceso,
+    no solo el flag.
+  - **`antiLeakWebView` → WeakReference**: la referencia fuerte estática
+    retenía WebView→Activity muerta tras cada recreación.
+  - **`holdDeadProxy()` re-aplica el override** (helper
+    `postDeadProxyOverride()` compartido con load()): el override
+    persistido del WebView pudo perderse → fail-open bajo strict.
+  - **directFetch**: `isPublicDestination` exigido también en la rama GEO
+    (DNS split-horizon/wildcard de un dominio allowlistado →127.0.0.1
+    pasaba sin check IP); `isGeoBypassHost` usa `java.net.URL` (mismo
+    parser que abre la conexión — Uri divergía); solo http(s) por hop;
+    POST→GET sin body en 301/302/303 (spec); Set-Cookie acumulado por
+    salto y reenviado solo al origen que las fijó; blocklist de headers
+    (Accept-Encoding=body gzip corrupto, Content-Length/Host/Connection/
+    TE; Cookie del caller solo primer salto); body cap 4M chars (write()
+    sin timeout posible); `truncated` exacto; IPv6 transitional
+    (NAT64-local 64:ff9b:1::/48 bytes6-9, 6to4 2002::/16 bytes2-5).
+  - **connect()**: `catch (Throwable)` (un Error dejaba connecting=true
+    ~480s y el PluginCall colgado); fast-path reconcilia anti-leak si el
+    WebView se recreó con sesión viva; `connectingSince` →
+    elapsedRealtime (saltos NTP disparaban el sweep antes/tarde);
+    `EXIT_CONNECT_MAX_MS` 420→480s (peor caso real ~445s con waits de
+    stopAether por intento + killall + watchdog 15s).
+  - **`onTunnelDied`**: finally bajo lock — `tunnelFailStreak=0` solo si
+    la generación sigue siendo suya (un worker stale borraba el streak de
+    la sesión nueva); `protocolSwitching` siempre se libera.
+  - **`startAether`**: `currentProtocol`/`tunnelFailStreak`/`sessionExit*`
+    solo tras registro exitoso (un start() fallido reportaba el protocolo
+    intentado y borraba el streak/exit de la sesión viva); killall de
+    huérfanos exige `psiphonProcess==null` (podía volar un psiphon vivo
+    registrado sosteniendo los puertos).
+  - **Props atómicas**: `applySystemProxyProps` auto-sincronizado +
+    clears de `markDisconnected`/`clearAppProxy` bajo PROCESS_LOCK — las
+    6 props son una unidad (interleaving = half fail-open http sí/https
+    no). `nonProxyHosts`+ProxyConfig bypass añaden `::1`/`[::1]`/`fe80::*`
+    (sync LAN IPv6 directo).
+  - **AetherGuardService**: nm null-guard; `startForeground` en try/catch
+    (SecurityException API 34+ = crash de la app al ir a background —
+    mejor stopSelf que crash). Manifest ya tenía specialUse+permisos.
+  - **Misc**: `refreshExitInfo` lee el body en bucle (un read() lo
+    truncaba); `currentProtocol` static+limpiado en markDisconnected;
+    imports muertos fuera.
+  - Compila `:octostream-cloud-proxy` — BUILD SUCCESSFUL.
 
 ## Releases de GitHub
 
