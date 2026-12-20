@@ -239,6 +239,51 @@ OctoStream: media center multiplataforma (web, Electron, Android) con sistema de
     excluia TODO canal que declarara ANIME en types — lamovie (movies+series
     +anime+novelas) nunca participaba en busquedas de peliculas/series.
     Ahora solo se excluyen canales anime-centricos (types ⊆ {ANIME,DORAMA}).
+- Tanda Alfa/Balandro ES+estrenos (dic/2026) — 11 canales nuevos portados
+  de `plugin.video.{alfa,balandro}/channels/`:
+  - `allpeliculas.js` (allpeliculas.*): clon EXACTO de lamovie — misma
+    `/wp-api/v1/` API; el search exige `filter={}` en la query.
+  - `allcalidad.js` (allcalidad.re): API JSON `/api/rest/{listing,search,
+    player?post_id=X&_any=1}`; solo peliculas.
+  - `cuevananext.js`: FACTORY para clones cuevana-3 Next.js
+    (`__NEXT_DATA__` → thisMovie/thisSerie → `videos.{latino,spanish}` →
+    `player.php?h={token}` intermediario que lleva la URL real del hoster).
+    Dos estilos de ruta: 'slug' y 'id' (items sin `slug.name` — parsear
+    `url.slug` tipo `movies/258193/x`). Canales: `areshd.js` (areshd.com,
+    sin endpoint de busqueda) y `cuevanamx.js` (cuevana-3.mx, `/search?q=`).
+  - `mirandogratis.js`: `<article>` + iframes `id="op`; lang de
+    `<strong>Audio</strong>`.
+  - `srnovelas.js` (srnovelas.com): novelas; eps de bloques
+    `ul.su-posts` por temporada; streams de `data-title="Opción` +
+    `?do=watch` POSTs; rewrites api.mycdn.moe/uqlink→uqload,
+    ennovelas/novelas360→waaw.to.
+  - `cinelibreonline.js`: Blogspot — ojo, `fetchHtml` con UA movil recibe
+    la plantilla movil (no la desktop con `post-title`); posts divididos
+    por `post-body`; stream = embed YouTube (normalizeServer→embed).
+  - `homecine.js` (www3.homecine.to): tema propio tipo PsyPlay —
+    `les-content` con `/episode/{slug}-temporada-{s}-capitulo-{e}`;
+    streams = embeds fastream.to literales en `div#tabN` (NO es DooPlay
+    puro: no usa admin-ajax). Titulo de serie desde
+    `itemprop="image" title=`.
+  - `cuevanavip.js` (ver.cuevana3.one): WP torofilm. Eps
+    `/episode/{slug}-{s}x{e}/`; players `?trembed=N&trid=X&trtype={1|2}`
+    → iframe `links.fiuxy2.com/play/*.html` → `data-src` embeds directos
+    (lang en `#lang=LAT`). Busqueda = API JSON `wp-json/c3/v1/buscar?q=`
+    (en c3Data del theme, NO `?s=`).
+  - `megadede.js` (megadede.mobi): el clon grande de Megadede —
+    peliculas+series+animes. `<article class="mv">` con `a.lnk-blk`;
+    OJO: el id debe llevar la URL ABSOLUTA (con relativa falla getMeta/
+    getStreams). Ficha → iframe `/vidurl/{ttID}/` (pagina embed69 con
+    LINK_CHALLENGE+dataLink) → `resolveEmbed69All` hace toda la cadena y
+    devuelve {server,url,lang}. Episodios: la ficha solo tiene anclas
+    `#s{S}-e{E}` (data-episode-link, data-season/episode) — la API
+    `/api/episodio/{serie|anime}/{slug}/{S}/{E}` devuelve JSON-DENTRO-DE-
+    JSON (string escapado, doble JSON.parse) cuyo `html` lleva el iframe
+    /vidurl/ del episodio. Live test:
+    `LIVE=1 npx vitest run channels/megadede.live.test.js`
+  - Descartados: `pelisplus` (ya cubierto por pelisplushd.js),
+    `cinematteflix/cinematte.com.es` (blog de critica de cine — cero
+    enlaces de streaming).
 - Plano fallback psiphon (dic/2026) — cuando TODA la cadena WARP
   (masque/h2/mim/gool) falla, CloudProxyPlugin levanta psiphon-tunnel-core
   como ultimo egress. Mismo modelo userspace y MISMOS puertos 1819/1820,
