@@ -125,10 +125,13 @@ export const kissasian = {
     const epMap = new Map()
     for (const m of html.matchAll(epRe)) {
       const [, epSlug, numStr] = m
-      // Solo episodios de ESTA serie: startsWith(slug) absorbía prefijos
-      // — "flower-of-evil" se tragaba "flower-of-evil-2-episode-3" (otra
-      // ficha). Exigir el patrón exacto {slug}-episode-{N}.
-      if (epSlug !== `${slug}-episode-${numStr}`) continue
+      // Solo episodios de ESTA serie: el slug de episodio puede llevar el
+      // año ({slug}-2020-episode-1) aunque la ficha no — pero otro drama
+      // numerado ({slug}-2-episode-3) es una ficha distinta. Patrón:
+      // {slug}(-YYYY)?-episode-{N}.
+      if (!epSlug.startsWith(slug)) continue
+      const rest = epSlug.slice(slug.length)
+      if (!/^(-\d{4})?-episode-\d+$/.test(rest)) continue
       const num = parseInt(numStr, 10)
       if (!epMap.has(num)) epMap.set(num, epSlug)
     }

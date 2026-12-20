@@ -351,7 +351,7 @@ async function _httpPostText(url, body, headers = {}, signal, bypassVpn = false)
       responseType: 'text',
       bypassVpn,
     }, signal)
-    if (response.status >= 400) throw new Error(`HTTP ${response.status}`)
+    if (response.status >= 400) throw httpError(response)
     return toText(response.data)
   }
   const res = await fetch(url, {
@@ -360,7 +360,10 @@ async function _httpPostText(url, body, headers = {}, signal, bypassVpn = false)
     body,
     signal,
   })
-  if (!res.ok) throw new Error(`HTTP ${res.status}`)
+  if (!res.ok) {
+    const text = await res.text().catch(() => '')
+    throw httpError({ status: res.status, data: text })
+  }
   return res.text()
 }
 
@@ -387,7 +390,7 @@ async function _httpPostWithHeaders(url, body, headers = {}, signal) {
       data: parseBodyForCapacitor(body, headers),
       responseType: 'text',
     }, signal)
-    if (response.status >= 400) throw new Error(`HTTP ${response.status}`)
+    if (response.status >= 400) throw httpError(response)
     return { data: toText(response.data), headers: response.headers || {} }
   }
   const res = await fetch(url, {
@@ -396,7 +399,10 @@ async function _httpPostWithHeaders(url, body, headers = {}, signal) {
     body,
     signal,
   })
-  if (!res.ok) throw new Error(`HTTP ${res.status}`)
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '')
+    throw httpError({ status: res.status, data: errText })
+  }
   const text = await res.text()
   const hdrs = {}
   res.headers?.forEach?.((v, k) => { hdrs[k] = v })

@@ -40,7 +40,9 @@ function parseCards(html) {
   const items = []
   const seen = new Set()
   // Ventana tras el <a> para el poster (src/data-src de la img de la card).
-  const re = /<a aria-label="([^"]+)" class="[^"]*" href="\/(movie|tv)\/(\d+)">([\s\S]{0,500}?)/gi
+  // GREEDY acotado: el lazy `?` sin nada detrás capturaba 0 chars → tail=''
+  // y los posters nunca salían.
+  const re = /<a aria-label="([^"]+)" class="[^"]*" href="\/(movie|tv)\/(\d+)">([\s\S]{0,500})/gi
   let m
   while ((m = re.exec(html))) {
     const [, title, kind, tmdbId, tail] = m
@@ -53,7 +55,7 @@ function parseCards(html) {
       type: isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.SERIES,
       name: title,
       title,
-      url: `${HOST}${kind}/${tmdbId}`,
+      url: `${HOST}/${kind}/${tmdbId}`,
       poster,
       pluginId: 'plurtasko',
     })

@@ -146,7 +146,9 @@ export const pelispanda = {
           return seen.has(k) ? false : seen.add(k)
         })
         .map(d => ({
-          id: `pelispanda:${kind}:${slug}`,
+          // SxE en el id: sin él el fallback getStreams(ep.id) sin params
+          // devolvía los streams de TODOS los episodios mezclados.
+          id: `pelispanda:${kind}:${slug}#${d.season}x${d.episode}`,
           name: `${data.title} ${d.season}x${String(d.episode).padStart(2, '0')}`,
           season: Number(d.season),
           episode: Number(d.episode),
@@ -157,9 +159,12 @@ export const pelispanda = {
   },
 
   async getStreams({ id, season, episode, signal }) {
-    const m = String(id).match(/^pelispanda:(movie|serie|anime):(.+)$/)
+    const m = String(id).match(/^pelispanda:(movie|serie|anime):([^#]+)(?:#(\d+)x(\d+))?$/)
     if (!m) return []
     const [, kind, slug] = m
+    // El SxE embebido en el id vale cuando el caller no pasa los params.
+    if (season == null && m[3] != null) season = Number(m[3])
+    if (episode == null && m[4] != null) episode = Number(m[4])
     const data = await fetchApi(kind === 'movie' ? `movie/${slug}` : `${kind}/${slug}/related/`, signal)
     if (!data) return []
 

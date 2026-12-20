@@ -177,6 +177,10 @@ export const repelis28 = {
         for (const m of findMultipleMatches(epHtml, '(?:data-url|src)="([^"\\s]*\\/vidurl\\/[^"\\s]+)"')) vidurls.push(absoluteUrl(m[1], HOST))
       } catch { /* api caída */ }
     } else {
+      // Ficha de serie SIN #s-e: los vidurl de la ficha son del player
+      // precargado (show-level, episodio ambiguo) — mejor fallar y que el
+      // fallback por meta elija el episodio correcto.
+      if (/\/(serie|anime)\//i.test(raw)) return []
       // Película: data-src="/vidurl/…" en la propia ficha
       const html = cleanHtml(await fetchHtml(raw, signal))
       if (!html) return []

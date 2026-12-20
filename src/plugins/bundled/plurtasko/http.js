@@ -9,6 +9,7 @@ import { httpGetText, httpPostText, httpGetWithHeaders, httpPostWithHeaders, sho
 import { isAndroidNative } from '../../../utils/platform.js'
 import { isWarpConnected, refreshWarpStatus, rotateWarpExit } from '../../../utils/warpStatus.js'
 import { getItemSync, setItemSync } from '../../../utils/storage.js'
+import { isFetchableUrl } from './netguard.js'
 
 // Solo host:puerto para logs — las URLs pueden llevar tokens de sesión.
 export const hostOf = (u) => { try { return new URL(u).host } catch { return 'unknown' } }
@@ -55,7 +56,7 @@ function harvestCookies(url, respHeaders) {
     const attrs = segs.slice(1).join(';')
     const expM = /expires\s*=\s*([^;]+)/i.exec(attrs)
     const expAt = expM ? Date.parse(expM[1]) : NaN
-    if (/max-age\s*=\s*0\b/i.test(attrs) || (Number.isFinite(expAt) && expAt < Date.now())) {
+    if (/max-age\s*=\s*-?\d*0?\b/i.test(attrs) && !/max-age\s*=\s*[1-9]/i.test(attrs) || (Number.isFinite(expAt) && expAt < Date.now())) {
       jar?.delete(name)
       continue
     }
@@ -223,7 +224,7 @@ function enqueueWebViewScrape(task) {
 const wvChallengedHosts = new Map()
 const WV_CHALLENGE_CACHE_MS = 5 * 60 * 1000
 
-async function fetchViaWebView(url, timeoutMs = 12000, state = null) {
+async function fetchViaWebView(url, timeoutMs = 12000, state = null, signal = null) {
   if (!isAndroidNative()) return ''
   let host = ''
   try { host = new URL(url).hostname } catch { return '' }
@@ -234,8 +235,11 @@ async function fetchViaWebView(url, timeoutMs = 12000, state = null) {
     const { default: WebViewScraper } = await import('@optopus/webview-scraper')
     const res = await enqueueWebViewScrape(() => {
       // La carrera pudo ganarla un proxy mientras esperaba en cola — no
-      // ocupar el WebView con un scrape que ya nadie necesita.
+      // ocupar el WebView con un scrape que ya nadie necesita. Tampoco
+      // un caller ya abortado (path directo sin race → scrape de 25s
+      // bloqueando la cola serializada).
       if (state && !state.active) return { html: '', challenged: false, skipped: true }
+      if (signal?.aborted) return { html: '', challenged: false, skipped: true }
       return WebViewScraper.fetchHtml({ url, timeoutMs })
     })
     const html = res?.html || ''
@@ -494,6 +498,9 @@ let pageCacheBytes = 0
 const inflightFetches = new Map()
 
 export async function fetchHtml(url, signal, extraHeaders) {
+  // Gate SSRF también aquí — los canales fetchean URLs extraídas del HTML
+  // (episodios, redirectores) sin pasar por resolver.js.
+  if (!isFetchableUrl(url)) return ''
   const cacheKey = extraHeaders ? `${url}\n${JSON.stringify(extraHeaders)}` : url
   const hit = pageCache.get(cacheKey)
   if (hit && Date.now() - hit.ts < PAGE_CACHE_TTL) return hit.html
@@ -621,7 +628,7 @@ async function fetchHtmlInner(url, signal, extraHeaders) {
       return ''
     }
     if (WEBVIEW_FIRST_HOSTS.has(host) && isAndroidNative()) {
-      const wv = await fetchViaWebView(url)
+      const wv = await fetchViaWebView(url, 12000, null, signal)
       if (wv) return wv
       // Si el scrape no produjo, seguir el flujo normal como último recurso
     }
@@ -760,6 +767,7 @@ async function fetchHtmlInner(url, signal, extraHeaders) {
 // animeflv.one /flv player-list endpoint. Judicial/ISP interception of POSTs
 // also goes through the WARP tunnel (connects it first if needed).
 export async function postHtml(url, body, signal, extraHeaders) {
+  if (!isFetchableUrl(url)) return ''
   const headers = { ...DEFAULT_HEADERS, 'Content-Type': 'application/x-www-form-urlencoded', ...(extraHeaders || {}) }
   try {
     if (isAndroidNative() && isEmbedHoster(url)) {
@@ -799,6 +807,7 @@ export async function postHtml(url, body, signal, extraHeaders) {
 // POST JSON and return parsed JSON response. Used for GraphQL APIs.
 // Adjunta las cookies del jar (p.ej. sesiones Laravel/XSRF) igual que postHtml.
 export async function postJson(url, body, signal, extraHeaders) {
+  if (!isFetchableUrl(url)) return null
   try {
     const headers = withCookies(url, extraHeaders
       ? { ...DEFAULT_HEADERS, 'Content-Type': 'application/json', ...extraHeaders }
@@ -888,7 +897,10 @@ export function makeHostRotator(hosts, persistKey = null) {
       let host = working
       for (let i = 0; i < hosts.length; i++) {
         tried.add(host)
-        const res = await fn(host)
+        // fn(host) lanzando abortaba la rotación entera — un mirror caído
+        // con excepción impedía probar los siguientes hosts.
+        let res = null
+        try { res = await fn(host) } catch { continue }
         if (valid(res)) { setWorking(host); return { res, host } }
         host = hosts.find(h => !tried.has(h)) || host
       }

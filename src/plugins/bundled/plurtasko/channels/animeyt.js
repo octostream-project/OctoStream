@@ -83,7 +83,7 @@ export const animeyt = {
         type: isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.ANIME,
         name: title,
         title,
-        poster: m[2] || null,
+        poster: m[2] ? absoluteUrl(m[2], HOST) : null,
         url,
         pluginId: 'plurtasko',
       })
@@ -144,11 +144,11 @@ export const animeyt = {
     return meta
   },
 
-  async getStreams({ id , signal }) {
+  async getStreams({ id, season, episode, signal }) {
     let url = id.replace(/^animeyt:/, '')
     // Las películas (y cualquier ficha sin sufijo de episodio) se reproducen en
     // su episodio 1.
-    if (!/-episodio-/i.test(url)) url = `${url.replace(/\/+$/, '')}-episodio-1`
+    if (!/-episodio-/i.test(url)) url = `${url.replace(/\/+$/, '')}-episodio-${episode || 1}`
     const html = cleanHtml(await fetchHtml(url, signal))
     if (!html) return []
 

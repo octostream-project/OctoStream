@@ -117,17 +117,21 @@ export const kisskh = {
     }
   },
 
-  async getStreams({ id, signal }) {
+  async getStreams({ id, season, episode, signal }) {
     const raw = String(id).replace(/^kisskh:/, '')
     let m = raw.match(/^(\d+):ep(\d+)$/)
     let dramaId, episodeId, d = null
     if (m) {
       [, dramaId, episodeId] = m
     } else if (/^\d+$/.test(raw)) {
-      // Película (id sin :ep): el primer episodio de la ficha ES la película.
+      // Id de ficha: película → ep1; serie → el episodio pedido (antes
+      // siempre el primero — SxE equivocado en la ruta de reserva).
       dramaId = raw
       d = await apiJson(`${API}/Drama/${dramaId}`, signal)
-      const ep0 = (d?.episodes || [])[0]
+      const eps = d?.episodes || []
+      const ep0 = episode != null
+        ? eps.find(e => Number(e.number) === Number(episode))
+        : eps[0]
       if (!ep0?.id) return []
       episodeId = String(ep0.id)
     } else return []

@@ -90,7 +90,7 @@ export const monoschinos = {
     return meta
   },
 
-  async getStreams({ id , signal }) {
+  async getStreams({ id, season, episode, signal }) {
     let url = id.replace(/^monoschinos:/, '')
     let html = cleanHtml(await fetchHtml(url, signal))
     if (!html) return []
@@ -98,7 +98,7 @@ export const monoschinos = {
     let encrypt = findSingleMatch(html, 'data-encrypt="([^"]+)"')
     if (!encrypt && /\/anime\//.test(url)) {
       const ownSlug = url.split('/').filter(Boolean).pop() || ''
-      const episodeUrl = findSingleMatch(html, `href="([^" ]*/ver/${ownSlug}-episodio-1[^" ]*)"`)
+      const episodeUrl = findSingleMatch(html, `href="([^" ]*/ver/${ownSlug}-episodio-${episode || 1}([^0-9][^" ]*)?)"`)
       if (episodeUrl) {
         url = absoluteUrl(episodeUrl, HOST)
         html = cleanHtml(await fetchHtml(url, signal))

@@ -204,9 +204,16 @@ export const megadede = {
     // episodios: <a href="/serie/slug#s1-e2" data-episode-link data-season="1" data-episode="2">
     const slug = (url.match(/\/(?:serie|anime)s?\/([^/?#]+)/) || [])[1]
     const episodes = []
-    for (const am of findMultipleMatches(compact, 'data-episode-link[^>]*data-season="(\\d+)"[^>]*data-episode="(\\d+)"')) {
-      const season = parseInt(am[1], 10) || 1
-      const ep = parseInt(am[2], 10) || 1
+    for (const am of findMultipleMatches(compact, '<a[^>]*data-episode-link[^>]*>')) {
+      // Atributos por nombre — el orden data-season/data-episode no está
+      // garantizado y la regex posicional dejaba meta sin episodios.
+      const tag = am[0]
+      // El href del anchor lleva la slug de SU ficha — los del sidebar son
+      // de otra serie y el id saldría con la slug propia (streams ajenos).
+      const hSlug = (/href="([^"]*)"/.exec(tag)?.[1] || '').match(/\/(?:serie|anime)s?\/([^/?#]+)/)?.[1]
+      if (hSlug && slug && hSlug !== slug) continue
+      const season = parseInt(/data-season="(\d+)"/.exec(tag)?.[1] || '1', 10) || 1
+      const ep = parseInt(/data-episode="(\d+)"/.exec(tag)?.[1] || '1', 10) || 1
       episodes.push({
         id: `megadede:ep:${kind}:${slug}:${season}:${ep}`,
         name: `${season}x${ep}`,

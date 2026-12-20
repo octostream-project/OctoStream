@@ -40,6 +40,7 @@ const langFromLabel = (l) => LANG_LABEL[String(l || '').toLowerCase().trim()] ||
 export const gnulatv = {
   id: 'gnulatv',
   name: 'Gnula',
+  defaultLang: 'LAT',
   types: [CONTENT_TYPES.MOVIE, CONTENT_TYPES.SERIES],
   host: HOST,
 
@@ -105,7 +106,9 @@ export const gnulatv = {
     ).trim()
     const poster = findSingleMatch(html, '<meta[^>]*property="og:image"[^>]*content="([^"]+)"')
     const description = decodeEntities(findSingleMatch(html, '<meta name="description" content="([^"]+)"'))
-    const year = findSingleMatch(html, '(\\d{4})')
+    const h1 = html.search(/<h1/i)
+    const year = findSingleMatch(html, 'class="[^"]*(?:year|fecha|date)[^"]*"[^>]*>\\s*(1[89]\\d{2}|20\\d{2})')
+      || findSingleMatch(h1 >= 0 ? html.slice(h1, h1 + 3000) : html, '(1[89]\\d{2}|20\\d{2})')
 
     // Episodios: a.gnrd-epc lleva pid+token propios → getStreams los usa directo
     const episodes = []

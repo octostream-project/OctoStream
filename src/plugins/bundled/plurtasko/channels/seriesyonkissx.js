@@ -126,13 +126,18 @@ export const seriesyonkissx = {
     // antes se disparaban 15 requests por getMeta (un show de 2 temporadas
     // pagaba 15 llamadas igualmente).
     const seasonsPosts = await Promise.all([1, 2, 3].map(fetchSeason))
-    for (let s = 4; s <= 15 && seasonsPosts[s - 2]?.length; s++) {
-      seasonsPosts.push(await fetchSeason(s))
+    // Una temporada intermedia vacía (fallo transitorio de la API) cortaba
+    // la cadena y perdía S4+ — tolerar un hueco antes de rendirse.
+    let misses = 0
+    for (let s = 4; s <= 15 && misses < 2; s++) {
+      const posts = await fetchSeason(s)
+      seasonsPosts.push(posts)
+      misses = posts.length ? 0 : misses + 1
       if (signal?.aborted) break
     }
     const episodes = []
     for (const posts of seasonsPosts) {
-      if (!posts.length) break
+      if (!posts.length) continue
       for (const ep of posts) {
         episodes.push({
           id: `seriesyonkissx:episodes:${ep._id}`,

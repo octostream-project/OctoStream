@@ -46,12 +46,13 @@ function parseItems(html) {
 
 function parsePlayers(html) {
   const players = []
-  const re = /class="dooplay_player_option[^"]*"[^>]*data-option="([^"]+)"[^>]*>([^<]{1,30})/g
-  let m
-  while ((m = re.exec(html))) {
-    const url = m[1]
-    const name = m[2].trim().toLowerCase()
-    if (/youtube\.com|youtu\.be/.test(url)) continue // trailers
+  // Tag entero + extracción por atributo: el orden class→data-option y el
+  // `[^<]{1,30}` (sin markup interno en el li) descartaban opciones reales.
+  for (const m of findMultipleMatches(html, '<li[^>]*dooplay_player_option[^>]*>([\\s\\S]{0,200}?)<\\/li>')) {
+    const li = m[0]
+    const url = findSingleMatch(li, 'data-option="([^"]+)"')
+    if (!url || /youtube\.com|youtu\.be/.test(url)) continue // trailers
+    const name = li.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase().slice(0, 30)
     players.push({ url, name })
   }
   return players

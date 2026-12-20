@@ -170,6 +170,9 @@ export const serieskao = {
       } catch { /* api caída */ }
       return streams
     }
+    // Ficha de serie sin #s-e: player precargado del show (episodio
+    // ambiguo) — fallar para que la ruta por meta resuelva la SxE pedida.
+    if (/\/(serie|anime)\//i.test(raw)) return []
     const url = raw
     const html = await fetchHtml(url, signal)
     if (!html) return []

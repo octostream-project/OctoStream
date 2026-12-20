@@ -159,9 +159,9 @@ export const estrenosanime = {
     return this._parseCards(html, { typeFilter: type }).filter(it => (matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title)))
   },
 
-  // Devuelve la URL /ver/{slug}/episodio-1 de la ficha /anime/{slug}.
-  _verUrl(animeUrl) {
-    return animeUrl.replace('/anime/', '/ver/').replace(/\/?$/, '') + '/episodio-1'
+  // Devuelve la URL /ver/{slug}/episodio-{ep} de la ficha /anime/{slug}.
+  _verUrl(animeUrl, ep = 1) {
+    return animeUrl.replace('/anime/', '/ver/').replace(/\/?$/, '') + `/episodio-${ep}`
   },
 
   async _episodes(animeUrl, signal) {
@@ -225,8 +225,11 @@ export const estrenosanime = {
     }
   },
 
-  async getStreams({ id, signal }) {
-    const url = id.replace(/^estrenosanime:/, '')
+  async getStreams({ id, season, episode, signal }) {
+    let url = id.replace(/^estrenosanime:/, '')
+    // Ítem de ficha /anime/{slug} (catálogo movies/search): data-slug/num
+    // solo existen en la página del episodio — ir a la del episodio pedido.
+    if (/\/anime\//.test(url)) url = this._verUrl(url, episode || 1)
     const html = cleanHtml(await fetchHtml(url, signal, DESKTOP_HEADERS))
     if (!html) return []
     const dSlug = findSingleMatch(html, 'data-slug="([^"]+)"')

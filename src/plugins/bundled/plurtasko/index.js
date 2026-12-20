@@ -678,7 +678,7 @@ const SEARCH_CACHE_TTL = 5 * 60 * 1000
 
 // Canales centrados en anime/dorama: excluidos de búsquedas movie/series
 // pero no de las genéricas. Ámbito de módulo — la usa search() y getStreams().
-const isAnimeCentric = (ch) => ch.types.every(t => t === CONTENT_TYPES.ANIME || t === CONTENT_TYPES.DORAMA)
+const isAnimeCentric = (ch) => ch.types.length > 0 && ch.types.every(t => t === CONTENT_TYPES.ANIME || t === CONTENT_TYPES.DORAMA)
 
 function getCachedSearch(key) {
   const entry = searchCache.get(key)
@@ -755,9 +755,9 @@ export function dedupeTorrentStreams(streams) {
     const src = String(s.originalUrl || s.url || '')
     const isTorrent = s.streamType === 'torrent' || s.streamType === 'usenet' || /magnet:|\.torrent/i.test(src)
     if (!isTorrent) {
-      // Mismo embed emitido por dos canales (originalUrl compartida):
-      // antes pasaban sin dedupe y se resolvían/presentaban duplicados.
-      const k = src.toLowerCase().replace(/#.*$/, '').trim()
+      // Key por url FINAL, no originalUrl: los servidores expandidos de un
+      // wrapper embed69 comparten originalUrl y con ella se colapsaban a 1.
+      const k = String(s.url || src).toLowerCase().replace(/#.*$/, '').trim()
       if (k) {
         if (seenPlain.has(k)) continue
         seenPlain.add(k)
@@ -801,12 +801,18 @@ async function resolveStreams(streams, onBatch, context = {}) {
   // Filter out blocked servers that crash the app
   const normalizedStreams = streams.map(normalizeStreamForPlayback)
   const isBlockedStream = (url, server, name) => {
+    // Las URLs de stream las emite el canal desde HTML hostil — sin este
+    // gate un "stream" http://169.254.169.254/… iba directo al player.
+    if (/^https?:/i.test(url || '') && !isFetchableUrl(url)) return true
     // Match por hostname (no substring en toda la URL): el path de un
     // mirror legítimo podía contener "trailer", "byse", "lamovie"…
     const host = (() => { try { return new URL(url || '').hostname.toLowerCase() } catch { return '' } })()
     const serverLower = (server || '').toLowerCase()
     const nameLower = (name || '').toLowerCase()
-    const hit = (b) => (host && (host === b || host.endsWith('.' + b) || host.includes(b)))
+    // Boundary en hostname: 'mega.' casaba 'omega.com' pero los tokens
+    // pelados ('byse', 'powvideo') deben casar dominios rotados
+    // (bysefujedu.com, powvldeo…) — exacto, subdominio o prefijo de host.
+    const hit = (b) => (host && (host === b || host.endsWith('.' + b) || host.startsWith(b)))
       || (serverLower && serverLower.includes(b))
     if (BLOCKED_SERVERS.some(hit)) return true
     // File hosts premium (1fichier y demás): nunca son un stream reproducible —
@@ -1325,7 +1331,10 @@ export const plurtaskoFactory = (config) => {
             const wantedMarker = nameMarker
               ?? ((seasonsList?.length ?? 0) > 1 && Number(season) > 0 ? Number(season) : null)
             const markerOk = (it) => {
-              const m = titleSeasonMarker(it.name) ?? titleSeasonMarker(it.title)
+              // Sin el flag episódico, "Apollo 13"/"Distrito 9" producen
+              // marcador 13/9 — y con wantedMarker null + season null
+              // (movies) TODO item con número final era rechazado.
+              const m = titleSeasonMarker(it.name, isEpisodicType(type)) ?? titleSeasonMarker(it.title, isEpisodicType(type))
               // Sin marcador pedido el item solo pasa si tampoco lo lleva
               // ("Show 3" NO es "Show" S1) — antes wantedMarker==null
               // aceptaba cualquier marcador y entraban páginas de otra
@@ -1356,8 +1365,8 @@ export const plurtaskoFactory = (config) => {
                   it,
                   score: Math.max(
                     titleRelevance(name, it.name), titleRelevance(name, it.title),
-                    originalName && Math.max(titleRelevance(originalName, it.name), titleRelevance(originalName, it.title)),
-                    englishName && Math.max(titleRelevance(englishName, it.name), titleRelevance(englishName, it.title)),
+                    originalName ? Math.max(titleRelevance(originalName, it.name), titleRelevance(originalName, it.title)) : 0,
+                    englishName ? Math.max(titleRelevance(englishName, it.name), titleRelevance(englishName, it.title)) : 0,
                   ),
                 }))
                 .sort((a, b) => b.score - a.score)[0]?.it || null
@@ -1379,7 +1388,9 @@ export const plurtaskoFactory = (config) => {
 
             // Fallback a matching por slug exacto (ej: "Lost" → /serie/lost "Perdidos")
             if (!match) {
-              const normalize = s => (s || '').toLowerCase().replace(/[^a-z0-9]+/g, '').trim()
+              const normalize = s => (s || '').toLowerCase()
+                .normalize('NFD').replace(/\p{M}/gu, '')
+                .replace(/[^a-z0-9]+/g, '').trim()
               const querySlug = normalize(name)
               const origSlug = normalize(originalName)
               const enSlug = normalize(englishName)
@@ -1439,8 +1450,8 @@ export const plurtaskoFactory = (config) => {
                   it,
                   score: Math.max(
                     titleRelevance(name, it.name), titleRelevance(name, it.title),
-                    originalName && Math.max(titleRelevance(originalName, it.name), titleRelevance(originalName, it.title)),
-                    englishName && Math.max(titleRelevance(englishName, it.name), titleRelevance(englishName, it.title)),
+                    originalName ? Math.max(titleRelevance(originalName, it.name), titleRelevance(originalName, it.title)) : 0,
+                    englishName ? Math.max(titleRelevance(englishName, it.name), titleRelevance(englishName, it.title)) : 0,
                   ),
                 }))
                 .sort((a, b) => b.score - a.score)
@@ -1524,7 +1535,7 @@ export const plurtaskoFactory = (config) => {
                   }
 
                   if (ep) {
-                    rawStreams = await ch.getStreams({ type, id: ep.id, signal: chSignal, name })
+                    rawStreams = await ch.getStreams({ type, id: ep.id, season, episode, signal: chSignal, name })
                     console.log(`[Plurtasko] Channel ${ch.id}: ${rawStreams?.length || 0} streams for "${name}" S${season}E${episode}`)
                   } else {
                     console.log(`[Plurtasko] Channel ${ch.id}: episode S${season}E${episode} not found (${episodes.length} episodes available), trying direct URL`)
@@ -1585,7 +1596,7 @@ export const plurtaskoFactory = (config) => {
                   if (ep) targetEpisode = ep
                 }
                 if (targetEpisode?.id) {
-                  rawStreams = await ch.getStreams({ type, id: targetEpisode.id, signal: chSignal, name })
+                  rawStreams = await ch.getStreams({ type, id: targetEpisode.id, season, episode, signal: chSignal, name })
                   console.log(`[Plurtasko] Channel ${ch.id}: ${rawStreams?.length || 0} streams from episode ${targetEpisode.episode}`)
                 }
               } catch (e) {
@@ -1639,7 +1650,7 @@ export const plurtaskoFactory = (config) => {
                         if (!vEp) vEp = vEps[0]
                       }
                       if (vEp?.id) {
-                        vStreams = await ch.getStreams({ type, id: vEp.id, signal: chSignal, name })
+                        vStreams = await ch.getStreams({ type, id: vEp.id, season, episode, signal: chSignal, name })
                       } else {
                         vStreams = await ch.getStreams({ type, id: variant.id, season, episode, signal: chSignal, name })
                       }
@@ -1762,7 +1773,7 @@ export const plurtaskoFactory = (config) => {
               allStreams = dedupeTorrentStreams(allStreams)
               onBatch(allStreams)
             } : null
-            const resolved = await resolveStreams(rawStreams, tioOnBatch, { season, episode, defaultLang: 'Esp', signal })
+            const resolved = await resolveStreams(rawStreams, tioOnBatch, { season, episode, defaultLang: 'Esp', signal: tioCtrl.signal })
             if (resolved && resolved.length > 0 && !signal?.aborted) {
               allStreams = allStreams.filter(s => s._channelId !== 'torrentio')
               allStreams = allStreams.concat(resolved.map(tagTio))

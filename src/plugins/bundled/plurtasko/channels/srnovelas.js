@@ -57,7 +57,11 @@ function articleToItem(html) {
     name: name || title,
     title: name || title,
     year: yearM ? parseInt(yearM[1], 10) : undefined,
-    poster: findSingleMatch(html, 'src="([^"]+)"') || null,
+    // La primera img del documento era el logo del sitio — og:image primero.
+    poster: absoluteUrl(
+      findSingleMatch(html, 'property="og:image"[^>]*content="([^"]+)"') ||
+      findSingleMatch(html, 'data-src="([^"]+)"') ||
+      findSingleMatch(html, 'src="([^"]+)"') || '', HOST) || null,
     pluginId: 'plurtasko',
   }
 }

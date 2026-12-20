@@ -168,9 +168,10 @@ export const magistv24 = {
       // propio domina por número de enlaces (un caso ajeno trae 1-2).
       const slugCount = new Map()
       for (const e of epMatches) slugCount.set(e[1], (slugCount.get(e[1]) || 0) + 1)
-      const ownSlug = slugCount.has(slug)
-        ? slug
-        : [...slugCount.entries()].sort((x, y) => y[1] - x[1])[0]?.[0]
+      // Si el slug propio no aparece en la página (capítulos solo por AJAX),
+      // degradar a vacío — elegir el top-1 por cuenta adoptaba episodios
+      // de la recomendada más enlazada como propios.
+      const ownSlug = slugCount.has(slug) ? slug : ''
       for (const e of epMatches) {
         const [, eslug, season, episode] = e
         if (eslug !== ownSlug) continue

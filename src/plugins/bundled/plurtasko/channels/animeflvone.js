@@ -51,7 +51,9 @@ export const animeflvone = {
 
       title = title.replace('#8217;', "'").replace('Ver ', '').replace(/\s+Online.*$/i, '').trim()
       let thumb = findSingleMatch(block, ' data-src="(.*?)"') || findSingleMatch(block, ' src="(.*?)"')
-      // Convertir URLs relativas de imágenes a absolutas
+      // Convertir URLs relativas de imágenes a absolutas — el prefijo //
+      // protocol-relative quedaba como "HOST//cdn/…" roto.
+      if (thumb && thumb.startsWith('//')) thumb = 'https:' + thumb
       if (thumb && !thumb.startsWith('http')) {
         thumb = HOST.replace(/\/$/, '') + '/' + thumb.replace(/^\.\//, '').replace(/^\//, '')
       }
@@ -246,7 +248,7 @@ export const animeflvone = {
     return episodes
   },
 
-  async getStreams({ id , signal }) {
+  async getStreams({ id, season, episode, signal }) {
     let url = id.replace(/^animeflvone:/, '')
     let html = cleanHtml(await fetchHtml(url, signal))
     if (!html) return []
@@ -255,11 +257,15 @@ export const animeflvone = {
     // Obtener el primer episodio y usar esa URL.
     if (/\/anime\//.test(url) && !/data-encrypt=/.test(html)) {
       const eps = await this._getEpisodes(url, html, signal)
-      if (eps.length > 0 && eps[0].url) {
-        url = eps[0].url
-        html = cleanHtml(await fetchHtml(url, signal))
-        if (!html) return []
-      }
+      const wanted = episode != null
+        ? eps.find(e => Number(e.episode) === Number(episode)
+            && (season == null || Number(e.season || 1) === Number(season)))
+          || eps.find(e => Number(e.episode) === Number(episode))
+        : eps[0]
+      if (!wanted?.url) return []
+      url = wanted.url
+      html = cleanHtml(await fetchHtml(url, signal))
+      if (!html) return []
     }
 
     const streams = []
@@ -341,7 +347,9 @@ export const animeflvone = {
       if (!itemUrl.includes('/anime/')) continue
       title = title.replace('#8217;', "'").replace('Ver ', '').trim()
       let thumb = findSingleMatch(block, ' data-src="(.*?)"') || findSingleMatch(block, ' src="(.*?)"')
-      // Convertir URLs relativas de imágenes a absolutas
+      // Convertir URLs relativas de imágenes a absolutas — el prefijo //
+      // protocol-relative quedaba como "HOST//cdn/…" roto.
+      if (thumb && thumb.startsWith('//')) thumb = 'https:' + thumb
       if (thumb && !thumb.startsWith('http')) {
         thumb = HOST.replace(/\/$/, '') + '/' + thumb.replace(/^\.\//, '').replace(/^\//, '')
       }

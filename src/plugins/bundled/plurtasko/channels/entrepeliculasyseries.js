@@ -144,8 +144,6 @@ export const entrepeliculasyseries = {
         url,
       })
     }
-    // Orden canónico — los dos bloques anteriores llegan por orden de HTML.
-    episodes.sort((a, b) => a.season - b.season || a.episode - b.episode)
     const seasonMatches = findMultipleMatches(html, 'data-season="(\\d+)"[^>]*data-id="([^"]*)"')
     for (const m of seasonMatches) {
       const season = parseInt(m[1], 10)
@@ -169,6 +167,9 @@ export const entrepeliculasyseries = {
         })
       }
     }
+    // Orden canónico DESPUÉS de los pushes AJAX de temporada — antes se
+    // sorteaba en medio y las temporadas por admin-ajax quedaban al final.
+    episodes.sort((a, b) => a.season - b.season || a.episode - b.episode)
     return episodes
   },
 
@@ -217,6 +218,9 @@ export const entrepeliculasyseries = {
     // aparecen antes del reproductor real.
     const embeds = findMultipleMatches(html, '<iframe[^>]*src="(.*?)"').map(m => m[1])
       .concat(findMultipleMatches(html, 'data-src="(.*?)"').map(m => m[1]))
+      // El data-src genérico recoge <img data-src="poster.jpg"> — una imagen
+      // truthy hacía break del loop antes de llegar al iframe del player.
+      .filter(s => !/\.(webp|jpe?g|png|gif|svg|css|js|ico|woff2?)(\?|$)/i.test(s))
       .filter(s => !/facebook|youtube|twitter|instagram|doubleclick|googlesyndication|ads\.|adservice/i.test(s))
     // Iterar TODOS los iframes candidatos (antes solo [0] — si era un
     // embed muerto/ajeno la ficha salía con 0 streams).
@@ -278,10 +282,14 @@ export const entrepeliculasyseries = {
     }
 
     // Extract dataLink JSON (embed69 style)
-    const dataLink = findSingleMatch(embedHtml, 'const dataLink =(.*?);') || findSingleMatch(embedHtml, 'let dataLink =(.*?);')
+    const dataLink = findSingleMatch(embedHtml, 'dataLink\\s*=\\s*(.*?);')
     if (dataLink) {
-      const links = findMultipleMatches(dataLink, '"servername":"(.*?)","link":"(.*?)"')
-      for (const m of links) {
+      // Tolerante a espacios y orden de claves — '"servername":"x","link"'
+      // exacto fallaba con `"servername": "x"` o el orden invertido.
+      const links = findMultipleMatches(dataLink, '"servername"\\s*:\\s*"(.*?)"\\s*,\\s*"link"\\s*:\\s*"(.*?)"')
+      const linksRev = findMultipleMatches(dataLink, '"link"\\s*:\\s*"(.*?)"\\s*,\\s*"servername"\\s*:\\s*"(.*?)"')
+        .map(m => [m[0], m[2], m[1]])
+      for (const m of links.concat(linksRev)) {
         const srv = m[1].toLowerCase().trim()
         const link = m[2]
         if (!srv || !link) continue

@@ -129,7 +129,12 @@ export const ennovelas = {
     if (!html) return null
     const title = decodeEntities(
       findSingleMatch(html, '<h1[^>]*>([\\s\\S]*?)</h1>') || findSingleMatch(html, '<title>([\\s\\S]*?)</title>')
-    ).replace(/<[^>]+>/g, ' ').replace(/\s*[|–-]\s*[^|–-]*$/, '').replace(/\s+/g, ' ').trim()
+    ).replace(/<[^>]+>/g, ' ')
+      // '|'/'–' siempre separan sufijo del sitio; '-' solo con cola de
+      // sufijo real ("online", "gratis", ≥2 tokens) — "Spider-Man" quedaba "Spider".
+      .replace(/\s*[|–]\s*[^|–]*$/, '')
+      .replace(/\s+-\s*(?:[^-]*(?:online|gratis|ennovelas|cap[ií]tulo)[^-]*|(?:\S+\s+){2,}\S+.*)$/i, '')
+      .replace(/\s+/g, ' ').trim()
     const poster = absoluteUrl(findSingleMatch(html, 'data-img="([^"]*)"') ||
       findSingleMatch(html, 'og:image"\\s*content="([^"]*)"'), HOST)
     const description = decodeEntities(
@@ -169,7 +174,7 @@ export const ennovelas = {
     }
   },
 
-  async getStreams({ id, signal }) {
+  async getStreams({ id, season, episode, signal }) {
     const url = id.replace(/^ennovelas:/, '')
     const html = await fetchHtml(url, signal, DESKTOP_HEADERS)
     if (!html) return []

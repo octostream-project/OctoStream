@@ -136,7 +136,7 @@ export const animeav1 = {
     return episodes
   },
 
-  async getStreams({ id , signal }) {
+  async getStreams({ id, season, episode, signal }) {
     let url = id.replace(/^animeav1:/, '')
     let html = await fetchHtml(url, signal)
     if (!html) return []
@@ -145,11 +145,15 @@ export const animeav1 = {
     // Obtener el primer episodio y usar esa URL.
     if (/\/anime\//.test(url) && !/data-encrypt=/.test(html)) {
       const eps = await this._getEpisodes(url, html, signal)
-      if (eps.length > 0 && eps[0].url) {
-        url = eps[0].url
-        html = await fetchHtml(url, signal)
-        if (!html) return []
-      }
+      const wanted = episode != null
+        ? eps.find(e => Number(e.episode) === Number(episode)
+            && (season == null || Number(e.season || 1) === Number(season)))
+          || eps.find(e => Number(e.episode) === Number(episode))
+        : eps[0]
+      if (!wanted?.url) return []
+      url = wanted.url
+      html = await fetchHtml(url, signal)
+      if (!html) return []
     }
 
     const streams = []
@@ -286,7 +290,7 @@ export const animeav1 = {
     if (!html) return []
     const items = []
     const seen = new Set()
-    const matches = findMultipleMatches(html, '(<a[^>]*href="https?://[^"]*/ver/([a-z0-9-]+)/(\\d+)"[^>]*>)([\\s\\S]*?)</a>')
+    const matches = findMultipleMatches(html, '(<a[^>]*href="(?:https?://[^"/]*)?/ver/([a-z0-9-]+)/(\\d+)"[^>]*>)([\\s\\S]*?)</a>')
     for (const m of matches) {
       const tag = m[1]
       const epUrl = findSingleMatch(tag, 'href="([^"]+)"')
@@ -309,7 +313,7 @@ export const animeav1 = {
         title,
         episode,
         poster: poster ? absoluteUrl(poster, HOST) : null,
-        url: epUrl,
+        url: absoluteUrl(epUrl, HOST),
         pluginId: 'plurtasko',
       })
     }
