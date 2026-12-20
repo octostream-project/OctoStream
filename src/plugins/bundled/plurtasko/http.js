@@ -17,7 +17,13 @@ export const hostOf = (u) => { try { return new URL(u).host } catch { return 'un
 // CSRF contra la cookie de sesión — sin replay el POST de episodios/search
 // devuelve 419 siempre. Se alimenta de los set-cookie de cada respuesta y
 // se reenvía en las peticiones siguientes al mismo host.
-const hostCookies = new Map() // host → Map(nombre → valor)
+const hostCookies = new Map() // scheme|host → Map(nombre → valor)
+
+function cookieJarKey(url) {
+  // El jar va por esquema+host: una cookie fijada por https no se reenvía
+  // al mismo host en http (downgrade de sesión).
+  try { const u = new URL(url); return `${u.protocol}|${u.hostname}` } catch { return '' }
+}
 
 function splitSetCookieHeader(s) {
   // set-cookie combinado en un string: cortar por comas seguidas de
@@ -31,17 +37,12 @@ function harvestCookies(url, respHeaders) {
   if (!raw) return
   const list = (Array.isArray(raw) ? raw : splitSetCookieHeader(String(raw))).filter(Boolean)
   if (!list.length) return // no crear jars vacíos (hostCookies crecía sin tope)
-  let host
-  try { host = new URL(url).hostname } catch { return }
-  let jar = hostCookies.get(host)
-  if (!jar) {
-    // Cap de hosts: sesión larga scrapeando muchos dominios acumulaba jars.
-    if (hostCookies.size >= 200) hostCookies.delete(hostCookies.keys().next().value)
-    jar = new Map()
-    hostCookies.set(host, jar)
-  }
+  const key = cookieJarKey(url)
+  if (!key) return
+  let jar = hostCookies.get(key)
   for (const c of list) {
-    const pair = String(c).split(';')[0]
+    const segs = String(c).split(';')
+    const pair = segs[0]
     const eq = pair.indexOf('=')
     if (eq <= 0) continue
     // Sanitizar: un Set-Cookie hostil con CR/LF se reinyectaba verbatim en
@@ -50,15 +51,30 @@ function harvestCookies(url, respHeaders) {
     const name = pair.slice(0, eq).trim().replace(/[\x00-\x1f\x7f]/g, '')
     const value = pair.slice(eq + 1).trim().replace(/[\x00-\x1f\x7f]/g, '')
     if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name)) continue
+    // Max-Age=0 / Expires en pasado = borrado de la cookie, no guardarla.
+    const attrs = segs.slice(1).join(';')
+    const expM = /expires\s*=\s*([^;]+)/i.exec(attrs)
+    const expAt = expM ? Date.parse(expM[1]) : NaN
+    if (/max-age\s*=\s*0\b/i.test(attrs) || (Number.isFinite(expAt) && expAt < Date.now())) {
+      jar?.delete(name)
+      continue
+    }
+    if (!jar) {
+      // Cap de hosts: sesión larga scrapeando muchos dominios acumulaba jars.
+      if (hostCookies.size >= 200) hostCookies.delete(hostCookies.keys().next().value)
+      jar = new Map()
+      hostCookies.set(key, jar)
+    }
+    // Cap por jar: un host hostil podía mandar miles de Set-Cookie → header
+    // Cookie gigante en cada request posterior.
+    if (!jar.has(name) && jar.size >= 50) jar.delete(jar.keys().next().value)
     jar.set(name, value)
   }
 }
 
 function withCookies(url, headers) {
   if (headers.Cookie || headers.cookie) return headers
-  let host
-  try { host = new URL(url).hostname } catch { return headers }
-  const jar = hostCookies.get(host)
+  const jar = hostCookies.get(cookieJarKey(url))
   if (!jar || !jar.size) return headers
   const c = [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ')
   return { ...headers, Cookie: c }
@@ -223,7 +239,10 @@ async function fetchViaWebView(url, timeoutMs = 12000, state = null) {
       return WebViewScraper.fetchHtml({ url, timeoutMs })
     })
     const html = res?.html || ''
-    if (res?.challenged) wvChallengedHosts.set(host, Date.now())
+    if (res?.challenged) {
+      if (wvChallengedHosts.size >= 500) wvChallengedHosts.delete(wvChallengedHosts.keys().next().value)
+      wvChallengedHosts.set(host, Date.now())
+    }
     // Aceptar por tamaño + flag de challenge del lado nativo: classifyResponse
     // descarta páginas REALES ya pasadas porque CF inyecta scripts con
     // strings tipo cf-chl en el HTML final (latanime 83KB daba falso thin).
@@ -249,7 +268,7 @@ async function raceWebViewAndProxies(url, signal) {
   // 25s: un challenge gestionado CF en el WebView es load→JS→reload→load
   // (mundodonghua resolvió a 47KB reales con ~15-20s; 12s cortaba a mitad).
   // Los proxies corren en paralelo, así que un WebView lento no retrasa nada.
-  const wvPromise = fetchViaWebView(url, 25000, state).finally(() => { state.active = false })
+  const wvPromise = fetchViaWebView(url, 25000, state)
   try {
     return await Promise.any([
       need(wvPromise),
@@ -257,6 +276,10 @@ async function raceWebViewAndProxies(url, signal) {
     ])
   } catch {
     return ''
+  } finally {
+    // La race ya terminó: si el WebView sigue encolado, su tarea aborta al
+    // ver !active en vez de ejecutar un scrape que nadie necesita.
+    state.active = false
   }
 }
 
@@ -361,6 +384,7 @@ function isDomainDown(url) {
 function markDomainDown(url) {
   try {
     const host = new URL(url).hostname
+    if (downDomains.size >= 500) downDomains.delete(downDomains.keys().next().value)
     downDomains.set(host, Date.now())
     console.log(`[Plurtasko] Marked ${host} as DOWN for ${DOWN_TTL_MS / 1000}s`)
   } catch { /* ignorado */ }
@@ -685,7 +709,9 @@ async function fetchHtmlInner(url, signal, extraHeaders) {
     // ?s= devuelven 500 con el contenido dentro) — si el body parece un
     // documento completo, clasificarlo como respuesta normal.
     if (e?.httpStatus >= 500 && typeof e?.data === 'string'
-      && e.data.length > 5000 && /<html|<head|<body/i.test(e.data)) {
+      && e.data.length > 5000 && /<html|<head|<body/i.test(e.data)
+      // Página de error 500 "bonita" (nginx/CF/custom) — no es contenido.
+      && !/internal server error|error 5\d\d|something went wrong|temporarily unavailable|service unavailable/i.test(e.data)) {
       const rescued = e.data
       if (classifyResponse(rescued, null) === 'ok') {
         console.log(`[Plurtasko] ${hostOf(url)} → HTTP ${e.httpStatus} con body válido — rescatado`)

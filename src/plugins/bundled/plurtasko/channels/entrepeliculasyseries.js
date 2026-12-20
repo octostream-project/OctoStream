@@ -218,30 +218,33 @@ export const entrepeliculasyseries = {
     const embeds = findMultipleMatches(html, '<iframe[^>]*src="(.*?)"').map(m => m[1])
       .concat(findMultipleMatches(html, 'data-src="(.*?)"').map(m => m[1]))
       .filter(s => !/facebook|youtube|twitter|instagram|doubleclick|googlesyndication|ads\.|adservice/i.test(s))
-    let embedUrl = embeds[0] || ''
-    if (!embedUrl) return []
+    // Iterar TODOS los iframes candidatos (antes solo [0] — si era un
+    // embed muerto/ajeno la ficha salía con 0 streams).
+    let embedHtml = ''
+    for (let embedUrl of embeds.slice(0, 4)) {
+      embedUrl = embedUrl.replace(/&#0?38;/g, '&').replace(/&amp;/g, '&')
+      if (embedUrl.startsWith('//')) embedUrl = 'https:' + embedUrl
+      else if (embedUrl.startsWith('/')) embedUrl = HOST.slice(0, -1) + embedUrl
+      if (!embedUrl.startsWith('http')) continue
 
-    embedUrl = embedUrl.replace(/&#0?38;/g, '&').replace(/&amp;/g, '&')
-    if (embedUrl.startsWith('//')) embedUrl = 'https:' + embedUrl
-    else if (embedUrl.startsWith('/')) embedUrl = HOST.slice(0, -1) + embedUrl
-    if (!embedUrl.startsWith('http')) return []
+      // If it's embed69, pass it to the resolver
+      if (/embed69\.|vidurl\//.test(embedUrl)) {
+        streams.push({
+          name: 'Embed69 [EntrePeliculasYSeries]',
+          url: embedUrl,
+          streamType: 'embed',
+          quality: '',
+          server: 'embed69',
+          pluginName: 'EntrePeliculasYSeries',
+          pluginId: 'plurtasko',
+        })
+        return streams
+      }
 
-    // If it's embed69, pass it to the resolver
-    if (/embed69\.|vidurl\//.test(embedUrl)) {
-      streams.push({
-        name: 'Embed69 [EntrePeliculasYSeries]',
-        url: embedUrl,
-        streamType: 'embed',
-        quality: '',
-        server: 'embed69',
-        pluginName: 'EntrePeliculasYSeries',
-        pluginId: 'plurtasko',
-      })
-      return streams
+      // Fetch the embed page
+      embedHtml = await fetchHtml(embedUrl, signal)
+      if (embedHtml) break
     }
-
-    // Fetch the embed page
-    const embedHtml = await fetchHtml(embedUrl, signal)
     if (!embedHtml) return []
 
     // Extract go_to_player links (direct server URLs)

@@ -139,8 +139,11 @@ export const repelis28 = {
         const e = parseInt(m[3], 10)
         const key = `${s}x${e}`
         if (!s || !e || seen.has(key)) continue
-        seen.add(key)
         const epUrl = absoluteUrl(m[1], HOST)
+        // Sidebar "recomendados": anchors #s-e de OTRA serie — sin este
+        // filtro el meta mezclaba episodios de fichas ajenas.
+        if (epUrl.split('#')[0].replace(/\/+$/, '') !== url.split('#')[0].replace(/\/+$/, '')) continue
+        seen.add(key)
         episodes.push({
           id: `repelis28:${epUrl}`,
           name: `Episodio ${e}`,

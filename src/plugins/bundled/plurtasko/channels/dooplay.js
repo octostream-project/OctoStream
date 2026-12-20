@@ -198,8 +198,10 @@ export function makeDooplayChannel({ id, name, host, defaultLang = 'ESP', paths 
         .replace(/\s*[|–-]\s*([^|–-]*)$/, (m, tail) =>
           /online|gratis|hd|linea|latino|castellano|subtitul|cuevana|pelis/i.test(tail) || tail.trim().split(/\s+/).length > 2 ? '' : m)
         .replace(/^Ver\s+/i, '').trim()
-      const poster = findSingleMatch(html, '<div[^>]*class="poster"[^>]*>[\\s\\S]*?<img[^>]*src="([^"]*)"') ||
-        findSingleMatch(html, '<img[^>]*class="[^"]*poster[^"]*"[^>]*src="([^"]*)"')
+      const poster = absoluteUrl(
+        findSingleMatch(html, '<div[^>]*class="poster"[^>]*>[\\s\\S]*?<img[^>]*(?:data-src|src)="([^"]*)"') ||
+        findSingleMatch(html, '<img[^>]*class="[^"]*poster[^"]*"[^>]*(?:data-src|src)="([^"]*)"') || '',
+        url) || null
       const description = decodeEntities(findSingleMatch(html, '<div[^>]*class="(?:wp-content|description|resumen|sinopsis)"[^>]*>([\\s\\S]*?)</div>')
         .replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ')).trim()
       // Año anclado a la ficha (h1/title o metadatos) — el primer \d{4}
@@ -223,10 +225,13 @@ export function makeDooplayChannel({ id, name, host, defaultLang = 'ESP', paths 
 
       if (isSeries) {
         const episodes = []
-        const epMatches = findMultipleMatches(html, "class=[\"']episodiotitle[\"']><a href=[\"']([^\"']+)[\"'][^>]*>([\\s\\S]*?)</a>")
+        // Atributos en cualquier orden + espacio antes del <a — la regex
+        // estricta `class="episodiotitle"><a href` dejaba series sin
+        // episodios cuando el tema metía otra clase o atributo intermedio.
+        const epMatches = findMultipleMatches(html, "class=[\"'][^\"']*episodiotitle[^\"']*[\"'][^>]*>\\s*<a[^>]*href=[\"']([^\"']+)[\"'][^>]*>([\\s\\S]*?)</a>")
         const numMatches = findMultipleMatches(html, "class=[\"']numerando[\"']>(\\d+)\\s*-\\s*(\\d+)")
         epMatches.forEach((m, i) => {
-          const epUrl = m[1]
+          const epUrl = absoluteUrl(m[1], url)
           const epTitle = decodeEntities(m[2]).replace(/<[^>]*>/g, '').trim()
           // Emparejar por posición (el numerando más cercano anterior), no por
           // índice: si una entrada no tiene numerando, el índice desalineaba

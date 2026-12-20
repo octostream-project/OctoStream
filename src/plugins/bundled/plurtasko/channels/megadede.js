@@ -102,16 +102,23 @@ async function streamsFromFicha(url, signal) {
   const html = await fetchHtml(url, signal)
   if (!html) return []
   const compact = html.replace(/[\n\r\t]|\s{2}|&nbsp;/g, '')
-  let embeds = findSingleMatch(compact, '<iframe[^>]*src="([^"]+)"')
-  if (!embeds) embeds = findSingleMatch(compact, 'data-src="([^"]+)"')
+  // TODOS los iframes/data-src, no el primero: la ficha lleva varios
+  // players y quedarse con [0] podía servir un trailer o un host caído.
+  const embeds = [
+    ...findMultipleMatches(compact, '<iframe[^>]*(?:src|data-src)="([^"]+)"').map(m => m[1]),
+    ...findMultipleMatches(compact, 'data-src="([^"]+)"').map(m => m[1]),
+  ]
   const streams = []
-  if (embeds) {
-    if (embeds.startsWith('//')) embeds = 'https:' + embeds
-    else if (embeds.startsWith('/')) embeds = HOST + embeds
-    if (embeds.includes('http')) {
-      const decoded = await embedsToStreams(embeds.replace(/&amp;#038;|&#038;|&amp;/g, '&'), signal)
-      streams.push(...decoded)
-    }
+  for (let embed of embeds) {
+    if (!embed) continue
+    if (embed.startsWith('//')) embed = 'https:' + embed
+    else if (embed.startsWith('/')) embed = HOST + embed
+    if (!embed.includes('http')) continue
+    try {
+      const decoded = await embedsToStreams(embed.replace(/&amp;#038;|&#038;|&amp;/g, '&'), signal)
+      for (const s of decoded) if (!streams.some(x => x.url === s.url)) streams.push(s)
+    } catch { /* iframe hostil/caído → siguiente */ }
+    if (streams.length >= 10) break
   }
   // fallback go_to_player
   if (!streams.length) {

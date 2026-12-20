@@ -95,9 +95,13 @@ export const mundodonghua = {
     const episodes = []
     const seen = new Set()
     const bloque = findSingleMatch(html, 'Lista\\s*de\\s*Episodios<([\\s\\S]*?)</ul>') || html
+    // Slug propio para acotar los /ver/: cuando el bloque "Lista de
+    // Episodios" no aparece, el fallback a `html` recogía links de otras
+    // fichas (relacionados/footer).
+    const ownSlug = (url.match(/\/([^/?#]+)\/?$/) || [])[1] || ''
     for (const m of findMultipleMatches(bloque, '<a href="([^"]+)"[\\s\\S]*?<img src="([^"]+)"[\\s\\S]*?<blockquote[^>]*>([\\s\\S]*?)</blockquote>')) {
       const epUrl = absoluteUrl(m[1], HOST)
-      if (!/\/ver\//.test(epUrl) || seen.has(epUrl)) continue
+      if (!/\/ver\//.test(epUrl) || (ownSlug && !epUrl.includes(`/${ownSlug}/`)) || seen.has(epUrl)) continue
       seen.add(epUrl)
       const epTitle = decodeEntities(m[3]).trim()
       const epNum = parseInt(findSingleMatch(epTitle, '-\\s*(\\d+)\\s*$') || '0', 10) || episodes.length + 1

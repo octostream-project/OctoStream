@@ -112,18 +112,21 @@ export const cinecalidad = {
     const episodes = []
     if (kind === 'serie') {
       // episodios: links /episodio/ en la ficha
-      const epRe = /href="(https:\/\/www\.cinecalidad\.am\/episodio\/[a-z0-9-]*?-(\d+)x(\d+)\/?)"/g
+      const epRe = /href="(https:\/\/www\.cinecalidad\.am\/episodio\/([a-z0-9-]*?)-(\d+)x(\d+)\/?)"/g
       const seen = new Set()
       let em
       while ((em = epRe.exec(html))) {
-        const key = `${em[2]}x${em[3]}`
+        // La ficha enlaza episodios de OTRAS series en el sidebar —
+        // dedupe por SxE dejaba ganar al ajeno. Acotar al slug propio.
+        if (em[2] !== slug) continue
+        const key = `${em[3]}x${em[4]}`
         if (seen.has(key)) continue
         seen.add(key)
         episodes.push({
           id: `cinecalidad:ep:${em[1].replace(/\/$/, '').split('/').pop()}`,
-          name: `Episodio ${em[3]}`,
-          season: parseInt(em[2], 10),
-          episode: parseInt(em[3], 10),
+          name: `Episodio ${em[4]}`,
+          season: parseInt(em[3], 10),
+          episode: parseInt(em[4], 10),
         })
       }
       episodes.sort((a, b) => a.season - b.season || a.episode - b.episode)

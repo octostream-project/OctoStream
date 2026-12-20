@@ -112,6 +112,9 @@ export const pelisgratishd = {
       const e = parseInt(m[3], 10)
       const key = `${s}x${e}`
       if (!s || !e || seen.has(key)) continue
+      // m[1] puede apuntar a OTRA serie (sidebar): solo anchors cuya URL
+      // base sea esta ficha; usar `url` fija atribuía los ajenos a esta.
+      if (absoluteUrl(m[1], HOST).split('#')[0].replace(/\/+$/, '') !== url.split('#')[0].replace(/\/+$/, '')) continue
       seen.add(key)
       episodes.push({ id: `pelisgratishd:${url}#s${s}-e${e}`, name: `S${s}E${e}`, season: s, episode: e, url })
     }

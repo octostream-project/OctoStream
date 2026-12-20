@@ -126,7 +126,9 @@ export const srnovelas = {
           id: `srnovelas:ep:${epUrl}`,
           name: decodeEntities(epTitle).trim() || `Capítulo ${numM?.[1] || episodes.length + 1}`,
           season,
-          episode: numM ? parseInt(numM[1], 10) : undefined,
+          // episode:undefined rompía el matching SxE de index.js —
+          // caer al contador como último recurso.
+          episode: numM ? parseInt(numM[1], 10) : episodes.length + 1,
           url: epUrl,
         })
       }
@@ -137,7 +139,7 @@ export const srnovelas = {
       type: CONTENT_TYPES.SERIES,
       name: title || undefined,
       title: title || undefined,
-      poster: findSingleMatch(compact, '<img[^>]+src="([^"]+)"') || null,
+      poster: absoluteUrl(findSingleMatch(compact, '<img[^>]+src="([^"]+)"') || '', url) || null,
       episodes,
       pluginId: 'plurtasko',
     }

@@ -2015,8 +2015,70 @@ alfaresolver*.py estan ofuscados en base64, usar los .py individuales).
     intermitente, kissasian fichas /movie/ sin player (solo episodios),
     repelishd API embed-links con sources:[] en algunas series.
   - 400/400 tests + build OK.
-
-## Releases de GitHub
+- Limpieza de canales muertos + auditoría plurtasko ronda 4 dic/2026
+  (6 agentes, ~45 hallazgos revisados a mano):
+  - **Limpieza**: `bloghorror` borrado (dominio Apache "Index of /");
+    `DEAD_CHANNEL_IDS` en index.js (~:108) excluye canales conservando el
+    código — ahora: `doramaexpress` (503), `verpelis` (0 streams),
+    `bloghorror`. `doramasyt-movies` y `kissasian-movies` eliminados de
+    los catálogos (sección retirada del sitio; kissasian sigue aceptando
+    ids `m:` heredados).
+  - **HIGH wiring**: `repelishd` getStreams honra `season`/`episode`
+    params (un id de ficha servía siempre S1E1 en el path TMDB);
+    `sololatino` NO emite el fallback `embed69.org/f/tt{imdb}` en fichas
+    /serie//anime/ (es embed del show entero = episodio equivocado) +
+    type ANIME para /anime/; `seriesyonkissx` mapeaba `series→series`
+    pero la API exige `tvshows` → `_getEpisodes` siempre `[]`;
+    `cinecalidad` regex de /episodio/ acotado al slug propio (sidebar
+    con episodios ajenos y el dedupe por SxE dejaba ganar al intruso).
+  - **index.js**: `resolveOneWithTimeout` — `.catch` en resolveOne (un
+    embed rechazado mataba el batch entero) + `.finally` sobre la
+    promesa retornada (un `raced.finally()` suelto = unhandled
+    rejection); `channelForId` delega en `isFetchableUrl` (cerraba el
+    gap CGNAT 100.64/10, 198.18/15, multicast, IPv6); torrentio corre
+    también sobre ids `tt\d+` directos y con timeout propio; `markerOk`
+    sin marcador pedido solo acepta item sin marcador o `m===season`;
+    `pageYearOf` no cachea null (fallo transitorio envenenaba 30 min);
+    `normLatestKey` incluye season (S1E5 vs S2E5 colisionaban);
+    searchCache key + originalName/englishName; dedupe de no-torrents
+    por originalUrl||url; blocking por hostname (substring en toda la
+    URL daba falsos positivos tipo path "/lamovie/…"); directUrl de
+    embed69/dataLink pasa `isFetchableUrl` (bypass del gate de salida).
+  - **resolver.js**: `isFetchableUrl` exportada + NAT64 `64:ff9b::/96` +
+    `::/96` v4-compatible + sufijos wildcard-DNS (nip.io/sslip.io/
+    lvh.me/localtest.me); checks `fc/fd/fe8` movidos al ramal IPv6
+    (`fc2.com` era falso positivo); race de 30s de resolveEmbed ahora
+    aborta al resolver vía `timeoutSignal` (el PoW ALTCHA seguía
+    quemando CPU en background).
+  - **http.js/httpClient.js**: cookie jar por `(scheme,host)` (sin
+    downgrade https→http), cap 50 entries/jar, borrado por Max-Age=0/
+    Expires pasado; el rescue 5xx-con-documento por fin es alcanzable
+    (el throw de httpClient no adjuntaba `.data` — ahora `httpError` en
+    nativo y en los fetch) + blacklist de "internal server error"/etc
+    (páginas de error bonitas no son contenido); race WebView/proxies:
+    `state.active` se apaga al settle de `Promise.any` (la tarea
+    encolada ejecutaba un scrape de 25s innecesario); caps FIFO en
+    `wvChallengedHosts`/`downDomains` (500).
+  - **Canales MED**: slug-scope de anchors `#s{S}-e{E}` en repelis28/
+    pelisgratishd/serieskao (los de sidebar son de otra ficha y se
+    atribuían a la actual); mundodonghua `/ver/` acotado a `/{slug}/`;
+    kissasian exige `{slug}-episode-{N}` exacto ("flower-of-evil"
+    absorbía "flower-of-evil-2-episode-N") + respeta type en search/
+    ids `m:`; doramasyt soft-200 guard (páginas de error bonitas =
+    episodios fantasma) + regex de server-buttons por atributo;
+    dontorrent data-content-id/data-tabla en cualquier orden;
+    documaniatv search sin fallback sin filtrar; entrepeliculasyseries
+    itera todos los iframes (embed[0] muerto = 0 streams); megadede
+    todos los iframes/data-src; dooplay poster `data-src`+absoluteUrl,
+    `episodiotitle` tolerante a orden de atributos y epUrls
+    absolutizadas; srnovelas episode fallback a contador + poster
+    absoluto; lamovie/allpeliculas name desde API cuando el id no trae
+    slug; subtorrents catálogo desconocido → `[]`; gnulatv episodios
+    por atributos; animeyt type ANIME en cards; pelispanda search
+    filtra por type; cinezo url+poster en cards.
+  - **Verificado/descartado**: `vww.monoschinos2.net` resuelve (mirror
+    CF legítimo, no typo); cuevananext ya tiene fallback `.videos`.
+  - 395/395 tests + build OK.
 
 - A petición del usuario (dic/2026) se borraron TODAS las releases anteriores a
   v2.13 — el repo solo conserva la última. No asumir que existen assets de

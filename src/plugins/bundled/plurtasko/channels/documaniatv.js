@@ -187,6 +187,8 @@ export const documaniatv = {
     const html = await fetchHtml(`${HOST}/search.php?keywords=${encodeURIComponent(query)}`, signal)
     const items = parseCards(html)
     const filtered = items.filter(it => (matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title)))
-    return filtered.length ? filtered : items
+    // Sin fallback a la lista entera: si la relevancia deja cero items,
+    // devolver todo el catálogo era ruido puro en la búsqueda global.
+    return filtered
   },
 }

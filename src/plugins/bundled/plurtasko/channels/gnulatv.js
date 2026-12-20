@@ -109,8 +109,17 @@ export const gnulatv = {
 
     // Episodios: a.gnrd-epc lleva pid+token propios → getStreams los usa directo
     const episodes = []
-    for (const m of findMultipleMatches(html, '<a class="gnrd-epc" href="([^"]+)" data-id="(\\d+)" data-t="([^"]+)" data-s="(\\d+)" data-e="(\\d+)"[^>]*>([\\s\\S]*?)</a>')) {
-      const [, epUrl, pid, tok, s, e, body] = m
+    for (const m of findMultipleMatches(html, '<a class="gnrd-epc"([^>]*)>([\\s\\S]*?)</a>')) {
+      // Atributos por nombre — el orden href/data-id/… variaba entre fichas
+      // y la regex posicional dejaba series sin episodios.
+      const attrs = m[1]
+      const epUrl = /href="([^"]+)"/.exec(attrs)?.[1]
+      const pid = /data-id="(\d+)"/.exec(attrs)?.[1]
+      const tok = /data-t="([^"]+)"/.exec(attrs)?.[1]
+      const s = /data-s="(\d+)"/.exec(attrs)?.[1]
+      const e = /data-e="(\d+)"/.exec(attrs)?.[1]
+      const body = m[2]
+      if (!epUrl || !pid || !tok || !s || !e) continue
       const epTitle = decodeEntities(findSingleMatch(body, 'gnrd-epc-title">([^<]+)') || '').trim()
       const overview = decodeEntities(findSingleMatch(body, 'gnrd-epc-ov">([^<]+)') || '').trim()
       const season = parseInt(s, 10)

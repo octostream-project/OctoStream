@@ -174,11 +174,13 @@ export const repelishd = {
     return meta
   },
 
-  async getStreams({ id, signal }) {
+  async getStreams({ id, season, episode, signal }) {
     const full = id.replace(/^repelishd:/, '')
-    // Un id serial sin ?se&ep defaulteaba a S0E0 → find() vacío.
-    const se = parseInt((full.match(/[?&]se=(\d+)/) || [])[1] || '1', 10)
-    const ep = parseInt((full.match(/[?&]ep=(\d+)/) || [])[1] || '1', 10)
+    // Un id serial sin ?se&ep defaulteaba a S0E0 → find() vacío. Cuando el
+    // id es la ficha (path TMDB), season/episode llegan como parámetros —
+    // sin honrarlos se servían siempre los streams de S1E1.
+    const se = parseInt((full.match(/[?&]se=(\d+)/) || [])[1] || season || '1', 10)
+    const ep = parseInt((full.match(/[?&]ep=(\d+)/) || [])[1] || episode || '1', 10)
     const url = full.split('?')[0]
     const html = await fetchHtml(url, signal)
     if (!html) return []

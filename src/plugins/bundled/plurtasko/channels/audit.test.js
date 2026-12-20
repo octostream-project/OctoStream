@@ -27,7 +27,6 @@ import { grantorrent } from './grantorrent.js'
 import { subtorrents } from './subtorrents.js'
 import { estrenoscinesaa } from './estrenoscinesaa.js'
 import { cinemitas } from './cinemitas.js'
-import { bloghorror } from './bloghorror.js'
 import { latanime } from './latanime.js'
 import { repelis28 } from './repelis28.js'
 import { poseidonhd2 } from './poseidonhd2.js'
@@ -38,7 +37,7 @@ const CHANNELS = [
   animeav1, entrepeliculasyseries, serieskao, flizzmovies,
   pelisgratishd, gnulatv, seriesyonkissx, doramaexpress, doramasyt,
   tioanime, jkanime, dontorrent, grantorrent, subtorrents,
-  estrenoscinesaa, cinemitas, bloghorror, latanime, repelis28,
+  estrenoscinesaa, cinemitas, latanime, repelis28,
   poseidonhd2, sololatino,
 ]
 

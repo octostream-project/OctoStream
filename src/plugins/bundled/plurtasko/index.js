@@ -14,7 +14,7 @@ import { withCancelTimeout, safeFetchJson } from '../../utils.js'
 const hostOf = (u) => { try { return new URL(u).host } catch { return 'unknown' } }
 
 import { getTmdbApiKey } from '../../builtIn/tmdb.js'
-import { resolveEmbedWithMeta, resolveEmbed69All, probeM3u8Quality, DEAD_LINK } from './resolver.js'
+import { resolveEmbedWithMeta, resolveEmbed69All, probeM3u8Quality, DEAD_LINK, isFetchableUrl } from './resolver.js'
 import { fetchHtml } from './http.js'
 import { detectLangFromText, normalizeLang, extractQualityFromUrl, extractQualityFromText } from './meta.js'
 import { inferStreamType } from '../../../utils/streamType.js'
@@ -43,7 +43,8 @@ import { animegratis } from './channels/animegratis.js'
 import { dontorrent } from './channels/dontorrent.js'
 import { grantorrent } from './channels/grantorrent.js'
 import { subtorrents } from './channels/subtorrents.js'
-import { bloghorror } from './channels/bloghorror.js'
+// bloghorror eliminado (sonda en vivo dic/2026): el dominio sirve
+// "Index of /" de Apache — sitio muerto, canal borrado.
 import { torrentio } from './channels/torrentio.js'
 import { estrenoscinesaa } from './channels/estrenoscinesaa.js'
 import { cinemitas } from './channels/cinemitas.js'
@@ -82,7 +83,7 @@ import { getItemSync } from '../../../utils/storage.js'
 // Registry of all available channels.
 // doramedplay excluido: el sitio pasó a ser 100% VIP (páginas de contenido
 // redirigen a /vip/); catálogo y búsqueda siguen públicos pero no hay streams.
-const CHANNELS = [animegratis, animeflvone, animeyt, monoschinos, pelispedia, pelisplushd, repelishd, animeav1, entrepeliculasyseries, serieskao, flizzmovies, pelisgratishd, gnulatv, seriesyonkissx, doramaexpress, doramasyt, tioanime, jkanime, dontorrent, grantorrent, subtorrents, bloghorror, estrenoscinesaa, cinemitas, pelispanda, magistv24, documaniatv, latanime, repelis28, poseidonhd2, sololatino, doramasmp4, estrenosanime, ennovelas, verpelis, doramasflix, seriesdonghua, mundodonghua, lamovie, tubepelis, dramahood, pelisforte, cinezo, subtituladas, kisskh, kissasian, cuevana, cinecalidad, allpeliculas, allcalidad, areshd, cuevanamx, mirandogratis, srnovelas, cinelibreonline, homecine, cuevanavip, megadede]
+const CHANNELS = [animegratis, animeflvone, animeyt, monoschinos, pelispedia, pelisplushd, repelishd, animeav1, entrepeliculasyseries, serieskao, flizzmovies, pelisgratishd, gnulatv, seriesyonkissx, doramaexpress, doramasyt, tioanime, jkanime, dontorrent, grantorrent, subtorrents, estrenoscinesaa, cinemitas, pelispanda, magistv24, documaniatv, latanime, repelis28, poseidonhd2, sololatino, doramasmp4, estrenosanime, ennovelas, verpelis, doramasflix, seriesdonghua, mundodonghua, lamovie, tubepelis, dramahood, pelisforte, cinezo, subtituladas, kisskh, kissasian, cuevana, cinecalidad, allpeliculas, allcalidad, areshd, cuevanamx, mirandogratis, srnovelas, cinelibreonline, homecine, cuevanavip, megadede]
 
 // Canales caídos (auditoría feb/2026): fuera del registro activo para que no
 // consuman tiempo de búsqueda ni devuelvan errores al usuario. Se conserva el
@@ -112,17 +113,23 @@ const DEAD_CHANNEL_IDS = new Set(['doramaexpress',
   // Auditoría nov/2026 (3 fichas por canal):
   // - pelispedia: catálogo y búsqueda timeout >25s — sitio caído/colgado.
   //   Re-habilitado dic/2026: catálogo+búsqueda+streams verificados en vivo.
-  // - bloghorror: mismo timeout en catálogo y búsqueda — sitio caído.
+  // - bloghorror: dominio muerto ("Index of /") — canal borrado dic/2026.
   // grantorrent y repelishd re-habilitados (27-11-2026): Alfa confirma dominios
   // vivos grantorrent.zip y cinehdplus.surf — la auditoría desde el Pixel decide.
-  'bloghorror'])
+  // Sonda en vivo canal-a-canal dic/2026:
+  // - verpelis: las fichas no llevan players (embed_url:null en la REST v2)
+  //   y ?s= da CF-403 — catálogo-only sin nada reproducible.
+  // - subtituladas: su único player migró a dtshcode (embed_url = markup
+  //   ofuscado, no URL) → tras la validación http(s) de dooplay.js emite
+  //   0 streams. Reactivar si se implementa el decode dtshcode.
+  'verpelis', 'subtituladas'])
 // animeyt re-habilitado dic/2026 (auditoría en vivo): el rotador de hosts del
 // canal encontró dominio vivo — catálogo 8+8, búsqueda y 5 streams por ficha.
 
 // Canales torrent: se desactivan con el ajuste "Búsquedas torrent" de
 // Settings (octostream_torrent_search). Apagado = no se consultan los sitios
 // de torrents ni se emiten streams .torrent/magnet.
-const TORRENT_CHANNEL_IDS = new Set(['dontorrent', 'grantorrent', 'subtorrents', 'bloghorror', 'pelispanda'])
+const TORRENT_CHANNEL_IDS = new Set(['dontorrent', 'grantorrent', 'subtorrents', 'pelispanda'])
 const torrentSearchEnabled = () => getItemSync('octostream_torrent_search') !== 'false'
 // Canales que fallan repetidamente en esta sesión (sitio caído en caliente):
 // se excluyen de activeChannels() sin reiniciar la app. Umbral alto para no
@@ -277,10 +284,10 @@ function buildCatalogs() {
 
 // Merge each channel's latest-episodes list round-robin, deduping the same
 // episode published on several sites by normalized title + episode number.
-const normLatestKey = (title, ep) =>
+const normLatestKey = (title, season, ep) =>
   `${(title || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '')
     .replace(/\b(castellano|latino|subtitulado|vose|espanol|english|japones)\b/g, '')
-    .replace(/[^a-z0-9]+/g, ' ').trim()}#${ep || ''}`
+    .replace(/[^a-z0-9]+/g, ' ').trim()}#s${season || ''}e${ep || ''}`
 
 // Presupuesto por fuente del rail "Últimos episodios": getCatalogContent
 // corta a los 15s (SEARCH_TIMEOUT_MS) y allSettled espera a TODAS — un
@@ -320,7 +327,7 @@ async function latestEpisodesCatalog({ top = 20, type, signal } = {}) {
       if (!item) continue
       any = true
       if (type && item.type && item.type !== type) continue
-      const key = normLatestKey(item.title, item.episode)
+      const key = normLatestKey(item.title, item.season, item.episode)
       if (seen.has(key)) continue
       seen.add(key)
       merged.push(item)
@@ -526,8 +533,9 @@ async function pageYearOf(url, signal) {
     // Página inalcanzable: sin dato de año, se conserva el match.
   }
   // Abort del caller → ''→year null: NO cachear, o una ficha cancelada
-  // envenena el chequeo anti-homónimos durante 30 minutos.
-  if (signal?.aborted) return year
+  // envenena el chequeo anti-homónimos durante 30 minutos. Un fallo de red
+  // da el mismo null — tampoco cachearlo (retry barato: pageCache lo cubre).
+  if (signal?.aborted || year == null) return year
   if (pageYearCache.size > 300) pageYearCache.delete(pageYearCache.keys().next().value)
   pageYearCache.set(url, { year, ts: Date.now() })
   return year
@@ -552,16 +560,11 @@ function channelForId(id) {
   if (!/^https?:\/\//i.test(payload)) return channel
   try {
     const url = new URL(payload)
-    const host = url.hostname.toLowerCase()
-    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return null
-    // IPv6 siempre entre corchetes, IPv4 decimal/hex/octal se normaliza
-    // a dotted-quad por el parser — cualquier host sin '.' es sospechoso.
-    const bare = host.replace(/\.$/, '').replace(/^\[|\]$/g, '')
-    if (host.startsWith('[') || bare === 'localhost' || bare.endsWith('.local') ||
-        bare.endsWith('.localhost') || !bare.includes('.')) return null
-    if (/^(?:127\.|10\.|0\.|169\.254\.|192\.168\.)/.test(bare)) return null
-    const match = bare.match(/^(172)\.(\d+)\./)
-    if (match && Number(match[2]) >= 16 && Number(match[2]) <= 31) return null
+    if (url.username || url.password) return null
+    // Misma política que el resolver (CGNAT 100.64/10, 198.18/15, multicast,
+    // IPv6 mapeado/NAT64/6to4, dominios wildcard-DNS, …): antes se rechazaban
+    // solo 127/10/169.254/192.168/172.16-31 y quedaba un gap de SSRF.
+    if (!isFetchableUrl(payload)) return null
     return channel
   } catch {
     return null
@@ -747,10 +750,20 @@ export function dedupeTorrentStreams(streams) {
     catch { return site + '|' + src.toLowerCase() }
   }
   const out = []
+  const seenPlain = new Set()
   for (const s of streams) {
     const src = String(s.originalUrl || s.url || '')
     const isTorrent = s.streamType === 'torrent' || s.streamType === 'usenet' || /magnet:|\.torrent/i.test(src)
-    if (!isTorrent) { out.push(s); continue }
+    if (!isTorrent) {
+      // Mismo embed emitido por dos canales (originalUrl compartida):
+      // antes pasaban sin dedupe y se resolvían/presentaban duplicados.
+      const k = src.toLowerCase().replace(/#.*$/, '').trim()
+      if (k) {
+        if (seenPlain.has(k)) continue
+        seenPlain.add(k)
+      }
+      out.push(s); continue
+    }
     const key = keyOf(s)
     if (!key) { out.push(s); continue }
     const prev = pos.get(key)
@@ -788,15 +801,17 @@ async function resolveStreams(streams, onBatch, context = {}) {
   // Filter out blocked servers that crash the app
   const normalizedStreams = streams.map(normalizeStreamForPlayback)
   const isBlockedStream = (url, server, name) => {
-    const urlLower = (url || '').toLowerCase()
+    // Match por hostname (no substring en toda la URL): el path de un
+    // mirror legítimo podía contener "trailer", "byse", "lamovie"…
+    const host = (() => { try { return new URL(url || '').hostname.toLowerCase() } catch { return '' } })()
     const serverLower = (server || '').toLowerCase()
     const nameLower = (name || '').toLowerCase()
-    if (BLOCKED_SERVERS.some(b => urlLower.includes(b) || serverLower.includes(b))) return true
+    const hit = (b) => (host && (host === b || host.endsWith('.' + b) || host.includes(b)))
+      || (serverLower && serverLower.includes(b))
+    if (BLOCKED_SERVERS.some(hit)) return true
     // File hosts premium (1fichier y demás): nunca son un stream reproducible —
     // se ocultan en vez de dar enlaces muertos.
-    if (UNPLAYABLE_HOSTS.some(b => urlLower.includes(b) || serverLower.includes(b))) {
-      return true
-    }
+    if (UNPLAYABLE_HOSTS.some(hit)) return true
     // Filter YouTube trailers, "pelicula completa", "full movie" by name
     if (/youtube|trailer|pelicula completa|full movie|pelicula\s*completa/i.test(nameLower)) return true
     return false
@@ -867,6 +882,10 @@ async function resolveStreams(streams, onBatch, context = {}) {
             allowed.map(async srv => {
               // Already direct?
               if (/\.(?:m3u8|mp4|mkv)(\?|$)/i.test(srv.url) || /videoplayback/.test(srv.url)) {
+                // srv.url viene del dataLink descifrado (contenido del host):
+                // sin este gate un ".mp4" apuntando a 169.254.169.254 iba
+                // directo al player sin pasar por isFetchableUrl.
+                if (!isFetchableUrl(srv.url)) return null
                 return { ...srv, directUrl: srv.url, streamType: /\.m3u8/i.test(srv.url) || /m3u8/i.test(srv.url) ? 'hls' : 'mp4' }
               }
               // Try JS resolver
@@ -1033,20 +1052,22 @@ async function resolveStreams(streams, onBatch, context = {}) {
   const RESOLVE_ONE_TIMEOUT_MS = 6000
   const resolveOneWithTimeout = (s) => {
     let t
-    const raced = Promise.race([
-      resolveOne(s),
-      new Promise(res => t = setTimeout(() => {
-        logWarn(`[Plurtasko] resolveOne timeout (${hostOf(s.url || '')}) — emitido como embed sin resolver`)
-        const embedHost = (() => { try { return new URL(s.url).origin } catch { return '' } })()
-        const headers = {
-          'User-Agent': 'Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
-          ...(embedHost ? { Referer: embedHost + '/', Origin: embedHost } : {}),
-        }
-        res([{ ...s, streamType: 'embed', originalUrl: s.url, headers }])
-      }, RESOLVE_ONE_TIMEOUT_MS))
-    ])
-    raced.finally(() => clearTimeout(t))
-    return raced
+    const embedFallback = (reason) => {
+      logWarn(`[Plurtasko] resolveOne ${reason} (${hostOf(s.url || '')}) — emitido como embed sin resolver`)
+      const embedHost = (() => { try { return new URL(s.url).origin } catch { return '' } })()
+      const headers = {
+        'User-Agent': 'Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
+        ...(embedHost ? { Referer: embedHost + '/', Origin: embedHost } : {}),
+      }
+      return [{ ...s, streamType: 'embed', originalUrl: s.url, headers }]
+    }
+    // El .catch en resolveOne evita que un fallo de un embed mate el batch
+    // entero; el .finally va sobre lo retornado (un raced.finally() suelto
+    // dejaba una promesa rechazada sin handler → unhandled rejection).
+    return Promise.race([
+      resolveOne(s).catch(() => embedFallback('error')),
+      new Promise(res => t = setTimeout(() => res(embedFallback('timeout')), RESOLVE_ONE_TIMEOUT_MS)),
+    ]).finally(() => clearTimeout(t))
   }
 
   // Process embeds in parallel batches, emitting as they arrive
@@ -1152,7 +1173,10 @@ export const plurtaskoFactory = (config) => {
 
         // Check cache first (avoid re-searching the same title)
         // El flag de torrents cambia el resultado — forma parte de la clave.
-        const cacheKey = `${name.toLowerCase()}|${type}|${id || ''}|${season || ''}|${episode || ''}|${year || ''}|t${torrentSearchEnabled() ? 1 : 0}`
+        // originalName/englishName cambian qué canales matchean — sin ellos
+        // en la clave, dos fichas con el mismo título traducido compartían
+        // resultados cacheados (ej. "The Office" UK vs US).
+        const cacheKey = `${name.toLowerCase()}|${(originalName || '').toLowerCase()}|${(englishName || '').toLowerCase()}|${type}|${id || ''}|${season || ''}|${episode || ''}|${year || ''}|t${torrentSearchEnabled() ? 1 : 0}`
         const cached = getCachedSearch(cacheKey)
         if (cached) {
           console.log(`[Plurtasko] Cache hit for "${name}" S${season || '?'}E${episode || '?'} (${cached.length} streams)`)
@@ -1301,8 +1325,12 @@ export const plurtaskoFactory = (config) => {
             const wantedMarker = nameMarker
               ?? ((seasonsList?.length ?? 0) > 1 && Number(season) > 0 ? Number(season) : null)
             const markerOk = (it) => {
-              if (wantedMarker == null) return true
               const m = titleSeasonMarker(it.name) ?? titleSeasonMarker(it.title)
+              // Sin marcador pedido el item solo pasa si tampoco lo lleva
+              // ("Show 3" NO es "Show" S1) — antes wantedMarker==null
+              // aceptaba cualquier marcador y entraban páginas de otra
+              // temporada cuando faltaba seasonsList.
+              if (wantedMarker == null) return m == null || m === Number(season)
               if (m == null) return nameMarker == null
               return m === wantedMarker
             }
@@ -1489,7 +1517,7 @@ export const plurtaskoFactory = (config) => {
                   // relativo siempre pertenece a la primera temporada en un
                   // provider absoluto — mejor no devolver nada que el episodio
                   // equivocado.
-                  if (!ep && season > 1 && episodes.every(e => Number(e.season) === 1) &&
+                  if (!ep && season > 1 && episodes.every(e => (Number(e.season) || 1) === 1) &&
                       (!seasonsList || seasonsList.length <= 1)) {
                     console.log(`[Plurtasko] Channel ${ch.id}: provider only has S1, trying episode ${episode}`)
                     ep = episodes.find(e => Number(e.episode) === episode)
@@ -1550,7 +1578,7 @@ export const plurtaskoFactory = (config) => {
                     }
                     ep = episodes.find(e => Number(e.episode) === absEp)
                   }
-                  if (!ep && season > 1 && episodes.every(e => Number(e.season) === 1) &&
+                  if (!ep && season > 1 && episodes.every(e => (Number(e.season) || 1) === 1) &&
                       (!seasonsList || seasonsList.length <= 1)) {
                     ep = episodes.find(e => Number(e.episode) === episode)
                   }
@@ -1704,11 +1732,27 @@ export const plurtaskoFactory = (config) => {
         // solo corre cuando el item viene de TMDB y hay fetchImdbId. Misma
         // maquinaria de merge que un canal normal (resolve, dedupe, onBatch).
         const torrentioPromise = (async () => {
-          if (!tmdbId || !torrentSearchEnabled()) return
+          // IMDb directo (id 'tt0111161' sin TMDB): antes el gate !tmdbId
+          // dejaba a torrentio fuera de los ids IMDb puros.
+          const directImdb = /^tt\d{6,9}$/i.test(String(id || '')) ? String(id) : null
+          if ((!tmdbId && !directImdb) || !torrentSearchEnabled()) return
           try {
-            if (imdbId === null) imdbId = await imdbIdPromise
+            if (imdbId === null) imdbId = directImdb || await imdbIdPromise
             if (!imdbId) return
-            const rawStreams = await torrentio.getStreamsByImdb({ imdbId, type, season, episode, signal })
+            // Mismo presupuesto que un canal: sin timeout propio un torrentio
+            // colgado bloqueaba el Promise.all final.
+            const tioCtrl = new AbortController()
+            const onAbort = () => tioCtrl.abort()
+            if (signal?.aborted) tioCtrl.abort()
+            else signal?.addEventListener('abort', onAbort, { once: true })
+            let tioT
+            const rawStreams = await Promise.race([
+              torrentio.getStreamsByImdb({ imdbId, type, season, episode, signal: tioCtrl.signal }),
+              new Promise((_, rej) => { tioT = setTimeout(() => { tioCtrl.abort(); rej(new Error('torrentio timeout')) }, CHANNEL_STREAMS_TIMEOUT_MS); tioT.unref?.() }),
+            ]).finally(() => {
+              clearTimeout(tioT)
+              signal?.removeEventListener('abort', onAbort)
+            })
             if (!rawStreams.length) return
             const tagTio = (s) => ({ ...s, _channelId: 'torrentio' })
             const tioOnBatch = onBatch ? (batch) => {

@@ -112,6 +112,11 @@ export const allpeliculas = {
       pluginId: 'plurtasko',
     }
     const data = await apiGet(`/single/episodes/list?_id=${numId}&season=1&page=1`, signal)
+    // Ids sin :slug dejaban la ficha sin name — rellenar desde la API.
+    if (!slug) {
+      const apiName = data?.name || data?.title || data?.post_title || data?.post?.title
+      if (apiName) { meta.name = apiName; meta.title = apiName }
+    }
     const seasons = Array.isArray(data?.seasons) ? data.seasons : []
     // Solo degradar a MOVIE si la API respondió de verdad: un data null
     // (timeout/WARP) dejaba las series como película en fallo transitorio.
