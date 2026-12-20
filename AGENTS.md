@@ -1554,6 +1554,63 @@ alfaresolver*.py estan ofuscados en base64, usar los .py individuales).
     la línea entera como inner peer).
   - Compila `:octostream-cloud-proxy` (+exo-player/torrent-engine de la
     tanda previa) — BUILD SUCCESSFUL.
+- Auditoría CloudProxyPlugin ronda 2 dic/2026 (5 agentes sobre la versión
+  ya reworkeada, ~18 fixes):
+  - **EXIT_CONNECT_MAX_MS** 250→420s: con `exitLoc` fijado el connect corre
+    la cadena dos veces (2×150s) + cola psiphon (90s) ≈ 390s — el sweep de
+    getStatus y el waiter declaraban muerto un connect legítimo en vuelo.
+  - **Sweep stale re-valida dentro del lock**: un connect nuevo que
+    arrancaba entre la condición y el lock era invalidado por el bump.
+  - **markDisconnected**: guard `connecting` — mientras un connect está en
+    vuelo NO toca props/override (antes un flap de la sonda de ExoPlayer o
+    un switch-worker stale posteaba un clear que pisaba el proxy de la
+    sesión nueva = fuga silenciosa / red wedged). Solo marca connected=false.
+  - **Worker de protocol-switch**: `connecting=false`/`markDisconnected()`
+    ahora exigen `generation == connectionGeneration` (pisaban el estado
+    del connect supersedeor); `preferredProtocol = next` solo tras éxito
+    (preferir el protocolo escalado aunque el switch fallara).
+  - **Persistencia entre procesos**: el override `ProxyController` del
+    WebView SOBREVIVE al proceso. `load()` ahora reconcilia: sin strict
+    → markDisconnected (limpia props+override+script); con strict →
+    `proxyHeld=true` + `applySystemProxyProps()` (rearme fail-closed del
+    plano Java — el WebView ya lo trae persistido).
+    `killAetherProcess` (onTaskRemoved) cierra con markDisconnected() —
+    antes dejaba props+override a puerto muerto y el relanzamiento daba
+    "sin internet" con getStatus disconnected.
+  - **Anti-leak por instancia**: `antiLeakWebView` trackea a qué WebView
+    está ligado el ScriptHandler — tras recreación del bridge (foldable,
+    reload) se reinstala (el flag estático solo dejaba el WebView nuevo
+    sin bloqueo WebRTC = STUN leak).
+  - **setAppProxy**: re-check de generación ANTES de escribir las system
+    props (un disconnect entre el check del worker y setAppProxy dejaba
+    props reinstaladas a puerto muerto). Props extraídas a
+    `applySystemProxyProps()` (compartido con load()).
+  - **connect()**: fast-path rechaza con gen-check si un disconnect
+    concurrente corrió entre la sonda y el resolve; `sessionReconnects++`
+    solo cuando hay reconexión real (fastAlive no cuenta); el camino de
+    fallo de onReady respeta `strictKill` (antes limpiaba el proxy aunque
+    el usuario pidió fail-closed); `InterruptedException` real rethrow sin
+    rotar peers (alargaba un connect ya condenado).
+  - **directFetch** (SSRF): `bypassVpn` ya no desactiva TODA validación —
+    `isPublicDestination()` exige destino público (resuelve A/AAAA y
+    rechaza loopback/site-local/link-local/ULA fc00::/7/IPv4-mapped) en la
+    URL inicial Y en cada salto del redirect loop (una lista scrapeada
+    podía leer 127.0.0.1:1820 = pivotar por WARP, el sync LAN :8765 o el
+    router). `net==null` → reject (u.openConnection() honraría
+    http.proxyHost → la request "directa" salía por el túnel o al puerto
+    muerto). Deadline global ~120s sobre todo el redirect loop (cada hop
+    renovaba timeouts frescos = ~12min/hilo). Headers solo se reenvían al
+    host original tras redirect (filtraba Authorization/cookies al host
+    destino). JSONObject.NULL ya no serializa a "null" literal en
+    headers/body.
+  - **psiphon**: `psi-config.json` escritura atómica tmp+rename (igual que
+    psi-servers); los hilos psiphon-logs/exit-watch solo mutan flags si
+    `psiphonProcess == spawned` (un proceso sustituido flipaba el flag de
+    la sesión nueva); regex `"count":0` con lookahead (?![0-9.]).
+  - **Misc**: `learnInnerPeer` strip de comentario TOML `#` inline;
+    `statusMisses=0` bajo lock; `getStatusSync` probeUp reset idem;
+    `stopAether()` no-arg y `ACTION_STOP` eliminados (código muerto).
+  - Compila `:octostream-cloud-proxy` — BUILD SUCCESSFUL.
 
 ## Releases de GitHub
 

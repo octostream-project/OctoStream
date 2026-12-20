@@ -21,7 +21,6 @@ import android.util.Log;
  */
 public class AetherGuardService extends Service {
     private static final String TAG = "AetherGuard";
-    public static final String ACTION_STOP = "com.octostream.aether.STOP";
     private static final int NOTIF_ID = 42131;
     private static final String CHANNEL_ID = "octo-warp";
 
@@ -30,13 +29,7 @@ public class AetherGuardService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null && ACTION_STOP.equals(intent.getAction())) {
-            running = false;
-            if (Build.VERSION.SDK_INT >= 33) stopForeground(STOP_FOREGROUND_REMOVE);
-            else stopForeground(true);
-            stopSelf();
-            return START_NOT_STICKY;
-        }
+        // El stop es stopService() directo desde el plugin — no hay ACTION_STOP.
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (Build.VERSION.SDK_INT >= 26) {
             nm.createNotificationChannel(new NotificationChannel(
