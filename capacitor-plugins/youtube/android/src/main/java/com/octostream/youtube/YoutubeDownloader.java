@@ -128,10 +128,14 @@ public class YoutubeDownloader extends Downloader {
                 // Cap 8MB: los HTML/JSON de YouTube son ~1-2MB; .string() leía
                 // el body ENTERO sin tope — un endpoint hostil (o redirect a
                 // algo gigante, que OkHttp sigue solo) → OOM del proceso.
+                // OJO: read(sink, N) lee "hasta N" sin fallar; readByteArray(N)
+                // es lectura EXACTA y lanzaba EOFException (mensaje null) en
+                // cualquier respuesta < 8MB — rompía TODAS las llamadas.
                 String responseBody = "";
                 if (response.body() != null) {
-                    byte[] bytes = response.body().source().readByteArray(8L * 1024 * 1024);
-                    responseBody = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+                    okio.Buffer sink = new okio.Buffer();
+                    response.body().source().read(sink, 8L * 1024 * 1024);
+                    responseBody = sink.readUtf8();
                 }
 
                 // Check for captcha
@@ -151,7 +155,10 @@ public class YoutubeDownloader extends Downloader {
         } catch (ReCaptchaException e) {
             throw e;
         } catch (Exception e) {
-            throw new IOException("Failed to execute request: " + e.getMessage(), e);
+            // getMessage() puede ser null (EOFException, NPE…) — sin el
+            // nombre de la clase el error llegaba a la UI como "request: null".
+            String detail = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+            throw new IOException("Failed to execute request: " + detail, e);
         }
     }
 }
