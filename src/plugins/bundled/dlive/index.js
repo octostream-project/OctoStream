@@ -18,6 +18,7 @@ import { parseSchedule, extractLiveLiveUrl, catalogFor, eventId, eventKeyNoLeagu
 import { resolveChannelStream, channelIdFromUrl, RESOLVER_UA } from './resolvechain.js'
 import { probeHlsQuality } from '../../../utils/streamProbe.js'
 import { langFromChannelLabel } from '../../../utils/streamMeta.js'
+import { isFetchableUrl } from '../../netguard.js'
 import { enrichLogos } from '../../../utils/sofascore.js'
 
 // Candidate domains — the service rotates often; first one answering with
@@ -64,7 +65,7 @@ function withHardTimeout(promise, ms, signal) {
         if (onAbort) signal?.removeEventListener('abort', onAbort)
       }
       const fail = (err) => { cleanup(); reject(err) }
-      t = setTimeout(() => reject(new Error(`hard timeout ${ms}ms`)), ms)
+      t = setTimeout(() => fail(new Error(`hard timeout ${ms}ms`)), ms)
       promise.then(cleanup, cleanup)
       if (signal?.aborted) fail(signal.reason || new Error('aborted'))
       else {
@@ -169,12 +170,21 @@ async function fetchAllEvents(signal) {
   if (hit && Date.now() - hit.ts < SCHEDULE_TTL) return hit.events
   // Si ya hay una descarga en curso (plan de carga en background, otra
   // pestaña de deportes), esperar a su resultado en vez de repetirla.
-  if (scheduleInflight) return scheduleInflight
   // La descarga compartida no va atada al signal del primer caller: si éste
   // aborta (zap rápido), la petición moriría para todos los que la esperan.
+  // Pero el caller que solo ESPERA la inflight sí debe poder cancelar su
+  // espera — de ahí la carrera con el abort.
+  const wait = () => signal
+    ? Promise.race([scheduleInflight, new Promise((_, rej) => {
+        if (signal.aborted) return rej(signal.reason || new Error('aborted'))
+        signal.addEventListener('abort',
+          () => rej(signal.reason || new Error('aborted')), { once: true })
+      })])
+    : scheduleInflight
+  if (scheduleInflight) return wait()
   scheduleInflight = fetchAllEventsUncached(null)
     .finally(() => { scheduleInflight = null })
-  return scheduleInflight
+  return wait()
 }
 
 // Fuentes extra que respondieron "No … available": memoria de 30 min para no
@@ -202,8 +212,11 @@ async function fetchAllEventsUncached(signal) {
       httpGetJson(`${base}/schedule-api.php?source=${src}`, UA, signal)
         .then(j => {
           const html = j?.html || ''
-          // "No extra sports backup available." y variantes — sin eventos.
-          if (!html || /no .*available/i.test(html) && !html.includes('schedule__')) {
+          // Body vacío = fallo transitorio, NO se memoriza (suprimiría la
+          // fuente 30 min por un solo viaje WARP fallido). Solo el texto
+          // "No … available" marca la fuente como vacía.
+          if (!html) return ''
+          if (/no .*available/i.test(html) && !html.includes('schedule__')) {
             emptyExtras.set(src, Date.now())
             return ''
           }
@@ -217,13 +230,11 @@ async function fetchAllEventsUncached(signal) {
   // liga (extra_backup solo trae "Betis vs Getafe", sin "Spain LaLiga") sin
   // fundir partidos realmente distintos entre las mismas dos ligas ese día.
   const byNoLeague = new Map()
-  const noLeagueKeys = new Set() // claves cuya liga es '' — comodín seguro
   const hasLeague = (e) => !!String(e.league || '').trim()
   const register = (k, e) => {
     byKey.set(k, e)
     const nk = eventKeyNoLeague(e)
     if (nk && !byNoLeague.has(nk)) byNoLeague.set(nk, k)
-    if (nk && !hasLeague(e) && !noLeagueKeys.has(nk)) noLeagueKeys.add(nk)
   }
   for (const e of parseSchedule(mainHtml, base)) register(eventId(e), e)
   for (const html of extras) {
@@ -236,8 +247,11 @@ async function fetchAllEventsUncached(signal) {
       // difieren (liga y copa el mismo día) no entran aquí y quedan aparte.
       if (!prev) {
         const nk = eventKeyNoLeague(e)
-        const altKey = nk && (!hasLeague(e) || noLeagueKeys.has(nk)) ? byNoLeague.get(nk) : null
-        if (altKey) prev = byKey.get(altKey)
+        // Comodín solo si UNO de los dos lados carece de liga — si ambos la
+        // traen y difieren (Liga vs Copa el mismo día) son partidos distintos
+        // y no se funden aunque el par de equipos coincida.
+        const cand = nk ? byKey.get(byNoLeague.get(nk)) : null
+        if (cand && (!hasLeague(e) || !hasLeague(cand))) prev = cand
       }
       if (!prev) { register(k, e); continue }
       // Same match in the main schedule and in LIVE NOW/extras: keep the live
@@ -348,8 +362,11 @@ async function resolveTvnow(chanId, signal) {
     const res = await httpGetText(TVNOW_RESOLVE + encodeURIComponent(chanId), UA, shortSignal(signal, 8000))
     const data = JSON.parse(res)
     const url = data?.m3u8 || data?.proxyPlaylistUrl
-    if (!url || !/^https?:\/\//.test(url)) return null
-    return { url, referer: data.referer || null, playerUrl: data.proxyPlayerUrl || null }
+    if (!url || !isFetchableUrl(url)) return null
+    // playerUrl va al WebView de playback — mismo gate.
+    const playerUrl = data.proxyPlayerUrl && isFetchableUrl(data.proxyPlayerUrl)
+      ? data.proxyPlayerUrl : null
+    return { url, referer: data.referer || null, playerUrl }
   } catch (e) {
     if (e?.name === 'AbortError') throw e
     return null
@@ -362,13 +379,13 @@ async function resolveDembedChain(playerUrl, signal) {
     if (!pageHtml) return null
     const im = pageHtml.match(IFRAME_RE)
     const embedUrl = im?.[1] || im?.[2]
-    if (!embedUrl || !/^https?:\/\//.test(embedUrl)) return null
+    if (!embedUrl || !isFetchableUrl(embedUrl)) return null
     const embedHtml = await httpGetText(embedUrl, { ...UA, Referer: playerUrl }, shortSignal(signal, 8000))
     if (!embedHtml) return null
     const src = embedHtml.match(DEMBED_SRC_RE)?.[1]
     const edge = embedHtml.match(DEMBED_EDGE_RE)?.[1]
     const slug = embedHtml.match(DEMBED_CHANNEL_RE)?.[1]
-    if (!src || !edge || !slug) return null
+    if (!src || !edge || !slug || !isFetchableUrl(src) || !isFetchableUrl(edge)) return null
     try {
       if (new URL(src).hostname !== new URL(edge).hostname) return null
     } catch { return null }

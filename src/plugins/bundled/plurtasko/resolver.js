@@ -14,7 +14,7 @@ const recentPageMetas = [] // ring buffer: { url, meta, ts }
 
 // Guarda SSRF compartida (http.js también gatea fetchHtml/postHtml) —
 // vive en netguard.js para evitar el ciclo http↔resolver.
-import { isFetchableUrl } from './netguard.js'
+import { isFetchableUrl } from '../../netguard.js'
 export { isFetchableUrl }
 
 // Signals derivados (timeoutSignal) → signal raíz del caller: las metas se

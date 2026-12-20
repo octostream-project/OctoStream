@@ -298,7 +298,7 @@ async function traktGetCatalog({ id, skip = 0, top = 50, signal }) {
   if (userList) {
     const ref = userList[1] // user/slug
     const data = await fetchJson(
-      `https://api.trakt.tv/users/${ref}/items?page=${page}&limit=${top}`, { signal, headers })
+      `https://api.trakt.tv/users/${ref.replace('/', '/lists/')}/items?page=${page}&limit=${top}`, { signal, headers })
     return (data || []).map(it => mapTraktItem(it, it.type === 'show' ? 'show' : 'movie')).filter(Boolean)
   }
 

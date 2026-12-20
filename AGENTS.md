@@ -2147,6 +2147,61 @@ alfaresolver*.py estan ofuscados en base64, usar los .py individuales).
     (id del sitio volátil, sin fix offline posible); episode=0 coerce.
   - 395/395 tests + build OK.
 
+- Auditoría GLOBAL de todos los plugins dic/2026 (7 agentes sobre dominios
+  disjuntos: fctv, dlive, tdtSpain, matchora+kitsu+offside, infraestructura
+  manager/adapter/catalogs, builtIn tmdb/extProviders/openSubtitles, y
+  verificación del diff plurtasko-r5 + netguard.js):
+  - **netguard.js movido** de `plurtasko/` a `src/plugins/netguard.js`
+    (infra compartida) — lo usan ahora plurtasko, dlive, matchora,
+    offside, externalAdapter y manager.
+  - **HIGH builtIn**: extProviders — URL de Trakt user-lists llevaba
+    `/users/{u}/{slug}/items` en vez de `/users/{u}/lists/{slug}/items`
+    → todos los catálogos `user-list-*` 404; tmdb — películas no-EN sin
+    englishName (movies usan `alternative_titles.titles[]`, no
+    `.results[]`); `with_origin_country:'KR|JP|CN|TW|TH'` no es OR válido
+    (la API solo admite un código → "dorama" devolvía sin filtrar) —
+    ahora una task de discover por país.
+  - **HIGH fctv**: `matchPageUrl` emitía `MMYYYY` pero el formato real es
+    `MM-YYYY` (regex del sitemap) → TODAS las páginas de partido y sus
+    Referer 404. Además: biolink regex anclado a hostname de la familia
+    (fctv-x.evil.com era aceptado → MITM del webDomain), AbortError ya no
+    degrada a fallback cacheado, sitemaps del mes SIGUIENTE incluidos a
+    fin de mes (los directos de día 1-3 vivían ahí), getUserInfo no
+    cachea geo vacío, cuerpo HTML/JSON de error no se cachea como lista
+    vacía, backups dedupeados por origin, blobToBuffer exige charset
+    base64 antes de atob (protobuf-como-texto lo false-positivaba).
+  - **HIGH dlive**: la cadena de iframes (extractInnerFrameUrl,
+    nextScriptedUrl, extractBloggerZdecUrl, wideiptv, matchora data.url,
+    ehgembxe) seguía redirects/embeds a CUALQUIER host → SSRF via
+    CapacitorHttp hacia LAN/metadata; ahora cada salto y la URL final
+    pasan isFetchableUrl, y los iframes autorreferentes cortan el loop.
+    emptyExtras ya no envenena 30min en body vacío transitorio;
+    noLeagueKeys ya no fusiona partidos distintos del mismo día.
+  - **HIGH offside**: el filtro `_isLive` se evaluaba sobre el evento RAW
+    antes de que `toItem` lo calculara → rail "En directo" siempre vacío;
+  - **HIGH manager.js**: un manifest remoto con id bundled ("plurtasko")
+    pero `bundled:false` colaba por el gate de INCLUDED_PLUGIN_IDS y se
+    persistía/montaba como adapter Stremio — ahora exige
+    `isBundledPlugin(config)`; `addExternalPluginByUrl` gatea la URL con
+    isFetchableUrl ANTES de fetchManifest (GET ciego SSRF a LAN);
+    `_loadDiskCache` exige `Array.isArray(v.streams)` (una entrada con
+    streams:undefined lanzaba TypeError fuera del try).
+  - **MED infra**: normalizeStremioStream rechaza url no-http(s)/magnet
+    (javascript:/file: de un addon remoto llegaban al player);
+    streamingCatalogs incluye baseUrl en la cache key; openSubtitles
+    propaga la señal del caller (AbortSignal.any con su timeout propio).
+  - **MED tdtSpain**: `signal` propagado a las ~15 llamadas internas de
+    resolve.js (Atres/Mediaset/Aurora/YouTube/Dailymotion/U7D eran
+    inabortables); search.js no cachea [] en fetch failure; data.js
+    desacopla el inflight de la señal del primer caller; index.js —
+    entries no-array ya no lanza TypeError (perdía 7 días de EPG),
+    comparación de día por Y-M-D local (no toISOString UTC), regex u7d;
+    cache.js no poda eventos EPG sin endTimestamp.
+  - **MED/Low kitsu+matchora+offside**: catches que tragaban AbortError
+    re-lanzan; matchora dedupe salta ids falsy; offside no cachea
+    respuesta null transitoria y gatea src.url emitido.
+  - 395/395 tests + build OK.
+
 - A petición del usuario (dic/2026) se borraron TODAS las releases anteriores a
   v2.13 — el repo solo conserva la última. No asumir que existen assets de
   versiones viejas ni enlaces de descarga históricos.

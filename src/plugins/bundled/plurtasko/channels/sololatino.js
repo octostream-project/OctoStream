@@ -194,6 +194,9 @@ export const sololatino = {
 
   async getStreams({ id, signal }) {
     const url = id.replace(/^sololatino:/, '')
+    // Igual que repelis28/pelisgratishd/serieskao: en ficha /serie//anime/ el
+    // player precargado es del show entero (episodio ambiguo — servía E1).
+    if (/\/(serie|anime)\//i.test(url)) return []
     const html = cleanHtml(await fetchHtml(url, signal))
     if (!html) return []
     const urls = await playerUrlsFrom(html, url, signal)

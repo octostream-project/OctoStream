@@ -445,16 +445,18 @@ export function titleSeasonMarker(s, bare = true) {
   if (m) return Number(m[1])
   m = t.match(/\bpart\s*(\d+)\b/) || t.match(/\bparte\s*(\d+)\b/)
   if (m) return Number(m[1])
+  // `bare=false` (películas): romanos finales, "final season" y dígitos
+  // pelados son parte del título ("Star Wars: Episode IV", "Apollo 13"),
+  // no marcadores de temporada — tratarlos como tales rechazaba todos los
+  // resultados sin marcador. Los checks explícitos "season N"/"part N" sí
+  // cuentan en ambos modos.
+  if (!bare) return null
   if (/\b(final|last)\s+season\b/.test(t) || /\btemporada\s+final\b/.test(t)) return 'final'
   m = t.match(/\b(ii|iii|iv|v|vi|vii|viii|ix)\s*$/)
   if (m) return { ii: 2, iii: 3, iv: 4, v: 5, vi: 6, vii: 7, viii: 8, ix: 9 }[m[1]]
   // Número pelado al final ("One Punch Man 3", "Naruto 2") — las webs de
   // anime marcan así la mayoría de las temporadas. No años ni 3+ dígitos
   // (episodios/resoluciones), no el primer título de franquicia sin número.
-  // `bare=false`: en películas el número final es parte del título
-  // ("Apollo 13", "Distrito 9") y NO una temporada — tratarlo como marcador
-  // rechazaba todos los resultados sin marcador → cero streams.
-  if (!bare) return null
   m = t.match(/\b(\d{1,2})$/)
   if (m && !/^(19|20)\d{2}$/.test(m[1]) && Number(m[1]) > 1) return Number(m[1])
   return null

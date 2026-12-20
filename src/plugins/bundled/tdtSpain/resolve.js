@@ -27,7 +27,7 @@ function resolveRtveHls(ch, rtveMap) {
   return null
 }
 
-async function resolveAtresLive(ch, streamTypes) {
+async function resolveAtresLive(ch, streamTypes, signal) {
   const def = streamTypes.stream11 || {}
   const page = String(ch.url || '')
   let key = page.match(/atresplayer\.com(\/.*)$/)?.[1] || page
@@ -39,14 +39,14 @@ async function resolveAtresLive(ch, streamTypes) {
   if (base === baseTmpl) base = 'https://api.atresplayer.com/client/v1/url?href=' + encKey
 
   const hdr = { 'User-Agent': UA, Origin: 'https://www.atresplayer.com', Referer: 'https://www.atresplayer.com/' }
-  const r1 = await fetchJson(base, hdr)
+  const r1 = await fetchJson(base, hdr, signal)
   if (!r1?.href) return null
-  const r2 = await fetchJson(r1.href, hdr)
+  const r2 = await fetchJson(r1.href, hdr, signal)
   if (!r2) return null
   const urlVideo = r2.urlVideo || ''
   if (!urlVideo) return null
 
-  const player = await fetchJson(urlVideo + '?usp=true&device=desktop&NODRM=true', hdr)
+  const player = await fetchJson(urlVideo + (urlVideo.includes('?') ? '&' : '?') + 'usp=true&device=desktop&NODRM=true', hdr, signal)
   if (!player) return null
   const sources = player.sourcesLive || player.sources || []
   for (const src of sources) {
@@ -59,7 +59,7 @@ async function resolveAtresLive(ch, streamTypes) {
   return null
 }
 
-async function resolveMediasetLive(ch, streamTypes) {
+async function resolveMediasetLive(ch, streamTypes, signal) {
   const def = streamTypes.stream10 || {}
   const attrs = def.atributtes || def.attributes || {}
   const hdr = { 'User-Agent': UA, Origin: 'https://www.mediasetinfinity.es', Referer: 'https://www.mediasetinfinity.es/' }
@@ -79,7 +79,7 @@ async function resolveMediasetLive(ch, streamTypes) {
   if (!callSign) {
     try {
       const initUrl = attrs.initUrl || 'https://services-ott-prod-fe.mediaset.net/esp/static/nownext/v3.0/nownext.json'
-      const nn = await fetchJson(initUrl, hdr)
+      const nn = await fetchJson(initUrl, hdr, signal)
       const stations = nn?.response?.stations || {}
       for (const st of Object.values(stations)) {
         if (!st || typeof st !== 'object') continue
@@ -108,6 +108,7 @@ async function resolveMediasetLive(ch, streamTypes) {
     urlToken,
     { appName: appname, client_id: clientId },
     { ...hdr, 'Content-Type': 'application/json' },
+    false, signal,
   ).catch(e => { twarn('[TDT Spain] Mediaset login failed:', e?.message); return null })
 
   const sid = loginRes?.response?.sid
@@ -119,6 +120,7 @@ async function resolveMediasetLive(ch, streamTypes) {
     checkUrl,
     { channelCode: callSign, streamType: 'LIVE' },
     { ...hdr, Authorization: 'Bearer ' + beToken, 'Content-Type': 'application/json' },
+    false, signal,
   ).catch(e => { twarn('[TDT Spain] Mediaset check failed:', e?.message); return null })
 
   const dai = chkRes?.response?.dai?.assetKey
@@ -129,7 +131,7 @@ async function resolveMediasetLive(ch, streamTypes) {
     daiUrl,
     'ppid=' + clientId + '&vpa=auto&wta=1&vpmute=0',
     { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': UA },
-    true,
+    true, signal,
   ).catch(e => { twarn('[TDT Spain] Mediaset DAI failed:', e?.message); return null })
 
   const manifest = daiRes?.stream_manifest
@@ -137,7 +139,7 @@ async function resolveMediasetLive(ch, streamTypes) {
   return { url: manifest, streamType: 'hls', quality: 'LIVE', headers: hdr }
 }
 
-async function resolveGetUrl(ch) {
+async function resolveGetUrl(ch, signal) {
   const url = String(ch.url || '')
   try {
     const origin = new URL(url).origin
@@ -146,7 +148,7 @@ async function resolveGetUrl(ch) {
       Origin: origin,
       Referer: origin + '/',
       ...(ch.headers || {}),
-    })
+    }, signal)
     // Patrón explícito del canal (radio: p.ej. COPE lista la URL mp3 dentro
     // de un .m3u). Viene URL-encoded en el JSON; si casa, gana al genérico.
     if (ch.patron) {
@@ -170,10 +172,10 @@ async function resolveGetUrl(ch) {
     try {
       const json = JSON.parse(text)
       const jsonStr = JSON.stringify(json)
-      const m = jsonStr.match(/(?:https?:)?\/\/[^"'\\ ]*\.m3u8[^"'\\ ]*/)
+      const m = jsonStr.match(/(?:https?:)?\/\/[^"'\\ ,}\]]*\.m3u8[^"'\\ ,}\]]*/)
       if (m) return { url: unproxied(m[0].startsWith('//') ? 'https:' + m[0] : m[0]), streamType: 'hls', quality: 'LIVE', headers: ch.headers }
     } catch { /* no es JSON — se busca el m3u8 en el texto plano */ }
-    const m = text.match(/(?:https?:)?\/\/[^"'\s<>]*\.m3u8[^"'\s<>]*/)
+    const m = text.match(/(?:https?:)?\/\/[^"'\s<>,}\]]*\.m3u8[^"'\s<>,}\]]*/)
     if (m) return { url: unproxied(m[0].startsWith('//') ? 'https:' + m[0] : m[0]), streamType: 'hls', quality: 'LIVE', headers: ch.headers }
     return null
   } catch (e) {
@@ -186,7 +188,7 @@ async function resolveGetUrl(ch) {
 // GET {url}{idtoken} con Bearer → JSON con el manifest. Hoy DMAX está muerto
 // ("ha dejado de emitir directos") pero el resolver queda para futuros
 // canales del mismo tipo.
-async function resolveAurora(ch) {
+async function resolveAurora(ch, signal) {
   const attrs = ch.atributtes || {}
   const base = String(ch.url || '')
   const idtoken = attrs.idtoken || ''
@@ -194,13 +196,13 @@ async function resolveAurora(ch) {
   if (!base || !idtoken || !urltoken) return null
   const hdr = { 'User-Agent': UA, ...(ch.headers || {}) }
   try {
-    const t = await fetchJson(urltoken, hdr)
+    const t = await fetchJson(urltoken, hdr, signal)
     const token = t?.data?.attributes?.token
     if (!token) return null
     const url = base.endsWith('/') ? base + idtoken : base + '/' + idtoken
-    const res = await fetchJson(url, { ...hdr, Authorization: 'Bearer ' + token }).catch(() => null)
+    const res = await fetchJson(url, { ...hdr, Authorization: 'Bearer ' + token }, signal).catch(() => null)
     const txt = JSON.stringify(res || {})
-    const m = txt.match(/https?:\/\/[^"'\\ ]*\.m3u8[^"'\\ ]*/) || txt.match(/https?:\/\/[^"'\\ ]*\.mpd[^"'\\ ]*/)
+    const m = txt.match(/https?:\/\/[^"'\\ ,}\]]*\.m3u8[^"'\\ ,}\]]*/) || txt.match(/https?:\/\/[^"'\\ ,}\]]*\.mpd[^"'\\ ,}\]]*/)
     if (!m) return null
     const u = unproxied(m[0])
     return { url: u, streamType: /\.mpd/i.test(u) ? 'dash' : 'hls', quality: 'LIVE', headers: hdr }
@@ -213,7 +215,7 @@ async function resolveAurora(ch) {
 // stream14: Mediastream (Aragón TV). El streamtype trae la plantilla completa:
 // POST GraphQL (datosurltoken con $idcanal) → patron extrae accessToken →
 // playlist eu.mdstrm.com/live-stream-playlist/$idcanal.m3u8?access_token=…
-async function resolveMediastream(ch, streamTypes) {
+async function resolveMediastream(ch, streamTypes, signal) {
   const def = streamTypes.stream14 || {}
   const attrs = def.atributtes || {}
   const idCanal = String(ch.url || '')
@@ -223,7 +225,7 @@ async function resolveMediastream(ch, streamTypes) {
   try {
     const body = decodeURIComponent(attrs.datosurltoken || '').replace(/\$idcanal/g, idCanal)
     if (!body) return null
-    const text = await httpPostText(urltoken, body, hdr)
+    const text = await httpPostText(urltoken, body, hdr, signal)
     const pat = attrs.patron ? decodeURIComponent(attrs.patron) : '"accessToken"\\s*:\\s*"([^"]+)"'
     const tok = text.match(new RegExp(pat))?.[1]
     if (!tok) return null
@@ -236,12 +238,13 @@ async function resolveMediastream(ch, streamTypes) {
   }
 }
 
-async function resolvePostUrl(url) {
+async function resolvePostUrl(url, signal) {
   try {
     const text = await httpPostText(
       url,
       'ppid=' + Date.now() + '&vpa=auto&wta=1&vpmute=0',
       { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': UA },
+      signal,
     )
     const data = JSON.parse(text)
     const manifest = data?.stream_manifest
@@ -263,7 +266,7 @@ export async function resolveLiveStream(ch, cache, signal) {
   }
   if (st === 'stream11') {
     try {
-      return await resolveAtresLive(ch, cache.streamTypes)
+      return await resolveAtresLive(ch, cache.streamTypes, signal)
     } catch (e) {
       logWarn('TDT Spain Atresplayer resolve failed', String(e?.message || e))
       return null
@@ -271,17 +274,17 @@ export async function resolveLiveStream(ch, cache, signal) {
   }
   if (st === 'stream10') {
     try {
-      return await resolveMediasetLive(ch, cache.streamTypes)
+      return await resolveMediasetLive(ch, cache.streamTypes, signal)
     } catch (e) {
       logWarn('TDT Spain Mediaset resolve failed', String(e?.message || e))
       return null
     }
   }
   if (st === 'stream14') {
-    return await resolveMediastream(ch, cache.streamTypes)
+    return await resolveMediastream(ch, cache.streamTypes, signal)
   }
   if (st === 'stream2') {
-    return await resolveAurora(ch)
+    return await resolveAurora(ch, signal)
   }
   if (st === 'youtube') {
     try {
@@ -294,12 +297,12 @@ export async function resolveLiveStream(ch, cache, signal) {
         // a YouTube") que YouTube sirve a IPs sin cookies — con él la página
         // real trae el videoId del directo actual.
         const liveUrl = url + (url.includes('?') ? '&' : '?') + 'ucbcb=1'
-        const html = await fetchText(liveUrl, { 'User-Agent': UA })
+        const html = await fetchText(liveUrl, { 'User-Agent': UA }, signal)
         const vid = html?.match(/"videoId"\s*:\s*"([a-zA-Z0-9_-]{11})"/)?.[1]
           || html?.match(/[?&]v=([a-zA-Z0-9_-]{11})/)?.[1]
         if (vid) videoUrl = `https://www.youtube.com/watch?v=${vid}`
       }
-      const r = await resolveYouTubeStream(videoUrl)
+      const r = await resolveYouTubeStream(videoUrl, { signal })
       if (r?.url) {
         return { url: r.url, streamType: r.streamType || 'hls', quality: r.quality || 'LIVE', subtitles: r.subtitles }
       }
@@ -319,7 +322,7 @@ export async function resolveLiveStream(ch, cache, signal) {
   }
   if (st === 'stream12') {
     try {
-      const data = await fetchJson(url, { Origin: 'https://geo.dailymotion.com', Referer: 'https://geo.dailymotion.com/' })
+      const data = await fetchJson(url, { Origin: 'https://geo.dailymotion.com', Referer: 'https://geo.dailymotion.com/' }, signal)
       const auto = data?.qualities?.auto
       if (Array.isArray(auto) && auto[0]?.url) return { url: auto[0].url, streamType: 'hls', quality: 'LIVE' }
     } catch (e) {
@@ -327,10 +330,10 @@ export async function resolveLiveStream(ch, cache, signal) {
     }
   }
   if (st === 'geturl') {
-    if (/^https?:\/\//.test(url)) return await resolveGetUrl(ch)
+    if (/^https?:\/\//.test(url)) return await resolveGetUrl(ch, signal)
   }
   if (st === 'posturl') {
-    if (/^https?:\/\//.test(url)) return await resolvePostUrl(url)
+    if (/^https?:\/\//.test(url)) return await resolvePostUrl(url, signal)
   }
   if (/^https?:\/\//.test(url) && (/\.m3u8/.test(url) || /\/hls/.test(url))) {
     return { url: unproxied(url), streamType: 'hls', quality: 'LIVE' }
@@ -339,7 +342,9 @@ export async function resolveLiveStream(ch, cache, signal) {
 }
 
 export async function resolveU7dStream(itemId, cache, signal) {
-  const parts = itemId.match(/^u7d-(.+?)-(\d+(?:\.\d+)?)(?:-([A-Za-z0-9_]+|NOGUID))?$/)
+  // (.+) greedy: un chKey con '-N' dentro no debe cortar la clave antes de
+  // tiempo — el timestamp es el último tramo numérico.
+  const parts = itemId.match(/^u7d-(.+)-(\d+(?:\.\d+)?)(?:-([A-Za-z0-9_]+|NOGUID))?$/)
   if (!parts) return null
   const chKey = parts[1]
   const startTs = parseFloat(parts[2])
@@ -353,23 +358,23 @@ export async function resolveU7dStream(itemId, cache, signal) {
   const u7dtype = chData.u7dtype || ''
 
   if (u7dtype === 'stream1') {
-    return resolveU7dRtve(chKey, startTs, chData)
+    return resolveU7dRtve(chKey, startTs, chData, signal)
   }
   if (u7dtype === 'stream11') {
-    return resolveU7dAtresplayer(chKey, startTs, chData)
+    return resolveU7dAtresplayer(chKey, startTs, chData, signal)
   }
   if (u7dtype === 'stream10') {
-    return resolveU7dMediaset(chKey, startTs, chData, cache, embeddedGuid)
+    return resolveU7dMediaset(chKey, startTs, chData, cache, embeddedGuid, signal)
   }
   twarn('[TDT Spain] U7D: unknown type', u7dtype, 'for', chKey)
   return null
 }
 
-async function resolveU7dRtve(chKey, startTs, chData) {
+async function resolveU7dRtve(chKey, startTs, chData, signal) {
   const u7dUrl = chData.u7ddata || ''
   if (!u7dUrl) return null
   try {
-    const progData = await fetchJson(u7dUrl)
+    const progData = await fetchJson(u7dUrl, {}, signal)
     const items = progData.items || []
     let program = null
     for (const it of items) {
@@ -402,11 +407,11 @@ async function resolveU7dRtve(chKey, startTs, chData) {
   }
 }
 
-async function resolveU7dAtresplayer(chKey, startTs, chData) {
+async function resolveU7dAtresplayer(chKey, startTs, chData, signal) {
   const u7dUrl = chData.u7ddata || ''
   if (!u7dUrl) return null
   try {
-    const progData = await fetchJson(u7dUrl)
+    const progData = await fetchJson(u7dUrl, {}, signal)
     const progs = progData.itemRows || progData.items || []
     let program = null
     for (const p of progs) {
@@ -421,10 +426,10 @@ async function resolveU7dAtresplayer(chKey, startTs, chData) {
     if (!link) return null
     const hdr = { 'User-Agent': UA, Origin: 'https://www.atresplayer.com', Referer: 'https://www.atresplayer.com/' }
     const fullUrl = link.startsWith('http') ? link : `https://api.atresplayer.com${link}`
-    const r1 = await fetchJson(fullUrl, hdr)
+    const r1 = await fetchJson(fullUrl, hdr, signal)
     const urlVideo = r1?.urlVideo || ''
     if (urlVideo) {
-      const player = await fetchJson(urlVideo + '?usp=true&device=desktop&NODRM=true', hdr)
+      const player = await fetchJson(urlVideo + (urlVideo.includes('?') ? '&' : '?') + 'usp=true&device=desktop&NODRM=true', hdr, signal)
       const sources = player?.sources || player?.sourcesLive || []
       for (const src of sources) {
         const t = String(src.type || '')
@@ -441,7 +446,7 @@ async function resolveU7dAtresplayer(chKey, startTs, chData) {
   }
 }
 
-async function resolveU7dMediaset(chKey, startTs, chData, cache, embeddedGuid) {
+async function resolveU7dMediaset(chKey, startTs, chData, cache, embeddedGuid, signal) {
   const u7dUrl = chData.u7ddata || ''
   if (!u7dUrl) return null
   try {
@@ -460,7 +465,7 @@ async function resolveU7dMediaset(chKey, startTs, chData, cache, embeddedGuid) {
       const targetMs = startTs * 1000
       // byListingTime requiere formato ISO 8601 (no epoch)
       const dayUrl = `https://services-ott-prod-fe.mediaset.net/esp/feed/v3.0/allListingFeedEpg?byCallSign=${callSign}&byListingTime=${new Date(targetMs - ONE_DAY).toISOString()}~${new Date(targetMs + ONE_DAY).toISOString()}`
-      const dayData = await fetchJson(dayUrl).catch(() => null)
+      const dayData = await fetchJson(dayUrl, {}, signal).catch(() => null)
       if (!dayData) return null
       const entries = dayData.response?.entries || []
       for (const entry of entries) {
@@ -489,6 +494,7 @@ async function resolveU7dMediaset(chKey, startTs, chData, cache, embeddedGuid) {
       'https://services-ott-prod-fe.mediaset.net/esp/idm/v3.0/anonymous/login',
       { appName: appname, client_id: clientId },
       { ...hdr, 'Content-Type': 'application/json' },
+      false, signal,
     ).catch(e => { twarn('[TDT Spain] U7D Mediaset login failed:', e?.message); return null })
     const sid = loginRes?.response?.sid
     const beToken = loginRes?.response?.beToken
@@ -502,6 +508,7 @@ async function resolveU7dMediaset(chKey, startTs, chData, cache, embeddedGuid) {
       `https://services-ott-prod-fe.mediaset.net/esp/playback/v3.0/check?sid=${sid}`,
       { contentId: guid, streamType: 'VOD', delivery: 'Streaming', createDevice: true, overrideAppName: appname },
       { ...hdr, Authorization: 'Bearer ' + beToken, 'Content-Type': 'application/json' },
+      false, signal,
     ).catch(e => { twarn('[TDT Spain] U7D Mediaset check failed:', e?.message); return null })
     if (!checkRes) {
       twarn('[TDT Spain] U7D Mediaset: check returned null')
@@ -523,7 +530,7 @@ async function resolveU7dMediaset(chKey, startTs, chData, cache, embeddedGuid) {
     }
     const smilUrl = ms.url + '?' + smilParams.toString()
     tlog('[TDT Spain] U7D Mediaset: fetching SMIL', smilUrl.substring(0, 80))
-    const smilText = await fetchText(smilUrl, { ...hdr, Authorization: 'Basic ' + authBasic }).catch(e => { twarn('[TDT Spain] U7D Mediaset SMIL fetch failed:', e?.message); return '' })
+    const smilText = await fetchText(smilUrl, { ...hdr, Authorization: 'Basic ' + authBasic }, signal).catch(e => { twarn('[TDT Spain] U7D Mediaset SMIL fetch failed:', e?.message); return '' })
     if (!smilText) return null
     tlog('[TDT Spain] U7D Mediaset: SMIL length', smilText.length)
 

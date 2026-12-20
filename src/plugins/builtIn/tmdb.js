@@ -260,7 +260,7 @@ const CATALOG_ENDPOINTS = {
   // Anime popular this week (JP animation, sorted by vote count)
   'tv-anime-jp-top': { endpoint: '/discover/tv', isMovie: false, extra: { with_genres: 16, with_origin_country: 'JP', sort_by: 'vote_count.desc' } },
   // Anime airing today (JP animation currently airing)
-  'tv-anime-jp-airing': { endpoint: '/discover/tv', isMovie: false, extra: { with_genres: 16, with_origin_country: 'JP', 'air_status': 'returning', sort_by: 'popularity.desc' } },
+  'tv-anime-jp-airing': { endpoint: '/discover/tv', isMovie: false, extra: { with_genres: 16, with_origin_country: 'JP', with_status: '0', sort_by: 'popularity.desc' } },
   // Dorama: drama (18) originado en Corea (KR), Japón (JP) o China (CN)
   'tv-dorama-kr': { endpoint: '/discover/tv', isMovie: false, extra: { with_genres: 18, with_origin_country: 'KR', sort_by: 'popularity.desc' } },
   'tv-dorama-jp': { endpoint: '/discover/tv', isMovie: false, extra: { with_genres: 18, with_origin_country: 'JP', sort_by: 'popularity.desc' } },
@@ -343,8 +343,10 @@ export async function getTmdbMeta(kind, tmdbId, signal) {
   // ("사냥개들"). Without the English title, providers can't be found.
   if (data.original_language === 'en') {
     base.englishName = data.original_title || data.original_name || ''
-  } else if (data.alternative_titles?.results) {
-    const en = data.alternative_titles.results.find(t => t.iso_3166_1 === 'US' || t.iso_3166_1 === 'GB')
+  } else {
+    // TMDB llama `titles` al array en /movie y `results` en /tv.
+    const alts = data.alternative_titles?.results || data.alternative_titles?.titles
+    const en = alts?.find(t => t.iso_3166_1 === 'US' || t.iso_3166_1 === 'GB')
     if (en) base.englishName = en.title
   }
 
@@ -574,7 +576,7 @@ export const tmdbPlugin = createPlugin(
         : (data.results || [])
       // skip intra-página: con skip no alineado a 20 la página remota se
       // repetía entera (resultados duplicados al "cargar más").
-      const sliced = config.collection ? items.slice(skip) : items.slice(skip % 20)
+      const sliced = (config.collection ? items.slice(skip) : items.slice(skip % 20)).slice(0, top)
       return sliced.map(item => mapper(item, { includeRaw: false }))
     },
 
@@ -706,23 +708,29 @@ export async function searchCategory(query, signal) {
   const genre = CATEGORY_GENRES[q]
   const tasks = []
   if (genre) {
-    const origin = genre.origin ? { with_origin_country: genre.origin } : {}
+    // with_origin_country solo admite UN código — "KR|JP|CN" no es OR
+    // válido y la query devolvía resultados sin filtrar. Una task por país.
+    const origins = (genre.origin || 'KR').split('|')
     if (genre.movie) {
-      tasks.push(tmdbFetch('/discover/movie', apiKey,
-        { with_genres: genre.movie, sort_by: 'popularity.desc', ...origin }, signal)
-        .then(d => (d.results || []).map(r => mapMovie(r))))
+      for (const o of origins) {
+        tasks.push(tmdbFetch('/discover/movie', apiKey,
+          { with_genres: genre.movie, sort_by: 'popularity.desc', with_origin_country: o }, signal)
+          .then(d => (d.results || []).map(r => mapMovie(r))))
+      }
     }
     if (genre.tv) {
-      tasks.push(tmdbFetch('/discover/tv', apiKey,
-        { with_genres: genre.tv, sort_by: 'popularity.desc', ...origin }, signal)
-        .then(d => (d.results || []).map(r => mapSeries(r))))
+      for (const o of origins) {
+        tasks.push(tmdbFetch('/discover/tv', apiKey,
+          { with_genres: genre.tv, sort_by: 'popularity.desc', with_origin_country: o }, signal)
+          .then(d => (d.results || []).map(r => mapSeries(r))))
+      }
     } else {
       // TMDB TV no tiene género Terror/Suspense/etc.: intentar el keyword
       // homónimo para traer también series de esa categoría.
       const kwId = await tmdbKeywordId(q, apiKey, signal).catch(() => null)
       if (kwId) {
         tasks.push(tmdbFetch('/discover/tv', apiKey,
-          { with_keywords: kwId, sort_by: 'popularity.desc', ...origin }, signal)
+          { with_keywords: kwId, sort_by: 'popularity.desc' }, signal)
           .then(d => (d.results || []).map(r => mapSeries(r))))
       }
     }
@@ -790,7 +798,9 @@ export async function getCast(id, signal) {
   try {
     // Add 10s timeout - if cast doesn't load fast, skip it
     const timeoutSignal = AbortSignal.timeout(10000)
-    const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal
+    const combinedSignal = signal
+      ? (AbortSignal.any ? AbortSignal.any([signal, timeoutSignal]) : signal)
+      : timeoutSignal
     const data = await tmdbFetch(endpoint, apiKey, {}, combinedSignal)
     if (!data || !data.cast) {
       console.log('[getCast] no cast data for:', id)

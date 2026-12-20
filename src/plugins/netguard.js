@@ -13,7 +13,8 @@ export function isFetchableUrl(u) {
       || h.endsWith('.internal') || h.endsWith('.local') || h.endsWith('.lan') || h.endsWith('.home')
       || h.endsWith('.home.arpa') || h === 'home.arpa' || h.endsWith('.corp')
       // DNS wildcard→loopback conocidos (nip.io, sslip.io, lvh.me…)
-      || h.endsWith('.nip.io') || h.endsWith('.sslip.io') || h === 'lvh.me'
+      || h === 'nip.io' || h.endsWith('.nip.io') || h === 'sslip.io'
+      || h.endsWith('.sslip.io') || h === 'lvh.me'
       || h.endsWith('.lvh.me') || h === 'localtest.me' || h.endsWith('.localtest.me')) return false
     if (h.includes(':')) {
       // Expandir a 8 hextetos — las formas extendidas eludían los regex:

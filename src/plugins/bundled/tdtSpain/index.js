@@ -94,7 +94,7 @@ export const tdtSpainFactory = (config) => {
             const chName = chData.idchannel || chKey
             const u7dUrl = chData.u7ddata || ''
             if (u7dUrl && /^https?:\/\//.test(u7dUrl)) {
-              const chMatch = cache.channels?.find(c => c.id === chKey || c.epgid === chKey)
+              const chMatch = cache.channels?.find(c => String(c.id) === String(chKey) || String(c.epgid) === String(chKey))
               items.push({
                 id: `u7d-channel-${chKey}`,
                 type: CONTENT_TYPES.LIVE,
@@ -128,7 +128,7 @@ export const tdtSpainFactory = (config) => {
       try {
         if (id.startsWith('u7d-')) {
           // Parse the ID: u7d-{chKey}-{startTs}-{guid?}
-          const parts = id.match(/^u7d-(.+?)-(\d+(?:\.\d+)?)(?:-([A-Za-z0-9_]+|NOGUID))?$/)
+          const parts = id.match(/^u7d-(.+)-(\d+(?:\.\d+)?)(?:-([A-Za-z0-9_]+|NOGUID))?$/)
           const chKey = parts?.[1] || ''
           const startTs = parts ? parseFloat(parts[2]) : 0
           const timeStr = startTs ? new Date(startTs * 1000).toLocaleString('es-ES') : ''
@@ -254,16 +254,21 @@ export const tdtSpainFactory = (config) => {
         const epg = cache.epg || {}
         const channels = cache.channels || []
         const targetDate = date ? new Date(date) : new Date()
-        const dayStr = targetDate.toISOString().slice(0, 10)
+        // Día NATURAL local — toISOString es UTC y los eventos post-23:00
+        // local caían en el día equivocado.
+        const dayStr = `${targetDate.getFullYear()}-${String(targetDate.getMonth() + 1).padStart(2, '0')}-${String(targetDate.getDate()).padStart(2, '0')}`
+        const localDay = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
         let searchChannels = channels
         if (channelId) {
-          searchChannels = channels.filter(ch => String(ch.id) === channelId || String(ch.epgid) === channelId)
+          // channelId puede venir con el prefijo de item ('tdtspain-xxx').
+          const rawChId = String(channelId).replace(/^tdtspain-/, '')
+          searchChannels = channels.filter(ch => String(ch.id) === rawChId || String(ch.epgid) === rawChId || String(ch.id) === channelId || String(ch.epgid) === channelId)
           // Canal de radio: cargar su catálogo + EPG bajo demanda.
           if (searchChannels.length === 0) {
             cache = await getRadioChannels(cache, signal)
             cache = await getRadioEpg(cache, signal)
             searchChannels = (cache.radioChannels || [])
-              .filter(ch => String(ch.id) === channelId || String(ch.epgid) === channelId)
+              .filter(ch => String(ch.id) === rawChId || String(ch.epgid) === rawChId || String(ch.id) === channelId || String(ch.epgid) === channelId)
           }
         }
         const programs = []
@@ -278,7 +283,7 @@ export const tdtSpainFactory = (config) => {
           for (const ev of events) {
             if (!ev.start) continue
             const evStart = new Date(ev.start)
-            if (evStart.toISOString().slice(0, 10) !== dayStr) continue
+            if (localDay(evStart) !== dayStr) continue
             programs.push({
               id: `${ch.id}-${evStart.getTime()}`,
               channelId: ch.id,
@@ -314,7 +319,7 @@ async function getU7dPrograms(id, cache, skip, top, signal) {
   const u7dUrl = chData.u7ddata || ''
   if (!u7dUrl || !/^https?:\/\//.test(u7dUrl)) return []
   const chName = chData.idchannel || chKey
-  const chMatch = cache.channels?.find(c => c.id === chKey || c.epgid === chKey)
+  const chMatch = cache.channels?.find(c => String(c.id) === String(chKey) || String(c.epgid) === String(chKey))
   try {
     const items = []
     const isAtresplayer = /atresplayer/.test(u7dUrl)
@@ -338,7 +343,10 @@ async function getU7dPrograms(id, cache, skip, top, signal) {
         const dayResults = await Promise.all(dayFetches)
         for (const mediasetData of dayResults) {
           if (!mediasetData) continue
-          const entries = mediasetData.response?.entries || mediasetData.entry || []
+          // entry puede venir como objeto suelto (no array) → [].concat
+          // cubre ambos; un for..of sobre objeto lanzaba TypeError y se
+          // perdían los 7 días de programas de ese canal.
+          const entries = [].concat(mediasetData.response?.entries || mediasetData.entry || [])
           for (const entry of entries) {
             const listings = entry.listings || []
             for (const listing of listings) {
