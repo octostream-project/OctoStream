@@ -129,7 +129,12 @@ const LINGVA_MIRRORS = [
   'https://lingva.lunar.icu',
 ]
 
-async function lingvaTranslateLines(lines, signal) {
+// El texto viaja en el PATH de la URL — las instancias Lingva cortan ~4KB
+// (414 URI Too Long) y 30 cues de subtítulos lo superan fácil. Trocear por
+// presupuesto de caracteres y concatenar los resultados.
+const LINGVA_CHAR_BUDGET = 1400
+
+async function lingvaChunk(lines, signal) {
   const numbered = lines.map((l, i) => `${i + 1}. ${l}`).join('\n')
   let lastErr = null
   for (const base of LINGVA_MIRRORS) {
@@ -151,6 +156,25 @@ async function lingvaTranslateLines(lines, signal) {
     }
   }
   throw lastErr || new Error('Lingva sin instancia')
+}
+
+async function lingvaTranslateLines(lines, signal) {
+  // Un cue largo en solitario puede reventar el presupuesto igualmente —
+  // entonces no hay troceo posible y se deja pasar el 414 al caller.
+  if (lines.join('\n').length <= LINGVA_CHAR_BUDGET) return lingvaChunk(lines, signal)
+  const out = []
+  let batch = []
+  let size = 0
+  for (const line of lines) {
+    const n = line.length + 4 // "N. " + \n
+    if (batch.length && size + n > LINGVA_CHAR_BUDGET) {
+      out.push(...await lingvaChunk(batch, signal))
+      batch = []; size = 0
+    }
+    batch.push(line); size += n
+  }
+  if (batch.length) out.push(...await lingvaChunk(batch, signal))
+  return out
 }
 
 async function gtxTranslateLines(lines, signal) {

@@ -161,9 +161,10 @@ export default function LiveTV() {
     if (!activeCat) return
     let cancelled = false
     const load = async () => {
-      // No mostrar spinner si ya hay canales (recarga silenciosa tras el
-      // primer render o al cambiar de catálogo con cache caliente).
-      if (channels.length === 0) setLoading(true)
+      // Vaciar al cambiar de catálogo: los canales en state son del catálogo
+      // anterior y la grid los mostraría mezclados mientras carga el nuevo.
+      setChannels([])
+      setLoading(true)
       try {
         const items = await pluginManager.getCatalogContent(activeCat.pluginId, activeCat.id, activeCat.type, 0, 500)
         if (!cancelled) setChannels(items.map(item => ({ ...item, pluginId: activeCat.pluginId })))
@@ -233,7 +234,7 @@ export default function LiveTV() {
           const dayStr = u7dSelectedDay
           const filtered = allItems.filter(item => {
             const ts = item.startTimestamp || (item.startTime ? new Date(item.startTime).getTime() / 1000 : 0)
-            const itemDay = ts ? new Date(ts * 1000).toISOString().slice(0, 10) : ''
+            const itemDay = ts ? localDayKey(new Date(ts * 1000)) : ''
             return itemDay === dayStr
           })
           setU7dItems(filtered)
@@ -438,6 +439,11 @@ export default function LiveTV() {
     }
   }, [])
 
+  // Clave de día en hora LOCAL — toISOString devuelve UTC y en zonas
+  // UTC- los programas de madrugada caían en el día equivocado.
+  const localDayKey = (d) =>
+    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+
   const formatU7dDay = (dayStr) => {
     const d = new Date(dayStr + 'T00:00:00')
     const days = ['Domingo', 'Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado']
@@ -450,7 +456,7 @@ export default function LiveTV() {
     for (let i = 0; i < 7; i++) {
       const d = new Date()
       d.setDate(d.getDate() - i)
-      const value = d.toISOString().slice(0, 10)
+      const value = localDayKey(d)
       const label = (i === 0 ? 'Hoy' : i === 1 ? 'Ayer' : days[d.getDay()]) + ' ' + d.getDate() + '/' + (d.getMonth() + 1)
       result.push({ value, label })
     }

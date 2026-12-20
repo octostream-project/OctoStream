@@ -12,6 +12,7 @@ import { refreshWarpStatus, subscribeWarpStatus, getWarpDetails, warpStrictEnabl
 import { getUiScale, setUiScale } from '../utils/uiScale.js'
 import { checkForUpdate } from '../utils/appUpdater.js'
 import { exportSettings, importSettings, BACKUP_CATEGORIES } from '../utils/configBackup.js'
+import { useStore } from '../store/useStore.js'
 import { isAutoBackupEnabled, setAutoBackupEnabled, lastAutoBackupAt, runAutoBackupNow, maybeRunAutoBackup } from '../utils/autoBackup.js'
 import { getItemSync, setItemSync, removeItemSync } from '../utils/storage.js'
 import { httpGetJson } from '../utils/httpClient.js'
@@ -1195,7 +1196,11 @@ const [autoBkMsg, setAutoBkMsg] = useState('')
                     const cats = BACKUP_CATEGORIES.filter(c => backupCats[c.id]).map(c => c.id)
                     if (!cats.length) { setBackupMsg('Marca al menos una sección'); return }
                     const n = await importSettings(cats)
-                    setBackupMsg(n > 0 ? `Restauradas ${n} claves — reinicia la app para aplicarlo todo` : '')
+                    // Recargar el store desde el storage restaurado — sin
+                    // esto la app seguía con los datos viejos en memoria
+                    // hasta reiniciar.
+                    if (n > 0) useStore.getState().reloadPersisted()
+                    setBackupMsg(n > 0 ? `Restauradas ${n} claves` : '')
                   } catch (e) {
                     setBackupMsg(e?.message || 'No se pudo importar')
                   }

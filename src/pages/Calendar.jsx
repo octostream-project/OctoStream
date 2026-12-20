@@ -6,10 +6,17 @@ import { getSeriesUpcoming } from '../plugins/builtIn/tmdb.js'
 import OctoLoader from '../components/OctoLoader.jsx'
 import EmptyState from '../components/ui/EmptyState.jsx'
 
+// 'YYYY-MM-DD' lo parsea Date como UTC medianoche; en zonas UTC- el día
+// corre uno atrás. Parsear componentes → fecha local.
+function parseAirDate(iso) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso || '')
+  return m ? new Date(+m[1], +m[2] - 1, +m[3]) : new Date(iso)
+}
+
 function formatDate(iso) {
   if (!iso) return ''
   try {
-    const d = new Date(iso)
+    const d = parseAirDate(iso)
     return d.toLocaleDateString('es-ES', { weekday: 'short', day: 'numeric', month: 'short' })
   } catch {
     return iso
@@ -20,8 +27,7 @@ function daysUntil(iso) {
   if (!iso) return null
   const now = new Date()
   now.setHours(0, 0, 0, 0)
-  const d = new Date(iso)
-  d.setHours(0, 0, 0, 0)
+  const d = parseAirDate(iso)
   return Math.round((d - now) / 86400000)
 }
 

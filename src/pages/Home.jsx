@@ -212,13 +212,17 @@ export default function Home() {
       const INITIAL_COUNT = 4
       const initial = cats.slice(0, INITIAL_COUNT)
 
+      // Orden de las filas = orden configurado por el usuario, no orden de
+      // llegada de la red — las respuestas resuelven en paralelo.
+      const rowOrder = new Map(cats.map((c, i) => [c.id, i]))
       const loadOne = async (cat) => {
         try {
           const items = await pluginManager.getCatalogContent(pluginId, cat.id, type, 0, 20)
           if (myReqId !== reqIdRef.current) return
           const safeItems = (items || []).filter(item => isAllowedInProfile(item, profile))
           if (safeItems.length > 0) {
-            setRows(prev => [...prev, { title: cat.name, items: safeItems, key: cat.id }])
+            setRows(prev => [...prev, { title: cat.name, items: safeItems, key: cat.id }]
+              .sort((a, b) => (rowOrder.get(a.key) ?? 1e9) - (rowOrder.get(b.key) ?? 1e9)))
           }
         } catch (e) { /* skip */ }
       }
@@ -259,6 +263,7 @@ export default function Home() {
       const selectedGenres = new Set(homePrefs.platformGenres?.[tab] || [])
       const enabledCatalogs = platformCatalogs.filter(c =>
         c.type === type && selectedPlatforms.has(c.key))
+      const platOrder = new Map(enabledCatalogs.map((c, i) => [`streaming-${c.key}`, i]))
       Promise.allSettled(enabledCatalogs.map(async catalog => {
         const items = await getStreamingPlatformCatalogContent(catalog, {
           limit: selectedGenres.size ? 96 : 20,
@@ -283,7 +288,8 @@ export default function Home() {
         setRows(prev => [
           ...prev.filter(row => row.key !== prefix && !row.key.startsWith(`${prefix}:genre:`)),
           ...catalogRows,
-        ])
+        ].sort((a, b) => (platOrder.get(a.key.replace(/:genre:.*$/, '')) ?? 1e9)
+                       - (platOrder.get(b.key.replace(/:genre:.*$/, '')) ?? 1e9)))
       }))
     }
     loadContent()

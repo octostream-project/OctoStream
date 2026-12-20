@@ -1,7 +1,7 @@
 import { useEffect, useState, useRef } from 'react'
 import { RefreshCw, Wifi, Check, AlertCircle, Download, X, MonitorSmartphone, ListChecks } from 'lucide-react'
 import { useStore } from '../store/useStore.js'
-import { httpGetJson } from '../utils/httpClient.js'
+import { httpGetJson, shortSignal } from '../utils/httpClient.js'
 import OctoLoader from './OctoLoader.jsx'
 import Modal from './ui/Modal.jsx'
 import { getSyncServer, getDiscovered, scanDevices, pullSync, pushSync, forgetTokens } from '../utils/remotePlay.js'
@@ -177,7 +177,14 @@ export default function SyncDevices() {
   }, [])
 
   // URL normalizada a partir de un dispositivo descubierto o una IP manual.
-  const deviceUrl = (d) => d?.url || (remoteIp.startsWith('http') ? remoteIp : `http://${remoteIp}:8765`)
+  // La IP puede venir con puerto ("192.168.1.5:8765" — el placeholder lo
+  // sugiere): añadir :8765 siempre duplicaba el puerto y el /ping moría.
+  const deviceUrl = (d) => {
+    if (d?.url) return d.url
+    const ip = remoteIp.trim()
+    if (ip.startsWith('http')) return ip
+    return `http://${ip}${/:\d+$/.test(ip) ? '' : ':8765'}`
+  }
 
   // Abre el diálogo "Descargar o Enviar" para un dispositivo. Para IP manual
   // se hace ping antes: /ping devuelve deviceId/alias/fingerprint → la
@@ -192,7 +199,9 @@ export default function SyncDevices() {
     setStatus('connecting')
     setMessage('Comprobando dispositivo...')
     try {
-      const pong = await httpGetJson(`${url}/ping`, {}, AbortSignal.timeout(5000))
+      // AbortSignal.timeout no existe en WebViews antiguos — shortSignal
+      // es el fallback portable con el mismo timeout.
+      const pong = await httpGetJson(`${url}/ping`, {}, shortSignal(null, 5000))
       if (pong?.ok) {
         setActionDevice({
           ip: d?.ip || remoteIp, url,

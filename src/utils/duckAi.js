@@ -103,6 +103,16 @@ async function duckFetch(url, { method = 'GET', headers = {}, body, signal } = {
 // {client_hashes, meta, ...}. Eval indirecto = scope global (document,
 // window, navigator accesibles como en la página real de duck.ai).
 async function runChallenge(js) {
+  // El challenge llega en una cabecera HTTP de duck.ai — validar forma
+  // antes de eval: es un async-IIFE ofuscado que produce client_hashes.
+  // Un string arbitrario (proxy/MITM inyectando otra cabecera) no debe
+  // ejecutarse: exigir tamaño razonable y el marcador del challenge.
+  if (typeof js !== 'string' || !js.length || js.length > 262144) {
+    throw new Error('challenge duck.ai con tamaño inesperado')
+  }
+  if (!/client_hashes|challenge|vqd/i.test(js)) {
+    throw new Error('challenge duck.ai sin marcador esperado')
+  }
   const result = (0, eval)(js)
   return result instanceof Promise ? await result : result
 }

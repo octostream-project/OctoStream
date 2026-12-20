@@ -244,9 +244,11 @@ export default function SearchPage() {
 
   const handleKeyDown = (e) => {
     if (e.key === 'Enter') {
-      // Cerrar autocomplete y ejecutar búsqueda al pulsar Enter
+      // La flecha selecciona una sugerencia — Enter debe usarla, no ignorarla.
+      const picked = selectedSuggestion >= 0 ? visibleSuggestions[selectedSuggestion] : null
       setShowSuggestions(false)
       setSelectedSuggestion(-1)
+      if (picked) { handleSuggestionClick(picked); return }
       const q = input.trim()
       if (q.length >= 3) {
         if (abortRef.current) abortRef.current.abort()
@@ -258,10 +260,12 @@ export default function SearchPage() {
       }
       return
     }
-    if (!showSuggestions || !suggestions.length) return
+    // El índice navega sobre visibleSuggestions (lo renderizado), no sobre
+    // suggestions — con perfil infantil un item filtrado desalineaba ambos.
+    if (!showSuggestions || !visibleSuggestions.length) return
     if (e.key === 'ArrowDown') {
       e.preventDefault()
-      setSelectedSuggestion(prev => Math.min(prev + 1, suggestions.length - 1))
+      setSelectedSuggestion(prev => Math.min(prev + 1, visibleSuggestions.length - 1))
     } else if (e.key === 'ArrowUp') {
       e.preventDefault()
       setSelectedSuggestion(prev => Math.max(prev - 1, -1))

@@ -748,12 +748,6 @@ export default function Sports() {
           setItems(merged)
           catalogSnapshot.set(activeCat.id, { items: merged, ts: Date.now() })
           setLoading(false)
-          // Enriquecimiento profundo de escudos en segundo plano: las
-          // tarjetas ya están pintadas; los logos que la pasada live no
-          // cubrió llegan aquí. Objetos nuevos para romper el memo.
-          enrichLogos(merged).then(() => {
-            if (!cancelled) setItems(merged.map(i => ({ ...i })))
-          }).catch(() => {})
         }
         await Promise.all([
           pluginManager.getCatalogContent(activeCat.pluginId, activeCat.id, activeCat.type, 0, 500)
@@ -776,6 +770,16 @@ export default function Sports() {
             if (ok && !cancelled) setSitemapTick(tk => tk + 1)
           }).catch(() => {}),
         ])
+        // Enriquecimiento profundo de escudos: una sola pasada tras asentar
+        // todas las fuentes, y nunca en el refresco silencioso de 60s (los
+        // items persisten los logos entre cargas — repetirla era CPU+red
+        // muertos cada minuto). Objetos nuevos para romper el memo.
+        if (!silent && !cancelled) {
+          const merged = mergeAll()
+          enrichLogos(merged).then(() => {
+            if (!cancelled) setItems(merged.map(i => ({ ...i })))
+          }).catch(() => {})
+        }
       } catch (e) {
         if (!cancelled) {
           setError(t('sports.load_error') + ': ' + (e?.message || 'unknown'))
@@ -1480,6 +1484,16 @@ export default function Sports() {
               // Los deportes en directo no se guardan en historial: no son
               // reanudables y ensucian "Continuar viendo".
               setPlaying(null)
+              // Si el partido tiene enlaces cargados, abrir el picker de
+              // canales al cerrar el player — zap rápido a otra fuente del
+              // mismo partido sin volver a resolver. Si se cerró todo bien
+              // igualmente sirve para cambiar de canal.
+              const cl = channelListRef.current
+              if (cl?.streams?.length) {
+                lastPickerItemRef.current = cl.item.id
+                pickerOpenedAtRef.current = Date.now()
+                setStreamPicker({ item: cl.item, streams: cl.streams })
+              }
             }}
           />
         )

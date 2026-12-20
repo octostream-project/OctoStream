@@ -132,7 +132,7 @@ export default function Platforms() {
       const byId = new Map()
       for (const r of lists) {
         for (const item of r.status === 'fulfilled' ? r.value : []) {
-          if (isAllowedInProfile(item, profile) && !byId.has(item.id)) byId.set(item.id, item)
+          if (!byId.has(item.id)) byId.set(item.id, item)
         }
       }
       setItems([...byId.values()])
@@ -142,12 +142,17 @@ export default function Platforms() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedPlatform, platforms, type])
 
+  // Filtro de perfil en el memo (no en el fetch): antes profile no estaba
+  // en las deps del efecto y al cambiar de perfil se seguían mostrando los
+  // items del perfil anterior.
+  const allowedItems = useMemo(
+    () => (items || []).filter(i => isAllowedInProfile(i, profile)),
+    [items, profile])
   const visible = useMemo(() => {
-    if (!items) return []
-    return selectedGenre ? filterStreamingCatalogByGenre(items, selectedGenre) : items
-  }, [items, selectedGenre])
+    return selectedGenre ? filterStreamingCatalogByGenre(allowedItems, selectedGenre) : allowedItems
+  }, [allowedItems, selectedGenre])
   const genreChips = useMemo(() => STREAMING_GENRES
-    .filter(g => (items || []).some(i => filterStreamingCatalogByGenre([i], g.id).length)), [items])
+    .filter(g => allowedItems.some(i => filterStreamingCatalogByGenre([i], g.id).length)), [allowedItems])
 
   return (
     <div className="p-4 lg:p-6">

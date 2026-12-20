@@ -2202,6 +2202,59 @@ alfaresolver*.py estan ofuscados en base64, usar los .py individuales).
     respuesta null transitoria y gatea src.url emitido.
   - 395/395 tests + build OK.
 
+- Auditoría del PROGRAMA COMPLETO fuera de plugins dic/2026 (8 agentes:
+  electron main+daemons, VideoPlayer, páginas A/B, utils core, utils
+  playback, store/config/SW; todos los hallazgos revisados a mano):
+  - **HIGH electron/main**: el flujo update:download/install ejecutaba un
+    binario descargado sin verificar integridad/firma (fixes aplicados).
+  - **HIGH sync-server.cjs**: `allowedIps` persistía aprobaciones ad-hoc
+    para siempre — ahora solo viven en sesión (el emparejamiento real es
+    por token de dispositivo).
+  - **HIGH store/main**: race de init (main.jsx ahora importa App tras la
+    hidratación del mirror de storage); bump-version alineado con la
+    matemática de versionCode de prepare-android (mayor*10000+menor*100+
+    parche — el formato "2.13"→213 era inutilizable para el updater).
+  - **Sports.jsx**: `streamPicker` era código muerto (nunca se abría) —
+    cableado al onClose del player (con canales del partido = zap rápido);
+    `lastPickerItemRef` se asigna al abrirlo (restauración de foco también
+    muerta); `enrichLogos` salió de paint() → una sola pasada por carga
+    visible, nunca en el refresco silencioso de 60s.
+  - **Details.jsx**: `handlePlay` acepta `episodeHint` — el auto-pick de
+    torrents de temporada usaba el selectedEpisode ANTERIOR (mismo bug de
+    closure que candidatesPool); `downloadTorrent` persist/start usaban
+    `meta?.season/episode` (siempre undefined — meta es la ficha de la
+    SERIE; el episodio vive en selectedEpisode).
+  - **Search.jsx**: Enter ignoraba la sugerencia seleccionada con flechas
+    y el índice navegaba sobre `suggestions` mientras el dropdown renderiza
+    `visibleSuggestions` (desalineados con perfil infantil).
+  - **Home.jsx**: filas ordenadas por llegada de red → ahora respetan el
+    orden configurado (`orderedCategories` / enabledCatalogs).
+  - **LiveTV.jsx**: claves de día U7D por `localDayKey` (hora local —
+    toISOString UTC desplazaba la madrugada en zonas UTC-); canales del
+    catálogo anterior vaciados al cambiar de pestaña.
+  - **Calendar.jsx**: `new Date('YYYY-MM-DD')` parsea UTC medianoche →
+    off-by-one en UTC-; ahora `parseAirDate` por componentes (local).
+  - **YouTube.jsx**: race de sugerencias (seq invalidado al teclear) y
+    guard `playBusyRef` contra doble resolución.
+  - **Platforms.jsx**: el filtro de perfil ocurría dentro del fetch sin
+    `profile` en las deps → cambio de perfil no refiltraba; movido al memo.
+  - **utils**: downloadQueue `engineDraining` (pump no arranca un 2º
+    torrent mientras el engine anterior drena — pauseActive y
+    reserveForPlayback); configBackup → `useStore.reloadPersisted()` tras
+    importar (antes exigía reinicio); syncMerge valida forma de
+    watchedEpisodes del peer; httpClient `.gz` por path (la query lo
+    rompía); storage invalida `_idbOnly` en escritura OK; remotePlay
+    saveToken exige deviceId (clave "undefined" universal); SyncDevices
+    shortSignal en vez de AbortSignal.timeout + doble puerto en IP manual;
+    exoPlayer openDlna con sanitizeHttpUrl; marcaLive compara día en
+    Europe/Madrid; aiSubs Lingva trocea por presupuesto de ~1400 chars
+    (414 URI Too Long con 30 cues en el path); duckAi valida tamaño y
+    marcador del challenge antes de eval; VideoPlayer openInExternal usa
+    sanitizeHttpUrl (data:/magnet: ya no llega a window.open); AppUpdater
+    Java usa getApkContentsSigners (el cert ACTUAL — history[0] era el más
+    antiguo de la línea tras rotación de clave).
+  - 395/395 tests + build OK.
+
 - A petición del usuario (dic/2026) se borraron TODAS las releases anteriores a
   v2.13 — el repo solo conserva la última. No asumir que existen assets de
   versiones viejas ni enlaces de descarga históricos.

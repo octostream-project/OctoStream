@@ -43,6 +43,10 @@ export function createDownloadQueue({
 } = {}) {
   let jobs = []
   let activeJob = null
+  // Pump bloqueado mientras un engine viejo termina de drenar (pauseActive
+  // anula activeJob antes del await stop() — sin el flag otro pump()
+  // arrancaba un segundo torrent concurrente).
+  let engineDraining = false
   let activeEngine = null
   let pumping = false
   let playbackCheckTimer = null
@@ -161,7 +165,7 @@ export function createDownloadQueue({
   }
 
   function pump() {
-    if (pumping || activeJob || playbackOwners.size) return
+    if (pumping || activeJob || playbackOwners.size || engineDraining) return
     if (playbackCheckTimer) {
       clearTimeout(playbackCheckTimer)
       playbackCheckTimer = null
@@ -267,15 +271,22 @@ export function createDownloadQueue({
     job.start = null
     notify()
     try {
+      // activeJob ya es null: engineDraining impide que cualquier pump()
+      // concurrente arranque el siguiente trabajo mientras el engine
+      // anterior aún se está deteniendo (dos torrents concurrentes).
+      engineDraining = true
       await engine.stop()
-      pump()
+      job.status = 'paused'
+      notify()
       return true
     } catch {
       job.status = 'failed'
       job.error = 'No se pudo pausar la descarga'
       notify()
-      pump()
       return false
+    } finally {
+      engineDraining = false
+      pump()
     }
   }
 
@@ -328,7 +339,9 @@ export function createDownloadQueue({
       jobs = [job, ...jobs.filter(entry => entry !== job)]
       notify()
       readySettled = false
+      engineDraining = true
       ready = Promise.resolve().then(() => engine?.stop?.())
+        .finally(() => { engineDraining = false })
         .catch((error) => {
           job.status = 'failed'
           job.error = error?.message || 'No se pudo pausar el torrent para reproducir'

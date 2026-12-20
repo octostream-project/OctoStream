@@ -134,14 +134,17 @@ export default function Details() {
         persist: {
           kind: 'torrent',
           url: stream.url,
-          season: meta?.season ?? undefined,
-          episode: meta?.episode ?? undefined,
+          // meta es la ficha de la SERIE (sin season/episode) — el episodio
+          // vive en selectedEpisode; sin él el motor no auto-elegía el
+          // archivo SxxEyy y la dedupe de la cola colisionaba entre episodios.
+          season: selectedEpisode?.season ?? meta?.season ?? undefined,
+          episode: selectedEpisode?.episode ?? meta?.episode ?? undefined,
           fileIndex: fileIndex ?? undefined,
         },
         start: downloadEngine => downloadEngine.download({
           url: stream.url,
-          season: meta?.season ?? undefined,
-          episode: meta?.episode ?? undefined,
+          season: selectedEpisode?.season ?? meta?.season ?? undefined,
+          episode: selectedEpisode?.episode ?? meta?.episode ?? undefined,
           fileIndex: fileIndex ?? undefined,
         }),
       })
@@ -602,7 +605,11 @@ export default function Details() {
   const beginResolving = (text = '') => { setResolvingText(text); setResolvingStream(true) }
   const endResolving = () => { setResolvingStream(false); setResolvingText('') }
 
-  const handlePlay = async (stream, skipResume = false, candidatesPool = null) => {
+  // episodeHint: el episodio que disparó handlePlayEpisode. selectedEpisode
+  // dentro de este closure puede ser aún el episodio ANTERIOR (misma razón
+  // que candidatesPool) — sin él el auto-pick de torrents de temporada
+  // buscaba el SxxEyy viejo y reproducía el archivo equivocado.
+  const handlePlay = async (stream, skipResume = false, candidatesPool = null, episodeHint = null) => {
     // El usuario eligió manualmente: cancelar autoplay diferido
     cancelAutoplay()
     // Torrent multi-archivo (pack de temporada): listar los vídeos y dejar
@@ -639,8 +646,9 @@ export default function Details() {
           // Auto-pick por episodio: en packs de temporada el archivo SxxEyy
           // correcto se reproduce directo sin obligar a elegir en el modal.
           // Sin coincidencia clara se mantiene el picker manual.
-          if (selectedEpisode) {
-            const hit = matchEpisodeEntry(files, { season: selectedEpisode.season, episode: selectedEpisode.episode })
+          const epForPick = episodeHint || selectedEpisode
+          if (epForPick) {
+            const hit = matchEpisodeEntry(files, { season: epForPick.season, episode: epForPick.episode })
             if (hit) {
               console.log('[Details] torrent auto-pick:', hit.name)
               return handlePlay({ ...stream, torrentFileIndex: hit.index }, skipResume, candidatesPool)
@@ -1046,7 +1054,7 @@ export default function Details() {
           // forcePlay/Continuar viendo); sin él se muestra la lista.
           if (stale()) return
           setResumeTime(resumeAt != null ? resumeAt : 0)
-          Promise.resolve(handlePlay(bestStream, true, epStreams))
+          Promise.resolve(handlePlay(bestStream, true, epStreams, ep))
             .then(() => { if (!stale()) nextEpisodeTriggeredRef.current = false })
         } else {
           // Autoplay disabled - show episode view with links (view already set to 'episode' at start)
