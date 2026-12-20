@@ -1358,11 +1358,13 @@ public class CloudProxyPlugin extends Plugin {
             .addBypassRule("localhost")
             .addBypassRule("127.0.0.1")
             .addBypassRule("*.local")
-            // IPv6 loopback/link-local: sync LAN por fe80::* debe ir
-            // directo (al proxy muerto = timeout, por WARP = sin salida).
+            // IPv6 loopback: directo (al proxy muerto = timeout, por WARP
+            // = sin salida). OJO: ProxyConfig NO admite wildcards IPv6 —
+            // "fe80::*" lanzaba "Invalid bypass rule" y tumbaba TODO el
+            // setProxyOverride → WARP no conectaba. Link-local queda
+            // cubierto por http.nonProxyHosts (system props).
             .addBypassRule("::1")
             .addBypassRule("[::1]")
-            .addBypassRule("fe80::*")
             // LAN privada: SyncServer/descubrimiento OctoStream va directo
             .addBypassRule("192.168.*")
             .addBypassRule("10.*")
