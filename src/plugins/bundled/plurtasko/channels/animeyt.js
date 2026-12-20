@@ -58,9 +58,9 @@ export const animeyt = {
     { id: 'animeyt-movies', name: 'AnimeYT: Películas', type: CONTENT_TYPES.MOVIE },
   ],
 
-  async getCatalog({ id, skip = 0, top = 50 }) {
+  async getCatalog({ id, skip = 0, top = 50 , signal }) {
     const url = id === 'animeyt-movies' ? `${HOST}animes?tipo=pelicula` : `${HOST}animes?tipo=tv`
-    return (await this._parseSearch(await fetchHtml(url))).slice(skip, skip + top)
+    return (await this._parseSearch(await fetchHtml(url, signal))).slice(skip, skip + top)
   },
 
   // Las tarjetas son <article class="li"> con el badge de tipo en
@@ -94,14 +94,14 @@ export const animeyt = {
   async search({ query, type, signal }) {
     // El buscador del sitio es un GET a /animes?buscar=<q> que devuelve la
     // misma parrilla de tarjetas que el catálogo.
-    const html = await fetchHtml(`${HOST}animes?buscar=${encodeURIComponent(query)}`, signal)
+    const html = await fetchHtml(`${HOST}animes?buscar=${encodeURIComponent(query, signal)}`, signal)
     const items = await this._parseSearch(html)
     return type && type !== CONTENT_TYPES.ANIME ? items.filter(item => item.type === type) : items
   },
 
-  async getMeta({ id }) {
+  async getMeta({ id , signal }) {
     const url = id.replace(/^animeyt:/, '')
-    const html = cleanHtml(await fetchHtml(url))
+    const html = cleanHtml(await fetchHtml(url, signal))
     if (!html) return null
     const title = decodeEntities(
       findSingleMatch(html, '<h1[^>]*>(.*?)</h1>') ||
@@ -144,12 +144,12 @@ export const animeyt = {
     return meta
   },
 
-  async getStreams({ id }) {
+  async getStreams({ id , signal }) {
     let url = id.replace(/^animeyt:/, '')
     // Las películas (y cualquier ficha sin sufijo de episodio) se reproducen en
     // su episodio 1.
     if (!/-episodio-/i.test(url)) url = `${url.replace(/\/+$/, '')}-episodio-1`
-    const html = cleanHtml(await fetchHtml(url))
+    const html = cleanHtml(await fetchHtml(url, signal))
     if (!html) return []
 
     const streams = []
@@ -165,7 +165,7 @@ export const animeyt = {
       findSingleMatch(html, 'data-encrypt="([^"]+)"[^>]*class="opt"') ||
       findSingleMatch(html, 'data-encrypt="([0-9a-f]+)"')
     if (token) {
-      const opts = cleanHtml(await postHtml(`${HOST}yt`, `acc=opt&i=${encodeURIComponent(token)}`, undefined, {
+      const opts = cleanHtml(await postHtml(`${HOST}yt`, `acc=opt&i=${encodeURIComponent(token)}`, signal, {
         'X-Requested-With': 'XMLHttpRequest',
         'Referer': url,
       }))

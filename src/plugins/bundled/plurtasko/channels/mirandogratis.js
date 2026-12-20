@@ -71,14 +71,14 @@ export const mirandogratis = {
     const html = await fetchHtml(url, signal)
     if (!html) return null
     const compact = html.replace(/[\n\r\t]|\s{2}/g, ' ')
-    const title = decodeEntities(
-      findSingleMatch(compact, '<h1[^>]*>(.*?)</h1>') ||
-      findSingleMatch(compact, '<title>(.*?)(?:\||—|- ver| online)'))
+    const rawTitle = findSingleMatch(compact, '<h1[^>]*>(.*?)</h1>') ||
+      findSingleMatch(compact, '<title>(.*?)</title>')
+    const title = decodeEntities((rawTitle || '').split(/\||—| - ver| online/i)[0])
     return {
       id,
       type: CONTENT_TYPES.MOVIE,
-      name: title?.replace(/ver\s+/i, '').trim() || undefined,
-      title: title?.replace(/ver\s+/i, '').trim() || undefined,
+      name: title?.replace(/^ver\s+/i, '').trim() || undefined,
+      title: title?.replace(/^ver\s+/i, '').trim() || undefined,
       description: decodeEntities(findSingleMatch(compact, '<p>(.{20,500}?)</p>') || ''),
       poster: findSingleMatch(compact, '<img[^>]+src="([^"]+)"') || null,
       pluginId: 'plurtasko',

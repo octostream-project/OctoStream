@@ -79,7 +79,7 @@ export const gnulatv = {
     return items
   },
 
-  async getCatalog({ id, skip = 0, top = 50 }) {
+  async getCatalog({ id, skip = 0, top = 50 , signal }) {
     const base = id === 'gnulatv-movies' ? `${HOST}ver/peliculas/`
       : id === 'gnulatv-series' ? `${HOST}ver/series/`
       : null
@@ -87,14 +87,14 @@ export const gnulatv = {
     const type = id === 'gnulatv-series' ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE
 
     const page = Math.floor(skip / 50) + 1
-    const html = await fetchHtml(`${base}?page=${page}`)
+    const html = await fetchHtml(`${base}?page=${page}`, signal)
     if (!html) return []
     return this._parseCards(html, type).slice(skip % 50, skip % 50 + top)
   },
 
-  async getMeta({ id }) {
+  async getMeta({ id , signal }) {
     const url = id.replace(/^gnulatv:/, '')
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     if (!html) return null
 
     const title = decodeEntities(
@@ -142,10 +142,10 @@ export const gnulatv = {
   },
 
   // Player API: pid+token → streams de todos los idiomas + descargas.
-  async _playerStreams(pid, tok, referer) {
+  async _playerStreams(pid, tok, referer, signal) {
     const raw = await httpGetJson(`${API}?id=${pid}&t=${encodeURIComponent(tok)}`, {
       'Referer': referer,
-    }, AbortSignal.timeout ? AbortSignal.timeout(15000) : undefined).catch(() => null)
+    }, signal ?? (AbortSignal.timeout ? AbortSignal.timeout(15000) : undefined)).catch(() => null)
     if (!raw) return []
     const data = raw?.p ? gnrdUnpack(raw.p) : raw
     if (!data) return []
@@ -176,19 +176,19 @@ export const gnulatv = {
     return streams
   },
 
-  async getStreams({ id }) {
+  async getStreams({ id , signal }) {
     // Episodio de serie: el id ya lleva pid+token
     const epMatch = id.match(/^gnulatv:ep:(\d+):(.+)$/)
-    if (epMatch) return this._playerStreams(epMatch[1], epMatch[2], HOST)
+    if (epMatch) return this._playerStreams(epMatch[1], epMatch[2], HOST, signal)
 
     const url = id.replace(/^gnulatv:/, '')
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     if (!html) return []
 
     const pid = findSingleMatch(html, '_gnrdPid=(\\d+)')
     const tok = findSingleMatch(html, '_gnrdTok="([^"]+)"')
     if (!pid || !tok) return []
-    return this._playerStreams(pid, tok, url)
+    return this._playerStreams(pid, tok, url, signal)
   },
 
   _detectServer(url) {
@@ -227,7 +227,7 @@ export const gnulatv = {
     // title/url/img/type/year — y el tipo viene marcado, así que el filtrado
     // no necesita abrir cada ficha.
     let json = null
-    try { json = JSON.parse(await fetchHtml(`${HOST}wp-json/gnrd/v1/search?q=${encodeURIComponent(query)}`, signal)) } catch { return [] }
+    try { json = JSON.parse(await fetchHtml(`${HOST}wp-json/gnrd/v1/search?q=${encodeURIComponent(query, signal)}`, signal)) } catch { return [] }
     const results = json?.results
     if (!Array.isArray(results)) return []
     const items = []

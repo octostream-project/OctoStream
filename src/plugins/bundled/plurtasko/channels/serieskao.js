@@ -23,13 +23,17 @@ export const serieskao = {
     { id: 'serieskao-movies', name: 'SeriesKao: Películas', type: CONTENT_TYPES.MOVIE },
   ],
 
-  async getCatalog({ id, skip = 0, top = 50 }) {
-    let url
-    if (id === 'serieskao-series') url = `${HOST}series`
-    else if (id === 'serieskao-movies') url = `${HOST}peliculas`
+  async getCatalog({ id, skip = 0, top = 50, signal }) {
+    let base
+    if (id === 'serieskao-series') base = `${HOST}series`
+    else if (id === 'serieskao-movies') base = `${HOST}peliculas`
     else return []
 
-    const html = await fetchHtml(url)
+    const perPage = 24
+    const page = Math.floor(skip / perPage) + 1
+    const url = page > 1 ? `${base}?page=${page}` : base
+
+    const html = await fetchHtml(url, signal)
     if (!html) return []
 
     const items = []
@@ -53,12 +57,12 @@ export const serieskao = {
         pluginId: 'plurtasko',
       })
     }
-    return items.slice(skip, skip + top)
+    return items.slice(skip % perPage, skip % perPage + top)
   },
 
-  async getMeta({ id }) {
+  async getMeta({ id , signal }) {
     const url = id.replace(/^serieskao:/, '')
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     if (!html) return null
 
     const title = findSingleMatch(html, '<h1[^>]*>(.*?)</h1>') || ''
@@ -113,9 +117,9 @@ export const serieskao = {
     return episodes.sort((a, b) => a.season - b.season || a.episode - b.episode)
   },
 
-  async getStreams({ id }) {
+  async getStreams({ id , signal }) {
     const url = id.replace(/^serieskao:/, '')
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     if (!html) return []
 
     const streams = []
@@ -150,7 +154,7 @@ export const serieskao = {
     }
 
     // Fetch the embed page
-    const embedHtml = await fetchHtml(embedUrl)
+    const embedHtml = await fetchHtml(embedUrl, signal)
     if (!embedHtml) return []
 
     // Extract go_to_player links

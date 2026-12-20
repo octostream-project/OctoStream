@@ -246,11 +246,14 @@ export default function YouTube() {
   }, [query, addYoutubeSearch])
 
   // Load the next page of results (appends to the current list)
+  const loadMoreRef = useRef(false)
   const handleLoadMore = useCallback(async () => {
-    if (!nextPage || loadingMore || loading) return
+    // loadingMore (state) llega tarde un tick: el ref corta el doble-disparo.
+    if (!nextPage || loadingMore || loading || loadMoreRef.current) return
     const q = query.trim()
     if (!q) return
 
+    loadMoreRef.current = true
     setLoadingMore(true)
     try {
       // YouTube a veces devuelve continuaciones vacías o solo con items
@@ -278,6 +281,7 @@ export default function YouTube() {
       setNextPage(np)
       if (!np) setError(null)
     } finally {
+      loadMoreRef.current = false
       setLoadingMore(false)
     }
   }, [nextPage, loadingMore, loading, query, page])

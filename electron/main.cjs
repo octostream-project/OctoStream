@@ -1225,10 +1225,24 @@ function startProxyServer() {
     }
 
     // If POST, forward as POST (used by Widevine license requests)
+    // Body cap 1MB: un post desbordado desde la LAN podía inflar la memoria.
     if (req.method === 'POST') {
       const chunks = []
-      req.on('data', (chunk) => { chunks.push(chunk) })
+      let size = 0
+      let aborted = false
+      req.on('data', (chunk) => {
+        size += chunk.length
+        if (size > 1024 * 1024) {
+          aborted = true
+          res.writeHead(413)
+          res.end('payload too large')
+          req.destroy()
+          return
+        }
+        chunks.push(chunk)
+      })
       req.on('end', () => {
+        if (aborted) return
         const contentType = req.headers['content-type'] || 'application/octet-stream'
         proxyPost(targetUrl, Buffer.concat(chunks),
           { ...sanitizeProxyHeaders(extraHeaders), 'Content-Type': contentType }, res)

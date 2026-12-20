@@ -20,13 +20,13 @@ export const pelispedia = {
     { id: 'pelispedia-series', name: 'PelisPedia: Series', type: CONTENT_TYPES.SERIES },
   ],
 
-  async getCatalog({ id, skip = 0, top = 50 }) {
+  async getCatalog({ id, skip = 0, top = 50 , signal }) {
     let url
     if (id === 'pelispedia-movies') url = `${HOST}cartelera-peliculas/`
     else if (id === 'pelispedia-series') url = `${HOST}cartelera-series/`
     else return []
 
-    const html = cleanHtml(await fetchHtml(url))
+    const html = cleanHtml(await fetchHtml(url, signal))
     const items = []
     // Pelispedia uses <article> with links
     const matches = findMultipleMatches(html, '<article[^>]*>(.*?)</article>')
@@ -53,12 +53,12 @@ export const pelispedia = {
 
   async getMeta({ id, signal }) {
     const url = id.replace(/^pelispedia:/, '')
-    const html = cleanHtml(await fetchHtml(url))
+    const html = cleanHtml(await fetchHtml(url, signal))
     let title = findSingleMatch(html, '<h1[^>]*>(.*?)</h1>') || findSingleMatch(html, '<title>(.*?)</title>')
     title = decodeEntities(title).replace(/\s*\|.*$/, '').trim()
     const poster = findSingleMatch(html, '<img[^>]*src="([^"]*)"[^>]*class="[^"]*poster[^"]*"') || findSingleMatch(html, 'poster[^>]*src="([^"]*)"')
     const description = findSingleMatch(html, '<div[^>]*class="[^"]*description[^"]*"[^>]*>(.*?)</div>') || findSingleMatch(html, '<p>(.*?)</p>')
-    const year = findSingleMatch(html, /(\d{4})/)
+    const year = findSingleMatch(title, '(\\d{4})') || findSingleMatch(html, /(\d{4})/)
 
     const meta = {
       id,
@@ -132,9 +132,9 @@ export const pelispedia = {
       }))
   },
 
-  async getStreams({ id }) {
+  async getStreams({ id , signal }) {
     const url = id.replace(/^pelispedia:/, '')
-    const rawHtml = await fetchHtml(url)
+    const rawHtml = await fetchHtml(url, signal)
     if (!rawHtml) return []
 
     const streams = []
@@ -157,7 +157,7 @@ export const pelispedia = {
       const embedUrl = iframeSrc.replace(/&#038;/g, '&').replace(/&/g, '&')
       // Fetch the embed page to get the actual video iframe
       try {
-        const embedHtml = await fetchHtml(embedUrl)
+        const embedHtml = await fetchHtml(embedUrl, signal)
         let videoUrl = findSingleMatch(embedHtml, '<IFRAME SRC="(.*?)"') || findSingleMatch(embedHtml, '<iframe src="(.*?)"')
         if (videoUrl) {
           videoUrl = videoUrl.replace(/&/g, '&')
@@ -196,7 +196,7 @@ export const pelispedia = {
       for (const m of iframeMatches) {
         const embedUrl = m[1].replace(/&#038;/g, '&').replace(/&/g, '&')
         try {
-          const embedHtml = await fetchHtml(embedUrl)
+          const embedHtml = await fetchHtml(embedUrl, signal)
           const videoUrl = findSingleMatch(embedHtml, '<IFRAME SRC="(.*?)"') || findSingleMatch(embedHtml, '<iframe src="(.*?)"')
           if (videoUrl) {
             const server = detectServerFromUrl(videoUrl)

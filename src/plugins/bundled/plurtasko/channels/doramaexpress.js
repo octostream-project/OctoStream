@@ -19,9 +19,9 @@ export const doramaexpress = {
     { id: 'doramaexpress-series', name: 'DoramaExpress: Doramas', type: CONTENT_TYPES.SERIES },
   ],
 
-  async getCatalog({ id, skip = 0, top = 50 }) {
+  async getCatalog({ id, skip = 0, top = 50 , signal }) {
     const url = HOST
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     if (!html) return []
 
     const items = []
@@ -48,9 +48,9 @@ export const doramaexpress = {
     return items.slice(skip, skip + top)
   },
 
-  async getMeta({ id }) {
+  async getMeta({ id , signal }) {
     const url = id.replace(/^doramaexpress:/, '')
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     if (!html) return null
 
     const title = findSingleMatch(html, '<h1[^>]*>(.*?)</h1>')
@@ -62,7 +62,7 @@ export const doramaexpress = {
     const description = findSingleMatch(html, '<meta[^>]*property="og:description"[^>]*content="([^"]+)"')
       || findSingleMatch(html, '<p[^>]*>(.*?)</p>')
       || ''
-    const year = findSingleMatch(html, '(\\d{4})')
+    const year = findSingleMatch(title, '(\\d{4})') || findSingleMatch(html, '(\\d{4})')
 
     const isMovie = /\/(?:movies|pelicula)\//.test(url)
     const cleanTitle = decodeEntities(title)
@@ -83,12 +83,12 @@ export const doramaexpress = {
     }
 
     if (!isMovie) {
-      meta.episodes = await this._getEpisodes(url, html)
+      meta.episodes = await this._getEpisodes(url, html, signal)
     }
     return meta
   },
 
-  async _getEpisodes(url, html) {
+  async _getEpisodes(url, html, signal) {
     const episodes = []
     // DoramaExpress usa YanPlayerApp: los episodios están en div.ypp-ep-card
     // con data-ep-num y onclick="window.location.href='URL'"
@@ -129,9 +129,9 @@ export const doramaexpress = {
     return episodes
   },
 
-  async getStreams({ id }) {
+  async getStreams({ id , signal }) {
     const url = id.replace(/^doramaexpress:/, '')
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     if (!html) return []
     // Idioma de la página (el <title> lleva "Sub Español"/"Latino"…);
     // sin pista el stream queda sin etiqueta en vez de asumir VOSE.
@@ -185,7 +185,7 @@ export const doramaexpress = {
 
     // embed69 / vidurl
     if (/embed69\.|\/vidurl\//.test(embedUrl)) {
-      const embedHtml = await fetchHtml(embedUrl)
+      const embedHtml = await fetchHtml(embedUrl, signal)
       if (!embedHtml) return []
       return this._parseEmbed69(embedHtml)
     }
@@ -206,7 +206,7 @@ export const doramaexpress = {
     }
 
     // Fetch embed page for server links
-    const embedHtml = await fetchHtml(embedUrl)
+    const embedHtml = await fetchHtml(embedUrl, signal)
     if (!embedHtml) return []
 
     const optMatches = findMultipleMatches(embedHtml, '<li[^>]*onclick="go_to_player.*?\'(.*?)\'')

@@ -1,8 +1,9 @@
 import { useEffect, useRef } from 'react'
 
-// Modal compartido: overlay uniforme, role=dialog + aria-modal, cierre con
-// Escape/Backspace (útil en TV con botón "atrás") y clic en el fondo.
-// Antes cada diálogo improvisaba overlay, z-index y tarjeta — 14 variantes.
+// Pila de modales: con varios montados (confirm dentro de settings, por
+// ejemplo) Escape los cerraba TODOS — solo responde el último apilado.
+const modalStack = []
+
 export default function Modal({
   onClose,
   children,
@@ -12,6 +13,15 @@ export default function Modal({
   labelledBy,
 }) {
   const dialogRef = useRef(null)
+  const stackRef = useRef({})
+
+  useEffect(() => {
+    modalStack.push(stackRef.current)
+    return () => {
+      const i = modalStack.indexOf(stackRef.current)
+      if (i >= 0) modalStack.splice(i, 1)
+    }
+  }, [])
 
   useEffect(() => {
     const prev = document.activeElement
@@ -23,7 +33,7 @@ export default function Modal({
 
   useEffect(() => {
     const onKey = (e) => {
-      if (e.key === 'Escape' || e.key === 'Backspace') {
+      if ((e.key === 'Escape' || e.key === 'Backspace') && modalStack[modalStack.length - 1] === stackRef.current) {
         e.stopPropagation()
         onClose?.()
       }

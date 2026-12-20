@@ -22,17 +22,21 @@ export const pelisgratishd = {
   ],
 
   async getCatalog({ id, skip = 0, top = 50, signal }) {
-    let url = id === 'pelisgratishd-movies' ? `${HOST}peliculas`
+    let base = id === 'pelisgratishd-movies' ? `${HOST}peliculas`
       : id === 'pelisgratishd-series' ? `${HOST}series`
       : null
-    if (!url) return []
+    if (!base) return []
+
+    const perPage = 24
+    const page = Math.floor(skip / perPage) + 1
+    const url = page > 1 ? `${base}?page=${page}` : base
 
     const html = await fetchHtml(url, signal)
     if (!html) return []
 
     const items = []
     const matches = findMultipleMatches(html, '<article(.*?)</article>')
-    for (const m of matches.slice(skip, skip + top)) {
+    for (const m of matches.slice(skip % perPage, skip % perPage + top)) {
       let title = findSingleMatch(m, 'alt="(.*?)"')
       if (!title) title = findSingleMatch(m, '<h2 class="title">(.*?)</h2>')
       const itemUrl = findSingleMatch(m, 'href="(.*?)"')

@@ -44,6 +44,8 @@ class SocksPeerConn extends Duplex {
   }
 
   _fail(err) {
+    if (this._failed) return
+    this._failed = true
     try { this._sock.destroy() } catch {}
     this.emit('error', err)
   }
@@ -73,7 +75,7 @@ class SocksPeerConn extends Duplex {
         if (rest.length) this.push(rest)
         s.on('data', (d2) => this.push(d2))
         s.on('end', () => this.push(null))
-        s.on('error', (e) => this.emit('error', e))
+        s.on('error', (e) => this._fail(e))
         for (const c of this._outbox) s.write(c)
         this._outbox.length = 0
         this.emit('connect')

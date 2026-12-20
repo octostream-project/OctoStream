@@ -33,17 +33,21 @@ const imageUrl = (p) => p?.images?.poster
   ? (p.images.poster.startsWith('http') ? p.images.poster : `${HOST}/wp-content/uploads${p.images.poster}`)
   : null
 
+const backdropUrl = (p) => p?.images?.backdrop
+  ? (p.images.backdrop.startsWith('http') ? p.images.backdrop : `${HOST}/wp-content/uploads${p.images.backdrop}`)
+  : null
+
 function postToItem(p) {
   const title = (p.title || '').replace(/\s*\((\d{4})\)\s*$/, '').trim()
   const year = (p.title || '').match(/\((\d{4})\)/)?.[1] || p.years?.[0] || ''
   return {
-    id: `allcalidad:${p._id}`,
+    id: `allcalidad:${p._id}${p.slug ? ':' + p.slug : ''}`,
     type: CONTENT_TYPES.MOVIE,
     name: title,
     title,
     overview: p.overview || '',
     poster: imageUrl(p),
-    backdrop: p.images?.backdrop ? `${HOST}/wp-content/uploads${p.images.backdrop}` : null,
+    backdrop: backdropUrl(p),
     year: year ? parseInt(year, 10) || undefined : undefined,
     rating: parseFloat(p.imdb_rating || p.rating) || undefined,
     pluginId: 'plurtasko',
@@ -77,13 +81,21 @@ export const allcalidad = {
   },
 
   async getMeta({ id, signal }) {
+    const slug = String(id).split(':')[2]
+    if (slug) {
+      const p = await apiGet(`/api/rest/single?post_name=${encodeURIComponent(slug)}`, signal)
+      if (p && !p.error) {
+        const item = postToItem(p)
+        return { ...item, episodes: [] }
+      }
+    }
     const numId = String(id).replace(/^allcalidad:/, '').split(':')[0]
     if (!/^[\w-]+$/.test(numId)) return null
     return { id, type: CONTENT_TYPES.MOVIE, episodes: [], pluginId: 'plurtasko' }
   },
 
   async getStreams({ id, signal }) {
-    const numId = String(id).replace(/^allcalidad:/, '').split('#')[0]
+    const numId = String(id).replace(/^allcalidad:/, '').split(':')[0].split('#')[0]
     if (!/^[\w-]+$/.test(numId)) return []
     const data = await apiGet(`/api/rest/player?post_id=${numId}&_any=1`, signal)
     const embeds = Array.isArray(data?.embeds) ? data.embeds : []

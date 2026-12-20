@@ -67,7 +67,7 @@ export const doramasmp4 = {
     const seen = new Set()
     for (const m of findMultipleMatches(html, '<article(.*?)</article>')) {
       const block = m[1]
-      const url = findSingleMatch(block, 'href="(.*?)"')
+      const url = absoluteUrl(findSingleMatch(block, 'href="(.*?)"'), HOST)
       const title = decodeEntities(findSingleMatch(block, 'title="(.*?)"')).trim()
       if (!url || !title || !/\/series\//.test(url) || seen.has(url)) continue
       seen.add(url)

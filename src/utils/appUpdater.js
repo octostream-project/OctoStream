@@ -25,7 +25,6 @@ export async function checkForUpdate({ manifestUrl = UPDATE_MANIFEST_URL, force 
   // force: "Buscar actualización" manual en Ajustes — ignora el throttle.
   if (force) lastCheck = null
   if (lastCheck && Date.now() - lastCheck < 60 * 60 * 1000) return null
-  lastCheck = Date.now()
   try {
     // Cache-buster: raw.githubusercontent.com va detrás de Fastly con varios
     // minutos de caché — tras publicar una release el CDN seguía sirviendo el
@@ -38,6 +37,9 @@ export async function checkForUpdate({ manifestUrl = UPDATE_MANIFEST_URL, force 
       AppUpdater.getAppVersion(),
     ])
     if (!manifest || !app) return null
+    // El throttle solo se marca con un check exitoso: si el fetch falla la
+    // app no debe quedar silenciada una hora sin haber comprobado nada.
+    lastCheck = Date.now()
     if (!(manifest.versionCode > app.versionCode)) return null
     // APK por ABI: el manifiesto puede llevar apkUrls{abi:url}+sha256s{abi:sha}.
     // Se prueban los ABIs del dispositivo en orden de preferencia; si el

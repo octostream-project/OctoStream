@@ -78,9 +78,9 @@ export const jkanime = {
     return items.slice(skip % 24, skip % 24 + top)
   },
 
-  async getMeta({ id }) {
+  async getMeta({ id , signal }) {
     const url = id.replace(/^jkanime:/, '')
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     if (!html) return null
 
     const title = findSingleMatch(html, '<h1[^>]*>(.*?)</h1>')
@@ -106,17 +106,17 @@ export const jkanime = {
     }
 
     if (!isMovie) {
-      meta.episodes = await this._getEpisodes(url, html)
+      meta.episodes = await this._getEpisodes(url, html, signal)
     }
     return meta
   },
 
-  async _getEpisodes(url, html) {
+  async _getEpisodes(url, html, signal) {
     const episodes = []
 
     // La pipeline de streams llama sin html — sin la ficha no hay token
     // CSRF ni id de serie y todo cae al fallback de 1 solo episodio.
-    if (!html) html = await fetchHtml(url).catch(() => '') || ''
+    if (!html) html = await fetchHtml(url, signal).catch(() => '') || ''
 
     // Get CSRF token and series ID
     const token = findSingleMatch(html, '<meta name="csrf-token" content="(.*?)"')
@@ -160,7 +160,7 @@ export const jkanime = {
 
     // Fetch episodes via AJAX
     const ajaxUrl = `${HOST}ajax/episodes/${idSerie}/1/`
-    const ajaxResult = await postHtml(ajaxUrl, `_token=${token}`, null, {
+    const ajaxResult = await postHtml(ajaxUrl, `_token=${token}`, signal, {
       'Referer': url,
       'X-Requested-With': 'XMLHttpRequest',
       'X-CSRF-TOKEN': token,
@@ -193,7 +193,7 @@ export const jkanime = {
     while (loaded < parseInt(total, 10) && pageNum < 20) {
       pageNum++
       const nextUrl = `${HOST}ajax/episodes/${idSerie}/${pageNum}/`
-      const nextResult = await postHtml(nextUrl, `_token=${token}`, null, {
+      const nextResult = await postHtml(nextUrl, `_token=${token}`, signal, {
         'Referer': url,
         'X-Requested-With': 'XMLHttpRequest',
         'X-CSRF-TOKEN': token,
@@ -222,18 +222,18 @@ export const jkanime = {
     return episodes.length ? episodes : fallbackEps()
   },
 
-  async getStreams({ id }) {
+  async getStreams({ id , signal }) {
     let url = id.replace(/^jkanime:/, '')
-    let html = await fetchHtml(url)
+    let html = await fetchHtml(url, signal)
     if (!html) return []
 
     // Si es una página de anime (no de episodio), no tiene player.
     // JKAnime usa /<slug>/ para anime y /<slug>/<num>/ para episodios.
     if (/\/$/.test(url) && !url.match(/\/\d+\/?$/)) {
-      const eps = await this._getEpisodes(url, html)
+      const eps = await this._getEpisodes(url, html, signal)
       if (eps.length > 0 && eps[0].url) {
         url = eps[0].url
-        html = await fetchHtml(url)
+        html = await fetchHtml(url, signal)
         if (!html) return []
       }
     }

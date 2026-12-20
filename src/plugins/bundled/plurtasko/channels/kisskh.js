@@ -68,7 +68,7 @@ export const kisskh = {
     const perPage = 20
     const page = Math.floor(skip / perPage) + 1
     const url = catId === 'kisskh-recent'
-      ? `${API}/LastUpdate?ispc=true`
+      ? `${API}/LastUpdate?ispc=true&c=${page}`
       : `${API}/MostView?ispc=true&c=${page}`
     const data = await apiJson(url, signal)
     if (!Array.isArray(data)) return []

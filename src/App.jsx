@@ -51,12 +51,14 @@ function useIdleScreensaver() {
   const timerRef = useRef(null)
   const location = useLocation()
 
-  // localStorage es síncrono; leer una vez por montaje en vez de por render
+  // localStorage es síncrono; releer al cambiar de ruta — antes se memoizaba
+  // en el montaje y un cambio de ajustes no surtía efecto hasta recargar.
   const { enabled, timeoutMs } = useMemo(() => {
     const en = getItemSync(SCREENSAVER_ENABLED_KEY) !== 'false'
     const mins = parseInt(getItemSync(SCREENSAVER_TIMEOUT_KEY) || '5', 10)
     return { enabled: en, timeoutMs: Math.max(1, mins) * 60 * 1000 }
-  }, [])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [location.pathname])
 
   const resetTimerRef = useRef(() => {})
   const resetTimer = useCallback(() => {

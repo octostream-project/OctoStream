@@ -138,6 +138,8 @@ class SyncServer {
       this.pairedDevices.set(k, v)
     }
     for (const ip of st.allowedIps || []) this.allowedIps.add(ip)
+    for (const ip of st.deniedIps || []) this.deniedIps.add(ip)
+    for (const id of st.deniedDevices || []) this.deniedDevices.add(id)
     this._saveState()
   }
 
@@ -150,6 +152,8 @@ class SyncServer {
         },
         paired: Object.fromEntries(this.pairedDevices),
         allowedIps: [...this.allowedIps],
+        deniedIps: [...this.deniedIps],
+        deniedDevices: [...this.deniedDevices],
       }))
     } catch {}
   }

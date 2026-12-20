@@ -65,6 +65,11 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
   // Resultados OpenSubtitles servidos al menú del OSC (subpick por índice).
   const oscSubsRef = useRef(null)
   const pipRef = useRef(false) // PiP de escritorio (ventana mini siempre-encima)
+  // Callbacks inline del padre: sin refs re-registran listeners cada render.
+  const onZapRef = useRef(onZapChannel)
+  onZapRef.current = onZapChannel
+  const onCloseCbRef = useRef(onClose)
+  onCloseCbRef.current = onClose
   // Ocultar el cursor tras idle cuando mpv está embebido (como un player).
   const [cursorHidden, setCursorHidden] = useState(false)
   const cursorTimerRef = useRef(null)
@@ -1338,7 +1343,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
     // onZap (embed resuelto headless, playRelay, embed promovido por el
     // nativo): en esas rutas el panel "Canales" aparece pero el zap moría
     // en un listener null.
-    if (onZapChannel) setZapListener(onZapChannel)
+    if (onZapRef.current) setZapListener((...args) => onZapRef.current?.(...args))
     // Re-empujar estado al OSC embebido cuando la lista llega tarde: el push
     // inicial (en 'ready') sale con canZap=false y EPG vacío. El mensaje es
     // un merge parcial — solo se actualizan los campos enviados.
@@ -1353,7 +1358,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
         canZap: channels.length > 1,
       })
     }
-  }, [channels, channelIndex, meta?.type, meta?.name, meta?.epgNow, meta?.epgNext, meta?.epgStart, meta?.epgEnd, title, onZapChannel])
+  }, [channels, channelIndex, meta?.type, meta?.name, meta?.epgNow, meta?.epgNext, meta?.epgStart, meta?.epgEnd, title])
 
   // Empujar la lista de episodios al player nativo si llega/cambia después de
   // empezar la reproducción (mismo patrón que setChannels). `season` mantiene
@@ -1437,9 +1442,9 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
       if (!channels?.length) return
       const n = channels.length
       const next = (((channelIndex < 0 ? 0 : channelIndex) + dir) % n + n) % n
-      onZapChannel?.({ index: next, name: channels[next]?.name })
+      onZapRef.current?.({ index: next, name: channels[next]?.name })
     }
-  }, [channels, channelIndex, onZapChannel])
+  }, [channels, channelIndex])
 
   useEffect(() => {
     const handleKey = (e) => {
@@ -1449,11 +1454,11 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
         case 'Back':
         case 'NavigationBack':
           e.preventDefault()
-          onClose?.()
+          onCloseCbRef.current?.()
           break
         case 'PageUp':
         case 'PageDown':
-          if (mode === 'live' && channels?.length > 1 && onZapChannel) {
+          if (mode === 'live' && channels?.length > 1 && onZapRef.current) {
             e.preventDefault()
             zapByRef.current?.(e.key === 'PageUp' ? 1 : -1)
           }
@@ -1485,7 +1490,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
     }
     document.addEventListener('keydown', handleKey)
     return () => document.removeEventListener('keydown', handleKey)
-  }, [playing, mode, channels, onZapChannel, onClose])
+  }, [playing, mode, channels])
 
   const openInExternal = async (player) => {
     if (!stream) return
@@ -1950,6 +1955,10 @@ export default function VideoPlayer(props) {
   const resolvedStream = resolution?.for === stream ? resolution.stream : null
   const resolving = canResolve && !(resolution && resolution.for === stream)
   const relayIdRef = useRef(null)
+  // onClose llega inline desde los padres → referencia nueva cada render:
+  // sin el ref el efecto de resolución se re-lanzaba en cada re-render.
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
 
   useEffect(() => {
     if (!canResolve) return undefined
@@ -2034,7 +2043,7 @@ export default function VideoPlayer(props) {
             } })
             return
           }
-          if (r?.status === 'closed') { onClose?.(); return }
+          if (r?.status === 'closed') { onCloseRef.current?.(); return }
         }
       } catch { /* fallthrough */ }
       // 4) Último recurso: el stream queda sin resolver — VideoPlayerInner
@@ -2049,7 +2058,7 @@ export default function VideoPlayer(props) {
         relayIdRef.current = null
       }
     }
-  }, [stream, canResolve, needsExtract, mode, onClose, title])
+  }, [stream, canResolve, needsExtract, mode, title])
 
   if (canResolve && resolving && !resolvedStream) {
     return (

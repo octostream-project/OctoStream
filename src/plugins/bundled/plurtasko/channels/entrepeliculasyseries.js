@@ -48,15 +48,19 @@ export const entrepeliculasyseries = {
   },
 
   async getCatalog({ id, skip = 0, top = 50, signal }) {
-    let url
-    if (id === 'entrepeliculasyseries-movies') url = `${HOST}peliculas`
-    else if (id === 'entrepeliculasyseries-series') url = `${HOST}series`
+    let base
+    if (id === 'entrepeliculasyseries-movies') base = `${HOST}peliculas`
+    else if (id === 'entrepeliculasyseries-series') base = `${HOST}series`
     else return []
+
+    const perPage = 24
+    const page = Math.floor(skip / perPage) + 1
+    const url = page > 1 ? `${base}?page=${page}` : base
 
     const html = await fetchHtml(url, signal)
     if (!html) return []
 
-    return this._parseList(html, { skip, top })
+    return this._parseList(html, { skip: skip % perPage, top })
   },
 
   async getMeta({ id, signal }) {
@@ -83,12 +87,12 @@ export const entrepeliculasyseries = {
     }
 
     if (isSeries) {
-      meta.episodes = await this._getEpisodes(url, html)
+      meta.episodes = await this._getEpisodes(url, html, signal)
     }
     return meta
   },
 
-  async _getEpisodes(url, html) {
+  async _getEpisodes(url, html, signal) {
     const episodes = []
     const seen = new Set()
     for (const m of findMultipleMatches(html, 'href=["\']([^"\']*/temporada/(\\d+)/capitulo/(\\d+)[^"\']*)["\']')) {
@@ -108,7 +112,7 @@ export const entrepeliculasyseries = {
       const season = parseInt(m[1], 10)
       const seasonId = m[2]
       // Fetch episodes for this season
-      const epHtml = await fetchHtml(`${HOST}wp-admin/admin-ajax.php?action=season&season=${seasonId}`)
+      const epHtml = await fetchHtml(`${HOST}wp-admin/admin-ajax.php?action=season&season=${seasonId}`, signal)
       if (!epHtml) continue
       const epMatches = findMultipleMatches(epHtml, '<a[^>]*href="([^"]*)"[^>]*>.*?Episodio\\s*(\\d+)')
       for (const em of epMatches) {
@@ -330,11 +334,11 @@ export const entrepeliculasyseries = {
     if (items.length) return items
 
     // Fallback: guess common slug patterns when the search returns no results or 403.
-    return this._searchBySlug(query, type)
+    return this._searchBySlug(query, type, signal)
   },
 
   // Fallback slug-guessing search (used when the internal search is blocked).
-  async _searchBySlug(query, type) {
+  async _searchBySlug(query, type, signal) {
     const slug = query.toLowerCase()
       .replace(/^(the|el|la|los|las|un|una)\s+/, '')
       .replace(/[^a-z0-9]+/g, '-')
@@ -348,7 +352,7 @@ export const entrepeliculasyseries = {
     ]
 
     for (const url of urls) {
-      const html = await fetchHtml(url)
+      const html = await fetchHtml(url, signal)
       if (!html || html.length < 500) continue
 
       const title = findSingleMatch(html, '<h1[^>]*>(.*?)</h1>') || query

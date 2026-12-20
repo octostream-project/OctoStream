@@ -52,7 +52,9 @@ function readString(bytes, pos) {
   const start = p + 1
   const end = start + len
   if (end > bytes.length) throw new Error('bencode string out of bounds')
-  return { str: new TextDecoder('latin1').decode(bytes.subarray(start, end)), end }
+  // utf-8 (no latin1): los "name" de torrents ES llevan acentos — latin1 los
+  // dejaba como mojibake en el dn del magnet. Las claves bencode son ASCII.
+  return { str: new TextDecoder().decode(bytes.subarray(start, end)), end }
 }
 
 // Extract the raw byte span of the top-level "info" dict plus announce/name.
@@ -72,8 +74,10 @@ function parseTorrent(bytes) {
       infoSpan = [valueStart, pos]
     } else {
       if (key.str === 'announce') {
-        const r = readString(bytes, pos)
-        if (r.str.startsWith('http') || r.str.startsWith('udp')) trackers.push(r.str)
+        try {
+          const r = readString(bytes, pos)
+          if (r.str.startsWith('http') || r.str.startsWith('udp')) trackers.push(r.str)
+        } catch { /* announce no es string en torrents raros — no fatal */ }
       }
       pos = scanValue(bytes, pos)
     }

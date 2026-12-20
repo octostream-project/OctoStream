@@ -98,14 +98,14 @@ export const cinelibreonline = {
   async getStreams({ id, signal }) {
     const url = String(id).replace(/^cinelibreonline:/, '')
     if (!url.startsWith('http')) return []
-    const html = (await fetchHtml(url, signal))?.replace(/í/g, 'i')
+    const html = await fetchHtml(url, signal)
     if (!html) return []
     const streams = []
     const seen = new Set()
     // "Ver película online: <b><a href="…" (YouTube, Archive.org…)
     const pats = [
       'ver[^<]{0,30}online[^<]{0,10}:?\\s*<b><a href="([^"]+)"[^>]*>([^<]*)',
-      '>ver \\w+ online:.*?href="([^"]+)".*?/span>.*?\\(([^\\)]+)',
+      '>ver [\\wáéíóúñ]+ online:.*?href="([^"]+)".*?/span>.*?\\(([^\\)]+)',
     ]
     for (const p of pats) {
       for (const m of findMultipleMatches(html, p)) {

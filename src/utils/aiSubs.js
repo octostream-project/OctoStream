@@ -234,11 +234,11 @@ function langRank(lang) {
   return 2
 }
 
-async function tryExistingSubtitle(meta) {
+async function tryExistingSubtitle(meta, signal) {
   const isSeries = meta.season > 0 && meta.episode > 0
   const id = isSeries ? `${meta.imdbId}:${meta.season}:${meta.episode}` : meta.imdbId
   const data = await httpGetJson(
-    `${OPENSUBS_STREMIO}/subtitles/${isSeries ? 'series' : 'movie'}/${id}.json`)
+    `${OPENSUBS_STREMIO}/subtitles/${isSeries ? 'series' : 'movie'}/${id}.json`, {}, signal)
   const subs = (data.subtitles || [])
     .filter(s => s?.url)
     .sort((a, b) => langRank(a.lang) - langRank(b.lang))
@@ -246,7 +246,7 @@ async function tryExistingSubtitle(meta) {
 
   const chosen = subs[0]
   osdNow('Subs IA: descargando subtítulo…')
-  const text = await httpGetText(chosen.url)
+  const text = await httpGetText(chosen.url, {}, signal)
   const cues = parseSubtitleText(text)
   if (!cues.times.length) return false
 
@@ -263,10 +263,10 @@ async function tryExistingSubtitle(meta) {
   // traducido lo sustituye en pantalla — antes esperaba a las ~50 llamadas
   // del final y parecía que nunca llegaban los subtítulos.
   await ExoPlayer.setExternalCues(cues)
-  const translated = await translateCues(cues, active?.abort?.signal, async (done, total, out) => {
+  const translated = await translateCues(cues, signal, async (done, total, out) => {
     if (done % (TRANSLATE_BATCH_CUES * 4) === 0 || done === total) {
       osd(`Subs IA: traducidas ${done}/${total}`)
-      if (active?.abort?.signal.aborted) return
+      if (signal?.aborted) return
       const mixed = cues.texts.map((orig, i) => out[i] ?? orig)
       try {
         await ExoPlayer.setExternalCues({ times: cues.times, texts: mixed })
@@ -313,13 +313,14 @@ export function chunkToCues(text, startMs, endMs) {
   return cues
 }
 
-async function processChunk(ev) {
-  // duck.ai satura a veces (418/429): esperar y reintentar antes de
-  // resignar el tramo — perder 45 s de diálogo es peor que llegar tarde.
+// s: la sesión dueña del chunk — un await intermedio puede haber reemplazado
+// `active` por otra sesión; inyectar cues del medio viejo en el nuevo era el
+// bug. Todo lo que toca cues/abort/key va por `s`, con guarda `active === s`.
+async function processChunk(s, ev) {
   let src = ''
-  for (let attempt = 0; attempt <= DICTATE_RETRIES && active; attempt++) {
+  for (let attempt = 0; attempt <= DICTATE_RETRIES && active === s; attempt++) {
     try {
-      src = await dictateWav(ev.wav, active?.abort?.signal)
+      src = await dictateWav(ev.wav, s.abort?.signal)
       break
     } catch (e) {
       if (e?.name === 'AbortError' || attempt === DICTATE_RETRIES) throw e
@@ -327,43 +328,46 @@ async function processChunk(ev) {
       await sleep(DICTATE_RETRY_DELAY_MS)
     }
   }
-  if (!src) return
+  if (!src || active !== s) return
   // Traducir por la misma cadena que los subs existentes: duck.ai →
   // Lingva → gtx → original. Antes iba solo por duckChat y cualquier
   // fallo dejaba el texto en inglés.
   let final = src
   try {
-    const [tr] = await translateLines([src], active?.abort?.signal)
+    const [tr] = await translateLines([src], s.abort?.signal)
     if (tr && tr.trim()) final = tr
   } catch { /* sin traducción: mostrar el texto original */ }
+  if (active !== s) return
   for (const c of chunkToCues(final, ev.startMs, ev.endMs)) {
-    active.cues.times.push(c.t)
-    active.cues.texts.push(c.x)
+    s.cues.times.push(c.t)
+    s.cues.texts.push(c.x)
   }
   // Reordenar por inicio (los seeks pueden reabrir tramos) y empujar todo.
-  const order = active.cues.times.map((_, i) => i)
-    .sort((a, b) => active.cues.times[a][0] - active.cues.times[b][0])
-  active.cues.times = order.map(i => active.cues.times[i])
-  active.cues.texts = order.map(i => active.cues.texts[i])
-  await ExoPlayer.setExternalCues(active.cues)
+  const order = s.cues.times.map((_, i) => i)
+    .sort((a, b) => s.cues.times[a][0] - s.cues.times[b][0])
+  s.cues.times = order.map(i => s.cues.times[i])
+  s.cues.texts = order.map(i => s.cues.texts[i])
+  await ExoPlayer.setExternalCues(s.cues)
   // Guardado incremental: si duck.ai corta a media película, lo transcrito
   // queda en caché para la próxima sesión.
-  if (active.key && active.cues.times.length % 8 === 0) {
-    cacheWrite(active.key, active.cues)
+  if (s.key && s.cues.times.length % 8 === 0) {
+    cacheWrite(s.key, s.cues)
   }
-  const last = active.cues.times[active.cues.times.length - 1]
+  const last = s.cues.times[s.cues.times.length - 1]
   if (last) osd(`Subs IA: cubierto hasta ${mmss(last[1])}`)
 }
 
 function onAudioChunk(ev) {
-  if (!active?.transcribing) return
+  const s = active
+  if (!s?.transcribing) return
   // Cola serial: peticiones de dictado de una en una (el anti-bot castiga el
-  // paralelismo y el orden del material importa).
-  active.queue = active.queue
-    .then(() => (active ? processChunk(ev) : null))
+  // paralelismo y el orden del material importa). La guarda `active === s`
+  // descarta chunks que lleguen cuando ya hay otra sesión en marcha.
+  s.queue = s.queue
+    .then(() => (active === s ? processChunk(s, ev) : null))
     .catch(e => {
       console.warn('[aiSubs] chunk error:', e?.message || e)
-      if (e?.name === 'AbortError') active = null
+      if (e?.name === 'AbortError' && active === s) active = null
     })
 }
 
@@ -375,8 +379,8 @@ function onAudioChunk(ev) {
 
 const normVision = t => String(t || '').toLowerCase().replace(/\s+/g, ' ').trim()
 
-async function processFrame(ev) {
-  const v = active.vision
+async function processFrame(s, ev) {
+  const v = s.vision
   const raw = String(ev?.text || '').trim()
   if (!raw) return
   const norm = normVision(raw)
@@ -386,16 +390,17 @@ async function processFrame(ev) {
   // El OCR ya vino hecho del nativo (ML Kit on-device): solo se traduce el
   // texto leído — llamada de texto barata, sin gastar cupo de imágenes.
   const lines = raw.split('\n').map(l => l.trim()).filter(Boolean).slice(0, 4)
-  const tr = await translateLines(lines, active?.abort?.signal)
+  const tr = await translateLines(lines, s.abort?.signal)
+  if (active !== s) return
   const text = tr.map(l => String(l).trim()).filter(Boolean).join('\n') || raw
   const a = Math.max(0, ev.ts - 1500)
-  active.cues.times.push([a, ev.ts + VISION_CUE_MS])
-  active.cues.texts.push(text)
-  const order = active.cues.times.map((_, i) => i)
-    .sort((x, y) => active.cues.times[x][0] - active.cues.times[y][0])
-  active.cues.times = order.map(i => active.cues.times[i])
-  active.cues.texts = order.map(i => active.cues.texts[i])
-  await ExoPlayer.setExternalCues(active.cues)
+  s.cues.times.push([a, ev.ts + VISION_CUE_MS])
+  s.cues.texts.push(text)
+  const order = s.cues.times.map((_, i) => i)
+    .sort((x, y) => s.cues.times[x][0] - s.cues.times[y][0])
+  s.cues.times = order.map(i => s.cues.times[i])
+  s.cues.texts = order.map(i => s.cues.texts[i])
+  await ExoPlayer.setExternalCues(s.cues)
 }
 
 function onVideoFrame(ev) {
@@ -416,7 +421,7 @@ function onVideoFrame(ev) {
         const frame = v.pending
         v.pending = null
         try {
-          await processFrame(frame)
+          await processFrame(s, frame)
         } catch (e) {
           v.errors++
           if (e?.name === 'AbortError') throw e
@@ -465,7 +470,7 @@ async function onRequest(meta) {
       osdNow('Subs IA: buscando subtítulo…')
       // La sesión muere al terminar la traducción: los cues ya quedaron
       // aplicados al overlay y no hay nada más que procesar.
-      if (await tryExistingSubtitle(meta)) {
+      if (await tryExistingSubtitle(meta, active.abort.signal)) {
         if (key && active.cues.times.length) cacheWrite(key, active.cues)
         active = null
         return
