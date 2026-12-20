@@ -270,6 +270,13 @@ public class CloudProxyPlugin extends Plugin {
     // WebView quedaba fail-open aunque JS/Java crean el proxy retenido.
     private static void postDeadProxyOverride() {
         new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+            // Re-check al ejecutar: un clearAppProxy posteado después de un
+            // strict-off/dead-proxy racing dejaba este dead-override aterrizar
+            // ÚLTIMO en la cola → WebView wedged a puerto muerto con props
+            // ya limpias.
+            synchronized (PROCESS_LOCK) {
+                if (!proxyHeld) return;
+            }
             try {
                 if (androidx.webkit.WebViewFeature.isFeatureSupported(
                         androidx.webkit.WebViewFeature.PROXY_OVERRIDE)) {
@@ -508,6 +515,11 @@ public class CloudProxyPlugin extends Plugin {
                     // document-start = STUN leak. Reconciliar aquí.
                     new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
                         try {
+                            // Re-check connected: un disconnect() entre el
+                            // resolve y este runnable reinstalaba el script
+                            // anti-WebRTC tras el desmontaje → WebRTC
+                            // deshabilitado con WARP apagado.
+                            if (!connected) return;
                             android.webkit.WebView wv = getBridge() != null
                                     ? getBridge().getWebView() : null;
                             if (wv != null && (antiLeakWebView == null
@@ -792,6 +804,15 @@ public class CloudProxyPlugin extends Plugin {
             // conexiones EN CLARO justo en la ventana que keepProxy
             // prometía bloquear.
             if (keepProxy) setProxyHeld(true);
+            // Estado de sesión: consistente con markDisconnected() — sin
+            // esto getStatus seguía reportando protocol/exitIp/exitCountry
+            // de la sesión muerta tras el disconnect del usuario.
+            currentProtocol = null;
+            sessionExitIp = "";
+            sessionExitCountry = "";
+            sessionExitColo = "";
+            tunnelFailStreak = 0;
+            lastError = null;
         }
         stopAether(generation);
         synchronized (PROCESS_LOCK) {
@@ -804,10 +825,11 @@ public class CloudProxyPlugin extends Plugin {
         } else {
             // Background/battery-save disconnect â†’ keep proxy pointing to dead port
             // so requests FAIL instead of leaking the real IP.
-            // ProxyController + System properties stay set to 127.0.0.1:1820
-            // which is now dead â†’ all requests fail safely.
-            // (setProxyHeld(true) ya corrió en el primer lock — antes del
-            // teardown, para no abrir una ventana fail-open en getHttpProxy.)
+            // holdDeadProxy() completo (no solo el flag): si el plano nunca
+            // llegó a aplicarse o el override persistido se perdió, el
+            // WebView y HttpURLConnection saldrían EN CLARO en la ventana
+            // que keepProxy existe para bloquear.
+            holdDeadProxy();
             Log.i(TAG, "Proxy kept (dead) to prevent IP leak during reconnect");
         }
     }
@@ -872,25 +894,38 @@ public class CloudProxyPlugin extends Plugin {
             }
             statusProbeRunning = true;
         }
-        // Las sondas (TCP + SOCKS5 + TLS e2e, ~8s peor caso) NO pueden correr
-        // en el hilo del bridge — un túnel medio muerto (justo el caso que
-        // detectan) congelaba TODAS las llamadas plugin mientras el indicador
-        // UI y los waiters lo sondeaban.
-        new Thread(() -> {
-            try { getStatusSync(call, true); }
-            finally {
-                synchronized (STATUS_PROBE_LOCK) { statusProbeRunning = false; }
-            }
-        }, "warp-status").start();
+        try {
+            // Las sondas (TCP + SOCKS5 + TLS e2e) NO pueden correr en el
+            // hilo del bridge — un túnel medio muerto (justo el caso que
+            // detectan) congelaba TODAS las llamadas plugin mientras el
+            // indicador UI y los waiters lo sondeaban.
+            new Thread(() -> {
+                try { getStatusSync(call, true); }
+                finally {
+                    synchronized (STATUS_PROBE_LOCK) { statusProbeRunning = false; }
+                }
+            }, "warp-status").start();
+        } catch (Throwable spawnErr) {
+            // Si start() lanza (OOM/límite de hilos), el flag quedaba true
+            // para siempre → todos los getStatus caían al snapshot y el
+            // túnel muerto nunca se declaraba.
+            synchronized (STATUS_PROBE_LOCK) { statusProbeRunning = false; }
+            call.reject("getStatus: " + spawnErr.getMessage());
+        }
     }
 
     private void getStatusSync(PluginCall call) { getStatusSync(call, true); }
 
     private void getStatusSync(PluginCall call, boolean probe) {
+        try {
         // A protocol fallback is bounded globally; stale worker cleanup uses the same ceiling.
+        // Solo en la ronda de sondeo real: en el snapshot (probe=false) el
+        // sweep corría en el hilo del BRIDGE con destroy()+waitFor(2s) ×2
+        // ~4s — la ronda de sondeo en vuelo ya lo barre por su cuenta.
         long connectStale = EXIT_CONNECT_MAX_MS;
-        if (connecting && android.os.SystemClock.elapsedRealtime() - connectingSince > connectStale) {
+        if (probe && connecting && android.os.SystemClock.elapsedRealtime() - connectingSince > connectStale) {
             boolean swept = false;
+            long sweptGen = -1;
             Process sweptAether = null, sweptPsi = null;
             // Además del flag hay que INVALIDAR al worker: sin el bump seguía
             // vivo compartiendo campos con el connect nuevo (masquePeerOverride,
@@ -904,6 +939,7 @@ public class CloudProxyPlugin extends Plugin {
                         && android.os.SystemClock.elapsedRealtime() - connectingSince > connectStale) {
                     connecting = false;
                     connectionGeneration++;
+                    sweptGen = connectionGeneration;
                     // El proceso registrado pertenece al connect barrido:
                     // sin matarlo aquí quedaba vivo con puertos 1819/1820 y
                     // el túnel arriba mientras la app creía WARP apagado —
@@ -935,8 +971,10 @@ public class CloudProxyPlugin extends Plugin {
                 // El worker barrido ya no es dueño (own=false en su catch):
                 // sin reconciliar el plano proxy aquí, las props/override de
                 // la sesión anterior quedaban apuntando a puerto muerto con
-                // proxyHeld=false — red wedged en modo no-strict.
-                markDisconnected();
+                // proxyHeld=false — red wedged en modo no-strict. La generación
+                // evita reconciliar sobre un connect NUEVO que hubiera
+                // arrancado en el hueco.
+                markDisconnected(sweptGen);
             }
         }
         // Snapshot de generación ANTES de sondear: las sondas tardan ~5-19s.
@@ -990,7 +1028,9 @@ public class CloudProxyPlugin extends Plugin {
         // si no → clear). Sin esto quedaba el split-brain: props+override
         // wedged a puerto muerto mientras getHttpProxy() devolvía null →
         // consumidores Java (ExoPlayer/OkHttp) salían EN CLARO.
-        if (declaredDead) markDisconnected();
+        // Con generación: un connect NUEVO completado entre el check y
+        // aquí vería su plano proxy desmontado sobre un túnel sano.
+        if (declaredDead) markDisconnected(statusGen);
         // El estado reportado es el creÃ­do (con histÃ©resis), no la sonda
         // instantÃ¡nea â€” evita parpadeo del overlay ante misses sueltos.
         boolean isConnected = connected && processAlive;
@@ -1017,6 +1057,13 @@ public class CloudProxyPlugin extends Plugin {
         result.put("exitCountry", sessionExitCountry);
         result.put("exitColo", sessionExitColo);
         call.resolve(result);
+        } catch (Throwable t) {
+            // Contención: una excepción suelta (SecurityException de
+            // System.setProperty, linkage de AetherGuardService…) dejaba
+            // el PluginCall colgado sin resolver/rechazar para siempre.
+            try { call.reject("getStatus error: " + t.getMessage()); }
+            catch (Exception ignored) {}
+        }
     }
 
     /**
@@ -1090,6 +1137,11 @@ public class CloudProxyPlugin extends Plugin {
         java.net.Socket s = null;
         javax.net.ssl.SSLSocket tls = null;
         try {
+            // Deadline ACUMULATIVO: setSoTimeout es por-read — un proxy
+            // zombi que gotee 1 byte cada ~1.8s podía retener la sonda
+            // minutos (skip loop = hasta 258 reads × timeout) y con el
+            // single-flight TODAS las rondas de status quedaban ciegas.
+            long deadline = android.os.SystemClock.elapsedRealtime() + 12_000L;
             s = new java.net.Socket();
             s.connect(new java.net.InetSocketAddress(proxyAddr, proxyPort), 1200);
             s.setSoTimeout(1800);
@@ -1117,9 +1169,11 @@ public class CloudProxyPlugin extends Plugin {
                     : atyp == 0x04 ? 16 : -1;
             if (skip < 0) return false;
             for (int i = 0; i < skip + 2; i++) {
-                if (in.read() < 0) return false;
+                if (android.os.SystemClock.elapsedRealtime() > deadline
+                        || in.read() < 0) return false;
             }
             if (rep != 0x00) return false;
+            if (android.os.SystemClock.elapsedRealtime() > deadline) return false;
 
             // A successful SOCKS CONNECT alone can be returned before the
             // upstream tunnel is actually passing data. Complete TLS and read
@@ -1163,7 +1217,14 @@ public class CloudProxyPlugin extends Plugin {
         // Reconciliar: al DESactivar con un proxy muerto retenido hay que
         // liberarlo — si no, el usuario pedía explícitamente abrir la red y
         // se quedaba bloqueado hasta el próximo connect/disconnect.
-        if (!strictKill && !connected && !connecting && proxyHeld) clearAppProxy();
+        // La lectura va bajo lock: un holdDeadProxy() concurrente podía
+        // escribir proxyHeld=true después de nuestro check → el clear no
+        // corría NUNCA y la red quedaba wedged con strict=false.
+        boolean needsClear;
+        synchronized (PROCESS_LOCK) {
+            needsClear = !strictKill && !connected && !connecting && proxyHeld;
+        }
+        if (needsClear) clearAppProxy();
         call.resolve(new JSObject().put("enabled", strictKill));
     }
 
@@ -1172,8 +1233,16 @@ public class CloudProxyPlugin extends Plugin {
      * ("" = modo local). Se aplica en el prÃ³ximo connect() â€” el caller debe
      * reconectar si hay tÃºnel vivo.
      */
-    public static void markDisconnected() {
+    public static void markDisconnected() { markDisconnected(-1L); }
+
+    // Variante con generación: un caller que capturó la generación antes de
+    // sondear/esperar (getStatusSync, worker de protocol-switch, sweep) no
+    // debe reconciliar contra una sesión NUEVA — un connect completado en
+    // el hueco vería su plano proxy desmontado sobre un túnel sano
+    // (fail-open real). gen<0 = sin guardia (ExoPlayer flaps, task-removed).
+    private static void markDisconnected(long gen) {
         synchronized (PROCESS_LOCK) {
+            if (gen >= 0 && gen != connectionGeneration) return;
             connected = false;
             statusMisses = 0;
             currentProtocol = null;
@@ -1213,6 +1282,12 @@ public class CloudProxyPlugin extends Plugin {
             System.clearProperty("https.nonProxyHosts");
         }
         new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+            // Re-check al ejecutar: un holdDeadProxy racing (strict-off/on
+            // o disconnect(keepProxy)) dejaba este clear aterrizar después
+            // del dead-override → fail-open bajo retención.
+            synchronized (PROCESS_LOCK) {
+                if (proxyHeld) return;
+            }
             try {
                 if (androidx.webkit.WebViewFeature.isFeatureSupported(
                         androidx.webkit.WebViewFeature.PROXY_OVERRIDE)) {
@@ -1344,6 +1419,16 @@ public class CloudProxyPlugin extends Plugin {
                     return;
                 }
             }
+            // 3. Anti-leak ANTES del override: el callback de
+            // setProxyOverride (DIRECT_EXECUTOR) puede resolver "connected"
+            // en cuanto el provider aplique — una navegación en ese hueco
+            // filtraba STUN porque el script document-start aún no estaba.
+            try {
+                android.webkit.WebView webView = getBridge().getWebView();
+                if (webView != null) installAntiLeak(webView);
+            } catch (Exception e) {
+                Log.e(TAG, "Failed to disable WebRTC: " + e.getMessage());
+            }
             // Exactly-once + watchdog: si setProxyOverride no llama su
             // callback ni lanza (quirk del provider de algunos WebView), el
             // PluginCall quedaba colgado PARA SIEMPRE y `connecting` clavado
@@ -1399,15 +1484,6 @@ public class CloudProxyPlugin extends Plugin {
                 webViewProxyFailed = true;
                 new Thread(() -> stopAether(generation), "aether-stop").start();
                 fireReady.run();
-            }
-
-            // 3. Anti-leak: Disable WebRTC in WebView (prevents IP leak via STUN/TURN)
-            // WebRTC can bypass the proxy and reveal the real IP address.
-            try {
-                android.webkit.WebView webView = getBridge().getWebView();
-                if (webView != null) installAntiLeak(webView);
-            } catch (Exception e) {
-                Log.e(TAG, "Failed to disable WebRTC: " + e.getMessage());
             }
             // onReady NO va aquí: en la rama soportada corre dentro del
             // callback de setProxyOverride (override ya aplicado); en las
@@ -1496,6 +1572,12 @@ public class CloudProxyPlugin extends Plugin {
 
         // 2. Clear WebView proxy (must run on main thread)
         new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+            // Re-check al ejecutar: un holdDeadProxy posteado después de un
+            // strict-off racing dejaba el clear aterrizar DESPUÉS del
+            // dead-override → WebView sin proxy con props a puerto muerto.
+            synchronized (PROCESS_LOCK) {
+                if (proxyHeld) return;
+            }
             try {
                 if (androidx.webkit.WebViewFeature.isFeatureSupported(
                         androidx.webkit.WebViewFeature.PROXY_OVERRIDE)) {
@@ -2328,9 +2410,12 @@ public class CloudProxyPlugin extends Plugin {
                     if ("gool".equals(next)) learnInnerPeer();
                     Log.i(TAG, "Aether restarted with " + next + " after tunnel storm");
                 } else {
-                    markDisconnected();
+                    markDisconnected(generation);
                 }
-            } catch (Exception e) {
+            // Throwable, no Exception (mismo criterio que el connect
+            // worker): un Error dejaba connecting clavado ~480s y el plano
+            // proxy sin reconciliar, y además era invisible en log.
+            } catch (Throwable e) {
                 Log.e(TAG, "Protocol switch to " + next + " failed: " + e.getMessage());
                 // Sin guard de generación este worker pisaba `connecting` y
                 // llamaba a markDisconnected sobre la sesión de un connect
@@ -2340,7 +2425,7 @@ public class CloudProxyPlugin extends Plugin {
                     ownFail = generation == connectionGeneration;
                     if (ownFail) connecting = false;
                 }
-                if (ownFail) markDisconnected();
+                if (ownFail) markDisconnected(generation);
             } finally {
                 synchronized (PROCESS_LOCK) {
                     // protocolSwitching siempre se libera (un solo switch
@@ -2424,7 +2509,12 @@ public class CloudProxyPlugin extends Plugin {
                 if (b.length == 16 && (b[0] & 0xfe) == 0xfc) return false;
                 // IPv4-mapped (::ffff:192.168.x): evaluar los 4 bytes finales
                 // con la misma denylist — isSiteLocal no lo cubre siempre.
-                if (b.length == 16 && b[10] == (byte) 0xff && b[11] == (byte) 0xff
+                // Exige bytes 0-9 cero: una IPv6 pública legit que acabara
+                // en :ffff:c0a8:1 era falsamente rechazada.
+                if (b.length == 16 && b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 0
+                        && b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0
+                        && b[8] == 0 && b[9] == 0
+                        && b[10] == (byte) 0xff && b[11] == (byte) 0xff
                         && isPrivateV4(b[12] & 0xff, b[13] & 0xff)) return false;
                 // NAT64 64:ff9b::/96 embebiendo IPv4 privada (bytes 4-11
                 // cero — scoping para no pisar el prefijo /48 de abajo).
@@ -2498,21 +2588,25 @@ public class CloudProxyPlugin extends Plugin {
         // el geo-allowlist es por sufijo de dominio y un host permitido con
         // DNS split-horizon/wildcard →127.0.0.1 pasaba sin ningún check IP.
         // Se re-valida además en cada salto del redirect loop.
-        if (url == null || !isPublicDestination(url)
-                || (!bypassVpn && !isGeoBypassHost(url))) {
-            call.reject("directFetch: host not in geo-bypass list");
-            return;
-        }
-        // Cap de body: data es un string JS arbitrario y el write() al
-        // socket no admite timeout — un peer con ventana TCP 0 colgaba el
-        // hilo para siempre. 4M chars acotan el daño.
-        if (data != null && String.valueOf(data).length() > 4 * 1024 * 1024) {
-            call.reject("directFetch: request body too large");
-            return;
-        }
         new Thread(() -> {
             java.net.HttpURLConnection c = null;
             try {
+                // La validación corre AQUÍ (hilo propio): isPublicDestination
+                // hace DNS bloqueante (getAllByName) — en el hilo del bridge
+                // congelaba todas las llamadas plugin con un resolver
+                // lento/muerto.
+                if (url == null || !isPublicDestination(url)
+                        || (!bypassVpn && !isGeoBypassHost(url))) {
+                    call.reject("directFetch: host not in geo-bypass list");
+                    return;
+                }
+                // Cap de body: data es un string JS arbitrario y el write()
+                // al socket no admite timeout — un peer con ventana TCP 0
+                // colgaba el hilo para siempre. 4M chars acotan el daño.
+                if (data != null && String.valueOf(data).length() > 4 * 1024 * 1024) {
+                    call.reject("directFetch: request body too large");
+                    return;
+                }
                 android.net.Network net = physicalNetwork(getContext());
                 if (net == null) {
                     // u.openConnection() honraría http.proxyHost: con WARP
@@ -2546,12 +2640,14 @@ public class CloudProxyPlugin extends Plugin {
                 String current = url;
                 String curMethod = method;
                 Object curData = data;
-                // Cookie carry-over: las cadenas de redirect de los endpoints
-                // geo/CDN fijan cookies de sesión/anti-bot en un salto y las
-                // esperan en el siguiente — sin reenviarlas el chain fallaba
-                // o loopeaba. Solo se reenvían al MISMO ORIGEN que las fijó.
-                java.util.Map<String, String> hopCookies = new java.util.LinkedHashMap<>();
-                String cookieOrigin = null;
+                // Cookie carry-over POR ORIGEN: las cadenas de redirect de
+                // los endpoints geo/CDN fijan cookies de sesión/anti-bot en
+                // un salto y las esperan en el siguiente. Jar por origen —
+                // un jar único con clear() borraba las cookies del origen A
+                // cuando el salto B (SSO/anti-bot) fijaba las suyas, y la
+                // vuelta a A salía sin Cookie = auth loop roto.
+                java.util.Map<String, java.util.Map<String, String>> hopCookies =
+                        new java.util.LinkedHashMap<>();
                 int hops = 0;
                 int code;
                 for (;;) {
@@ -2583,6 +2679,10 @@ public class CloudProxyPlugin extends Plugin {
                             && firstScheme != null
                             && firstScheme.equalsIgnoreCase(u.getProtocol())
                             && firstPort == uPort;
+                    String uOrigin = u.getProtocol() + "://"
+                            + u.getHost().toLowerCase(java.util.Locale.ROOT) + ":" + uPort;
+                    java.util.Map<String, String> uCookies = hopCookies.get(uOrigin);
+                    boolean hasJarCookies = uCookies != null && !uCookies.isEmpty();
                     if (headers != null && (hops == 0 || sameOrigin)) {
                         java.util.Iterator<String> it = headers.keys();
                         while (it.hasNext()) {
@@ -2597,9 +2697,13 @@ public class CloudProxyPlugin extends Plugin {
                                     || "host".equalsIgnoreCase(k)
                                     || "connection".equalsIgnoreCase(k)
                                     || "transfer-encoding".equalsIgnoreCase(k)
-                                    // Cookie del caller solo en el primer
-                                    // salto — después manda el jar del chain.
-                                    || ("cookie".equalsIgnoreCase(k) && hops > 0)) continue;
+                                    // Cookie del caller cede al jar del
+                                    // chain SOLO si el jar tiene cookies
+                                    // para este origen — un 301 same-origin
+                                    // sin Set-Cookie dejaba la sesión del
+                                    // caller caída en el segundo salto.
+                                    || ("cookie".equalsIgnoreCase(k) && hops > 0
+                                            && hasJarCookies)) continue;
                             // opt() y no getString(): un número/booleano lanzaba
                             // y el header desaparecía en silencio.
                             try {
@@ -2610,16 +2714,19 @@ public class CloudProxyPlugin extends Plugin {
                         }
                     }
                     // Cookies del chain, solo al origen que las fijó.
-                    String uOrigin = u.getProtocol() + "://"
-                            + u.getHost().toLowerCase(java.util.Locale.ROOT) + ":" + uPort;
-                    if (!hopCookies.isEmpty() && uOrigin.equals(cookieOrigin)) {
-                        StringBuilder sb = new StringBuilder();
-                        for (java.util.Map.Entry<String, String> e : hopCookies.entrySet()) {
-                            if (sb.length() > 0) sb.append("; ");
-                            sb.append(e.getKey()).append('=').append(e.getValue());
+                    // En try/catch: un Set-Cookie hostil con CR/LF hace
+                    // que setRequestProperty lance IllegalArgumentException
+                    // → sin guard abortaba el fetch entero (DoS).
+                    try {
+                        if (hasJarCookies) {
+                            StringBuilder sb = new StringBuilder();
+                            for (java.util.Map.Entry<String, String> e : uCookies.entrySet()) {
+                                if (sb.length() > 0) sb.append("; ");
+                                sb.append(e.getKey()).append('=').append(e.getValue());
+                            }
+                            c.setRequestProperty("Cookie", sb.toString());
                         }
-                        c.setRequestProperty("Cookie", sb.toString());
-                    }
+                    } catch (Exception ignored) {}
                     // Body solo en métodos que lo llevan — setDoOutput en
                     // HEAD/OPTIONS convertía la request y algunos edge la
                     // rechazaban.
@@ -2648,13 +2755,19 @@ public class CloudProxyPlugin extends Plugin {
                             }
                         }
                         if (sc != null && !sc.isEmpty()) {
-                            hopCookies.clear();
-                            cookieOrigin = uOrigin;
+                            // Merge por ORIGEN: sin clear — las cookies del
+                            // origen A no deben borrarse porque el salto B
+                            // (SSO/anti-bot) fije las suyas.
+                            java.util.Map<String, String> jar = hopCookies.get(uOrigin);
+                            if (jar == null) {
+                                jar = new java.util.LinkedHashMap<>();
+                                hopCookies.put(uOrigin, jar);
+                            }
                             for (String s : sc) {
                                 int semi = s.indexOf(';');
                                 String pair = (semi >= 0 ? s.substring(0, semi) : s).trim();
                                 int eq = pair.indexOf('=');
-                                if (eq > 0) hopCookies.put(pair.substring(0, eq).trim(),
+                                if (eq > 0) jar.put(pair.substring(0, eq).trim(),
                                         pair.substring(eq + 1).trim());
                             }
                         }

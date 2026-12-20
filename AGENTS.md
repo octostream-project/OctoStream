@@ -1747,6 +1747,57 @@ alfaresolver*.py estan ofuscados en base64, usar los .py individuales).
     truncaba); `currentProtocol` static+limpiado en markDisconnected;
     imports muertos fuera.
   - Compila `:octostream-cloud-proxy` — BUILD SUCCESSFUL.
+- Quinta auditoría dedicada de CloudProxyPlugin (4 agentes + revisión
+  manual; ~14 fixes — ya solo MEDIUM/LOW y detalles de atomicidad):
+  - **`markDisconnected(long gen)`**: variante con guardia de generación
+    — los callers que capturan gen antes de sondear/esperar (getStatusSync
+    declaredDead+sweep, protocol-switch worker) ya no desmontan el plano
+    proxy de un connect NUEVO completado en el hueco (fail-open real
+    sobre túnel sano). `markDisconnected()` no-arg = gen -1 sin guardia
+    (ExoPlayer flaps, task-removed).
+  - **Sweep solo en ronda de sondeo**: el barrido con destroy+waitFor
+    (~4s) corría también en el path snapshot (probe=false) sobre el hilo
+    del BRIDGE — la ronda en vuelo ya lo hace en su hilo.
+  - **`getStatus`**: spawn del hilo en try/catch — si `start()` lanzaba
+    (OOM/límite pthreads), `statusProbeRunning` quedaba true para
+    siempre → sondas ciegas, túnel muerto nunca declarado. Y
+    `getStatusSync` entero va en try/catch → `call.reject` (una
+    excepción suelta dejaba el PluginCall colgado).
+  - **`isTunnelAlive` deadline acumulativo 12s**: `setSoTimeout` es
+    POR-READ — un zombi goteando bytes retenía la sonda ~8min (skip loop
+    hasta 258 reads) y con single-flight cegaba todas las rondas.
+  - **`disconnect()`** limpia campos de sesión (currentProtocol,
+    sessionExit*, tunnelFailStreak, lastError) — getStatus seguía
+    reportando protocolo/salida de la sesión muerta.
+  - **`disconnect(keepProxy)` → `holdDeadProxy()` completo**: si el plano
+    nunca se aplicó o el override persistido se perdió, WebView+
+    HttpURLConnection salían EN CLARO en la ventana battery-save.
+  - **Race hold↔clear en runnables posteados**: `postDeadProxyOverride`
+    re-verifica `proxyHeld` y los clear-runnables re-verifican
+    `!proxyHeld` al ejecutar (el orden de llegada a la cola main podía
+    dejar dead-override tras un clear o viceversa); `setStrictMode`
+    reconcile lee las condiciones bajo PROCESS_LOCK (un hold concurrente
+    podía escribir proxyHeld tras el check → clear nunca corría =
+    wedge permanente con strict=false).
+  - **Fast-path anti-leak** re-check `connected` dentro del runnable (un
+    disconnect entre resolve y ejecución reinstalaba el script
+    anti-WebRTC con WARP apagado); `installAntiLeak` antes de
+    `setProxyOverride` (el callback puede resolver "connected" antes de
+    que el script esté puesto → hueco de STUN leak).
+  - **Protocol-switch worker `catch (Throwable)`** — mismo criterio que
+    el connect worker (Error = connecting clavado + plano sin reconciliar
+    + silencio total).
+  - **directFetch**: validación+DNS movidas AL HILO PROPIO
+    (getAllByName en el bridge thread congelaba todas las llamadas
+    plugin); cookie jar **por origen** (`Map<origin,Map<name,val>>` —
+    el clear() único borraba las cookies del origen A cuando el salto B
+    fijaba las suyas = auth loop roto en cadenas multi-origen); Cookie
+    del caller se reenvía cuando el jar está vacío para ese origen (un
+    301 same-origin sin Set-Cookie perdía la sesión); setRequestProperty
+    Cookie en try/catch (Set-Cookie hostil con CR/LF = DoS);
+    `::ffff:` IPv4-mapped exige bytes 0-9 cero (IPv6 pública legítima
+    acabada en :ffff:c0a8:1 era falsamente rechazada).
+  - Compila `:octostream-cloud-proxy` — BUILD SUCCESSFUL.
 
 ## Releases de GitHub
 
