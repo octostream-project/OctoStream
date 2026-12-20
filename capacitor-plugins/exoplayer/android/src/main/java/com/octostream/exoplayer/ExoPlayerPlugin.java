@@ -297,6 +297,10 @@ public class ExoPlayerPlugin extends Plugin {
     private int channelIndex = -1;
     private String currentChannelName = "";   // título/nombre del canal en reproducción
     private String currentUrl = "";
+    // URL original del stream cuando currentUrl es la del relay loopback
+    // (127.0.0.1:port/relay?u=…) — Cast/DLNA no pueden alcanzar loopback del
+    // teléfono, necesitan la URL pública. null = currentUrl es casteable.
+    private String castUrl = null;
     private String epgNow = null;
     private String epgNext = null;
     // Explicit playback mode: live, vod, or youtube.
@@ -728,6 +732,9 @@ public class ExoPlayerPlugin extends Plugin {
                     boundToWarp = null;
                     openPlayer(relayUrl, "hls", false, null, new JSObject(), new JSObject(),
                             title, mode, null, -1, null, null, 0, 0, null, "", 0, 0, null, -1, null);
+                    // Tras openPlayer (su closePlayer interno resetea castUrl):
+                    // la URL real, no el loopback del relay.
+                    castUrl = url;
                 } finally {
                     relayKeepAlive = false;
                 }
@@ -851,7 +858,16 @@ public class ExoPlayerPlugin extends Plugin {
                 }
                 @android.webkit.JavascriptInterface
                 public void onPlaylistFound(String u) {
-                    mainHandler.post(() -> foundRaw.accept(u, "hls"));
+                    // El bridge es visible para TODOS los frames (iframes de
+                    // ads incluidos): validar como mínimo esquema http(s) y
+                    // descartar LAN/loopback/bait — foundRaw no pasa isVideoUrl.
+                    mainHandler.post(() -> {
+                        if (u == null) return;
+                        String l = u.toLowerCase(java.util.Locale.ROOT);
+                        if ((!l.startsWith("http://") && !l.startsWith("https://"))
+                                || isLanUrl(u) || isLoopbackUrl(u) || isBaitUrl(u)) return;
+                        foundRaw.accept(u, "hls");
+                    });
                 }
             }, "AndroidVideoResolver");
 
@@ -871,9 +887,12 @@ public class ExoPlayerPlugin extends Plugin {
                             Log.d(TAG, "Headless blocked ad nav: " + hostOf(u));
                             return true;
                         }
-                        boolean challenge = host.contains("recaptcha") || host.contains("hcaptcha")
-                            || host.contains("altcha") || host.contains("cloudflare")
-                            || host.contains("challenges.cloudflare") || host.contains("datadome");
+                        // Match por etiqueta de dominio, no substring:
+                        // "notchallenges.evil.com" o "cloudflare.bad.tld" no
+                        // deben colarse como challenge legítimo.
+                        boolean challenge = hostHasLabel(host, "recaptcha") || hostHasLabel(host, "hcaptcha")
+                            || hostHasLabel(host, "altcha") || hostHasLabel(host, "cloudflare")
+                            || hostHasLabel(host, "datadome");
                         // Rotación de mirrors: permitir si conserva el ID del embed
                         boolean sameEmbed = embedIdF.length() >= 4 && u.contains(embedIdF);
                         if (!challenge && !sameEmbed) {
@@ -1494,14 +1513,29 @@ public class ExoPlayerPlugin extends Plugin {
     // Hosts de challenges/captcha (turnstile, recaptcha…): NUNCA servir por
     // proxy ni inyectar — el challenge detecta cualquier manipulación del
     // documento y no emite el token (dembed/daddy lo exige para el media).
+    // Match por etiqueta de dominio ("foo.recaptcha.ej.com" sí, "notrecaptcha.com"
+    // y "recaptcha.evil.com" no): el contains() pelado dejaba pasar squats.
+    private static boolean hostHasLabel(String h, String label) {
+        if (h == null || label == null) return false;
+        if (h.equals(label) || h.endsWith("." + label)) return true;
+        return h.contains("." + label + ".") || h.startsWith(label + ".");
+    }
+
+    // Dominio exacto o subdominio de un dominio dado ("api.voe.sx" sí,
+    // "voe.sx.evil.com" no).
+    private static boolean hostIsOrSubdomainOf(String h, String domain) {
+        if (h == null || domain == null) return false;
+        return h.equals(domain) || h.endsWith("." + domain);
+    }
+
     private static boolean isChallengeHost(String u) {
         try {
             String h = android.net.Uri.parse(u).getHost();
             if (h == null) return false;
             h = h.toLowerCase();
-            return h.contains("challenges.cloudflare.com") || h.contains("recaptcha")
-                    || h.contains("hcaptcha.com") || h.contains("datadome")
-                    || h.contains("arkoselabs");
+            return hostIsOrSubdomainOf(h, "challenges.cloudflare.com")
+                    || hostHasLabel(h, "recaptcha") || hostIsOrSubdomainOf(h, "hcaptcha.com")
+                    || hostHasLabel(h, "datadome") || hostIsOrSubdomainOf(h, "arkoselabs.com");
         } catch (Exception e) { return false; }
     }
 
@@ -1540,6 +1574,10 @@ public class ExoPlayerPlugin extends Plugin {
         "<script>" + INJECTED_AUTOPLAY_BODY_JS + "</scr" + "ipt>";
 
     private WebResourceResponse serveInjectedDocument(String u, java.util.Map<String, String> reqHeaders) {
+        // La página embebida elige qué iframes cargar — sin este filtro un
+        // iframe a http://192.168.x.x/ se fetchea nativamente, se le quita la
+        // CSP y se le inyecta el autoplay JS (SSRF + ejecución inyectada).
+        if (isLanUrl(u) || isLoopbackUrl(u)) return null;
         java.net.HttpURLConnection conn = null;
         try {
             conn = (java.net.HttpURLConnection) new java.net.URL(u).openConnection();
@@ -1828,7 +1866,12 @@ public class ExoPlayerPlugin extends Plugin {
             java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
             byte[] buf = new byte[8192];
             int n;
-            while ((n = is.read(buf)) > 0) bos.write(buf, 0, n);
+            // Cap 2MB: estas páginas son HTML de resolución, nada legítimo
+            // supera eso — sin tope un servidor hostil agota la memoria.
+            while ((n = is.read(buf)) > 0) {
+                bos.write(buf, 0, n);
+                if (bos.size() > 2 * 1024 * 1024) { is.close(); return null; }
+            }
             is.close();
             return bos.toString("UTF-8");
         } catch (Exception e) {
@@ -1907,7 +1950,10 @@ public class ExoPlayerPlugin extends Plugin {
             java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
             byte[] buf = new byte[8192];
             int n;
-            while ((n = is.read(buf)) > 0) bos.write(buf, 0, n);
+            while ((n = is.read(buf)) > 0) {
+                bos.write(buf, 0, n);
+                if (bos.size() > 2 * 1024 * 1024) { is.close(); conn.disconnect(); return null; }
+            }
             is.close();
             conn.disconnect();
 
@@ -2081,7 +2127,10 @@ public class ExoPlayerPlugin extends Plugin {
             java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
             byte[] buf = new byte[8192];
             int n;
-            while ((n = is.read(buf)) > 0) bos.write(buf, 0, n);
+            while ((n = is.read(buf)) > 0) {
+                bos.write(buf, 0, n);
+                if (bos.size() > 2 * 1024 * 1024) { is.close(); conn.disconnect(); return null; }
+            }
             is.close();
             conn.disconnect();
 
@@ -2587,6 +2636,7 @@ public class ExoPlayerPlugin extends Plugin {
                                         openPlayer(relayUrl, "hls", false, null,
                                                 new JSObject(), new JSObject(), embedTitle, "live",
                                                 null, -1, null, null, 0, 0, null, "", 0, 0, null, -1, null);
+                                        castUrl = videoUrl; // no el loopback
                                     } finally {
                                         relayKeepAlive = false;
                                     }
@@ -2620,12 +2670,16 @@ public class ExoPlayerPlugin extends Plugin {
             }
 
             // El sniffer de respuestas reporta URLs sin extensión que ya
-            // sirvieron un playlist (#EXTM3U) — bypass de isVideoUrl.
+            // sirvieron un playlist (#EXTM3U) — bypass de isVideoUrl, pero el
+            // bridge es visible para todos los frames (ads incluidos): esquema
+            // http(s) obligatorio y nada de LAN/loopback/bait.
             @android.webkit.JavascriptInterface
             public void onPlaylistFound(String videoUrl) {
-                if (videoUrl != null && !videoUrl.isEmpty() && !resolved[0]) {
-                    resolveEmbedVideo(videoUrl, "hls");
-                }
+                if (videoUrl == null || videoUrl.isEmpty() || resolved[0]) return;
+                String l = videoUrl.toLowerCase(java.util.Locale.ROOT);
+                if ((!l.startsWith("http://") && !l.startsWith("https://"))
+                        || isLanUrl(videoUrl) || isLoopbackUrl(videoUrl) || isBaitUrl(videoUrl)) return;
+                resolveEmbedVideo(videoUrl, "hls");
             }
 
             // Modo playback: el helper inyectado avisa cuando un <video> de
@@ -2677,22 +2731,24 @@ public class ExoPlayerPlugin extends Plugin {
                 }
                 // Challenges anti-bot interactivos — el usuario debe poder
                 // verlos y resolverlos (captcha, Cloudflare Turnstile…).
-                if (h.contains("cloudflare") || h.contains("datadome")
-                    || h.contains("recaptcha") || h.contains("hcaptcha")
-                    || h.contains("altcha")) return true;
+                // Por etiqueta/dominio, no substring: "google.com.evil.com"
+                // y "notchallenges.evil.com" no pasan.
+                if (hostHasLabel(h, "cloudflare") || hostHasLabel(h, "datadome")
+                    || hostHasLabel(h, "recaptcha") || hostHasLabel(h, "hcaptcha")
+                    || hostHasLabel(h, "altcha")) return true;
                 // Allow known Voe/protection domains
-                if (h.contains("voe.sx")
-                    || h.contains("johnfullwonder.com")
-                    || h.contains("voe-unblock")
-                    || h.contains("voeunblock")
-                    || h.contains("morencius.com")
-                    || h.contains("eugenemakedraw")
-                    || h.contains("waaw.tv")
-                    || h.contains("waaw.to")
-                    || h.contains("wolfstream")
-                    || h.contains("google.com")
-                    || h.contains("gstatic.com")
-                    || h.contains("googleapis.com")) return true;
+                if (hostIsOrSubdomainOf(h, "voe.sx")
+                    || hostIsOrSubdomainOf(h, "johnfullwonder.com")
+                    || hostHasLabel(h, "voe-unblock")
+                    || hostHasLabel(h, "voeunblock")
+                    || hostIsOrSubdomainOf(h, "morencius.com")
+                    || hostHasLabel(h, "eugenemakedraw")
+                    || hostIsOrSubdomainOf(h, "waaw.tv")
+                    || hostIsOrSubdomainOf(h, "waaw.to")
+                    || hostHasLabel(h, "wolfstream")
+                    || hostIsOrSubdomainOf(h, "google.com")
+                    || hostIsOrSubdomainOf(h, "gstatic.com")
+                    || hostIsOrSubdomainOf(h, "googleapis.com")) return true;
                 // Allow same-domain as current embed page
                 try {
                     String curHost = android.net.Uri.parse(resolverWebView.getUrl()).getHost();
@@ -3424,17 +3480,28 @@ public class ExoPlayerPlugin extends Plugin {
             return;
         }
         final java.net.ServerSocket srv = relayServer;
+        // Pool acotado: un thread por conexión sin límite permitía un slowloris
+        // local (N sockets abiertos aguantando hasta el SoTimeout de 45s) que
+        // agotaba threads — el token no ayuda porque el coste es pre-auth.
+        final java.util.concurrent.ExecutorService relayPool =
+                java.util.concurrent.Executors.newFixedThreadPool(16);
         relayAcceptThread = new Thread(() -> {
             try {
                 while (!srv.isClosed()) {
                     final java.net.Socket sock = srv.accept();
-                    new Thread(() -> handleRelaySocket(sock), "relay-io").start();
+                    try {
+                        relayPool.execute(() -> handleRelaySocket(sock));
+                    } catch (java.util.concurrent.RejectedExecutionException ree) {
+                        try { sock.close(); } catch (Exception ignored) {}
+                    }
                 }
             } catch (Exception e) {
                 // Cierre normal (srv.close()) no es un fallo; cualquier otra
                 // causa mata el relay en silencio y el player se queda sin
                 // segmentos — que al menos quede en logcat.
                 if (!srv.isClosed()) Log.w(TAG, "relay accept loop died: " + e);
+            } finally {
+                relayPool.shutdownNow();
             }
         }, "embed-relay");
         relayAcceptThread.start();
@@ -3450,6 +3517,8 @@ public class ExoPlayerPlugin extends Plugin {
         s.setMediaPlaybackRequiresUserGesture(false);
         s.setUserAgentString("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+        s.setAllowFileAccess(false);
+        s.setAllowContentAccess(false);
 
         // Anti-leak: el documento relay corre en el origen del embed — mismo
         // blindaje WebRTC que el resto de WebViews.
@@ -3611,6 +3680,13 @@ public class ExoPlayerPlugin extends Plugin {
                     android.util.Base64.URL_SAFE | android.util.Base64.NO_WRAP
                             | android.util.Base64.NO_PADDING), "utf-8");
             if (!target.startsWith("http://") && !target.startsWith("https://")) {
+                sock.close();
+                return;
+            }
+            // SSRF: el playlist viene del proveedor y sus líneas se reescriben
+            // a /relay?u= — un playlist hostil podría apuntar targets a la LAN
+            // del dispositivo (router, sync-server 127.0.0.1, metadata cloud).
+            if (isLanUrl(target) || isLoopbackUrl(target)) {
                 sock.close();
                 return;
             }
@@ -5121,6 +5197,9 @@ public class ExoPlayerPlugin extends Plugin {
                 // Log only the message, not the full stack trace (avoids StackOverflow
                 // when the exception has a circular cause chain from PlayerView inflation)
                 Log.e(TAG, "Error opening player: " + e.getMessage());
+                // Un fallo a mitad de openPlayer (tras dialog.show() o
+                // player.build()) dejaba diálogo negro + estado parcial.
+                try { closePlayer(); } catch (Exception ignored) {}
                 call.reject("Failed to open player: " + e.getMessage());
             }
         };
@@ -5212,7 +5291,10 @@ public class ExoPlayerPlugin extends Plugin {
     @PluginMethod
     public void exportConfig(PluginCall call) {
         String content = call.getString("content", "{}");
-        String name = call.getString("filename", "octostream-backup.json");
+        // El filename va a DISPLAY_NAME/EXTRA_TITLE — separadores de path
+        // fuera por higiene (MediaStore los tolera, pero no hacen falta).
+        String name = call.getString("filename", "octostream-backup.json")
+                .replaceAll("[/\\\\]", "_");
         // API 29+: escritura directa en MediaStore.Downloads, SIN picker SAF.
         // El picker dejaba una ventana mortal: Android mata el proceso con
         // DocumentsUI en primer plano (poco RAM / "Don't keep activities") y
@@ -5578,7 +5660,14 @@ public class ExoPlayerPlugin extends Plugin {
     public void readTextFile(PluginCall call) {
         String uriStr = call.getString("uri", "");
         if (uriStr.isEmpty()) { call.reject("uri vacía"); return; }
-        try (java.io.InputStream in = getContext().getContentResolver().openInputStream(Uri.parse(uriStr));
+        // Solo URIs content:// de los pickers SAF: file:///data/data/… o rutas
+        // arbitrarias quedarían legibles desde el bridge JS.
+        Uri readUri = Uri.parse(uriStr);
+        if (!"content".equals(readUri.getScheme())) {
+            call.reject("solo URIs content:// de los pickers del sistema");
+            return;
+        }
+        try (java.io.InputStream in = getContext().getContentResolver().openInputStream(readUri);
              ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
             if (in == null) { call.reject("no se pudo abrir el archivo"); return; }
             byte[] buf = new byte[16384];
@@ -6180,6 +6269,12 @@ public class ExoPlayerPlugin extends Plugin {
         // Mantener la pantalla encendida durante la reproducción: sin el flag
         // el salvapantallas de Android TV salta encima del vídeo.
         dialog.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        // show() sobre una Activity muriendo lanza BadTokenException y fuga
+        // la ventana entera (decorView + playerView + listeners).
+        android.app.Activity act = getActivity();
+        if (act == null || act.isFinishing() || act.isDestroyed()) {
+            throw new IllegalStateException("Activity no disponible para mostrar el player");
+        }
         dialog.show();
         // Insets del sistema: la barra de navegación/gestos puede cubrir los
         // controles inferiores (y la status bar la topBar). Los guardamos y
@@ -6253,13 +6348,20 @@ public class ExoPlayerPlugin extends Plugin {
         String playbackUrl = url;
         // URLs loopback (relay local de embeds, servidores LAN): nunca por WARP —
         // el proxy intentaría resolver 127.0.0.1 en su extremo remoto.
-        lastSourceUsedWarp = shouldUseWarpProxy(url, direct, false);
+        // currentBypassVpn (petición explícita del JS) fuerza la ruta directa.
+        lastSourceUsedWarp = shouldUseWarpProxy(url, direct, currentBypassVpn);
         DataSource.Factory dataSourceFactory = buildStreamDataSourceFactory(
-                playbackUrl, headers, direct, false);
+                playbackUrl, headers, direct, currentBypassVpn);
 
         // Build DRM session manager if license URL is provided
         DrmSessionManager drmSessionManager = null;
         if (licenseUrl != null && !licenseUrl.isEmpty()) {
+            // La petición de licencia lleva credenciales Widevine: solo http(s).
+            String lScheme = null;
+            try { lScheme = Uri.parse(licenseUrl).getScheme(); } catch (Exception ignored) {}
+            if (lScheme == null || !(lScheme.equalsIgnoreCase("http") || lScheme.equalsIgnoreCase("https"))) {
+                throw new IllegalArgumentException("licenseUrl debe ser http(s)");
+            }
             try {
                 // EXACT match to TDT Spain APK (o.java lines 7241-7257):
                 // factory7.setDefaultRequestProperties(f26064b)  -- stream headers (empty for U7D)
@@ -6466,6 +6568,16 @@ public class ExoPlayerPlugin extends Plugin {
                 notifyListeners("playbackState", event);
             }
 
+            // Estados playing/paused para el JS: sin este evento el lado React
+            // nunca veía playing=true en Android (el toggle play/pause siempre
+            // llamaba resumePlayback y el watch-party reportaba paused).
+            @Override
+            public void onIsPlayingChanged(boolean isPlaying) {
+                JSObject event = new JSObject();
+                event.put("state", isPlaying ? "playing" : "paused");
+                notifyListeners("playbackState", event);
+            }
+
             // La pista de texto side-loaded puede registrarse después de
             // STATE_READY: seleccionarla cuando los tracks se actualicen.
             @Override
@@ -6529,8 +6641,14 @@ public class ExoPlayerPlugin extends Plugin {
                             lastSourceUsedWarp = false;
                         } catch (Exception ignored) {}
                     }
+                    // Guard de generación: si JS pide otro play() antes de que
+                    // dispare, este retry re-prepararía el stream nuevo (reset
+                    // de posición/parpadeo). Solo actúa si sigue siendo el
+                    // mismo playback.
+                    final long retryReqId = playRequestId.get();
                     mainHandler.postDelayed(() -> {
                         if (player == null || lastMediaSource == null) return;
+                        if (retryReqId != playRequestId.get()) return;
                         try {
                             player.setMediaSource(lastMediaSource);
                             player.prepare();
@@ -6548,7 +6666,9 @@ public class ExoPlayerPlugin extends Plugin {
                 // Cancel buffering timeout on error
                 cancelBufferingCheck();
                 dismissStreamLoading();
-                Log.e(TAG, "Player error", error);
+                // No volcar la excepción entera: su causa suele incluir el
+                // dataSpec.uri completo con tokens firmados (?token=…).
+                Log.e(TAG, "Player error: " + error.getErrorCodeName() + " code=" + error.errorCode);
                 JSObject event = new JSObject();
                 event.put("state", "error");
                 // Build a detailed message including HTTP status code if available
@@ -7676,6 +7796,14 @@ public class ExoPlayerPlugin extends Plugin {
             hideChannelList();
             return true;
         }
+        // El panel de episodios también captura el Back — sin este check una
+        // pulsación caía al doble-back-exit y el SEGUNDO Back cerraba el
+        // player entero con el panel encima (dispatchKeyEvent sí lo cubría;
+        // onBackPressed/gestos no).
+        if (isEpisodeListVisible()) {
+            hideEpisodeList();
+            return true;
+        }
         // Doble Back para salir: la primera pulsación avisa, la segunda
         // (dentro de BACK_EXIT_WINDOW_MS) cierra el player.
         if (now - backExitPressedAt > BACK_EXIT_WINDOW_MS) {
@@ -8318,6 +8446,10 @@ public class ExoPlayerPlugin extends Plugin {
         String next = channelFieldAt(idx, "next");
         epgNow = now;
         epgNext = next;
+        // La franja horaria también viaja con el zap — sin esto la barra de
+        // progreso y las etiquetas start/end mostraban la del canal anterior.
+        epgNowStart = channelLongFieldAt(idx, "start");
+        epgNowEnd = channelLongFieldAt(idx, "end");
         Log.i(TAG, "zapToIndex: idx=" + idx + " name=" + name + " now=" + now + " channels=" + liveChannels.length() + " immediate=" + immediate);
         updateControlsUi();
         // Al cambiar de canal, mostrar los controles para feedback visual.
@@ -8390,8 +8522,11 @@ public class ExoPlayerPlugin extends Plugin {
             String fallback = "start".equals(field) ? "nowPlayingStart" : "nowPlayingEnd";
             Object value = channel.opt(field);
             if (value == null || value.toString().isEmpty()) value = channel.opt(fallback);
-            if (value instanceof Number) return ((Number) value).longValue();
-            return Long.parseLong(String.valueOf(value));
+            long v = (value instanceof Number) ? ((Number) value).longValue()
+                    : Long.parseLong(String.valueOf(value));
+            // Epoch en ms (13 dígitos) disfrazado de epoch s: normalizar.
+            if (v > 1_000_000_000_000L) v /= 1000;
+            return v;
         } catch (Exception e) {
             return 0;
         }
@@ -8429,6 +8564,14 @@ public class ExoPlayerPlugin extends Plugin {
         Log.i(TAG, "setChannels: parsed channels=" + (channels == null ? "null" : channels.length()) + " idx=" + idx);
         mainHandler.post(() -> {
             Log.i(TAG, "setChannels: on main thread, channels=" + (channels == null ? "null" : channels.length()));
+            // Un zap debounced capturó el índice sobre la lista VIEJA — si
+            // dispara ahora, el channelZap apunta al canal equivocado de la
+            // lista nueva.
+            if (zapDebounceRunnable != null) {
+                mainHandler.removeCallbacks(zapDebounceRunnable);
+                zapDebounceRunnable = null;
+            }
+            pendingZapIndex = -1;
             liveChannels = channels;
             if (channels != null && channels.length() > 1 && !"youtube".equals(playerMode)) {
                 playerMode = "live";
@@ -8468,6 +8611,12 @@ public class ExoPlayerPlugin extends Plugin {
             } else if (channelListPanel != null && channelListContainer != null
                     && liveChannels != null && liveChannels.length() > 1) {
                 populateChannelList(getContext());
+            } else if (channelListPanel != null && channelListContainer != null
+                    && (liveChannels == null || liveChannels.length() <= 1)) {
+                // La lista se encogió a ≤1 canal: el panel conserva filas de
+                // la lista vieja cuyo click zappea a un índice sin sentido.
+                if (isChannelListVisible()) hideChannelList();
+                channelListContainer.removeAllViews();
             }
             // La lista llegó tarde (abierto desde Seguir viendo/Details):
             // crear ahora el detector de swipe — en móvil era el único camino
@@ -8509,6 +8658,11 @@ public class ExoPlayerPlugin extends Plugin {
                 } else if (episodeListContainer != null) {
                     populateEpisodeList(getContext());
                 }
+            } else if (episodeListContainer != null) {
+                // Lista vaciada: las filas viejas seguirían clickables y
+                // emitirían episodeSelected con índices de otra temporada.
+                if (isEpisodeListVisible()) hideEpisodeList();
+                episodeListContainer.removeAllViews();
             }
             call.resolve();
         });
@@ -8527,23 +8681,32 @@ public class ExoPlayerPlugin extends Plugin {
             call.reject("invalid url scheme: only http/https are allowed");
             return;
         }
+        final Boolean zapWarpBound = call.getBoolean("warpBound");
         mainHandler.post(() -> {
             try {
+                // El player pudo cerrarse entre el check del bridge y este
+                // runnable (closePlayer corre en el mismo hilo).
+                if (player == null) { call.reject("player not active"); return; }
                 currentUrl = url != null ? url : "";
                 String streamType = call.getString("streamType", "hls");
                 boolean direct = call.getBoolean("direct", false);
-        boolean bypassVpn = call.getBoolean("bypassVpn", false);
+                boolean bypassVpn = call.getBoolean("bypassVpn", false);
                 String title = call.getString("title", "");
                 int idx = call.getInt("channelIndex", channelIndex);
                 String now = call.getString("epgNow", null);
                 String next = call.getString("epgNext", null);
-                epgNowStart = call.getDouble("epgStart", 0.0).longValue();
-                epgNowEnd = call.getDouble("epgEnd", 0.0).longValue();
+                Double epS = call.getDouble("epgStart");
+                Double epE = call.getDouble("epgEnd");
+                if (epS != null) epgNowStart = epS.longValue();
+                if (epE != null) epgNowEnd = epE.longValue();
                 JSONObject headersJson = call.getObject("headers", new JSObject());
-                if (idx >= 0) channelIndex = idx;
+                if (idx >= 0 && liveChannels != null && idx < liveChannels.length()) channelIndex = idx;
                 if (title != null && !title.isEmpty()) currentChannelName = title;
                 epgNow = now;
                 epgNext = next;
+                // La vinculación a la IP del túnel del canal ANTERIOR no vale
+                // para el nuevo (Fastream y cía. firman por IP): refrescarla.
+                if (zapWarpBound != null) boundToWarp = zapWarpBound;
 
                 // Reuse the same routing policy as initial playback. The old
                 // implementation always used DefaultHttpDataSource here, so a
@@ -8553,8 +8716,8 @@ public class ExoPlayerPlugin extends Plugin {
                 currentDirect = direct;
                 currentBypassVpn = bypassVpn;
                 currentHeaders = headers;
-                lastSourceUsedWarp = shouldUseWarpProxy(url, direct, false);
-                DataSource.Factory dsFactory = buildStreamDataSourceFactory(url, headers, direct, false);
+                lastSourceUsedWarp = shouldUseWarpProxy(url, direct, bypassVpn);
+                DataSource.Factory dsFactory = buildStreamDataSourceFactory(url, headers, direct, bypassVpn);
                 // Al hacer zapping el subtítulo externo ya no aplica.
                 externalSubUrl = null;
                 externalSubMime = null;
@@ -8630,12 +8793,16 @@ public class ExoPlayerPlugin extends Plugin {
         }
         String type = call.getString("streamType", "hls");
         boolean direct = call.getBoolean("direct", false);
+        // bypassVpn es la misma ruta que direct (NO_PROXY) — antes se parseaba
+        // y se descartaba, y el mini salía por el proxy aunque el stream lo
+        // prohibiera.
         boolean bypassVpn = call.getBoolean("bypassVpn", false);
         Map<String, String> headers = parseHeaders(call.getObject("headers", new JSObject()));
         String title = call.getString("title", "");
+        final boolean pipDirect = direct || bypassVpn;
         mainHandler.post(() -> {
             try {
-                showPip(url, type, headers, direct, title);
+                showPip(url, type, headers, pipDirect, title);
                 call.resolve(new JSObject().put("status", "pip"));
             } catch (Exception e) {
                 call.reject("playPip failed: " + e.getMessage());
@@ -8802,13 +8969,15 @@ public class ExoPlayerPlugin extends Plugin {
         boolean loopback = isLoopbackUrl(url) || isLanUrl(url);
         String ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
         if (!loopback) {
-            String[] parts = warpProxy.split(":", 2);
+            // getHttpProxyAddr() devuelve null con el túnel caído — split()
+            // NPEaba y el PiP moría en silencio. Null → ruta directa.
+            String[] parts = warpProxy != null ? warpProxy.split(":", 2) : null;
             OkHttpClient.Builder clientBuilder = new OkHttpClient.Builder()
                     .connectTimeout(15, TimeUnit.SECONDS)
                     .readTimeout(30, TimeUnit.SECONDS)
                     .followRedirects(true)
                     .followSslRedirects(true);
-            if (direct) {
+            if (direct || parts == null || parts.length < 2) {
                 clientBuilder.proxy(java.net.Proxy.NO_PROXY);
             } else {
                 clientBuilder.proxy(new java.net.Proxy(
@@ -8831,9 +9000,14 @@ public class ExoPlayerPlugin extends Plugin {
 
     private void attachPipToBestParent() {
         if (pipLayout == null) return;
+        // getActivity() puede ser null desde closePlayer()/handleOnDestroy —
+        // NPE en onDestroy = crash.
+        android.app.Activity a = getActivity();
         ViewGroup parent = (dialog != null && dialog.isShowing() && rootLayoutRef != null)
                 ? rootLayoutRef
-                : (ViewGroup) getActivity().getWindow().getDecorView();
+                : (a != null && a.getWindow() != null
+                    ? (ViewGroup) a.getWindow().getDecorView() : null);
+        if (parent == null) return;
         if (pipLayout.getParent() == parent) return;
         if (pipLayout.getParent() != null) {
             ((ViewGroup) pipLayout.getParent()).removeView(pipLayout);
@@ -8983,11 +9157,13 @@ public class ExoPlayerPlugin extends Plugin {
         String mUrl = currentUrl, mType = currentStreamType, mTitle = currentChannelName;
         Map<String, String> mHeaders = currentHeaders;
         boolean mDirect = currentDirect;
+        boolean mBypass = currentBypassVpn;
 
         currentUrl = pipUrl;
         currentStreamType = pipType;
         currentHeaders = pipHeaders;
         currentDirect = pipDirect;
+        currentBypassVpn = false; // ya plegado en pipDirect al hacer swap
         currentChannelName = pipTitle;
         try {
             DataSource.Factory dsf = makePipDsFactory(currentUrl, currentHeaders, currentDirect);
@@ -9009,7 +9185,7 @@ public class ExoPlayerPlugin extends Plugin {
         pipUrl = mUrl;
         pipType = mType;
         pipHeaders = mHeaders;
-        pipDirect = mDirect;
+        pipDirect = mDirect || mBypass; // bypass del main sobrevive al swap
         pipTitle = mTitle;
         try {
             DataSource.Factory dsf2 = makePipDsFactory(pipUrl, pipHeaders, pipDirect);
@@ -9025,7 +9201,8 @@ public class ExoPlayerPlugin extends Plugin {
         if (player == null || currentUrl == null || currentUrl.isEmpty()) return;
         // El stream actual pasa al mini con audio; el diálogo se cierra y el
         // usuario navega para abrir otro vídeo que saldrá muteado.
-        showPip(currentUrl, currentStreamType, currentHeaders, currentDirect, currentChannelName);
+        showPip(currentUrl, currentStreamType, currentHeaders,
+                currentDirect || currentBypassVpn, currentChannelName);
         closePlayer();
         attachPipToBestParent();
     }
@@ -11609,16 +11786,19 @@ public class ExoPlayerPlugin extends Plugin {
                 Log.w(TAG, "loadMediaOnCast: RemoteMediaClient null");
                 return;
             }
+            // Con relay loopback, castear la URL pública (el Chromecast no
+            // puede alcanzar el 127.0.0.1 del teléfono).
+            String mediaUrl = castUrl != null ? castUrl : currentUrl;
             String contentType = "application/vnd.apple.mpegurl"; // HLS por defecto
-            if (currentUrl.contains(".mp4")) contentType = "video/mp4";
-            else if (currentUrl.contains(".dash") || currentUrl.contains(".mpd")) contentType = "application/dash+xml";
+            if (mediaUrl.contains(".mp4")) contentType = "video/mp4";
+            else if (mediaUrl.contains(".dash") || mediaUrl.contains(".mpd")) contentType = "application/dash+xml";
 
             MediaMetadata metadata = new MediaMetadata(MediaMetadata.MEDIA_TYPE_MOVIE);
             String title = playerTitleView != null ? playerTitleView.getText().toString() : "OctoStream";
             metadata.putString(MediaMetadata.KEY_TITLE, title);
 
             com.google.android.gms.cast.MediaInfo mediaInfo =
-                    new com.google.android.gms.cast.MediaInfo.Builder(currentUrl)
+                    new com.google.android.gms.cast.MediaInfo.Builder(mediaUrl)
                             .setContentType(contentType)
                             .setStreamType(com.google.android.gms.cast.MediaInfo.STREAM_TYPE_BUFFERED)
                             .setMetadata(metadata)
@@ -11627,7 +11807,7 @@ public class ExoPlayerPlugin extends Plugin {
             client.load(new com.google.android.gms.cast.MediaLoadRequestData.Builder()
                     .setMediaInfo(mediaInfo)
                     .build());
-            Log.i(TAG, "loadMediaOnCast: loaded host=" + hostOf(currentUrl));
+            Log.i(TAG, "loadMediaOnCast: loaded host=" + hostOf(mediaUrl));
         } catch (Exception e) {
             Log.e(TAG, "loadMediaOnCast error: " + e.getMessage());
         }
@@ -12303,9 +12483,18 @@ public class ExoPlayerPlugin extends Plugin {
     @PluginMethod
     public void seekTo(PluginCall call) {
         Double position = call.getDouble("position", 0.0);
+        // NaN*1000 → 0L (salto silencioso al inicio); Infinity → Long.MAX_VALUE.
+        if (position == null || position.isNaN() || position.isInfinite() || position < 0) {
+            call.reject("position inválida");
+            return;
+        }
+        final double pos = position;
         mainHandler.post(() -> {
             if (player != null) {
-                player.seekTo((long) (position * 1000));
+                long targetMs = (long) (pos * 1000);
+                long dur = player.getDuration();
+                if (dur > 0 && targetMs > dur) targetMs = dur;
+                player.seekTo(targetMs);
             }
             call.resolve();
         });
@@ -12314,11 +12503,22 @@ public class ExoPlayerPlugin extends Plugin {
     @PluginMethod
     public void setPlaybackRate(PluginCall call) {
         Double rate = call.getDouble("rate", 1.0);
+        // PlaybackParameters lanza IllegalArgumentException con speed<=0/NaN
+        // dentro del runnable → crash en el hilo UI y la promise JS colgada.
+        if (rate == null || rate.isNaN() || rate.isInfinite() || rate <= 0 || rate > 8) {
+            call.reject("rate inválido");
+            return;
+        }
+        final float r = rate.floatValue();
         mainHandler.post(() -> {
-            if (player != null) {
-                player.setPlaybackParameters(new PlaybackParameters(rate.floatValue()));
+            try {
+                if (player != null) {
+                    player.setPlaybackParameters(new PlaybackParameters(r));
+                }
+                call.resolve();
+            } catch (Exception e) {
+                call.reject("rate no aplicado: " + e.getMessage());
             }
-            call.resolve();
         });
     }
 
@@ -12360,6 +12560,7 @@ public class ExoPlayerPlugin extends Plugin {
         boostPercent = 100;
         subtitleOffsetUs = 0;
         currentUrl = "";
+        castUrl = null;
         // NO resetear channelIndex/liveChannels/currentChannelName/EPG aquí.
         // closePlayer() se llama dos veces dentro de openPlayer() (líneas 1645
         // y 1796) y resetear el estado del zap aquí hace que el segundo
@@ -12469,8 +12670,10 @@ public class ExoPlayerPlugin extends Plugin {
             playerView.setPlayer(null);
             playerView = null;
         }
-        if (dialog != null && dialog.isShowing()) {
-            dialog.dismiss();
+        if (dialog != null) {
+            // isShowing() false (sistema la ocultó, o nunca llegó a show):
+            // soltar la referencia igualmente — quedaba un Dialog stale.
+            try { dialog.dismiss(); } catch (Exception ignored) {}
             dialog = null;
         }
         // Si el mini-player PiP vivía dentro del diálogo, re-anclarlo al

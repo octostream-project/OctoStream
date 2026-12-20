@@ -2323,7 +2323,51 @@ alfaresolver*.py estan ofuscados en base64, usar los .py individuales).
   - **VideoPlayer**: timers de UI (cursor idle, badge copiado, rearmado de
     setPlayerOpen) se limpian al desmontar.
   - 395/395 tests + build OK.
-
+- Auditoría del plugin nativo ExoPlayer dic/2026 (5 agentes sobre
+  `capacitor-plugins/exoplayer`: núcleo de reproducción, WebView embed +
+  resolvers + relay, UI/zapping, PiP/Cast/DLNA/AI-audio y contrato
+  JS↔nativo; todo revisado a mano):
+  - **HIGH `bypassVpn` muerto end-to-end**: se parseaba en play/playPip/
+    switchChannel y se guardaba en `currentBypassVpn` pero NUNCA llegaba a
+    `shouldUseWarpProxy`/`buildStreamDataSourceFactory` (forceBypassProxy
+    iba `false` hardcodeado) → streams que prohibían proxy salían por WARP.
+    Cableado en los tres paths; en PiP colapsa a `direct` (NO_PROXY) y
+    sobrevive al swap PiP↔main.
+  - **SSRF bridge `onPlaylistFound`**: llamable por cualquier iframe (ads
+    incluidos) — ahora exige http(s) y descarta LAN/loopback/bait antes de
+    `foundRaw`/`resolveEmbedVideo`. `serveInjectedDocument` fetcheada
+    nativamente cualquier documento "playerish" (incluida la LAN) → filtro
+    LAN/loopback. Rewrites `/relay?u=` filtran targets LAN/loopback (un
+    playlist hostil apuntaba al router/sync-server).
+  - **Relay 127.0.0.1**: thread-per-socket sin límite → pool acotado de 16
+    (slowloris local pre-auth); body caps 2MB en los read loops nativos.
+  - **Host checks por substring**: `isChallengeHost`/`isAllowedTopUrl` y la
+    whitelist de resolvers pasaban con `google.com.evil.com` o
+    `notcloudflare.evil.com` → helpers `hostHasLabel`/`hostIsOrSubdomainOf`.
+  - **`playing`/`paused` nunca emitidos**: JS los espera en playbackState —
+    `playing` quedaba `false` siempre en Android (toggle pause roto, watch
+    party reportaba paused). Emitidos desde `onIsPlayingChanged`.
+  - **Cast con URL loopback**: con relay, `loadMediaOnCast` enviaba
+    `127.0.0.1:port/relay` inalcanzable para el Chromecast → campo `castUrl`
+    con la URL pública (se fija tras openPlayer, que la resetea vía
+    closePlayer interno).
+  - `readTextFile` solo acepta `content://` de pickers SAF (file:// leía
+    `/data/data/…` arbitrario); `exportConfig` sanea `/` `\` del filename;
+    `switchChannel` guard `player==null` en el runnable + bounds del
+    channelIndex + epgStart/epgEnd null-safe + `warpBound` se refresca por
+    zap (la firma-IP del canal anterior no vale); zap debounced de la lista
+    vieja cancelado en setChannels; paneles de canales/episodios se vacían
+    cuando la lista encoge (clicks a índices sin sentido); retry
+    "behind-live" con guard de generación `playRequestId`; seekTo NaN/
+    negativo rechazado y cap a duración; setPlaybackRate ≤0/NaN/>8
+    rechazado (crash en UI thread); closePlayer nullea `dialog` aunque no
+    esté showing (referencia stale); openPlayer aborta si la Activity muere
+    (BadToken + fuga de ventana); makePipDsFactory NPE con warpProxy null;
+    attachPipToBestParent NPE en onDestroy; logs sin excepción completa
+    (dataSpec.uri con tokens firmados); licenseUrl solo http(s).
+  - `error.errorCodeName` → `getErrorCodeName()` (compile error).
+  - `./gradlew :octostream-exo-player:compileDebugJavaWithJavac` OK +
+    395/395 tests.
 - A petición del usuario (dic/2026) se borraron TODAS las releases anteriores a
   v2.13 — el repo solo conserva la última. No asumir que existen assets de
   versiones viejas ni enlaces de descarga históricos.
