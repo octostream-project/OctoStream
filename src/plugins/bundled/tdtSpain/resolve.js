@@ -288,11 +288,11 @@ export async function resolveLiveStream(ch, cache, signal) {
   }
   if (st === 'youtube') {
     try {
-      let videoUrl = url
-      // URLs de canal en directo (@handle/live, /channel/…/live) no son un
-      // videoId: NewPipe las rechaza. La app oficial saca el vídeo actual de
-      // la página con patronlive ("videoId":"xxx") — mismo patrón aquí.
-      if (!/(?:watch\?v=|youtu\.be\/|embed\/|shorts\/)[a-zA-Z0-9_-]{6,}/.test(url)) {
+      // Primero la URL tal cual por el extractor (NewPipe/yt-dlp resuelven
+      // @handle/live y /live/{id} directamente) — evita el scrape a
+      // youtube.com. Solo si rechaza, extraer el videoId de la página.
+      let r = await resolveYouTubeStream(url, { signal })
+      if (!r?.url && !/(?:watch\?v=|youtu\.be\/|embed\/|shorts\/|live\/)[a-zA-Z0-9_-]{6,}/.test(url)) {
         // ucbcb=1 salta el intersticial de consentimiento GDPR ("Antes de ir
         // a YouTube") que YouTube sirve a IPs sin cookies — con él la página
         // real trae el videoId del directo actual.
@@ -300,9 +300,8 @@ export async function resolveLiveStream(ch, cache, signal) {
         const html = await fetchText(liveUrl, { 'User-Agent': UA }, signal)
         const vid = html?.match(/"videoId"\s*:\s*"([a-zA-Z0-9_-]{11})"/)?.[1]
           || html?.match(/[?&]v=([a-zA-Z0-9_-]{11})/)?.[1]
-        if (vid) videoUrl = `https://www.youtube.com/watch?v=${vid}`
+        if (vid) r = await resolveYouTubeStream(`https://www.youtube.com/watch?v=${vid}`, { signal })
       }
-      const r = await resolveYouTubeStream(videoUrl, { signal })
       if (r?.url) {
         return { url: r.url, streamType: r.streamType || 'hls', quality: r.quality || 'LIVE', subtitles: r.subtitles }
       }

@@ -55,16 +55,10 @@ export async function safeFetchText(url, headers = {}, signal) {
 
 /**
  * Race a promise against a timeout.
+ * Implementación única en src/utils/timeout.js — re-exportada aquí para no
+ * romper a los ~40 consumidores del plugin.
  */
-export function withTimeout(promise, ms, message = 'Operation timed out') {
-  let timer
-  return Promise.race([
-    promise,
-    new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new Error(message)), ms)
-    }),
-  ]).finally(() => clearTimeout(timer))
-}
+export { withTimeout } from '../utils/timeout.js'
 
 /**
  * Like withTimeout but actually cancels the work: `fn` receives an

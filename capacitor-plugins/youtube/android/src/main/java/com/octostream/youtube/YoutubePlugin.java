@@ -31,17 +31,26 @@ public class YoutubePlugin extends Plugin {
 
     private static final String TAG = "YoutubePlugin";
     private static final AtomicReference<YoutubeDownloader> downloader = new AtomicReference<>();
+    // Pool acotado para las llamadas a NewPipe (fetch de red): antes un
+    // `new Thread()` por llamada — un usuario spameando búsquedas abría N
+    // sockets concurrentes.
+    private static final java.util.concurrent.ExecutorService executor =
+            java.util.concurrent.Executors.newFixedThreadPool(4);
 
     private static synchronized YoutubeDownloader getDownloader() {
         if (downloader.get() == null) {
             downloader.set(new YoutubeDownloader());
             try {
                 NewPipe.init(downloader.get());
-                // Accept YouTube consent to get mixes and all results in EU countries
-                YoutubeParsingHelper.setConsentAccepted(true);
             } catch (Exception e) {
                 android.util.Log.w(TAG, "NewPipe init failed (may already be initialized)", e);
             }
+            // Fuera del try de init: si NewPipe.init lanza (ya inicializado
+            // por otro componente) el consent debe aplicarse igualmente —
+            // sin él los mixes/resultados fallan en la UE.
+            try {
+                YoutubeParsingHelper.setConsentAccepted(true);
+            } catch (Exception ignored) {}
         }
         return downloader.get();
     }
@@ -55,7 +64,7 @@ public class YoutubePlugin extends Plugin {
         }
 
         // Run on background thread to avoid blocking UI
-        new Thread(() -> {
+        executor.execute(() -> {
             try {
                 // Ensure NewPipe is initialized with our OkHttp downloader
                 getDownloader();
@@ -95,7 +104,8 @@ public class YoutubePlugin extends Plugin {
                         streamObj.put("url", vs.getContent());
                         streamObj.put("mimeType", vs.getFormat() != null ? vs.getFormat().getMimeType() : "video/mp4");
                         streamObj.put("quality", vs.getResolution() != null ? vs.getResolution() : "");
-                        streamObj.put("format", vs.isUrl() ? "mp4" : "mp4");
+                        streamObj.put("format", vs.getFormat() != null && vs.getFormat().getSuffix() != null
+                                ? vs.getFormat().getSuffix() : "mp4");
                         streamsArray.put(streamObj);
                     }
                 }
@@ -107,7 +117,8 @@ public class YoutubePlugin extends Plugin {
                         streamObj.put("url", vs.getContent());
                         streamObj.put("mimeType", vs.getFormat() != null ? vs.getFormat().getMimeType() : "video/webm");
                         streamObj.put("quality", vs.getResolution() != null ? vs.getResolution() : "");
-                        streamObj.put("format", vs.isUrl() ? "mp4" : "mp4");
+                        streamObj.put("format", vs.getFormat() != null && vs.getFormat().getSuffix() != null
+                                ? vs.getFormat().getSuffix() : "mp4");
                         streamsArray.put(streamObj);
                     }
                 }
@@ -166,11 +177,15 @@ public class YoutubePlugin extends Plugin {
                         + subsArray.length() + " subs, dash=" + result.has("dashUrl") + ", title=" + title);
                 call.resolve(result);
 
-            } catch (Exception e) {
+            // Throwable: un Error (OOM leyendo el body, fallo de init
+            // estático de NewPipe) mataba el thread sin resolve/reject —
+            // la promise JS quedaba colgada para siempre.
+            } catch (Throwable e) {
+                if (e instanceof InterruptedException) Thread.currentThread().interrupt();
                 android.util.Log.e(TAG, "Failed to resolve YouTube URL: " + url, e);
-                call.reject("Failed to resolve: " + e.getMessage(), e);
+                call.reject("Failed to resolve: " + e.getMessage());
             }
-        }).start();
+        });
     }
 
     // Devuelve la URL de la imagen más cercana a la altura objetivo.
@@ -189,11 +204,11 @@ public class YoutubePlugin extends Plugin {
     // Devuelve la URL de la imagen de mayor resolución de la lista.
     private static String bestImageUrl(java.util.List<org.schabi.newpipe.extractor.Image> images) {
         if (images == null || images.isEmpty()) return "";
-        org.schabi.newpipe.extractor.Image best = images.get(0);
+        org.schabi.newpipe.extractor.Image best = null;
         for (org.schabi.newpipe.extractor.Image img : images) {
-            if (img != null && img.getHeight() > best.getHeight()) best = img;
+            if (img != null && (best == null || img.getHeight() > best.getHeight())) best = img;
         }
-        return best.getUrl() != null ? best.getUrl() : "";
+        return best != null && best.getUrl() != null ? best.getUrl() : "";
     }
 
     // ---------- Pagination helpers ----------
@@ -251,9 +266,26 @@ public class YoutubePlugin extends Plugin {
             if (bodyB64 != null && !bodyB64.isEmpty()) {
                 body = android.util.Base64.decode(bodyB64, android.util.Base64.DEFAULT);
             }
+            // SSRF: url/body/cookies vienen del JS y getPage() hace POST a
+            // page.getUrl() tal cual — un nextPage con url a un host interno
+            // haría que el proceso Android posteara el body a cualquier lado
+            // (y el Downloader sigue redirects). Solo dominios YouTube/Google.
+            if (url != null && !isYoutubePageUrl(url)) return null;
             return new org.schabi.newpipe.extractor.Page(url, id, ids, cookies, body);
         } catch (Exception e) {
             return null;
+        }
+    }
+
+    // La URL de continuación solo puede apuntar a dominios de YouTube.
+    private static boolean isYoutubePageUrl(String url) {
+        try {
+            String host = new java.net.URL(url).getHost().toLowerCase(java.util.Locale.ROOT);
+            return host.equals("youtube.com") || host.endsWith(".youtube.com")
+                    || host.equals("googleapis.com") || host.endsWith(".googleapis.com")
+                    || host.equals("youtube-nocookie.com") || host.endsWith(".youtube-nocookie.com");
+        } catch (Exception e) {
+            return false;
         }
     }
 
@@ -305,7 +337,7 @@ public class YoutubePlugin extends Plugin {
             return;
         }
 
-        new Thread(() -> {
+        executor.execute(() -> {
             try {
                 getDownloader();
 
@@ -323,11 +355,12 @@ public class YoutubePlugin extends Plugin {
                 android.util.Log.i(TAG, "Search \"" + query + "\" → items=" + ((org.json.JSONArray) result.get("items")).length() + " hasNext=" + result.optBoolean("hasNextPage"));
                 call.resolve(result);
 
-            } catch (Exception e) {
+            } catch (Throwable e) {
+                if (e instanceof InterruptedException) Thread.currentThread().interrupt();
                 android.util.Log.e(TAG, "Search failed: " + query, e);
-                call.reject("Search failed: " + e.getMessage(), e);
+                call.reject("Search failed: " + e.getMessage());
             }
-        }).start();
+        });
     }
 
     @PluginMethod
@@ -339,7 +372,7 @@ public class YoutubePlugin extends Plugin {
             return;
         }
 
-        new Thread(() -> {
+        executor.execute(() -> {
             try {
                 getDownloader();
 
@@ -360,11 +393,12 @@ public class YoutubePlugin extends Plugin {
                 android.util.Log.i(TAG, "SearchMore \"" + query + "\" → items=" + ((org.json.JSONArray) result.get("items")).length() + " hasNext=" + result.optBoolean("hasNextPage"));
                 call.resolve(result);
 
-            } catch (Exception e) {
+            } catch (Throwable e) {
+                if (e instanceof InterruptedException) Thread.currentThread().interrupt();
                 android.util.Log.e(TAG, "SearchMore failed: " + query, e);
-                call.reject("SearchMore failed: " + e.getMessage(), e);
+                call.reject("SearchMore failed: " + e.getMessage());
             }
-        }).start();
+        });
     }
 
     @PluginMethod
@@ -375,7 +409,7 @@ public class YoutubePlugin extends Plugin {
             return;
         }
 
-        new Thread(() -> {
+        executor.execute(() -> {
             try {
                 getDownloader();
 
@@ -394,11 +428,12 @@ public class YoutubePlugin extends Plugin {
                 android.util.Log.i(TAG, "Suggest \"" + query + "\" → " + suggestionsArray.length() + " suggestions");
                 call.resolve(result);
 
-            } catch (Exception e) {
+            } catch (Throwable e) {
+                if (e instanceof InterruptedException) Thread.currentThread().interrupt();
                 android.util.Log.e(TAG, "Suggest failed: " + query, e);
-                call.reject("Suggest failed: " + e.getMessage(), e);
+                call.reject("Suggest failed: " + e.getMessage());
             }
-        }).start();
+        });
     }
 
     @PluginMethod
@@ -410,7 +445,7 @@ public class YoutubePlugin extends Plugin {
             return;
         }
 
-        new Thread(() -> {
+        executor.execute(() -> {
             try {
                 getDownloader();
 
@@ -444,11 +479,12 @@ public class YoutubePlugin extends Plugin {
                 result.put("avatarUrl", avatarUrl);
 
                 call.resolve(result);
-            } catch (Exception e) {
+            } catch (Throwable e) {
+                if (e instanceof InterruptedException) Thread.currentThread().interrupt();
                 android.util.Log.e(TAG, "getChannelInfo failed: " + (channelUrl != null ? channelUrl : channelId), e);
-                call.reject("getChannelInfo failed: " + e.getMessage(), e);
+                call.reject("getChannelInfo failed: " + e.getMessage());
             }
-        }).start();
+        });
     }
 
     @PluginMethod
@@ -460,7 +496,7 @@ public class YoutubePlugin extends Plugin {
             return;
         }
 
-        new Thread(() -> {
+        executor.execute(() -> {
             try {
                 getDownloader();
 
@@ -567,10 +603,11 @@ public class YoutubePlugin extends Plugin {
                 android.util.Log.i(TAG, "getChannel: " + extractor.getName() + " → " + itemsArray.length() + " videos");
                 call.resolve(result);
 
-            } catch (Exception e) {
+            } catch (Throwable e) {
+                if (e instanceof InterruptedException) Thread.currentThread().interrupt();
                 android.util.Log.e(TAG, "getChannel failed: " + (channelUrl != null ? channelUrl : channelId), e);
-                call.reject("getChannel failed: " + e.getMessage(), e);
+                call.reject("getChannel failed: " + e.getMessage());
             }
-        }).start();
+        });
     }
 }

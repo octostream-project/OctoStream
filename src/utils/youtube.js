@@ -1,12 +1,13 @@
 import { isAndroidNative, isElectron } from './platform.js'
+import { withTimeout } from './timeout.js'
 
 let youtubePlugin = null
 
 // Extrae el videoId de YouTube para deduplicar directos repetidos.
-// Acepta watch?v=, /embed/, youtu.be/ y devuelve null si no encaja.
+// Acepta watch?v=, /embed/, /live/, youtu.be/, /shorts/ y devuelve null si no encaja.
 export function youtubeVideoId(url) {
   if (!url || typeof url !== 'string') return null
-  const m = url.match(/(?:watch\?v=|embed\/|youtu\.be\/|shorts\/)([a-zA-Z0-9_-]{6,})/)
+  const m = url.match(/(?:watch\?v=|embed\/|youtu\.be\/|shorts\/|live\/)([a-zA-Z0-9_-]{6,})/)
   return m ? m[1] : url
 }
 
@@ -17,6 +18,9 @@ export function dedupeYouTubeItems(items) {
   for (const it of items) {
     const id = youtubeVideoId(it?.url)
     if (!id) continue
+    // El fallback devuelve la URL cruda: un item canal/playlist/shelf pasaría
+    // el dedupe y luego fallaría al resolver (click → "no se pudo").
+    if (/^https?:\/\//.test(id) && !/(?:watch\?v=|embed\/|youtu\.be\/|shorts\/|live\/)/.test(id)) continue
     if (seen.has(id)) continue
     seen.add(id)
     out.push(it)
@@ -57,9 +61,9 @@ async function resolveYouTube(url) {
   const wrapper = await getPlugin()
   if (!wrapper) return null
 
-  // Normalize URL: convert /embed/ to /watch?v= (NewPipeExtractor handles both, but watch is safer)
+  // Normalize URL: convert /embed//live/ to /watch?v= (NewPipeExtractor handles both, but watch is safer)
   let normalizedUrl = url
-  const embedMatch = url.match(/youtube\.com\/embed\/([a-zA-Z0-9_-]+)/)
+  const embedMatch = url.match(/youtube(?:-nocookie)?\.com\/(?:embed|live)\/([a-zA-Z0-9_-]+)/)
   if (embedMatch) {
     normalizedUrl = `https://www.youtube.com/watch?v=${embedMatch[1]}`
   } else if (url.includes('youtu.be/')) {
@@ -71,7 +75,9 @@ async function resolveYouTube(url) {
 
   try {
     console.log('[YouTube] Resolving:', normalizedUrl)
-    const result = await wrapper.impl.resolve({ url: normalizedUrl })
+    // Timeout: una llamada nativa/yt-dlp colgada dejaba la promise (y el
+    // spinner + playBusyRef de la página) sin resolver para siempre.
+    const result = await withTimeout(wrapper.impl.resolve({ url: normalizedUrl }), 45000, 'resolve timeout')
     console.log(`[YouTube] Resolved: ${result.title} → ${result.streams?.length || 0} streams`)
     return result
   } catch (e) {
@@ -89,7 +95,7 @@ const inflight = new Map()    // videoId → Promise (dedup prefetch vs click)
 const STREAM_CACHE_TTL_MS = 15 * 60 * 1000
 
 function ytVideoId(url) {
-  const m = String(url || '').match(/(?:watch\?v=|embed\/|youtu\.be\/|shorts\/)([a-zA-Z0-9_-]{6,})/)
+  const m = String(url || '').match(/(?:watch\?v=|embed\/|youtu\.be\/|shorts\/|live\/)([a-zA-Z0-9_-]{6,})/)
   return m ? m[1] : null
 }
 
@@ -153,9 +159,14 @@ export async function resolveYouTubeStream(url, { force = false } = {}) {
     }
     if (!result.streams || result.streams.length === 0) return null
 
-    // Prefer mp4 progressive streams (muxed audio+video)
-    const mp4Streams = result.streams.filter(s => s.mimeType?.includes('mp4'))
-    const bestStream = (mp4Streams.length > 0 ? mp4Streams : result.streams)[0]
+    // Prefer mp4 progressive streams (muxed audio+video), de MAYOR a menor
+    // calidad: streams[0] confiaba en el orden del extractor y podía ser
+    // 144p — o un audio-only si no hay mp4 en absoluto.
+    const heightOf = s => parseInt(String(s?.quality || '').match(/\d{3,4}/)?.[0] || '0', 10)
+    const videoStreams = result.streams.filter(s => !/audio/i.test(s?.mimeType || ''))
+    const mp4Streams = videoStreams.filter(s => s.mimeType?.includes('mp4'))
+    const pool = mp4Streams.length > 0 ? mp4Streams : (videoStreams.length > 0 ? videoStreams : result.streams)
+    const bestStream = [...pool].sort((a, b) => heightOf(b) - heightOf(a))[0]
 
     return {
       url: bestStream.url,
@@ -194,8 +205,8 @@ export async function searchYouTubeFull(query, nextPage = null) {
 
   try {
     const result = nextPage
-      ? await wrapper.impl.searchMore({ query, nextPage })
-      : await wrapper.impl.search({ query })
+      ? await withTimeout(wrapper.impl.searchMore({ query, nextPage }), 45000, 'searchMore timeout')
+      : await withTimeout(wrapper.impl.search({ query }), 45000, 'search timeout')
     console.log(`[YouTube] Search returned ${result.items?.length || 0} results, hasNext=${!!result.nextPage}`)
     return { items: result.items || [], nextPage: result.nextPage || null, error: null }
   } catch (e) {
@@ -215,7 +226,7 @@ export async function getChannelInfo(url) {
   if (!wrapper) return null
 
   try {
-    const result = await wrapper.impl.getChannel({ url })
+    const result = await withTimeout(wrapper.impl.getChannel({ url }), 45000, 'getChannel timeout')
     return result || null
   } catch (e) {
     console.warn('[YouTube] getChannel failed:', e?.message)
@@ -233,7 +244,7 @@ export async function suggestYouTube(query) {
   if (!wrapper) return null
 
   try {
-    const result = await wrapper.impl.suggest({ query })
+    const result = await withTimeout(wrapper.impl.suggest({ query }), 15000, 'suggest timeout')
     return result.suggestions || []
   } catch (e) {
     console.warn('[YouTube] Suggest failed:', e?.message)
