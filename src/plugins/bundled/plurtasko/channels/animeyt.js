@@ -80,7 +80,7 @@ export const animeyt = {
       const isMovie = /pel.cula|^pe$/i.test(m[4].trim()) || /class="tp pe"/i.test(m[0])
       items.push({
         id: `animeyt:${url}`,
-        type: isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.SERIES,
+        type: isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.ANIME,
         name: title,
         title,
         poster: m[2] || null,

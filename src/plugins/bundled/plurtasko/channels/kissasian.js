@@ -63,7 +63,8 @@ export const kissasian = {
   host: HOST,
   catalogs: [
     { id: 'kissasian-popular', name: 'KissAsian: Populares', type: CONTENT_TYPES.DORAMA },
-    { id: 'kissasian-movies', name: 'KissAsian: Películas', type: CONTENT_TYPES.MOVIE },
+    // 'kissasian-movies' eliminado (sonda dic/2026): las fichas /movie/
+    // no llevan player_embed → todas las películas emiten 0 streams.
   ],
 
   async getCatalog({ id: catId, skip = 0, top = 50, signal }) {
@@ -92,9 +93,11 @@ export const kissasian = {
       const yearM = fullTitle.match(/\((\d{4})\)\s*$/)
       const media = p._embedded?.['wp:featuredmedia']?.[0]
       return {
-        id: `kissasian:${p.slug}`,
+        id: `kissasian:${type === CONTENT_TYPES.MOVIE ? 'm:' : ''}${p.slug}`,
         url: p.link || `${HOST}/series/${p.slug}/`,
-        type: CONTENT_TYPES.DORAMA,
+        // Respetar el tipo pedido: emitir DORAMA en búsquedas MOVIE hacía
+        // que el item entrara como serie episódica (sin episodios → roto).
+        type: type === CONTENT_TYPES.MOVIE ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.DORAMA,
         name: yearM ? fullTitle.slice(0, fullTitle.length - yearM[0].length).trim() : fullTitle,
         title: yearM ? fullTitle.slice(0, fullTitle.length - yearM[0].length).trim() : fullTitle,
         year: yearM ? parseInt(yearM[1], 10) : null,
@@ -122,9 +125,10 @@ export const kissasian = {
     const epMap = new Map()
     for (const m of html.matchAll(epRe)) {
       const [, epSlug, numStr] = m
-      // Solo episodios de ESTA serie — el rail "latest episodes" enlaza
-      // capítulos de otros dramas con el mismo patrón -episode-N.
-      if (!epSlug.startsWith(slug)) continue
+      // Solo episodios de ESTA serie: startsWith(slug) absorbía prefijos
+      // — "flower-of-evil" se tragaba "flower-of-evil-2-episode-3" (otra
+      // ficha). Exigir el patrón exacto {slug}-episode-{N}.
+      if (epSlug !== `${slug}-episode-${numStr}`) continue
       const num = parseInt(numStr, 10)
       if (!epMap.has(num)) epMap.set(num, epSlug)
     }

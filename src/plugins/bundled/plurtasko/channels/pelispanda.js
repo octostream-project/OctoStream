@@ -196,9 +196,12 @@ export const pelispanda = {
     return streams
   },
 
-  async search({ query, signal }) {
+  async search({ query, type, signal }) {
     const data = await fetchApi(`search?query=${encodeURIComponent(query)}`, signal)
     const list = data?.results || []
+    // El API no filtra por tipo: series/anime entraban en búsquedas movie
+    // y viceversa (ruido y metas del tipo equivocado).
     return list.map(r => itemFromResult(r)).filter(Boolean)
+      .filter(it => !type || it.type === type)
   },
 }

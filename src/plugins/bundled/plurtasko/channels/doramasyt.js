@@ -18,7 +18,9 @@ export const doramasyt = {
 
   catalogs: [
     { id: 'doramasyt-doramas', name: 'DoramasYT: Doramas', type: CONTENT_TYPES.SERIES },
-    { id: 'doramasyt-movies', name: 'DoramasYT: Películas', type: CONTENT_TYPES.MOVIE },
+    // 'doramasyt-movies' eliminado (sonda dic/2026): /peliculas sigue
+    // respondiendo 200 pero ya no enlaza a ninguna /pelicula/ — el sitio
+    // eliminó la sección.
   ],
 
   async getCatalog({ id, skip = 0, top = 50, signal }) {
@@ -105,7 +107,9 @@ export const doramasyt = {
         const probes = await Promise.all(
           Array.from({ length: 25 - startAt }, (_, i) => i + startAt).map(async n => {
             const h = await fetchHtml(`${base}${n}`, signal).catch(() => '')
-            return h ? n : null
+            // Soft-200: una página de error "bonita" cuenta como episodio
+            // fantasma — exigir señal de página de capítulo real.
+            return (h && /data-player|reproductor|episodio/i.test(h)) ? n : null
           })
         )
         const seen = new Set(meta.episodes.map(e => e.episode))
@@ -174,12 +178,14 @@ export const doramasyt = {
     const playerKey = findSingleMatch(html, 'data-key="([^"]+)"')
     if (!playerKey) return []
 
-    // Find all server buttons: <button data-player="BASE64" data-usa-api="1">SERVER_NAME</button>
-    const matches = findMultipleMatches(html, 'data-player="([^"]+)"[^>]*data-usa-api="([^"]*)"[^>]*>\\s*([^<]+)</button>')
+    // Find all server buttons: <button data-player="BASE64" …>SERVER_NAME</button>
+    // Atributos por nombre dentro del tag — el orden data-player/data-usa-api
+    // no está garantizado.
+    const matches = findMultipleMatches(html, '<button[^>]*data-player="([^"]+)"[^>]*>\\s*([^<]+)</button>')
     const seen = new Set()
     for (const m of matches) {
       const playerData = m[1]
-      const serverName = m[3].trim().toLowerCase()
+      const serverName = m[2].trim().toLowerCase()
       if (seen.has(playerData)) continue
       seen.add(playerData)
 

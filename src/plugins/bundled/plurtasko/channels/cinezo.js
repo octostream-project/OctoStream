@@ -39,18 +39,22 @@ async function czFetch(url, signal) {
 function parseCards(html) {
   const items = []
   const seen = new Set()
-  const re = /<a aria-label="([^"]+)" class="[^"]*" href="\/(movie|tv)\/(\d+)">/gi
+  // Ventana tras el <a> para el poster (src/data-src de la img de la card).
+  const re = /<a aria-label="([^"]+)" class="[^"]*" href="\/(movie|tv)\/(\d+)">([\s\S]{0,500}?)/gi
   let m
   while ((m = re.exec(html))) {
-    const [, title, kind, tmdbId] = m
+    const [, title, kind, tmdbId, tail] = m
     if (seen.has(tmdbId)) continue
     seen.add(tmdbId)
     const isMovie = kind === 'movie'
+    const poster = tail.match(/(?:data-src|src)="(https?:\/\/[^"]+\.(?:jpg|webp|png)[^"]*)"/i)?.[1] || null
     items.push({
       id: `cinezo:${isMovie ? 'movie' : 'tv'}:${tmdbId}`,
       type: isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.SERIES,
       name: title,
       title,
+      url: `${HOST}${kind}/${tmdbId}`,
+      poster,
       pluginId: 'plurtasko',
     })
   }

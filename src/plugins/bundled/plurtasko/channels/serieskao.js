@@ -121,6 +121,9 @@ export const serieskao = {
       const e = parseInt(m[3], 10)
       const key = `${s}x${e}`
       if (!s || !e || seen.has(key)) continue
+      // Acotar a esta ficha: anchors #s-e del sidebar son de otra serie y
+      // con `url` fija se atribuían aquí (colisión de SxE con ajenos).
+      if (absoluteUrl(m[1], HOST).split('#')[0].replace(/\/+$/, '') !== url.split('#')[0].replace(/\/+$/, '')) continue
       seen.add(key)
       episodes.push({ id: `serieskao:${url}#s${s}-e${e}`, name: `S${s}E${e}`, season: s, episode: e, url })
     }

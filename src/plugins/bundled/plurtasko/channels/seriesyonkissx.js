@@ -102,7 +102,9 @@ export const seriesyonkissx = {
     if (/^https?:/.test(String(ref))) {
       const m = String(ref).match(/\/(peliculas|animes|series)\/([^/?#]+)/)
       if (!m) return []
-      const postType = m[1] === 'peliculas' ? 'movies' : m[1]
+      // La API espera el postType REST ('movies'|'tvshows'|'animes'), no el
+      // slug de la ruta web ('series' devolvía 404 → siempre [] en fichas).
+      const postType = m[1] === 'peliculas' ? 'movies' : m[1] === 'series' ? 'tvshows' : 'animes'
       try {
         const d = await getJson(`${API}single/${postType}?slug=${encodeURIComponent(m[2])}&postType=${postType}`, signal)
         showId = d?.data?._id

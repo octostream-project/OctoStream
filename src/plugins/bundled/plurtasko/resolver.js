@@ -16,26 +16,41 @@ const recentPageMetas = [] // ring buffer: { url, meta, ts }
 // hostiles controlan los redirects JS que seguimos (location.href=...) —
 // sin esto un embed podía redirigir a 127.0.0.1:PORT (el propio proxy
 // Aether), a la LAN (sync :8765) o a link-local → SSRF desde el WebView.
-function isFetchableUrl(u) {
+export function isFetchableUrl(u) {
   try {
     const p = new URL(u)
     if (p.protocol !== 'http:' && p.protocol !== 'https:') return false
     let h = p.hostname.toLowerCase().replace(/\.$/, '') // 'localhost.' FQDN
     if (h.startsWith('[') && h.endsWith(']')) h = h.slice(1, -1)
     if (h === 'localhost' || h === '::1' || h === '::' || h.endsWith('.localhost')
-      || h.endsWith('.internal') || h.endsWith('.local') || h.endsWith('.lan') || h.endsWith('.home')) return false
-    if (/^fc|^fd/.test(h)) return false // IPv6 ULA
-    if (/^fe[89a-f]/.test(h)) return false // fe80::/10 link-local + fec0::/10 site-local
+      || h.endsWith('.internal') || h.endsWith('.local') || h.endsWith('.lan') || h.endsWith('.home')
+      // DNS wildcard→loopback conocidos (nip.io, sslip.io, lvh.me…)
+      || h.endsWith('.nip.io') || h.endsWith('.sslip.io') || h === 'lvh.me'
+      || h.endsWith('.lvh.me') || h === 'localtest.me' || h.endsWith('.localtest.me')) return false
     if (h.includes(':')) {
+      // Solo dentro del ramal IPv6 — fc2.com/fdx… son dominios públicos.
+      if (/^fc|^fd/.test(h)) return false // IPv6 ULA
+      if (/^fe[89a-f]/.test(h)) return false // fe80::/10 link-local + fec0::/10 site-local
       // 6to4: el v4 va embebido en los hextetos 2-3 (2002:7f00:1:: = 127.0.0.1)
       // Teredo 2001::/32 codifica el v4 XOReado — se rechaza el prefijo entero.
       if (/^2001:0{0,3}:/.test(h)) return false
       const sixToFour = h.match(/^2002:([0-9a-f]{1,4}):([0-9a-f]{1,4})/)
       const mapped = h.match(/(^|:)ffff:([0-9a-f]{1,4}):?([0-9a-f]{0,4})$/)
+      // NAT64 64:ff9b::/96 — el v4 va en el último hexteto par
+      // (64:ff9b::7f00:1 = 127.0.0.1); también la forma dotted.
+      const nat64 = h.match(/^64:ff9b::([0-9a-f]{1,4}):([0-9a-f]{1,4})$/)
+      // ::/96 IPv4-compatible (obsoleto pero parseable: ::7f00:1)
+      const v4compat = h.match(/^::([0-9a-f]{1,4}):([0-9a-f]{1,4})$/)
       let dec = null
       if (sixToFour) {
         dec = [...sixToFour[1].padStart(4, '0'), ...sixToFour[2].padStart(4, '0')]
           .join('').match(/.{2}/g).map(x => parseInt(x, 16))
+      } else if (nat64) {
+        const hex = (nat64[1].padStart(4, '0') + nat64[2].padStart(4, '0'))
+        dec = [0, 2, 4, 6].map(i => parseInt(hex.slice(i, i + 2), 16))
+      } else if (v4compat) {
+        const hex = (v4compat[1].padStart(4, '0') + v4compat[2].padStart(4, '0'))
+        dec = [0, 2, 4, 6].map(i => parseInt(hex.slice(i, i + 2), 16))
       } else if (mapped || h.includes('.')) {
         // ::ffff:x o IPv4 dotted en la cola
         const tail = h.split(':').pop()
@@ -2816,8 +2831,11 @@ export async function resolveEmbed(url, depth = 0, signal) {
       // 30s timeout per resolver â€” the VOE ALTCHA gate legitimately needs
       // ~25s when the host has to be fetched through slow proxy fallbacks.
       let timer
+      // Signal con timeout propio: la race de 30s sin él solo dejaba de
+      // esperar — el resolver seguía quemando PoW/fetches en background.
+      const raceSig = timeoutSignal(signal, 30000)
       let result = await Promise.race([
-        resolver.resolve(url, signal),
+        resolver.resolve(url, raceSig),
         new Promise(resolve => { timer = setTimeout(() => resolve(''), 30000); timer.unref?.() }),
       ]).finally(() => clearTimeout(timer))
       // Host del embed muerto â†’ mismo resolver en el canonical vivo.
@@ -2829,8 +2847,9 @@ export async function resolveEmbed(url, depth = 0, signal) {
           console.log(`[Resolver] ${resolver.name}: host caido, reintentando en canonical`)
           try {
             let timer2
+            const raceSig2 = timeoutSignal(signal, 30000)
             result = await Promise.race([
-              resolver.resolve(canonUrl, signal),
+              resolver.resolve(canonUrl, raceSig2),
               new Promise(resolve => { timer2 = setTimeout(() => resolve(''), 30000); timer2.unref?.() }),
             ]).finally(() => clearTimeout(timer2))
             if (result === DEAD_LINK) return DEAD_LINK

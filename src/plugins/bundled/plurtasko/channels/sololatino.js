@@ -86,9 +86,13 @@ async function playerUrlsFrom(html, referer, signal) {
       if (u) urls.add(absoluteUrl(u.replace(/\\\//g, '/'), HOST))
     } catch { /* CSRF/token caído → fallback imdb */ }
   }
-  // Fallback: la página lleva el imdbId en /title/ttNNN → embed69 directo
+  // Fallback: la página lleva el imdbId en /title/ttNNN → embed69 directo.
+  // EXCEPTO en fichas de serie/anime: /f/tt{imdb} resuelve al embed del SHOW
+  // (siempre el mismo episodio) — en ficha sin capítulo es un stream de
+  // episodio equivocado; la ruta correcta pasa por las páginas de episodio
+  // del meta.
   const imdb = findSingleMatch(html, '/title/tt(\\d+)')
-  if (imdb) urls.add(`https://embed69.org/f/tt${imdb}`)
+  if (imdb && !/\/(serie|anime)\//.test(String(referer))) urls.add(`https://embed69.org/f/tt${imdb}`)
   return [...urls]
 }
 
@@ -158,9 +162,10 @@ export const sololatino = {
     const poster = findSingleMatch(html, 'property="og:image"[^>]*content="([^"]+)"') ||
       findSingleMatch(html, 'data-image="([^"]+)"') ||
       findSingleMatch(html, '<img[^>]*src="([^"]+)"')
-    const isSeries = /\/serie\//.test(url) || /\/anime\//.test(url)
+    const isAnime = /\/anime\//.test(url)
+    const isSeries = /\/serie\//.test(url) || isAnime
     const meta = {
-      id, type: isSeries ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE,
+      id, type: isAnime ? CONTENT_TYPES.ANIME : (isSeries ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE),
       name: title, title, url,
       poster: poster ? absoluteUrl(poster, HOST) : null,
       pluginId: 'plurtasko',

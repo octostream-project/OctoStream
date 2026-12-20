@@ -43,7 +43,10 @@ export const subtorrents = {
   ],
 
   async getCatalog({ id, skip = 0, top = 50, signal }) {
-    const { html, host } = await fetchHost(id === 'subtorrents-series' ? 'series/' : 'peliculas/', signal)
+    const path = id === 'subtorrents-series' ? 'series/'
+      : id === 'subtorrents-movies' ? 'peliculas/' : null
+    if (!path) return []
+    const { html, host } = await fetchHost(path, signal)
     if (!html) return []
     return parseSearchRows(html, host).slice(skip, skip + top)
   },

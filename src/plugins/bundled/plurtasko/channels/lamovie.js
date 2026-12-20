@@ -120,6 +120,12 @@ export const lamovie = {
       pluginId: 'plurtasko',
     }
     const data = await apiGet(`/single/episodes/list?_id=${numId}&season=1&page=1`, signal)
+    // Ids sin :slug (los emite listing/search sin slug a veces) dejaban la
+    // ficha sin name — rellenar desde la API si lo trae.
+    if (!slug) {
+      const apiName = data?.name || data?.title || data?.post_title || data?.post?.title
+      if (apiName) { meta.name = apiName; meta.title = apiName }
+    }
     const seasons = Array.isArray(data?.seasons) ? data.seasons : []
     // Solo degradar a MOVIE cuando la API respondió con contenido vacío —
     // si data es null (fallo transitorio) degradaría una serie real.

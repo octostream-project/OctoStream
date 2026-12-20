@@ -72,7 +72,14 @@ async function contentIdFor(url, signal) {
   const html = await fetchHtml(url, signal)
   // Pelicula pages carry a single download button; serie pages carry one per
   // episode row — for those the caller passes the row's own content-id.
-  const cid = findMultipleMatches(html, /data-content-id="(\d+)" data-tabla="(\w+)"/)[0]
+  // Atributos en cualquier orden (data-tabla primero o después).
+  const cid = findMultipleMatches(html, /<[^>]+data-(?:content-id|tabla)[^>]+>/)
+    .map(m => {
+      const t = m[0]
+      const c = /data-content-id="(\d+)"/.exec(t)?.[1]
+      const tb = /data-tabla="(\w+)"/.exec(t)?.[1]
+      return c && tb ? [null, c, tb] : null
+    }).find(Boolean)
   if (cid) return { contentId: parseInt(cid[1], 10), tabla: cid[2], html }
   const m = path.match(/\/pelicula\/(\d+)\//)
   if (m) return { contentId: parseInt(m[1], 10), tabla: 'peliculas', html }
@@ -152,12 +159,14 @@ export const dontorrent = {
       // link in the same row, then air date and password cells).
       const episodes = []
       const rows = findMultipleMatches(html,
-        /<td[^>]*>\s*(\d+)x(\d+)\b[^<]*<\/td>[\s\S]*?data-content-id="(\d+)"\s+data-tabla="series"/)
+        /<td[^>]*>\s*(\d+)x(\d+)\b[^<]*<\/td>[\s\S]*?(<[^>]*data-(?:content-id|tabla)[^>]*>)/)
       for (const m of rows) {
+        const cidM = /data-content-id="(\d+)"/.exec(m[3])
+        if (!cidM || !/data-tabla="series"/.test(m[3])) continue
         const season = parseInt(m[1], 10)
         const episode = parseInt(m[2], 10)
         episodes.push({
-          id: `dontorrent:${url}#cid=${m[3]}`,
+          id: `dontorrent:${url}#cid=${cidM[1]}`,
           name: `${season}x${String(episode).padStart(2, '0')}`,
           season,
           episode,
@@ -190,10 +199,11 @@ export const dontorrent = {
         // Las celdas traen "1x01 - Piloto." (número + título): aceptar texto
         // tras el SxEE — antes el regex exigía la celda exacta y no casaba nada.
         const rows = findMultipleMatches(info.html,
-          /<td[^>]*>\s*(\d+)x(\d+)\b[^<]*<\/td>[\s\S]*?data-content-id="(\d+)"\s+data-tabla="series"/)
-        const row = rows.find(r => parseInt(r[1], 10) === season && parseInt(r[2], 10) === episode)
+          /<td[^>]*>\s*(\d+)x(\d+)\b[^<]*<\/td>[\s\S]*?(<[^>]*data-(?:content-id|tabla)[^>]*>)/)
+        const row = rows.find(r => parseInt(r[1], 10) === season && parseInt(r[2], 10) === episode
+          && /data-content-id="\d+"/.test(r[3]) && /data-tabla="series"/.test(r[3]))
         if (!row) return []
-        contentId = parseInt(row[3], 10)
+        contentId = parseInt(/data-content-id="(\d+)"/.exec(row[3])[1], 10)
       }
     }
 

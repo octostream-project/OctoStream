@@ -285,14 +285,15 @@ async function _httpGetWithHeaders(url, headers = {}, signal, bypassVpn = false)
       if (response.status >= 400) {
         // 4xx/5xx nativo no es un fallo de transporte: no reintentar por
         // fetch (petición doble + posible fuga directa en modo fail-closed).
-        const err = new Error(`HTTP ${response.status}`); err.httpStatus = response.status
-        throw err
+        // httpError conserva el body (sitios como homecine sirven 500 con
+        // la página válida dentro — fetchHtml puede rescatarlo).
+        throw httpError(response)
       }
       return { data: toText(response.data), headers: response.headers || {} }
     } catch (e) {
       if (bypassVpn || e?.name === 'AbortError' || e?.code === 'WARP_NOT_CONNECTED' || e?.httpStatus) throw e
       const res = await fetch(url, { headers: { 'User-Agent': DEFAULT_UA, ...headers }, signal })
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      if (!res.ok) throw httpError({ status: res.status, data: await res.text().catch(() => '') })
       const text = await res.text()
       const hdrs = {}
       res.headers?.forEach?.((v, k) => { hdrs[k] = v })
@@ -307,7 +308,7 @@ async function _httpGetWithHeaders(url, headers = {}, signal, bypassVpn = false)
     }
   }
   const res = await fetch(url, { headers: { 'User-Agent': DEFAULT_UA, ...headers }, signal })
-  if (!res.ok) throw new Error(`HTTP ${res.status}`)
+  if (!res.ok) throw httpError({ status: res.status, data: await res.text().catch(() => '') })
   const text = await res.text()
   const hdrs = {}
   res.headers?.forEach?.((v, k) => { hdrs[k] = v })
