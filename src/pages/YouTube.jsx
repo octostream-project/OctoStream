@@ -3,7 +3,7 @@ import { useLocation } from 'react-router-dom'
 import { Search, Youtube, Clock, Eye, X, History, Filter, ArrowUpDown, Heart } from 'lucide-react'
 import VideoPlayer from '../components/VideoPlayer.jsx'
 import LazyImage from '../components/LazyImage.jsx'
-import { searchYouTubeFull, resolveYouTubeStream, prefetchYouTubeStream, suggestYouTube, dedupeYouTubeItems, getChannelInfo } from '../utils/youtube.js'
+import { searchYouTubeFull, resolveYouTubeStream, prefetchYouTubeStream, suggestYouTube, dedupeYouTubeItems, getChannelInfo, youtubeVideoId } from '../utils/youtube.js'
 import { isAndroidNative, isElectron } from '../utils/platform.js'
 import { useStore } from '../store/useStore.js'
 import OctoLoader from '../components/OctoLoader.jsx'
@@ -62,6 +62,9 @@ export default function YouTube() {
   const [showFilters, setShowFilters] = useState(false)
   const suppressSuggestionsRef = useRef(false)
   const abortRef = useRef(null)
+  // La query que GENERÓ el nextPage actual: "Cargar más" debe usarla aunque
+  // el usuario haya editado el cuadro después (sin submit).
+  const searchedQueryRef = useRef('')
   const suggestTimerRef = useRef(null)
   const suggestSeqRef = useRef(0)
   const playBusyRef = useRef(false)
@@ -185,9 +188,10 @@ export default function YouTube() {
     prefetchTimerRef.current = setTimeout(() => prefetchYouTubeStream(url), 400)
   }, [])
   // El timer de prefetch sobrevivía al desmontar y disparaba una resolución
-  // NewPipe ya innecesaria.
+  // NewPipe ya innecesaria. Ídem los fetches en vuelo: abortarlos.
   useEffect(() => () => {
     if (prefetchTimerRef.current) clearTimeout(prefetchTimerRef.current)
+    if (abortRef.current) abortRef.current.aborted = true
   }, [])
 
   // Ref to handlePlayVideo (defined later) for the "Continuar viendo" effect
@@ -235,6 +239,7 @@ export default function YouTube() {
     setNextPage(null)
     setPage(1)
     setChannel(null)
+    searchedQueryRef.current = q
 
     try {
       const res = await searchYouTubeFull(q)
@@ -261,7 +266,7 @@ export default function YouTube() {
   const handleLoadMore = useCallback(async () => {
     // loadingMore (state) llega tarde un tick: el ref corta el doble-disparo.
     if (!nextPage || loadingMore || loading || loadMoreRef.current) return
-    const q = query.trim()
+    const q = searchedQueryRef.current
     if (!q) return
 
     loadMoreRef.current = true
@@ -301,7 +306,7 @@ export default function YouTube() {
       loadMoreRef.current = false
       setLoadingMore(false)
     }
-  }, [nextPage, loadingMore, loading, query, page])
+  }, [nextPage, loadingMore, loading, page])
 
   const handlePlayVideo = async (item) => {
     // Doble click/OK sobre la misma tarjeta disparaba dos resoluciones y el
@@ -312,7 +317,7 @@ export default function YouTube() {
     try {
       const stream = await resolveYouTubeStream(item.url)
       if (stream) {
-        const videoId = `yt:${item.url}`
+        const videoId = `yt:${youtubeVideoId(item.url) || item.url}`
         const historyItem = ytHistoryMap.get(videoId)
         const savedTime = Number(item.currentTime || historyItem?.currentTime || 0)
         const startTime = savedTime > 5 ? savedTime : 0
@@ -551,7 +556,7 @@ export default function YouTube() {
             <>
             <div data-tv-grid className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-3">
               {filteredResults.map((item, i) => {
-                const videoId = `yt:${item.url}`
+                const videoId = `yt:${youtubeVideoId(item.url) || item.url}`
                 const historyItem = ytHistoryMap.get(videoId)
                 const hasProgress = historyItem && historyItem.progress > 0.05 && historyItem.progress < 0.95
                 const isResolving = resolving === item.url
@@ -576,10 +581,10 @@ export default function YouTube() {
                         </div>
                       )}
                       {(() => {
-                        const fav = favIds.has(`youtube:yt:${item.url}`)
+                        const fav = favIds.has(`youtube:${videoId}`)
                         const toggle = (e) => {
                           e.stopPropagation()
-                          toggleFavorite({ id: `yt:${item.url}`, type: 'youtube', name: item.name, poster: item.thumbnailUrl })
+                          toggleFavorite({ id: videoId, type: 'youtube', name: item.name, poster: item.thumbnailUrl })
                         }
                         return (
                           <button

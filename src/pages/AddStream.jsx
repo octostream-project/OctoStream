@@ -93,7 +93,8 @@ export default function AddStream() {
 
   const handlePlay = async (streamUrl, streamName) => {
     // YouTube siempre por el extractor (NewPipe/yt-dlp) — nunca iframe.
-    if (/(?:youtube\.com|youtu\.be)\//i.test(streamUrl)) {
+    // youtube-nocookie.com también (dominio "privacy" de YT).
+    if (/(?:youtube\.com|youtube-nocookie\.com|youtu\.be)\//i.test(streamUrl)) {
       if (!(isAndroidNative() || isElectron())) {
         setLocalError('YouTube solo se reproduce con el extractor nativo')
         return

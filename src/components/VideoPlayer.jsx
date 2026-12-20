@@ -2025,8 +2025,9 @@ export default function VideoPlayer(props) {
   const isElectronEnv = !!window.octostream?.isElectron
   const isEmbedStream = !!stream && (stream.streamType === 'embed' || stream.streamType === 'iframe')
   // YouTube nunca en iframe: siempre por el extractor (NewPipe Android /
-  // yt-dlp Electron). Cubre enlaces embed de cualquier procedencia.
-  const isYouTubeEmbed = isEmbedStream && /(?:youtube\.com|youtu\.be)\//i.test(String(stream?.url || ''))
+  // yt-dlp Electron). Cubre enlaces embed de cualquier procedencia —
+  // incluido youtube-nocookie.com (el dominio "privacy" de YT).
+  const isYouTubeEmbed = isEmbedStream && /(?:youtube\.com|youtube-nocookie\.com|youtu\.be)\//i.test(String(stream?.url || ''))
   const needsExtract = isYouTubeEmbed && (isAndroidNative() || isElectronEnv)
   const canResolve = (isElectronEnv && isEmbedStream && !!window.octostream?.embed?.resolve) || needsExtract
   // resolution: {for: stream, stream: resolvedStream|null} — keyed por el

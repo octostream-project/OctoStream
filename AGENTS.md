@@ -2368,6 +2368,51 @@ alfaresolver*.py estan ofuscados en base64, usar los .py individuales).
   - `error.errorCodeName` → `getErrorCodeName()` (compile error).
   - `./gradlew :octostream-exo-player:compileDebugJavaWithJavac` OK +
     395/395 tests.
+- Auditoría YouTube/NewPipe dic/2026 (4 agentes: plugin Java, electron
+  yt-dlp, capa JS+página, cobertura extractor; todo revisado a mano):
+  - **SSRF `nextPage`** (`YoutubePlugin.java`): el Page de continuación
+    acepta url/body/cookies arbitrarios del JS → POST a cualquier host con
+    redirects seguidos. `pageFromJson` ahora exige `*.youtube.com`/
+    `*.googleapis.com`/`*.youtube-nocookie.com`.
+  - **Promises colgadas**: los 6 métodos solo capturaban `Exception` — un
+    Error (OOM body grande, fallo init estático) mataba el thread sin
+    resolve/reject. Ahora `catch (Throwable)` + flag de interrupción.
+  - **Threads** → `Executors.newFixedThreadPool(4)` compartido.
+  - **YoutubeDownloader**: body cap 8MB (el `.string()` leía entero tras
+    redirects), headers multi-valor con `addHeader` (Cookie perdía todos
+    menos el primero), cookie CONSENT por dominio exacto no substring
+    (`google.com.evil.com` no la recibe).
+  - `bestImageUrl` NPE con `images.get(0)==null`; `format` de streams
+    era `?: "mp4" : "mp4"` → `getFormat().getSuffix()`; `setConsentAccepted`
+    fuera del try de `NewPipe.init` (si init lanzaba el consent quedaba
+    sin aplicar → mixes/resultados muertos en UE).
+  - **electron/youtube.cjs**: `nextPage` se emitía SIEMPRE (paginación
+    infinita + off-by-one: `offset=items.length` saltaba 1 resultado) →
+    null cuando `!hasNext` y `items.length-1`; `hlsUrl` podía ser un MPD
+    DASH → manifiestos filtrados por protocolo + `dashUrl` emitido
+    (paridad Android — VOD adaptativo ya existía en desktop); `nextPage.
+    offset`/`query` validados (entero seguro acotado); `channelId` del
+    contrato soportado en getChannel/getChannelInfo; `format` real por
+    ext; `suggest` con cap 256KB + check de status.
+  - **youtube.js**: TODAS las llamadas al plugin con `withTimeout`
+    (resolve/search/searchMore/getChannel 45s, suggest 15s) — una llamada
+    nativa colgada dejaba spinner + `playBusyRef` para siempre; regex
+    videoId cubre `/live/` y embeds `youtube-nocookie` se normalizan;
+    dedupe descarta items no-vídeo (URL cruda sin patrón); el mejor MP4
+    se ORDENA por altura y filtra audio-only (antes `streams[0]` podía
+    ser 144p o audio).
+  - **YouTube.jsx**: `searchedQueryRef` — "Cargar más" usaba el texto
+    EDITADO del input con el continuation token viejo; abort de fetches
+    en vuelo al desmontar; ids historial/favoritos por videoId
+    (`yt:${videoId}`) no por URL cruda.
+  - **Cobertura**: `isYouTubeEmbed` de VideoPlayer/AddStream ahora cubre
+    `youtube-nocookie.com`; mpv spawnea con `--ytdl=no` (el hook interno
+    resolvía YouTube SIN proxy WARP ni superficie del plugin); tdtSpain
+    `/live` intenta el extractor directo antes del scrape `videoId`.
+  - `withTimeout` extraído a `src/utils/timeout.js` y re-exportado desde
+    `plugins/utils.js` (youtube.js lo necesita sin arrastrar httpClient→
+    cloudProxy→registerPlugin, que rompía el test en vitest).
+  - 395/395 tests + build OK + `:octostream-youtube:compileDebugJavaWithJavac` OK.
 - A petición del usuario (dic/2026) se borraron TODAS las releases anteriores a
   v2.13 — el repo solo conserva la última. No asumir que existen assets de
   versiones viejas ni enlaces de descarga históricos.

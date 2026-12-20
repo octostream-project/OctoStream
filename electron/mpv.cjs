@@ -151,6 +151,11 @@ class MpvSession {
         ? [`--wid=${this.embedWid}`]
         : [this.headless ? '--force-window=no' : '--force-window=yes']),
       '--osc=no',
+      // Sin el hook ytdl de mpv: una URL youtube.com que llegara a loadfile
+      // se resolvería por la vía interna de mpv, SIN el proxy WARP ni la
+      // superficie del plugin (youtube.cjs). Fail-closed: la URL se trata
+      // literal y falla en vez de reproducirse por un canal no controlado.
+      '--ytdl=no',
       ...(oscFile ? [`--scripts-append=${oscFile}`] : []),
       // Embebido: input por DOS vías posibles según la plataforma — si la
       // ventana hija de mpv selecciona eventos, el OSC los procesa

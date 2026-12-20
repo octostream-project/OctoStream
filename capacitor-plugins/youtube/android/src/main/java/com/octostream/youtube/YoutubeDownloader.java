@@ -55,8 +55,11 @@ public class YoutubeDownloader extends Downloader {
                 String host = original.url().host();
 
                 okhttp3.Request.Builder reqBuilder = original.newBuilder();
-                // Add CONSENT cookie for youtube.com and googlevideo.com domains
-                if (host.contains("youtube.com") || host.contains("googlevideo.com") || host.contains("google.com")) {
+                // Add CONSENT cookie for youtube.com and googlevideo.com domains.
+                // Por dominio, no substring: "google.com.evil.com" no recibe
+                // la cookie (ni un nextPage SSRF podría llevársela).
+                if (hostIsOrSub(host, "youtube.com") || hostIsOrSub(host, "googlevideo.com")
+                        || hostIsOrSub(host, "google.com") || hostIsOrSub(host, "youtube-nocookie.com")) {
                     String existingCookie = original.header("Cookie");
                     String consentCookie = "CONSENT=PENDING+987; SOCS=CAISNQgDEitibmFuaW5nIHJlZ2lvbjItMjAxOTEyMzEtMC13ZWJsaW5rZWQtY29udHJvbGxlcnMCAQ";
                     if (existingCookie != null && !existingCookie.isEmpty()) {
@@ -79,6 +82,10 @@ public class YoutubeDownloader extends Downloader {
                 .build();
     }
 
+    private static boolean hostIsOrSub(String host, String domain) {
+        return host != null && (host.equals(domain) || host.endsWith("." + domain));
+    }
+
     @Override
     public Response execute(Request request) throws IOException, ReCaptchaException {
         String httpMethod = request.httpMethod();
@@ -90,11 +97,15 @@ public class YoutubeDownloader extends Downloader {
             okhttp3.Request.Builder reqBuilder = new okhttp3.Request.Builder()
                     .url(url);
 
-            // Add headers
+            // Add headers — TODOS los valores de cada cabecera (con
+            // header(key, first) un Cookie multi-valor perdía todo menos el
+            // primero: continuaciones con sesión incompletas).
             if (headers != null) {
                 for (Map.Entry<String, List<String>> entry : headers.entrySet()) {
-                    if (entry.getValue() != null && !entry.getValue().isEmpty()) {
-                        reqBuilder.header(entry.getKey(), entry.getValue().get(0));
+                    if (entry.getValue() != null) {
+                        for (String v : entry.getValue()) {
+                            if (v != null) reqBuilder.addHeader(entry.getKey(), v);
+                        }
                     }
                 }
             }
@@ -112,23 +123,30 @@ public class YoutubeDownloader extends Downloader {
                 reqBuilder.method(httpMethod, null);
             }
 
-            okhttp3.Response response = client.newCall(reqBuilder.build()).execute();
+            try (okhttp3.Response response = client.newCall(reqBuilder.build()).execute()) {
+                int statusCode = response.code();
+                // Cap 8MB: los HTML/JSON de YouTube son ~1-2MB; .string() leía
+                // el body ENTERO sin tope — un endpoint hostil (o redirect a
+                // algo gigante, que OkHttp sigue solo) → OOM del proceso.
+                String responseBody = "";
+                if (response.body() != null) {
+                    byte[] bytes = response.body().source().readByteArray(8L * 1024 * 1024);
+                    responseBody = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+                }
 
-            int statusCode = response.code();
-            String responseBody = response.body() != null ? response.body().string() : "";
+                // Check for captcha
+                if (statusCode == 429) {
+                    throw new ReCaptchaException("reCaptcha challenge requested", url);
+                }
 
-            // Check for captcha
-            if (statusCode == 429) {
-                throw new ReCaptchaException("reCaptcha challenge requested", url);
+                // Convert OkHttp headers to Map
+                Map<String, List<String>> responseHeaders = new HashMap<>();
+                for (String key : response.headers().names()) {
+                    responseHeaders.put(key, response.headers().values(key));
+                }
+
+                return new Response(statusCode, response.message(), responseHeaders, responseBody, url);
             }
-
-            // Convert OkHttp headers to Map
-            Map<String, List<String>> responseHeaders = new HashMap<>();
-            for (String key : response.headers().names()) {
-                responseHeaders.put(key, response.headers().values(key));
-            }
-
-            return new Response(statusCode, response.message(), responseHeaders, responseBody, url);
 
         } catch (ReCaptchaException e) {
             throw e;
