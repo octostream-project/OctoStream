@@ -59,7 +59,7 @@ export const kissasian = {
   id: 'kissasian',
   name: 'KissAsian',
   defaultLang: 'ENG',
-  types: [CONTENT_TYPES.DORAMA, CONTENT_TYPES.SERIES],
+  types: [CONTENT_TYPES.DORAMA, CONTENT_TYPES.SERIES, CONTENT_TYPES.MOVIE],
   host: HOST,
   catalogs: [
     { id: 'kissasian-popular', name: 'KissAsian: Populares', type: CONTENT_TYPES.DORAMA },
@@ -122,6 +122,9 @@ export const kissasian = {
     const epMap = new Map()
     for (const m of html.matchAll(epRe)) {
       const [, epSlug, numStr] = m
+      // Solo episodios de ESTA serie — el rail "latest episodes" enlaza
+      // capítulos de otros dramas con el mismo patrón -episode-N.
+      if (!epSlug.startsWith(slug)) continue
       const num = parseInt(numStr, 10)
       if (!epMap.has(num)) epMap.set(num, epSlug)
     }
@@ -145,10 +148,17 @@ export const kissasian = {
   },
 
   async getStreams({ id, signal }) {
-    const m = String(id).match(/^kissasian:ep:([a-z0-9-]+)$/)
+    const m = String(id).match(/^kissasian:(?:ep|m):([a-z0-9-]+)$/)
     if (!m) return []
-    const epSlug = m[1]
-    const html = await fetchHtml(`${HOST}/${epSlug}/`, signal)
+    const slug = m[1]
+    // ep: post raíz /{slug-extendido}-episode-N/; m: ficha /movie/{slug}/
+    // (fallback /series/ si el slug vive ahí).
+    let html = String(id).startsWith('kissasian:m:')
+      ? await fetchHtml(`${HOST}/movie/${slug}/`, signal)
+      : await fetchHtml(`${HOST}/${slug}/`, signal)
+    if (!html && String(id).startsWith('kissasian:m:')) {
+      html = await fetchHtml(`${HOST}/series/${slug}/`, signal)
+    }
     if (!html) return []
     // el player intermediario: catalog.dramavibe.cfd/player_embed.php?episode={numId}
     const embedM = html.match(/player_embed\.php\?episode=(\d+)/)

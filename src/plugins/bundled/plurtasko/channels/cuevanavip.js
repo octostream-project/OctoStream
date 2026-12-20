@@ -41,7 +41,7 @@ function articleToItem(html, forceType) {
   if (/idioma-espanol-espana/i.test(html)) langs.push('ESP')
   if (/idioma-espanol-latino/i.test(html)) langs.push('LAT')
   if (/idioma-subtitulado/i.test(html)) langs.push('VOSE')
-  const year = findSingleMatch(html, '<span class="year">(\\d+)</span>')
+  const year = findSingleMatch(html, '<span class="year">(\\d{4})</span>')
   return {
     id: `cuevanavip:${isSerie ? 'serie' : 'movie'}:${url}`,
     url,
@@ -99,10 +99,14 @@ async function resolveTrembed(trembedUrl, lang, signal) {
 async function streamsFromOptions(html, signal) {
   const compact = html.replace(/[\n\r\t]|\s{2}/g, '')
   const jobs = []
-  for (const m of findMultipleMatches(compact, '<div id="options-\\d+"[^>]*><iframe[^>]*(?:data-src|src)="([^"]+)"[^>]*title="([^"]+)"')) {
-    const trembed = m[1]
-    const lang = LANG_OF(m[2])
-    jobs.push(resolveTrembed(trembed, lang, signal))
+  // src y title por separado — el orden fijo src→title se rompía si el
+  // tema emitía title primero o metía markup entre div e iframe.
+  for (const m of findMultipleMatches(compact, '<div id="options-\\d+"[^>]*>([\\s\\S]{0,1500}?)(?=<div id="options-|$)')) {
+    const tag = findSingleMatch(m[1], '<iframe[^>]*>')
+    if (!tag) continue
+    const trembed = findSingleMatch(tag, '(?:data-src|src)="([^"]+)"')
+    const lang = LANG_OF(findSingleMatch(tag, 'title="([^"]+)"'))
+    if (trembed) jobs.push(resolveTrembed(trembed, lang, signal))
   }
   const results = await Promise.all(jobs)
   const streams = []
@@ -184,11 +188,14 @@ export const cuevanavip = {
       pluginId: 'plurtasko',
     }
     if (kind !== 'serie') { meta.episodes = []; return meta }
-    // episodios: enlaces /episode/{slug}-{s}x{e}/
+    // episodios: enlaces /episode/{slug}-{s}x{e}/ — acotados al slug de
+    // la serie: los widgets "relacionados" importaban episodios ajenos.
+    const serieSlug = (url.match(/\/serie\/([^/]+)/) || url.match(/\/([^/]+)\/?$/) || [])[1]
     const episodes = []
     const seen = new Set()
     for (const am of findMultipleMatches(compact, 'href="([^"]*\\/episode\\/[^"]+-(\\d+)x(\\d+)\\/?)"')) {
       let epUrl = am[1]
+      if (serieSlug && !epUrl.includes(`/${serieSlug}-`)) continue
       if (!epUrl.startsWith('http')) epUrl = HOST + (epUrl.startsWith('/') ? '' : '/') + epUrl
       if (seen.has(epUrl)) continue
       seen.add(epUrl)

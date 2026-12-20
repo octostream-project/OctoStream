@@ -81,7 +81,11 @@ export const kisskh = {
     if (type === CONTENT_TYPES.MOVIE) return [] // kisskh no tiene películas — sin este gate los doramas se colaban en búsquedas movie
     const data = await apiJson(`${API}/Search?q=${encodeURIComponent(query)}`, signal)
     if (!Array.isArray(data)) return []
-    return data.filter(e => e && e.id && e.title).map(toItem)
+    // typeOf() puede devolver MOVIE en entradas sueltas — una búsqueda
+    // explícita de series/doramas admitía esos resultados.
+    return data.filter(e => e && e.id && e.title)
+      .map(toItem)
+      .filter(it => !type || it.type === type)
   },
 
   async getMeta({ id, signal }) {

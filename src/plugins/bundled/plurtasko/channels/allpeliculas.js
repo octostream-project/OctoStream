@@ -44,10 +44,11 @@ function postToItem(p) {
   const year = (p.title || '').match(/\((\d{4})\)/)?.[1] || p.years?.[0] || ''
   const type = typeOf(p.type)
   return {
-    id: `allpeliculas:${p._id}`,
+    id: `allpeliculas:${p._id}${p.slug ? ':' + p.slug : ''}`,
     type,
     name: title,
     title,
+    url: p.slug ? `${HOST}/${p.slug}` : undefined,
     overview: p.overview || '',
     poster: imageUrl(p),
     backdrop: p.images?.backdrop ? (String(p.images.backdrop).startsWith('http') ? p.images.backdrop : `${HOST}/wp-content/uploads${p.images.backdrop}`) : null,
@@ -101,9 +102,13 @@ export const allpeliculas = {
   async getMeta({ id, signal }) {
     const numId = String(id).replace(/^allpeliculas:/, '').split(':')[0]
     if (!/^[\w-]+$/.test(numId)) return null
+    const slug = String(id).split(':')[2] || ''
     const meta = {
       id,
       type: CONTENT_TYPES.SERIES,
+      name: slug ? slug.replace(/-/g, ' ').replace(/\b\w/g, c => c.toUpperCase()) : undefined,
+      title: slug ? slug.replace(/-/g, ' ').replace(/\b\w/g, c => c.toUpperCase()) : undefined,
+      url: slug ? `${HOST}/${slug}` : undefined,
       pluginId: 'plurtasko',
     }
     const data = await apiGet(`/single/episodes/list?_id=${numId}&season=1&page=1`, signal)
@@ -116,8 +121,10 @@ export const allpeliculas = {
       return meta
     }
     const episodes = []
+    // Coerce a número — un objeto season sin season_number generaba
+    // `season=[object%20Object]` en la request y NaN en los campos.
     const seasonNums = seasons.length
-      ? seasons.map(s => s.season_number ?? s).filter(Boolean)
+      ? seasons.map(s => Number(s.season_number ?? s)).filter(Boolean)
       : [1]
     for (const sn of seasonNums.slice(0, 12)) {
       let page = 1
@@ -137,7 +144,7 @@ export const allpeliculas = {
           })
         }
         const total = d?.pagination?.total ?? d?.pagination?.total_posts ?? 0
-        if (!total || episodes.filter(e => (e.season || sn) === sn).length >= total || page > 20) break
+        if (!total || episodes.filter(e => Number(e.season || sn) === sn).length >= total || page > 20) break
         page++
       }
     }

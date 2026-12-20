@@ -42,7 +42,7 @@ export const animegratis = {
     const cards = findMultipleMatches(html, '<a href="(/anime/([a-z0-9-]+)-anime)"((?!</a>)[\\s\\S])*?alt="Portada de ([^"]+)"')
     for (const m of cards) {
       const fullUrl = absoluteUrl(m[1], HOST)
-      const title = decodeEntities(m[3].trim())
+      const title = decodeEntities((m[4] || '').trim())
       if (!title) continue
       items.push({
         id: `animegratis:${fullUrl}`,
@@ -58,7 +58,7 @@ export const animegratis = {
     return items.slice(skip % 24, skip % 24 + top)
   },
 
-  async search({ query, signal }) {
+  async search({ query, type, signal }) {
     const url = `${HOST}api/animes/search?q=${encodeURIComponent(query)}&limit=15`
     const text = await fetchHtml(url, signal)
     if (!text) return []
@@ -75,9 +75,11 @@ export const animegratis = {
       if (!it.slug || !it.title) continue
       const fullUrl = `${HOST}anime/${it.slug}-anime`
       const isMovie = !!it.isMovie
+      const itType = isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.ANIME
+      if (type && itType !== type) continue
       items.push({
         id: `animegratis:${fullUrl}`,
-        type: isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.SERIES,
+        type: itType,
         name: it.title,
         title: it.title,
         poster: it.image || null,
@@ -118,7 +120,7 @@ export const animegratis = {
 
     const meta = {
       id,
-      type: isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.SERIES,
+      type: isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.ANIME,
       name: cleanName,
       title: cleanName,
       poster: poster ? absoluteUrl(String(poster).split('?')[0], HOST) : null,

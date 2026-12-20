@@ -48,11 +48,6 @@ export const tdtSpainFactory = (config) => {
         const channels = cache.channels || []
         const visible = channels.filter(ch => !isHidden(ch))
 
-        if (id === 'tdtspain-live') {
-          const live = visible.filter(ch => RESOLVABLE_TYPES.has(String(ch.streamtype || '')))
-          return live.slice(skip, skip + top).map(ch => normalizeChannel(ch, cache.epg))
-        }
-
         if (id === 'tdtspain-groups') {
           const groups = new Set()
           for (const ch of visible) {

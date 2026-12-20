@@ -99,7 +99,8 @@ export const pelispedia = {
       findMultipleMatches(html, 'data-season="(\\d+)"').map(m => parseInt(m[1], 10)).filter(Boolean)
     )].sort((a, b) => a - b)
 
-    const host = url.match(/^https?:\/\/[^/]+/)[0]
+    const host = (url.match(/^https?:\/\/[^/]+/) || [null])[0]
+    if (!host) return []
     const parseEps = (pageHtml) => {
       const out = []
       for (const m of findMultipleMatches(pageHtml, 'href="([^"]*\\/capitulo\\/[^"]*-temporada-(\\d+)-capitulo-(\\d+)\\/?)"')) {

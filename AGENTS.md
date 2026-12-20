@@ -1925,6 +1925,58 @@ alfaresolver*.py estan ofuscados en base64, usar los .py individuales).
     attrs de server por nombre — el orden fijo rompía todo el parseo),
     sololatino (`ep-num` leniente: E/Ep/Episodio + dígitos).
   - 400/400 tests + build OK.
+- Auditoría plurtasko ronda 3 dic/2026 (6 agentes re-verificando la ronda
+  2; ~55 hallazgos reportados, todos revisados a mano; ~50 aplicados):
+  - **HIGH**: `dooplay.js` `findSingleMatch` devolvía `m[0]` (sin capture
+    → `itemUrl` = `href="/movies/foo/"` literal → TODOS los canales
+    dooplay con items rotos — regresión ronda 2); `animegratis` off-by-one
+    de grupo (title es `m[4]`); slug-scoping de episodios en dramahood
+    (hrefs relativos), estrenosanime, kissasian, latanime, monoschinos,
+    animeflvone fallback `/ver/`, doramasyt (`_parseEpisodes(html,slug)`),
+    cuevanavip, entrepeliculasyseries.
+  - **Wiring**: 5 canales emitían items sin `url` → muertos en el path
+    TMDB/stream-resolution (`index.js` exige `match.url`) — lamovie,
+    allpeliculas, allcalidad (`postToItem`), pelisforte, tubepelis;
+    lamovie/allpeliculas getMeta rellenaba name/title/poster vacíos
+    (ficha en blanco) y ahora codifica el type en el id.
+  - **index.js**: merge de últimos episodios `!added → !any` (una ronda
+    de puros duplicados truncaba la lista); `channelForId` rechaza IPv6
+    entre corchetes, IPv4 decimal/hex/octal y hosts sin punto (SSRF);
+    mapeo de episodio absoluto envuelto en guard all-S1 en los 3 sitios
+    (colisionaba con episodios S2+ del mismo número); englishName retry
+    usa `effectiveType`.
+  - **resolver.js/http.js**: `isFetchableUrl` — strip de trailing-dot en
+    `localhost.`, hextets IPv6 con 6to4 `2002:`/Teredo `2001:0:`/NAT64
+    `64:ff9b::`/site-local `fec0-feff`, rangos v4 `198.18/15` y
+    `192.0.0.0/24`; `resolveEmbed` aplica el gate a la URL de entrada
+    (los early-returns `.m3u8/.mp4/.mkv`/videoplayback lo saltaban);
+    embed69 PoW con cota wall-clock en el resolver registrado (CPU
+    huérfana tras la race de 30s); `resolveEmbedWithMeta` con señal root
+    propia por resolución (el ring buffer de metas sangraba labels entre
+    resoluciones paralelas); http.js `attach` guard contra doble
+    decremento de waiters; pageCache con cap de bytes total; hostCookies
+    con cap de 200 hosts y sin jars vacíos; fetchViaPublicProxies aborta
+    el socket del perdedor (el timeout solo rechazaba la promesa).
+  - **Canales MED**: subtorrents dedupe + `.filter` (el `.find` devolvía
+    solo el primer torrent del episodio), serieskao todos los
+    `server-btn` (antes solo el primero), pelispedia `url.match(...)[0]`
+    guardado, grantorrent `SOURCE_PAGE_SIZE`+dedupe+filter, kissasian
+    MOVIE en types + path `m:` en streams, kisskh typeOf, monoschinos
+    acepta ANIME, jkanime SERIES+isMovieUrl, latanime regex ova,
+    ennovelas conEps en search + gate de type, entrepeliculasyseries
+    DORAMA como serie + fallback de slug `serie/`, gnulatv rechaza types
+    no-live, animeflvone/animegratis/magistv24 search filtran por type,
+    poseidonhd2 `{top}`, cinezo referer, animeav1 typing ANIME.
+  - **LOW**: cuevanavip año `\d{4}` + iframe attr-order, doramaexpress
+    `data-locked` por indexOf, bloghorror catálogo desconocido → `[]`,
+    allpeliculas `Number(season_number ?? s)` + comparación numérica de
+    season, pelisforte `url` en episodios, tubepelis fallback muerto
+    eliminado, repelis28 acepta `src=`, repelishd defaults `se||1`/`ep||1`,
+    tdtSpain rama `tdtspain-live` muerta eliminada, documaniatv catálogos
+    no paginados → `[]` con skip>0, doramasflix kind `e` con meta mínima
+    + slug en el id, homecine/megadede/mirandogratis posters absolutos,
+    jkanime `firstEpisode` guardado.
+  - 400/400 tests + build OK.
 
 ## Releases de GitHub
 

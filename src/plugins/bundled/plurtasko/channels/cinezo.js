@@ -146,6 +146,7 @@ export const cinezo = {
       url: embedUrl,
       streamType: 'embed',
       server: 'cinezo',
+      referer: HOST, // player.cinezo.live 403 sin referer de cinezo.st
       pluginName: 'Cinezo',
       pluginId: 'plurtasko',
     }]

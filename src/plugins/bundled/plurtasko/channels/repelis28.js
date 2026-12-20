@@ -176,7 +176,7 @@ export const repelis28 = {
       // Película: data-src="/vidurl/…" en la propia ficha
       const html = cleanHtml(await fetchHtml(raw, signal))
       if (!html) return []
-      for (const m of findMultipleMatches(html, 'data-src="((?:https?:)?\\/\\/?[^"\\s]*\\/vidurl\\/[^"\\s]+)"')) vidurls.push(absoluteUrl(m[1], HOST))
+      for (const m of findMultipleMatches(html, '(?:data-url|data-src|src)="((?:https?:)?\\/\\/?[^"\\s]*\\/vidurl\\/[^"\\s]+)"')) vidurls.push(absoluteUrl(m[1], HOST))
     }
     return emitFromVidurls(vidurls, signal)
   },

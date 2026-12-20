@@ -10,7 +10,7 @@
 //                      Castellano | Subtitulado
 
 import { CONTENT_TYPES } from '../../../base.js'
-import { fetchHtml, decodeEntities } from '../http.js'
+import { fetchHtml, decodeEntities, absoluteUrl } from '../http.js'
 import { findSingleMatch, findMultipleMatches, normalizeServer } from '../scraper.js'
 
 const HOST = 'https://mirandogratis.com/'
@@ -28,7 +28,7 @@ function articleToItem(html) {
     type: CONTENT_TYPES.MOVIE,
     name: title,
     title,
-    poster: findSingleMatch(html, '<img src="([^"]+)"') || null,
+    poster: absoluteUrl(findSingleMatch(html, '<img src="([^"]+)"'), HOST) || null,
     pluginId: 'plurtasko',
   }
 }
@@ -80,7 +80,7 @@ export const mirandogratis = {
       name: title?.replace(/^ver\s+/i, '').trim() || undefined,
       title: title?.replace(/^ver\s+/i, '').trim() || undefined,
       description: decodeEntities(findSingleMatch(compact, '<p>(.{20,500}?)</p>') || ''),
-      poster: findSingleMatch(compact, '<img[^>]+src="([^"]+)"') || null,
+      poster: absoluteUrl(findSingleMatch(compact, '<img[^>]+src="([^"]+)"'), HOST) || null,
       pluginId: 'plurtasko',
     }
   },
@@ -100,8 +100,9 @@ export const mirandogratis = {
       for (const srcM of findMultipleMatches(blockM[1], '<iframe[^>]*src="([^"]+)"')) {
         // Normalizar '//' protocol-relative y '/path' antes del check http.
         const raw = srcM[1]
+        // HOST acaba en '/' — `HOST + '/embed/x'` producía '//embed/x'.
         const src = raw.startsWith('//') ? 'https:' + raw
-          : raw.startsWith('/') ? HOST + raw : raw
+          : raw.startsWith('/') ? HOST.replace(/\/$/, '') + raw : raw
         if (!/^https?:/i.test(src) || seen.has(src)) continue
         seen.add(src)
         const server = (src.match(/^https?:\/\/(?:www\.)?([a-z0-9-]+)/i) || [])[1] || 'embed'

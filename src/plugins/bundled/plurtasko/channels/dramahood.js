@@ -23,7 +23,7 @@ const stripEp = (slug) => slug.replace(/-episode-\d+(?:-\d+)?\/?$/, '')
 function parseCards(html) {
   const items = []
   const seen = new Set()
-  const re = /<a href="(https:\/\/dramahood\.mom\/([a-z0-9-]*?)-episode-(\d+)(?:-\d+)?\/)"[^>]*class="img"[\s\S]{0,700}?data-original="([^"]+)"[\s\S]{0,500}?<h2 class="title">([^<]+)<\/h2>/gi
+  const re = /<a href="((?:https:\/\/dramahood\.mom)?\/([a-z0-9-]*?)-episode-(\d+)(?:-\d+)?\/)"[^>]*class="img"[\s\S]{0,700}?data-original="([^"]+)"[\s\S]{0,500}?<h2 class="title">([^<]+)<\/h2>/gi
   let m
   while ((m = re.exec(html))) {
     const [, , slugEp, , poster, rawTitle] = m

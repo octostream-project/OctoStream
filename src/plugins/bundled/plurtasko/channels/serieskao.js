@@ -141,10 +141,15 @@ export const serieskao = {
     if (!embedUrl) embedUrl = findSingleMatch(html, '<iframe[^>]*src="(.*?)"')
     // Sin iframe: los "server-btn" del player cargan data-url="/vidurl/ttXXX/"
     // (embed69) al hacer click — extraerlos directo (caso común en películas).
+    const btns = []
     if (!embedUrl) {
-      const btn = findSingleMatch(html, 'server-btn[^>]*data-url="([^"]+)"')
-        || findSingleMatch(html, 'data-url="([^"]*vidurl[^"]*)"')
-      if (btn) embedUrl = btn
+      // TODOS los server-btn vidurl — el primero puede ser un server
+      // muerto/trailer; pelisgratishd ya itera todos los embeds.
+      for (const bm of findMultipleMatches(html, 'server-btn[^>]*data-url="([^"]+)"')) btns.push(bm[1])
+      if (!btns.length) {
+        for (const bm of findMultipleMatches(html, 'data-url="([^"]*vidurl[^"]*)"')) btns.push(bm[1])
+      }
+      embedUrl = btns.shift() || ''
     }
     if (!embedUrl) return []
 
@@ -153,15 +158,23 @@ export const serieskao = {
 
     // If it's embed69, pass it to the resolver
     if (/embed69\.|vidurl\//.test(embedUrl)) {
-      streams.push({
-        name: 'Embed69 [SeriesKao]',
-        url: embedUrl,
-        streamType: 'embed',
-        quality: '',
-        server: 'embed69',
-        pluginName: 'SeriesKao',
-        pluginId: 'plurtasko',
-      })
+      const emit = (u) => {
+        const abs = absoluteUrl(u, HOST)
+        if (!abs || /youtube\.com\/embed|trailer/i.test(abs)) return
+        if (!/embed69\.|vidurl\//.test(abs)) return
+        if (streams.some(s => s.url === abs)) return
+        streams.push({
+          name: 'Embed69 [SeriesKao]',
+          url: abs,
+          streamType: 'embed',
+          quality: '',
+          server: 'embed69',
+          pluginName: 'SeriesKao',
+          pluginId: 'plurtasko',
+        })
+      }
+      emit(embedUrl)
+      for (const b of btns) emit(b) // el resto de server-btn como embeds
       return streams
     }
 

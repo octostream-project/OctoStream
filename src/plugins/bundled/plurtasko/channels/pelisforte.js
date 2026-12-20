@@ -42,6 +42,7 @@ function parseCards(html) {
       type: kind === 'serie' ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE,
       name: title,
       title,
+      url,
       poster: img || null,
       year: year ? parseInt(year, 10) || undefined : undefined,
       pluginId: 'plurtasko',
@@ -144,6 +145,7 @@ export const pelisforte = {
           name: `T${epM[2]} E${epM[3]}`,
           season: parseInt(epM[2], 10),
           episode: parseInt(epM[3], 10),
+          url: `https://www2.pelisforte.se/episodio/${slug}-${epM[2]}x${epM[3]}`,
         })
       }
     }

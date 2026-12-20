@@ -48,7 +48,7 @@ export const animeav1 = {
       const isMovie = block.includes('>Películas<') || block.includes('>Pelicula<')
       items.push({
         id: `animeav1:${fullUrl}`,
-        type: isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.SERIES,
+        type: isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.ANIME,
         name: title,
         title,
         poster: thumb ? absoluteUrl(thumb, HOST) : null,
@@ -71,7 +71,8 @@ export const animeav1 = {
 
     const meta = {
       id,
-      type: CONTENT_TYPES.SERIES,
+      // Misma heurística que el catálogo: /movie/ u OVA es película.
+      type: /\/movie\/|-ova\b|pelicula/i.test(url) ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.ANIME,
       name: title,
       title,
       poster: poster ? absoluteUrl(poster, HOST) : null,
@@ -81,7 +82,7 @@ export const animeav1 = {
       pluginId: 'plurtasko',
     }
 
-    meta.episodes = await this._getEpisodes(url, html, signal)
+    meta.episodes = meta.type === CONTENT_TYPES.MOVIE ? [] : await this._getEpisodes(url, html, signal)
     return meta
   },
 
@@ -257,9 +258,11 @@ export const animeav1 = {
       const thumb = findSingleMatch(block, 'data-src="([^"]*)"') || findSingleMatch(block, 'src="([^"]*)"')
       const fullUrl = absoluteUrl(itemUrl, HOST)
       const isMovie = block.includes('>Películas<') || block.includes('>Pelicula<')
+      const itType = isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.ANIME
+      if (type && itType !== type) continue // `type` llegaba sin aplicar
       items.push({
         id: `animeav1:${fullUrl}`,
-        type: isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.SERIES,
+        type: itType,
         name: title,
         title,
         poster: thumb ? absoluteUrl(thumb, HOST) : null,

@@ -29,11 +29,17 @@ function harvestCookies(url, respHeaders) {
   if (!respHeaders) return
   const raw = respHeaders['set-cookie-all'] || respHeaders['set-cookie'] || respHeaders['Set-Cookie']
   if (!raw) return
-  const list = Array.isArray(raw) ? raw : splitSetCookieHeader(String(raw))
+  const list = (Array.isArray(raw) ? raw : splitSetCookieHeader(String(raw))).filter(Boolean)
+  if (!list.length) return // no crear jars vacíos (hostCookies crecía sin tope)
   let host
   try { host = new URL(url).hostname } catch { return }
   let jar = hostCookies.get(host)
-  if (!jar) { jar = new Map(); hostCookies.set(host, jar) }
+  if (!jar) {
+    // Cap de hosts: sesión larga scrapeando muchos dominios acumulaba jars.
+    if (hostCookies.size >= 200) hostCookies.delete(hostCookies.keys().next().value)
+    jar = new Map()
+    hostCookies.set(host, jar)
+  }
   for (const c of list) {
     const pair = String(c).split(';')[0]
     const eq = pair.indexOf('=')
@@ -137,11 +143,23 @@ async function fetchViaPublicProxies(url, signal) {
     const proxyUrl = prefix + encodeURIComponent(url)
     // Cap por proxy: allorigins median 11s en producción — sin tope individual
     // un proxy lento colgado retrasa la carrera aunque los demás respondan.
+    // Signal propio: el timeout de la race sin él solo rechazaba la promesa
+    // pero el socket del perdedor seguía descargando en background.
+    const ctrl = new AbortController()
+    const onAbort = () => ctrl.abort()
+    if (signal?.aborted) ctrl.abort()
+    else signal?.addEventListener('abort', onAbort, { once: true })
     let timer
-    const result = await Promise.race([
-      httpGetText(proxyUrl, {}, signal),
-      new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('proxy timeout')), 5000); timer.unref?.() }),
-    ]).finally(() => clearTimeout(timer))
+    let result
+    try {
+      result = await Promise.race([
+        httpGetText(proxyUrl, {}, ctrl.signal),
+        new Promise((_, rej) => { timer = setTimeout(() => { ctrl.abort(); rej(new Error('proxy timeout')) }, 5000); timer.unref?.() }),
+      ])
+    } finally {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+    }
     // El proxy puede devolver la página de challenge anti-bot del sitio
     // (Anubis/Cloudflare) — clasificarla como válida impediría rotar de host.
     if (result && result.length > 200 && classifyResponse(result, null) === 'ok') {
@@ -446,6 +464,8 @@ function classifyResponse(result, error) {
 const pageCache = new Map()
 const PAGE_CACHE_TTL = 60 * 1000
 const PAGE_CACHE_MAX = 100 // evita crecimiento ilimitado en sesiones largas
+const PAGE_CACHE_MAX_BYTES = 32 * 1024 * 1024 // 100×8MB = ~800MB → OOM en TV
+let pageCacheBytes = 0
 // Coalescing: dos llamadas concurrentes a la misma URL comparten el fetch.
 const inflightFetches = new Map()
 
@@ -455,17 +475,25 @@ export async function fetchHtml(url, signal, extraHeaders) {
   if (hit && Date.now() - hit.ts < PAGE_CACHE_TTL) return hit.html
   const attach = (entry, sig) => {
     entry.waiters++
-    const leave = () => {
-      // Cuando el ÚLTIMO waiter aborta, el fetch interno muere con él —
-      // antes usaba el signal del primer caller: su aborto mataba la
-      // página para todos los que la compartían (zap rápido = HTML vacío).
-      if (--entry.waiters === 0) entry.ctrl.abort()
-    }
+    // Cuando el ÚLTIMO waiter aborta, el fetch interno muere con él —
+    // antes usaba el signal del primer caller: su aborto mataba la
+    // página para todos los que la compartían (zap rápido = HTML vacío).
+    const leave = () => { if (--entry.waiters === 0) entry.ctrl.abort() }
     return new Promise((resolve, reject) => {
-      const onAbort = () => { leave(); reject(new DOMException('Aborted', 'AbortError')) }
+      // `settled` evita doble-decremento: un waiter abortado y luego
+      // resuelto bajaba waiters dos veces → fetches compartidos huérfanos.
+      let settled = false
+      const onAbort = () => {
+        if (settled) return
+        settled = true
+        leave()
+        reject(new DOMException('Aborted', 'AbortError'))
+      }
       const done = (fn, v) => {
+        if (settled) return
+        settled = true
         sig?.removeEventListener('abort', onAbort)
-        entry.waiters--
+        leave()
         fn(v)
       }
       if (sig?.aborted) return onAbort()
@@ -483,11 +511,21 @@ export async function fetchHtml(url, signal, extraHeaders) {
         if (pageCache.size >= PAGE_CACHE_MAX) {
           // Evict oldest entry (Map preserves insertion order)
           const oldest = pageCache.keys().next().value
+          pageCacheBytes -= pageCache.get(oldest)?.html.length || 0
           pageCache.delete(oldest)
         }
         // Cap por bytes: una página hostil de decenas de MB persistía
-        // 60s en la caché (PAGE_CACHE_MAX solo limita por cantidad).
-        if (html.length < 8 * 1024 * 1024) pageCache.set(cacheKey, { html, ts: Date.now() })
+        // 60s en la caché (PAGE_CACHE_MAX solo limita por cantidad) y el
+        // total llegaba a ~800MB. Evicción LRU hasta bajar del cap.
+        if (html.length < 8 * 1024 * 1024) {
+          while (pageCacheBytes + html.length > PAGE_CACHE_MAX_BYTES && pageCache.size) {
+            const oldest = pageCache.keys().next().value
+            pageCacheBytes -= pageCache.get(oldest)?.html.length || 0
+            pageCache.delete(oldest)
+          }
+          pageCache.set(cacheKey, { html, ts: Date.now() })
+          pageCacheBytes += html.length
+        }
       }
       return html
     })

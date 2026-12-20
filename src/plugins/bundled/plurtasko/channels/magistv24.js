@@ -197,9 +197,9 @@ export const magistv24 = {
     return streamsFromPage(url, signal)
   },
 
-  async search({ query, signal }) {
+  async search({ query, type, signal }) {
     const html = await fetchHtml(`${HOST}?s=${encodeURIComponent(query)}`, signal).catch(() => '')
-    const items = parseCards(html)
+    const items = parseCards(html).filter(it => !type || it.type === type)
     // Mismo ruido de WordPress que pelispedia (11/18 en auditoría): filtrar
     // por título; si el filtro vacía, devolver todo por si acaso.
     const filtered = items.filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))

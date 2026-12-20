@@ -120,7 +120,7 @@ export const homecine = {
       type: kind === 'serie' ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE,
       name: title || undefined,
       title: title || undefined,
-      poster: findSingleMatch(compact, "mvic-thumb[^>]*url\\('([^']+)'") || findSingleMatch(compact, '<img[^>]+src="([^"]+)"') || null,
+      poster: absoluteUrl(findSingleMatch(compact, "mvic-thumb[^>]*url\\('([^']+)'") || findSingleMatch(compact, '<img[^>]+src="([^"]+)"'), HOST) || null,
       pluginId: 'plurtasko',
     }
     if (kind !== 'serie') { meta.episodes = []; return meta }
