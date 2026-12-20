@@ -51,7 +51,7 @@ function HomeHero({ items }) {
   const go = () => navigate(`/details/${item.type}/${encodeURIComponent(item.id)}`)
 
   return (
-    <div className="relative -mx-4 lg:-mx-6 -mt-4 mb-6 overflow-hidden" data-tv-hero>
+    <div className="relative -mx-4 lg:-mx-6 mt-3 mb-6 overflow-hidden" data-tv-hero>
       {/* Backdrop a lo ancho con degradado a la pagina */}
       <div className="relative h-[36vh] min-h-[240px] max-h-[400px] w-full">
         {list.map((it, i) => (

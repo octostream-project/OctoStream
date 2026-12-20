@@ -144,15 +144,25 @@ export default function Home() {
     setHomePrefs(readHomePrefs())
   }), [])
 
-  // Candidatos del hero: un titulo por fila (cada fila es otra categoria/tipo),
-  // solo con backdrop, maximo 6 para que rote variado.
+  // Candidatos del hero: hasta 2 titulos por fila (cada fila es otra
+  // categoria/tipo), solo con backdrop, maximo 10 para que rote variado.
   const heroItems = []
   for (const row of rows) {
-    const cand = row.items.find(it => it.backdrop)
-    if (cand && !heroItems.some(h => h.id === cand.id)) heroItems.push(cand)
-    if (heroItems.length >= 6) break
+    let taken = 0
+    for (const cand of row.items) {
+      if (!cand.backdrop || taken >= 2) break
+      const key = `${cand.type}-${cand.id}`
+      if (!heroItems.some(h => `${h.type}-${h.id}` === key)) {
+        heroItems.push(cand)
+        taken++
+      }
+      if (heroItems.length >= 10) break
+    }
+    if (heroItems.length >= 10) break
   }
   if (heroItems.length === 0 && rows[0]?.items?.length) heroItems.push(rows[0].items[0])
+  // Hero tambien dentro de una categoria concreta (vista rejilla).
+  const catHeroItems = gridItems.filter(it => it.backdrop).slice(0, 6)
   const reqIdRef = useRef(0)
 
   useEffect(() => {
@@ -483,15 +493,20 @@ export default function Home() {
           ? <SkeletonGrid />
           : <div className="space-y-8"><SkeletonRow /><SkeletonRow /><SkeletonRow /></div>
       ) : selectedCat ? (
-        // Single category: full-screen grid
+        // Single category: hero (tema destacado) + full-screen grid
         gridItems.length === 0 ? (
           <EmptyState icon={Clapperboard}>No hay contenido disponible</EmptyState>
         ) : (
-          <MediaGrid size={cardSize}>
-            {gridItems.map(item => (
-              <ContentCard key={`${item.type}-${item.id}`} item={item} />
-            ))}
-          </MediaGrid>
+          <>
+            {homeTheme === 'destacado' && catHeroItems.length > 0 && (
+              <HomeHero items={catHeroItems} />
+            )}
+            <MediaGrid size={cardSize}>
+              {gridItems.map(item => (
+                <ContentCard key={`${item.type}-${item.id}`} item={item} />
+              ))}
+            </MediaGrid>
+          </>
         )
       ) : (
         // "Todas": horizontal rows (clasico), hero+rows (destacado) o

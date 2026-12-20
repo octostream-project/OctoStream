@@ -65,6 +65,10 @@ html.reduce-motion *, html.reduce-motion *::before, html.reduce-motion *::after 
 html, body, #root {
   height: 100%;
   min-height: 100%;
+}
+/* #root SIN fondo: un fondo opaco aquí se pinta por encima de .app-bg
+   (z-index -1) y los fondos animados de Apariencia nunca se veían. */
+html, body {
   background: #020617;
 }
 

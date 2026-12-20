@@ -6779,21 +6779,23 @@ public class ExoPlayerPlugin extends Plugin {
                         }
                     } catch (Exception ignored) {}
                 }
-                // Next episode popup: show 30s before end (10s for short content)
+                // Next episode popup: show 60s before end.
                 // Check every 5s; only log when close to threshold
                 if (nextEpTitle != null && !nextEpTitle.isEmpty() && !nextEpShown) {
-                    long threshold = duration > 120000 ? 30000 : 10000;
                     long timeLeft = duration > 0 ? duration - position : -1;
                     // Guarda anti-falso-positivo: si el contenedor reporta una
                     // duración errónea (mkv/relay con metadatos rotos) el popup
-                    // podía saltar al minuto y su cuenta atrás de 10s cargaba
-                    // el siguiente episodio a mitad de la reproducción.
+                    // podía saltar al minuto y su cuenta atrás cargaba el
+                    // siguiente episodio a mitad de la reproducción.
                     // position>60s y duration>=3min descartan duraciones
                     // erróneas (~90s) que disparaban el auto-play al minuto.
-                    if (duration >= 180000 && position > 60000 && timeLeft <= threshold && timeLeft > 0) {
+                    // Popup a 60s del final; la cuenta atrás = tiempo real
+                    // que queda (empieza la reproducción al terminar el
+                    // episodio, no antes).
+                    if (duration >= 180000 && position > 60000 && timeLeft <= 60000 && timeLeft > 0) {
                         nextEpShown = true;
                         Log.i(TAG, "Showing next episode popup: " + nextEpTitle);
-                        showNextEpPopup();
+                        showNextEpPopup((int) Math.ceil(timeLeft / 1000.0));
                     }
                 }
                 mainHandler.postDelayed(this, 5000); // every 5s
@@ -12117,7 +12119,7 @@ public class ExoPlayerPlugin extends Plugin {
         });
     }
 
-    private void showNextEpPopup() {
+    private void showNextEpPopup(int countdownSec) {
         if (nextEpPopupView != null || dialog == null) return;
         Context context = getContext();
         ViewGroup root = (ViewGroup) dialog.getWindow().getDecorView();
@@ -12313,9 +12315,11 @@ public class ExoPlayerPlugin extends Plugin {
             }).start();
         }
 
-        // Start countdown (10 seconds)
-        nextEpCountdown = 10;
-        countdownText.setText("Auto-play en " + nextEpCountdown + "s");
+        // Cuenta atrás = segundos reales hasta el final del episodio (60s
+        // cuando salta el popup; cap 90 por si la duración reportada viene
+        // inflada — un countdown enorme bloquearía la salida manual).
+        nextEpCountdown = Math.min(90, Math.max(1, countdownSec));
+        countdownText.setText("Comienza en " + nextEpCountdown + "s");
         nextEpCountdownRunnable = new Runnable() {
             @Override
             public void run() {
@@ -12325,7 +12329,7 @@ public class ExoPlayerPlugin extends Plugin {
                     notifyNextEpisodePlay();
                     return;
                 }
-                countdownText.setText("Auto-play en " + nextEpCountdown + "s");
+                countdownText.setText("Comienza en " + nextEpCountdown + "s");
                 mainHandler.postDelayed(this, 1000);
             }
         };
