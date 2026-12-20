@@ -47,7 +47,10 @@ public class AetherGuardService extends Service {
         startForeground(NOTIF_ID, n);
         running = true;
         Log.i(TAG, "aether guard up — proceso de la app marcado foreground");
-        return START_STICKY;
+        // NOT_STICKY: con STICKY, si el sistema mataba el proceso el guard
+        // resucitaba solo con la notificación "WARP activo" aunque el túnel
+        // estuviera muerto. handleOnPause lo rearranca si hace falta.
+        return START_NOT_STICKY;
     }
 
     @Override
