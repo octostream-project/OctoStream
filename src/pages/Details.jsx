@@ -98,6 +98,12 @@ export default function Details() {
   // Picker de archivo dentro del torrent (packs multi-archivo):
   // {stream, files, skipResume, candidatesPool} mientras el diálogo está abierto.
   const [torrentPick, setTorrentPick] = useState(null)
+  // Stream que disparó el diálogo "Continuar viendo" — en series `streams`
+  // está vacío (los enlaces viven en episodeStreams) y los handlers del
+  // diálogo no encontraban nada que reproducir.
+  const pendingResumeStreamRef = useRef(null)
+  // Generación del fetch de bio de actor (cancela resultados tardíos).
+  const personSeqRef = useRef(0)
   // Chip de progreso de descarga offline (torrent → carpeta Descargas).
   const [dlStatus, setDlStatus] = useState(null)
   const dlJobIdRef = useRef('')
@@ -441,11 +447,21 @@ export default function Details() {
         return
       }
 
+      // getMeta devolvió null (contenido no encontrado en el provider):
+      // sin esta salida la página quedaba en "Cargando…" para siempre —
+      // la rama live tiene su propio fallback y no la necesita.
+      if (!m) {
+        setLoading(false)
+        return
+      }
+
       if (m) {
         // El bloqueo infantil debe ocurrir antes de pedir streams/autoplay;
         // ocultar solo la ficha visual permitiría que "Seguir viendo"
         // iniciara una fuente marcada como adulta tras el retardo.
-        if (activeProfile?.kids && (m.adult === true || m.adult === 1 || m.adult === 'true' || m.isAdult === true)) {
+        // `nsfw` lo usa el render (línea ~1400) — aquí se dejaba pasar y el
+        // autoplay diferido podía arrancar contenido bloqueado.
+        if (activeProfile?.kids && (m.adult === true || m.adult === 1 || m.adult === 'true' || m.isAdult === true || m.nsfw === true)) {
           setMeta(m)
           setLoading(false)
           return
@@ -721,6 +737,7 @@ export default function Details() {
 
     // If there's saved progress, show resume dialog (unless skipped for autoplay)
     if (!skipResume && savedProgress > 0.05 && savedProgress < 0.95 && savedTime > 0) {
+      pendingResumeStreamRef.current = stream
       setResumeTime(savedTime)
       setShowResumeDialog(true)
     } else {
@@ -747,12 +764,18 @@ export default function Details() {
 
   const handleResume = () => {
     setShowResumeDialog(false)
-    if (streams.length > 0) {
+    const pending = pendingResumeStreamRef.current
+    pendingResumeStreamRef.current = null
+    // Prioridad al stream que el usuario clicó — en series `streams` está
+    // vacío y el pool anterior (streams[]) nunca encontraba nada: el
+    // diálogo se cerraba sin reproducir nada (callejón sin salida).
+    const pool = pending ? [pending] : streams
+    if (pool.length > 0) {
       // Try to use the same server that was used before
       const savedServer = historyItem?.server || ''
-      const savedStream = savedServer ? streams.find(s => (s.server || s.pluginName) === savedServer) : null
+      const savedStream = savedServer ? pool.find(s => (s.server || s.pluginName) === savedServer) : null
       // skipResume=true to avoid re-showing the resume dialog
-      handlePlay(savedStream || sortByLangPriority(streams)[0], true)
+      handlePlay(savedStream || sortByLangPriority(pool)[0], true)
       // Restore the resume time since handlePlay with skipResume won't set it
       setResumeTime(savedTime)
     }
@@ -1199,11 +1222,14 @@ export default function Details() {
     if (meta) {
       updateProgress(meta.id, meta.type, 0, savedDuration)
     }
-    if (streams.length > 0) {
+    const pending = pendingResumeStreamRef.current
+    pendingResumeStreamRef.current = null
+    const pool = pending ? [pending] : streams
+    if (pool.length > 0) {
       const savedServer = historyItem?.server || ''
-      const savedStream = savedServer ? streams.find(s => (s.server || s.pluginName) === savedServer) : null
+      const savedStream = savedServer ? pool.find(s => (s.server || s.pluginName) === savedServer) : null
       // skipResume=true to avoid re-showing the resume dialog with stale savedProgress
-      handlePlay(savedStream || sortByLangPriority(streams)[0], true)
+      handlePlay(savedStream || sortByLangPriority(pool)[0], true)
     }
   }
 
@@ -1255,17 +1281,22 @@ export default function Details() {
     }
     setSelectedPerson({ ...member, biography: '', loading: true })
     setPersonLoading(true)
+    // Token de generación: navegar fuera o abrir otra persona no debe
+    // pintar el resultado viejo sobre el nuevo estado.
+    personSeqRef.current++
+    const seq = personSeqRef.current
     try {
       const details = await getPersonDetails(member.id)
+      if (seq !== personSeqRef.current) return
       if (details) {
         setSelectedPerson({ ...member, ...details, loading: false })
       } else {
         setSelectedPerson({ ...member, loading: false })
       }
     } catch {
-      setSelectedPerson({ ...member, loading: false })
+      if (seq === personSeqRef.current) setSelectedPerson({ ...member, loading: false })
     }
-    setPersonLoading(false)
+    if (seq === personSeqRef.current) setPersonLoading(false)
   }
 
   // Lista de episodios de la temporada actual (para autoplay y para el panel

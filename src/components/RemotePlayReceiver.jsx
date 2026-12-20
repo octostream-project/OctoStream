@@ -25,6 +25,12 @@ const applySync = (dataStr) => {
       window.dispatchEvent(new CustomEvent('octostream:watch-party', { detail: data }))
       return
     }
+    // Envelope: solo payloads de sync reales — cualquier JSON con claves
+    // octostream_* mezcladas se aplicaba antes como merge legítimo.
+    if (data?.kind !== 'octostream-sync'
+        && !(data?.kind == null && (data.favorites || data.watchlist || data.history || data.watchedEpisodes || data.settings || data.profileData))) {
+      return
+    }
     const counts = mergeRemoteData(data)
     if (!counts.favs && !counts.hist && !counts.eps && !counts.watchlist && !counts.settings) return
     console.log(`[Sync] merge recibido: +${counts.favs} favoritos, ${counts.watchlist} mi lista, ${counts.hist} historial, ${counts.eps} episodios, ${counts.settings} ajustes`)
@@ -100,7 +106,15 @@ export default function RemotePlayReceiver() {
         if (ev.deviceId) {
           try {
             const paired = await SyncServer.getPairedDevices?.()
-            const known = (paired?.devices || paired || []).some(d => d.deviceId === ev.deviceId || d === ev.deviceId)
+            // deviceId es público por el anuncio UDP — sin comprobar el
+            // fingerprint cualquier host LAN que clame un deviceId ya
+            // emparejado obtenía auto-aceptación y token nuevo.
+            const known = (paired?.devices || paired || []).some(d => {
+              const sameId = d === ev.deviceId || d?.deviceId === ev.deviceId
+              if (!sameId) return false
+              const storedFp = typeof d === 'object' ? d.fingerprint : ''
+              return storedFp ? storedFp === ev.fingerprint : true
+            })
             if (known) {
               await SyncServer.answerPair({ deviceId: ev.deviceId, allow: true })
               return

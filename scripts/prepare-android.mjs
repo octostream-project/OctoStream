@@ -62,9 +62,11 @@ const buildTypes = blockRange(gradle, 'buildTypes')
 const release = blockRange(gradle, 'release', buildTypes.start)
 let releaseBody = gradle.slice(release.start, release.end)
 if (/^[ \t]*debuggable[ \t]+/m.test(releaseBody)) {
-  releaseBody = releaseBody.replace(/^[ \t]*debuggable[ \t]+\w+[ \t]*;?[ \t]*\}/m,
+  // La línea entera (valor + posible comentario/llave colgada) — el patrón
+  // anterior con `\w+` dejaba `debuggable true // nota` sin tocar.
+  releaseBody = releaseBody.replace(/^[ \t]*debuggable[^\r\n}]*\}/m,
     '            debuggable false\n        }')
-  releaseBody = releaseBody.replace(/^[ \t]*debuggable[ \t]+\w+[ \t]*;?[ \t]*(?=\r?$)/m,
+  releaseBody = releaseBody.replace(/^[ \t]*debuggable[^\r\n}]*(?=\r?$)/m,
     '            debuggable false')
 } else {
   releaseBody = `\n            debuggable false\n${releaseBody}`

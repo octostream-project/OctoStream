@@ -7,7 +7,7 @@
 
 import { isAndroidNative } from './platform.js'
 import { ExoPlayer } from '@octostream/exo-player'
-import { getItemSync, setItemSync } from './storage.js'
+import { getItemSync, setItemSync, shadowKeys } from './storage.js'
 import { invalidateImageQuality } from '../plugins/builtIn/tmdb.js'
 import { invalidateLangPriority } from './streamMeta.js'
 
@@ -86,6 +86,9 @@ function storageKeys() {
   }
   // El mock de Vitest no implementa length/key — fallback por propiedades.
   if (!keys.length && typeof localStorage === 'object') keys.push(...Object.keys(localStorage))
+  // Claves solo-IDB (overflow de cuota): invisibles para localStorage pero
+  // sí para getItemSync — un backup sin ellas restaura a medias.
+  for (const k of shadowKeys()) if (!keys.includes(k)) keys.push(k)
   return keys
 }
 
@@ -197,7 +200,10 @@ export async function importSettings(categories = null) {
   const wanted = categories ? new Set(categories) : null
   let count = 0
   for (const [k, v] of Object.entries(data.settings)) {
-    if (!k.startsWith(PREFIX) || typeof v !== 'string') continue
+    // Caps defensivos: un backup manipulado con miles de claves o valores
+    // gigantes hinchaba el storage hasta reventar la cuota.
+    if (count >= 500) break
+    if (!k.startsWith(PREFIX) || typeof v !== 'string' || v.length > 4 * 1024 * 1024) continue
     const profileRegistryNeeded = k === PROFILE_REGISTRY_KEY
       && (!wanted || wanted.has('lists') || wanted.has('history') || wanted.has('settings'))
     if (wanted && !wanted.has(categoryOf(k)) && !profileRegistryNeeded) continue

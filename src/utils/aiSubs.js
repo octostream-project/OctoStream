@@ -165,15 +165,22 @@ async function lingvaTranslateLines(lines, signal) {
   const out = []
   let batch = []
   let size = 0
+  const flush = async () => {
+    if (!batch.length) return
+    const r = await lingvaChunk(batch, signal)
+    if (r.length === batch.length) { out.push(...r); batch = []; size = 0; return }
+    // Chunk desalineado ([merged] con 1 solo elemento): pintar la fusión en
+    // la primera línea y dejar el resto en el original — empujar r tal cual
+    // desplazaba los textos de los SIGUIENTES chunks a cues equivocados.
+    out.push(r[0] ?? batch[0], ...batch.slice(1))
+    batch = []; size = 0
+  }
   for (const line of lines) {
     const n = line.length + 4 // "N. " + \n
-    if (batch.length && size + n > LINGVA_CHAR_BUDGET) {
-      out.push(...await lingvaChunk(batch, signal))
-      batch = []; size = 0
-    }
+    if (batch.length && size + n > LINGVA_CHAR_BUDGET) await flush()
     batch.push(line); size += n
   }
-  if (batch.length) out.push(...await lingvaChunk(batch, signal))
+  await flush()
   return out
 }
 
@@ -247,7 +254,9 @@ async function translateCues(cues, signal, onProgress) {
     done += batch.length
     onProgress?.(done, cues.texts.length, out)
   }
-  return out
+  // Si un batch devolvió menos textos que cues quedan huecos undefined —
+  // caer al original en vez de pasar undefined a setExternalCues/caché.
+  return out.map((t, i) => t ?? cues.texts[i])
 }
 
 // ---------- vía 1/2: subtítulo existente (OpenSubtitles/Stremio) ----------
@@ -373,8 +382,11 @@ async function processChunk(s, ev) {
   s.cues.texts = order.map(i => s.cues.texts[i])
   await ExoPlayer.setExternalCues(s.cues)
   // Guardado incremental: si duck.ai corta a media película, lo transcrito
-  // queda en caché para la próxima sesión.
-  if (s.key && s.cues.times.length % 8 === 0) {
+  // queda en caché para la próxima sesión. `% 8` sobre el total fallaba
+  // cuando un chunk añadía varios cues de golpe (se saltaba el múltiplo);
+  // contador incremental fiable.
+  if (s.key && s.cues.times.length - (s._lastCacheAt || 0) >= 8) {
+    s._lastCacheAt = s.cues.times.length
     cacheWrite(s.key, s.cues)
   }
   const last = s.cues.times[s.cues.times.length - 1]
@@ -391,7 +403,13 @@ function onAudioChunk(ev) {
     .then(() => (active === s ? processChunk(s, ev) : null))
     .catch(e => {
       console.warn('[aiSubs] chunk error:', e?.message || e)
-      if (e?.name === 'AbortError' && active === s) active = null
+      // AbortError con la sesión viva: poner active=null sin parar el tap
+      // nativo dejaba startAiAudio capturando audio a nadie (batería/mic
+      // encendidos tras el aborto).
+      if (e?.name === 'AbortError' && active === s) {
+        active = null
+        ExoPlayer.stopAiAudio().catch(() => {})
+      }
     })
 }
 
@@ -458,7 +476,10 @@ function onVideoFrame(ev) {
     })
     .catch(e => {
       console.warn('[aiSubs] frame error:', e?.message || e)
-      if (e?.name === 'AbortError') active = null
+      if (e?.name === 'AbortError') {
+        active = null
+        ExoPlayer.stopAiAudio().catch(() => {})
+      }
     })
     .finally(() => {
       if (active?.vision === v) v.busy = false

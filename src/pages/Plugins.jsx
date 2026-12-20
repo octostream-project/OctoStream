@@ -435,7 +435,7 @@ export default function Plugins() {
                   const itemDesc = item.manifest?.description || item.description || ''
                   const installed = isInstalled(itemId) || externalPlugins.some(ep => ep.id === itemId)
                   return (
-                    <div key={idx} className="flex items-center gap-3 bg-dark-900 rounded-lg p-3 border border-dark-700">
+                    <div key={itemId} className="flex items-center gap-3 bg-dark-900 rounded-lg p-3 border border-dark-700">
                       <div className="flex-1 min-w-0">
                         <p className="text-white text-sm font-medium truncate">{itemName}</p>
                         {itemDesc && <p className="text-dark-400 text-xs truncate">{itemDesc}</p>}

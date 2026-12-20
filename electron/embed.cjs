@@ -46,6 +46,11 @@ function embedSes() {
   if (embedSession) return embedSession
   embedSession = session.fromPartition(PARTITION)
   embedSession.setUserAgent(CHROME_UA)
+  // Esta partición carga páginas de terceros NO confiables y sin handler el
+  // default de Electron es CONCEDER (cámara/mic/geolocalización). Denegar
+  // todo — los embeds solo necesitan video playback.
+  embedSession.setPermissionRequestHandler((_wc, _perm, cb) => cb(false))
+  embedSession.setPermissionCheckHandler(() => false)
   // Un solo listener por evento (límite de webRequest): fan-out a los
   // watchers registrados por webContentsId.
   embedSession.webRequest.onBeforeSendHeaders((details, cb) => {
@@ -169,6 +174,8 @@ function init(opts) {
 // requestHeaders, cookies, streamType} | {status:'timeout'|'failed'}.
 async function resolve({ url, referer = '', timeout = 20000, waitUntil = 0 } = {}) {
   if (!/^https?:\/\//i.test(url || '')) return { status: 'failed', message: 'invalid url' }
+  // Cap de ventanas vivas — llamadas en bucle agotaban memoria/handles.
+  if (liveWindows.size >= 8) return { status: 'failed', message: 'demasiadas ventanas' }
   const deadline = Math.min(
     Math.max(timeout || 20000, waitUntil > Date.now() ? waitUntil - Date.now() : 0),
     MAX_WAIT_MS)
@@ -232,6 +239,7 @@ async function resolve({ url, referer = '', timeout = 20000, waitUntil = 0 } = {
 //                    el vídeo se cierra y devuelve {status:'resolved', url,...}.
 async function play({ url, title = '', referer = '', playback = false, timeout = 0, waitUntil = 0 } = {}) {
   if (!/^https?:\/\//i.test(url || '')) return { status: 'failed', message: 'invalid url' }
+  if (liveWindows.size >= 8) return { status: 'failed', message: 'demasiadas ventanas' }
   const win = makeWindow({ visible: true, title })
   liveWindows.add(win)
   applySessionRouting()
@@ -293,6 +301,7 @@ async function relay({ url, referer = '', mode = 'live', waitUntil = 0 } = {}) {
   const target = /^https?:\/\//i.test(url || '') ? url : ''
   const doc = /^https?:\/\//i.test(referer || '') ? referer : target
   if (!target || !doc) return { status: 'failed', message: 'invalid url' }
+  if (relaySessions.size >= 8) return { status: 'failed', message: 'demasiados relays' }
   const ses = embedSes()
   const win = makeWindow({ visible: false })
   const id = `r${++relaySeq}`

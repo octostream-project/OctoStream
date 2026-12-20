@@ -114,11 +114,17 @@ export default function LiveTV() {
         const otherCatalogs = channelCatalogs.filter(c => c.pluginId !== 'tdtspain')
 
         const firstCat = tdtCatalogs[0] || otherCatalogs[0] || channelCatalogs[0]
+        // Marcar ANTES de setActiveCat: el efecto [activeCat] corre en el
+        // siguiente render (mientras el await sigue pendiente) y, si la
+        // marca llega después, repite el mismo fetch del primer catálogo.
+        loadedCatRef.current = firstCat.id
         setActiveCat(firstCat)
         const firstItems = await pluginManager.getCatalogContent(firstCat.pluginId, firstCat.id, firstCat.type, 0, 500)
         if (cancelled) return
         const loadedAll = firstItems.map(item => ({ ...item, pluginId: firstCat.pluginId }))
         setAllChannels(loadedAll)
+        // La grid del primer catálogo ya tiene datos en el fetch anterior.
+        setChannels(loadedAll)
         setLoading(false) // TDT Spain visible, stop loading spinner
 
         // Load remaining catalogs in parallel
@@ -147,6 +153,9 @@ export default function LiveTV() {
 
       } catch (e) {
         if (cancelled) return
+        // La marca optimista del primer catálogo quedó sin datos: al
+        // reintentar (volver a la pestaña) debe poder fetchearlo de nuevo.
+        loadedCatRef.current = null
         console.error('[LiveTV] error', e)
         setError(t('live.load_error') + ': ' + (e.message || 'unknown'))
       } finally {
@@ -159,6 +168,10 @@ export default function LiveTV() {
 
   useEffect(() => {
     if (!activeCat) return
+    // El primer catálogo ya cargó en el efecto de montaje (su contenido
+    // alimenta allChannels y channels) — sin este guard se fetcheaba dos
+    // veces y se re-pinteaba la página tras el primer render.
+    if (loadedCatRef.current === activeCat.id) return
     let cancelled = false
     const load = async () => {
       // Vaciar al cambiar de catálogo: los canales en state son del catálogo
@@ -167,7 +180,10 @@ export default function LiveTV() {
       setLoading(true)
       try {
         const items = await pluginManager.getCatalogContent(activeCat.pluginId, activeCat.id, activeCat.type, 0, 500)
-        if (!cancelled) setChannels(items.map(item => ({ ...item, pluginId: activeCat.pluginId })))
+        if (!cancelled) {
+          setChannels(items.map(item => ({ ...item, pluginId: activeCat.pluginId })))
+          loadedCatRef.current = activeCat.id
+        }
       } catch (e) {
         if (cancelled) return
         console.error('[LiveTV] load channel error', e)
@@ -285,6 +301,7 @@ export default function LiveTV() {
   }, [playing?.stream, playing?.isU7d, activeCat])
 
   const currentChannelRef = useRef(null) // track current channel for history on close
+  const loadedCatRef = useRef(null) // catálogo ya cargado en `channels` (evita doble fetch)
   const playRequestRef = useRef(0)
   const playAbortRef = useRef(null)
 
@@ -493,7 +510,10 @@ export default function LiveTV() {
     )
   }
 
-  if (channels.length === 0) {
+  // Empty-state solo en modo grid: en EPG/U7D `channels` puede estar
+  // vacío (su contenido viene de allChannels/u7dCatalogs, no de la
+  // grid) y este return ocultaba toda la vista.
+  if (viewMode === 'grid' && channels.length === 0) {
     return (
       <EmptyState icon={Tv} minH="min-h-[60vh]">
         <p className="text-lg font-medium">{t('live.no_channels')}</p>

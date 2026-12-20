@@ -130,7 +130,7 @@ export async function playStream(options, onStateChange) {
       headers: options.headers || {},
       title: options.title || '',
       startSec: options.startTime || 0,
-      subtitles: options.subtitles || null,
+      subtitles: sanitizeSubtitles(options.subtitles),
       channels: options.channels || null,
       channelIndex: options.channelIndex ?? -1,
     }
@@ -142,7 +142,9 @@ export async function playStream(options, onStateChange) {
       throw new Error(r?.error || 'reproductor nativo no disponible')
     }
     mpvActive = true
-    mpvEmbedded = r.embedded !== false // open/switch informan `embedded`
+    // `embedded` ausente en el resultado ≠ false: marcar embebido sin --wid
+    // pintaba la UI sobre una ventana mpv suelta (OSD/controles muertos).
+    mpvEmbedded = r.embedded === true
     pushSubStyle()
     return r
   }
@@ -165,7 +167,9 @@ export async function playStream(options, onStateChange) {
     // fuerza la misma ruta con esta marca.
     warpBound: isWarpConnected(),
     bypassVpn: options.bypassVpn === true,
-    licenseUrl: options.licenseUrl || null,
+    // licenseUrl/logo/subtitles también viajaban sin sanear: un stream
+    // malicioso podía empujar javascript:/file: a la capa nativa.
+    licenseUrl: sanitizeHttpUrl(options.licenseUrl) || null,
     headers: options.headers || {},
     drmHeaders: options.drmHeaders || {},
     title: options.title || '',
@@ -177,11 +181,11 @@ export async function playStream(options, onStateChange) {
     epgNext: options.epgNext || null,
     epgStart: options.epgStart || 0,
     epgEnd: options.epgEnd || 0,
-    logo: options.logo || '',
+    logo: sanitizeHttpUrl(options.logo) || '',
     imdbId: options.imdbId || '',
     season: options.season || 0,
     episode: options.episode || 0,
-    subtitles: options.subtitles || null,
+    subtitles: sanitizeSubtitles(options.subtitles),
     episodes: options.episodes || null,
     episodeIndex: options.episodeIndex ?? -1,
     seasons: options.seasons || null,
@@ -286,7 +290,7 @@ export async function playLocalFile({ uri, title, startTime, subtitles }, onStat
       throw new Error(r?.error || 'reproductor nativo no disponible')
     }
     mpvActive = true
-    mpvEmbedded = r.embedded !== false
+    mpvEmbedded = r.embedded === true
     return r
   }
 
@@ -462,11 +466,21 @@ export async function isPlayerActive() {
   }
 }
 
+// Subtítulos externos: solo entradas con URL http(s) — el nativo hace
+// fetch de lo que le llegue sin validación de esquema.
+function sanitizeSubtitles(subs) {
+  if (!Array.isArray(subs)) return subs || null
+  const out = subs.filter(s => s && sanitizeHttpUrl(s.url || s.uri || ''))
+  return out.length ? out : null
+}
+
 export async function seekTo(positionSec) {
   if (!isAndroidNative()) {
     if (Number.isFinite(positionSec)) mpvApi()?.seek(positionSec)
     return
   }
+  // NaN/undefined llegaba crudo al nativo (seek a posición indefinida).
+  if (!Number.isFinite(positionSec)) return
   return ExoPlayer.seekTo({ position: positionSec })
 }
 

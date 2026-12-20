@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, memo } from 'react'
 import { pluginManager } from '../plugins/manager.js'
 import VideoPlayer from '../components/VideoPlayer.jsx'
 import LogoLoader from '../components/LogoLoader.jsx'
-import OctoLoader from '../components/OctoLoader.jsx'
+
 import EmptyState from '../components/ui/EmptyState.jsx'
 import Modal from '../components/ui/Modal.jsx'
 import { useTranslation } from '../i18n/index.js'
@@ -566,9 +566,15 @@ export default function Sports() {
 
   // Cuando llega el contenido, llevar el foco a la primera tarjeta (los
   // directos) si el foco quedó en un chip, en el nav o fuera del contenido.
-  // No robarlo si el usuario ya navega dentro de la grid de ligas.
+  // No robarlo si el usuario ya navega dentro de la grid de ligas — ni en
+  // el refresco silencioso de 60s (setItems con datos nuevos re-disparaba
+  // el efecto y robaba el foco de los chips de liga/nav cada minuto).
+  // Solo actúa en la transición vacío→con-datos.
+  const prevItemsLenRef = useRef(0)
   useEffect(() => {
-    if (selectedLeague || !items.length) return
+    const wasEmpty = prevItemsLenRef.current === 0
+    prevItemsLenRef.current = items.length
+    if (selectedLeague || !items.length || !wasEmpty) return
     const timer = setTimeout(() => {
       const initial = document.querySelector('main [data-tv-initial]')
       const ae = document.activeElement
@@ -659,7 +665,16 @@ export default function Sports() {
   useEffect(() => {
     if (!activeCat) return
     let cancelled = false
+    // Sin solape: una pasada silenciosa lenta (>60s por red lenta o un
+    // plugin con timeout largo) que termina tras la siguiente escribía
+    // datos VIEJOS encima (setItems, snapshot y finishedMatches fantasma).
+    // La generación además protege el setItems tardío de enrichLogos.
+    let inFlight = false
+    let loadGen = 0
     const load = async (silent = false) => {
+      if (inFlight) return
+      inFlight = true
+      const myGen = ++loadGen
       try {
         // Vaciar antes de cargar: si no, la grid renderiza los grupos del
         // catálogo anterior (p.ej. ligas de fútbol en la pestaña Baloncesto).
@@ -777,7 +792,9 @@ export default function Sports() {
         if (!silent && !cancelled) {
           const merged = mergeAll()
           enrichLogos(merged).then(() => {
-            if (!cancelled) setItems(merged.map(i => ({ ...i })))
+            // Generación: si el intervalo ya corrió otra pasada, este
+            // setItems restauraría el merge viejo encima del nuevo.
+            if (!cancelled && myGen === loadGen) setItems(merged.map(i => ({ ...i })))
           }).catch(() => {})
         }
       } catch (e) {
@@ -785,6 +802,8 @@ export default function Sports() {
           setError(t('sports.load_error') + ': ' + (e?.message || 'unknown'))
           setLoading(false)
         }
+      } finally {
+        inFlight = false
       }
     }
     load()
@@ -1730,12 +1749,6 @@ export default function Sports() {
             </h3>
             <p className="text-xs text-dark-400">{streamPicker.item.description}</p>
             <div data-tv-list className="space-y-2">
-              {streamPicker.loading && streamPicker.streams.length === 0 && (
-                <div className="flex items-center justify-center gap-2 py-4 text-sm text-dark-400">
-                  <OctoLoader size={18} className="text-primary-400" />
-                  Buscando enlaces…
-                </div>
-              )}
               {(() => {
                 const baseName = channelBaseName
                 return channelRowsOf(streamPicker.streams).map((s, i) => {
@@ -1764,12 +1777,6 @@ export default function Sports() {
                   )
                 })
               })()}
-              {streamPicker.loading && streamPicker.streams.length > 0 && (
-                <div className="flex items-center justify-center gap-2 py-1 text-xs text-dark-500">
-                  <OctoLoader size={14} className="text-primary-400" />
-                  Más enlaces…
-                </div>
-              )}
             </div>
             <button
               type="button"

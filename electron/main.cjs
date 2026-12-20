@@ -519,11 +519,17 @@ function warpFetch(url, opts = {}, redirects = 0) {
   return new Promise((resolve, reject) => {
     let u
     try { u = new URL(url) } catch { return reject(new Error('URL inválida')) }
+    // antiSsrf: bloquear targets privados (validProxyTarget) en CADA salto
+    // de redirect — una URL pública con 302 a 192.168.x/169.254.x era SSRF.
+    if (opts.antiSsrf && !validProxyTarget(u.href)) {
+      return reject(new Error('target no permitido'))
+    }
     const isHttps = u.protocol === 'https:'
     const req = (isHttps ? https : http).request(u, {
       method: opts.method || 'GET',
       headers: opts.headers,
       agent: agentFor(u, isHttps),
+      lookup: opts.antiSsrf ? safeLookup : undefined,
     }, (res) => {
       const loc = res.headers.location
       if (loc && res.statusCode >= 300 && res.statusCode < 400 && redirects < 5) {
@@ -910,7 +916,9 @@ function proxyFetch(targetUrl, res, proxyPrefix, extraHeaders, clientHeaders) {
     console.error('[Proxy] error fetching', hostOf(targetUrl), e.message)
     if (!res.headersSent) {
       res.writeHead(502, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({ error: e.message, url: targetUrl }))
+      // Sin url en el payload — targetUrl lleva tokens firmados y el
+      // response lo lee cualquier cliente LAN con el proxy token.
+      res.end(JSON.stringify({ error: e.message }))
     }
   })
 
@@ -918,7 +926,7 @@ function proxyFetch(targetUrl, res, proxyPrefix, extraHeaders, clientHeaders) {
     proxyReq.destroy()
     if (!res.headersSent) {
       res.writeHead(504, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({ error: 'Gateway timeout', url: targetUrl }))
+      res.end(JSON.stringify({ error: 'Gateway timeout' }))
     }
   })
 
@@ -1455,8 +1463,12 @@ ipcMain.handle('win:pip', (event, on) => {
 })
 
 // IPC handler: log messages from renderer to terminal
+// Rate-limit: un renderer roto/hostil podía spamear el log del main.
+let rendererLogBudget = 50
+setInterval(() => { rendererLogBudget = 50 }, 10000).unref?.()
 ipcMain.on('renderer-log', (_event, msg) => {
-  console.log('[Renderer]', msg)
+  if (rendererLogBudget-- <= 0) return
+  console.log('[Renderer]', String(msg).slice(0, 2000))
 })
 
 // ─── Sync server LAN ───────────────────────────────────────────────────────
@@ -1580,6 +1592,12 @@ ipcMain.handle('player:open', async (e, arg = {}) => {
   mpvSession = session
   const playOptions = await playerNetworkOptions({ ...arg, wid })
   const r = await session.open(playOptions)
+  // Race: un segundo player:open durante el await nos reemplazó — esta
+  // sesión ya está cerrada/orphan, no devolver 'playing' al caller.
+  if (mpvSession !== session) {
+    try { session.close() } catch {}
+    return { status: 'error', error: 'superseded', embedded: !!wid }
+  }
   return { ...r, embedded: !!wid }
 })
 ipcMain.handle('player:switch', async (_e, arg = {}) => {
@@ -1619,7 +1637,7 @@ ipcMain.handle('player:stop', () => { console.log('[Mpv] IPC stop, session:', !!
 // el proceso principal para esquivar CORS del renderer.
 ipcMain.handle('player:search-subs', async (_e, arg = {}) => {
   const { imdbId } = arg
-  if (!imdbId) return { subs: [] }
+  if (!imdbId || !/^tt\d+$/i.test(String(imdbId))) return { subs: [] }
   const season = Number(arg.season) || 0
   const episode = Number(arg.episode) || 0
   const isSeries = season > 0 && episode > 0
@@ -1657,8 +1675,11 @@ ipcMain.handle('player:add-sub', async (_e, arg = {}) => {
     if (!content && typeof arg.url === 'string') {
       const u = new URL(arg.url)
       if (u.protocol !== 'https:' && u.protocol !== 'http:') return { ok: false }
+      // antiSsrf: sin esto un renderer comprometido pedía http://169.254.* o
+      // IPs de la LAN y su respuesta se mostraba en pantalla como "subtítulo".
       const res = await warpFetch(u, {
         headers: { 'User-Agent': 'OctoStream' }, signal: AbortSignal.timeout(20000),
+        antiSsrf: true,
       })
       if (!res.ok) return { ok: false }
       const buf = Buffer.from(await res.arrayBuffer())
@@ -1693,6 +1714,15 @@ function pickUpdateAsset(assets) {
   return null
 }
 
+// Estado del último check — el sha256 lo captura main de la API de GitHub
+// (asset.digest o sidecar *.sha256), no el renderer: un renderer
+// comprometido podía descargar una release VIEJA válida (sha256 correcto
+// de un binario con bugs conocidos) e instalarla — downgrade attack.
+let lastUpdateCheck = null // {downloadUrl, sha256}
+// Paths que superaron la verificación de integridad — update:install
+// solo acepta paths de este set (un .part cualquiera en temp no instala).
+const verifiedInstallPaths = new Set()
+
 ipcMain.handle('update:check', async () => {
   try {
     const resp = await warpFetch('https://api.github.com/repos/octostream-project/OctoStream/releases/latest', {
@@ -1712,6 +1742,24 @@ ipcMain.handle('update:check', async () => {
       if (a < b) break
     }
     const asset = pickUpdateAsset(rel.assets)
+    // sha256 del asset capturado en main: campo `digest` ("sha256:hex") de
+    // la API o un sidecar `{name}.sha256` publicado junto al asset.
+    let sha = ''
+    if (asset?.digest && /^sha256:[0-9a-f]{64}$/i.test(asset.digest)) {
+      sha = asset.digest.slice(7).toLowerCase()
+    }
+    const sidecar = (rel.assets || []).find(a => a.name === `${asset?.name}.sha256` && a.browser_download_url)
+    if (!sha && asset && sidecar) {
+      try {
+        const r = await warpFetch(sidecar.browser_download_url, {
+          headers: { 'User-Agent': 'OctoStream' }, signal: AbortSignal.timeout(8000),
+        })
+        const txt = r.ok ? (await r.text()).trim() : ''
+        const m = txt.match(/^([0-9a-f]{64})\b/i)
+        if (m) sha = m[1].toLowerCase()
+      } catch { /* best-effort */ }
+    }
+    lastUpdateCheck = asset ? { downloadUrl: asset.browser_download_url, sha256: sha } : null
     return {
       available: isNewer,
       version: rel.tag_name || tag,
@@ -1720,6 +1768,7 @@ ipcMain.handle('update:check', async () => {
       downloadUrl: asset ? asset.browser_download_url : null,
       downloadSize: asset ? asset.size || 0 : 0,
       downloadName: asset ? asset.name : '',
+      sha256: sha || null,
     }
   } catch {
     return { available: false }
@@ -1735,7 +1784,12 @@ ipcMain.handle('update:open', (_e, arg) => {
 // que el AppImage para permitir rename atómico). Progreso → octo:update:progress.
 ipcMain.handle('update:download', async (e, arg) => {
   const url = typeof arg === 'string' ? arg : arg?.url
-  const expectedSha = (typeof arg === 'object' && arg?.sha256) ? String(arg.sha256).toLowerCase() : ''
+  // Preferir el sha256 capturado por main en update:check para ESTA url —
+  // el del renderer es solo fallback (protege integridad pero no downgrade).
+  const rendererSha = (typeof arg === 'object' && arg?.sha256) ? String(arg.sha256).toLowerCase() : ''
+  const expectedSha = (lastUpdateCheck && lastUpdateCheck.downloadUrl === url && lastUpdateCheck.sha256)
+    ? lastUpdateCheck.sha256
+    : rendererSha
   // Restringir al repo del proyecto: "https://github.com/" a secas admitía
   // assets de CUALQUIER release público → binario arbitrario descargado.
   if (!url || !/^https:\/\/github\.com\/octostream-project\/OctoStream\//i.test(url)) {
@@ -1755,6 +1809,10 @@ ipcMain.handle('update:download', async (e, arg) => {
     const resp = await warpFetch(url, { headers: { 'User-Agent': 'OctoStream' } })
     if (!resp.ok || !resp.body) return { ok: false, error: 'HTTP ' + resp.status }
     const total = Number(resp.headers.get('content-length')) || 0
+    // Cap: un asset gigante llenaría el temp (ni el instalador NSIS ni el
+    // AppImage pasan de ~300MB).
+    const MAX_UPDATE_BYTES = 512 * 1024 * 1024
+    if (total > MAX_UPDATE_BYTES) return { ok: false, error: 'asset demasiado grande' }
     const file = fs.createWriteStream(dest)
     let done = 0
     let lastSent = -1
@@ -1762,6 +1820,7 @@ ipcMain.handle('update:download', async (e, arg) => {
       for await (const chunk of resp.body) {
         file.write(chunk)
         done += chunk.length
+        if (done > MAX_UPDATE_BYTES) throw new Error('asset demasiado grande')
         const pct = total ? Math.round(done * 100 / total) : 0
         if (pct !== lastSent) {
           lastSent = pct
@@ -1781,6 +1840,8 @@ ipcMain.handle('update:download', async (e, arg) => {
       try { fs.unlinkSync(dest) } catch {}
       return { ok: false, error: 'sha256 mismatch: descarga corrupta o manipulada' }
     }
+    // Solo los paths verificados pueden pasar por update:install.
+    verifiedInstallPaths.add(dest)
     return { ok: true, path: dest, size: done }
   } catch (err) {
     return { ok: false, error: String(err.message || err) }
@@ -1795,24 +1856,31 @@ ipcMain.handle('update:install', async (_e, arg) => {
   const allowDir = process.platform === 'linux' && process.env.APPIMAGE
     ? path.dirname(process.env.APPIMAGE)
     : app.getPath('temp')
-  if (!file || !file.startsWith(allowDir + path.sep) || !file.endsWith('.part')) {
+  // path.resolve: el startsWith crudo aceptaba `temp\..\..\otro\x.part`.
+  const resolved = file ? path.resolve(file) : ''
+  if (!resolved || !resolved.startsWith(path.resolve(allowDir) + path.sep) || !resolved.endsWith('.part')) {
     return { ok: false, error: 'path no permitido' }
   }
+  // Solo archivos que pasaron la verificación sha256 de update:download —
+  // un .part cualquiera plantado en temp no es instalable.
+  if (!verifiedInstallPaths.has(resolved)) {
+    return { ok: false, error: 'descarga no verificada' }
+  }
   try {
-    if (!fs.existsSync(file)) return { ok: false, error: 'descarga no encontrada' }
+    if (!fs.existsSync(resolved)) return { ok: false, error: 'descarga no encontrada' }
     if (process.platform === 'win32') {
-      const exe = file.replace(/\.part$/, '')
-      fs.renameSync(file, exe)
+      const exe = resolved.replace(/\.part$/, '')
+      fs.renameSync(resolved, exe)
       spawn(exe, [], { detached: true, stdio: 'ignore' }).unref()
       setTimeout(() => app.quit(), 800)
       return { ok: true }
     }
     if (process.platform === 'linux' && process.env.APPIMAGE) {
       const appImage = process.env.APPIMAGE
-      fs.chmodSync(file, 0o755)
+      fs.chmodSync(resolved, 0o755)
       // Un binario en ejecución puede renombrarse pero no sobrescribirse.
       try { fs.renameSync(appImage, appImage + '.old') } catch { /* noop */ }
-      fs.renameSync(file, appImage)
+      fs.renameSync(resolved, appImage)
       spawn(appImage, [], { detached: true, stdio: 'ignore' }).unref()
       setTimeout(() => app.quit(), 800)
       return { ok: true }
@@ -1903,9 +1971,17 @@ function createWindow() {
     // libre permitía navegar la ventana a C:/… o /etc/… con el preload
     // completo cargado en contexto.
     const appFilePrefix = 'file://' + app.getAppPath().replace(/\\/g, '/')
-    if (url.startsWith('http://localhost:5173')
-        || (url.startsWith('file://') && url.startsWith(appFilePrefix))
-        || url.startsWith(`http://127.0.0.1:${PROXY_PORT}`)) return
+    // Comparar host/puerto PARSEADOS — un startsWith() sobre el string
+    // crudo aceptaba `http://127.0.0.1:PORT@evil.com/` (la parte anterior
+    // a @ es userinfo) y navegaba la ventana a un dominio atacante con
+    // el preload completo cargado → todo el bridge IPC expuesto.
+    const nu = (() => { try { return new URL(url) } catch { return null } })()
+    const navOk = nu && (
+      (nu.protocol === 'http:' && nu.hostname === 'localhost' && nu.port === '5173') ||
+      (nu.protocol === 'http:' && nu.hostname === '127.0.0.1' && nu.port === String(PROXY_PORT)) ||
+      (nu.protocol === 'file:' && url.startsWith(appFilePrefix))
+    )
+    if (navOk) return
     event.preventDefault()
   })
 
@@ -1976,25 +2052,35 @@ function createWindow() {
     // leer respuestas cross-origin — incluidos hosts de la LAN del usuario.
     // Las peticiones iniciadas por iframes de terceros llevan referrer del
     // propio embed: esas conservan la política CORS original.
+    // OJO: referrer vacío NO es evidencia de app-initiated — un iframe hostil
+    // haría fetch(url, {referrerPolicy:'no-referrer'}) y obtendría ACAO:*
+    // (lectura cross-origin de la LAN). Las fetches de la app siempre envían
+    // Referer (strict-origin-when-cross-origin), así que se exige.
     const ref = details.referrer || ''
-    const isAppInitiated = !ref ||
+    const isSubFrame = details.resourceType === 'subFrame' || details.resourceType === 'subframe'
+    const isAppInitiated =
       ref.startsWith('http://localhost:5173') ||
       ref.startsWith(`http://127.0.0.1:${PROXY_PORT}`) ||
       ref.startsWith('file://')
-    if (!isAppInitiated) {
+    // Excepción: los iframes embed del player cargan con
+    // referrerPolicy="no-referrer" (referrer vacío). Siguen necesitando el
+    // strip de XFO/frame-ancestors, pero NO el rewrite de ACAO.
+    if (!isAppInitiated && !(isSubFrame && !ref)) {
       cb({ cancel: false, responseHeaders: headers })
       return
     }
-    // Iframes de embed iniciados por la app: X-Frame-Options/CSP frame-ancestors
-    // bloquearían el fallback iframe de los providers — se retiran (solo para
-    // respuestas solicitadas desde el frame de la app, no para terceros).
-    if (details.resourceType === 'subFrame' || details.resourceType === 'subframe') {
+    if (isSubFrame) {
       for (const k of Object.keys(headers)) {
         if (/^x-frame-options$/i.test(k)) delete headers[k]
         if (/^content-security-policy/i.test(k)) {
           headers[k] = headers[k].map(v => v.replace(/frame-ancestors[^;]*(;|$)/gi, '')).filter(v => v.trim())
         }
       }
+    }
+    if (!isAppInitiated) {
+      // subFrame no-referrer: strip aplicado, sin rewrite de CORS.
+      cb({ cancel: false, responseHeaders: headers })
+      return
     }
     // For Mediaset/DAI CDN streams (rawvod, link.api, doubleclick), echo the
     // REAL request origin so credentialed fetches (hdntl cookies) also pass.

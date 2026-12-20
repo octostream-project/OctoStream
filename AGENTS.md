@@ -2255,6 +2255,75 @@ alfaresolver*.py estan ofuscados en base64, usar los .py individuales).
     antiguo de la línea tras rotación de clave).
   - 395/395 tests + build OK.
 
+- Auditoría del programa COMPLETO ola 2 dic/2026 (8 agentes sobre los mismos
+  dominios, revisando el diff de la ola 1 + hallazgos nuevos; todo revisado
+  a mano antes de aplicar):
+  - **HIGH sync-server.cjs**: el token de `/pair` era reutilizable por
+    cualquier host de la LAN (robo vía polling al endpoint) — ahora ligado
+    a la IP del solicitante; el cooldown de pairRequest ya no se salta con
+    `extra`; `answerPair` deny persiste (`deniedDevices` cap FIFO ~256) y
+    `discovered`/`approvedPairs` con cap; `playReceived` exige `^https?://`.
+  - **HIGH electron/main.cjs**: `will-navigate` se saltaba el allowlist con
+    credenciales userinfo (`https://allowed.com@evil.com`) — ahora parsea
+    con `new URL` y compara protocolo/host/puerto. CORS: la petición sin
+    `Referer` (`!ref`) ya no se trata como app-initiated para reescritura
+    ACAO/strip XFO — los iframes de proveedor usan
+    `referrerPolicy="no-referrer"` y siguen funcionando por diseño.
+  - **Updater chain**: `update:check` devuelve `downloadSha` (asset.digest);
+    `update:download` registra `{path→sha}` verificado server-side;
+    `update:install` resuelve con `path.resolve` contra allowDir (bloquea
+    `..`) y solo acepta paths del conjunto verificado.
+  - **SSRF**: `warpFetch` ganó `antiSsrf` (revalida `validProxyTarget` por
+    redirect + `safeLookup` DNS) usado por `player:add-sub`; `player:
+    search-subs` valida `^tt\d+$`; dlna restringe `LOCATION`/`controlUrl`
+    al host respondedor + caps de redirect/body; errores del proxy ya no
+    devuelven la `url` (token leak); `renderer-log` rate/size-limited.
+  - **Races electron**: `player:open` con guard de generación (una sesión
+    superada no sobrescribe `mpvSession`); torrent.cjs destruye el torrent
+    al expirar el timeout de metadata; mpv.cjs OSC script en `mkdtempSync`
+    privado (antes nombre fijo en tmpdir); embed.cjs permission handler +
+    caps de `liveWindows`.
+  - **utils-core**: downloadQueue re-chequea `queued` tras el await de
+    isPlaybackActive y mueve `engineDraining=true` ANTES de notify()
+    (ventana donde pump arrancaba el siguiente); RemotePlayReceiver exige
+    envelope `kind==='octostream-sync'` y fingerprint match en el
+    auto-accept de /pair; remotePlay `authHeaders` verifica fingerprint y
+    rechaza `d.url` arbitraria; storage exporta `shadowKeys()` y
+    configBackup las incluye con cap de import; `.gz` por pathname.
+  - **utils-playback**: aiSubs rellena cues `[merged]` con las líneas
+    originales (desalineaban los cues posteriores), tap de audio y
+    checkpoint; duckAi con signal+shape-check+SSE; exoPlayer sanitiza
+    licenseUrl/subtitles/logo/poster y seekTo NaN; youtube streamCache con
+    cap; subStyle valida hex; prepare-android quita `debuggable` en
+    release; DownloadsList file.path sanitizado; useStore
+    `lastProgressPersist` con forma validada.
+  - **Páginas A**: Details resume-dialog muerto en series
+    (`pendingResumeStreamRef` captura el stream antes de abrir el diálogo),
+    null-meta ya no deja spinner infinito, gate `nsfw===true` en load(),
+    handleSelectPerson con abort/unmount guard; Home divide el efecto
+    (filas TMDB vs catálogos de plataforma con `ord` estable — ya no saltan
+    al top ni re-fetchean todo); AddStream `localError` visible fuera de
+    Android y magnet→player real (antes iframe embed muerto); Search
+    `lastSearchedRef` evita doble búsqueda al clicar sugerencia; Plugins
+    `key={itemId}`.
+  - **Páginas B**: Sports guard `inFlight` en el intervalo de 60s (pasada
+    lenta pisaba datos nuevos), generación en enrichLogos, autofocus solo
+    en transición vacío→datos (no robaba foco de chips/nav cada minuto),
+    markup `streamPicker.loading` muerto eliminado; LiveTV `loadedCatRef`
+    marca el primer catálogo ANTES de setActiveCat (doble fetch en
+    montaje) y empty-state solo en viewMode grid (ocultaba EPG/U7D);
+    YouTube handleLoadMore respeta el abort token + cleanup de
+    prefetchTimer al desmontar; App doble-Back: las pulsaciones consumidas
+    por vistas internas ya no cuentan como primera pulsación de salida
+    (Back para cerrar modal + Back para navegar = salida inesperada) y el
+    ref se marca síncrono tras dispatchEvent (dos pulsaciones < tick sí
+    salen); Settings poll WARP con mountedRef en los bucles de 60s,
+    refreshWarpStatus() al conectar y cláusula muerta
+    `!== 'connecting'` eliminada.
+  - **VideoPlayer**: timers de UI (cursor idle, badge copiado, rearmado de
+    setPlayerOpen) se limpian al desmontar.
+  - 395/395 tests + build OK.
+
 - A petición del usuario (dic/2026) se borraron TODAS las releases anteriores a
   v2.13 — el repo solo conserva la última. No asumir que existen assets de
   versiones viejas ni enlaces de descarga históricos.

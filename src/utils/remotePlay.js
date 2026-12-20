@@ -168,7 +168,13 @@ async function pairDevice(deviceUrl, devId, signal) {
 
 async function authHeaders(deviceUrl, device) {
   const devId = device?.deviceId
-  const token = devId ? loadTokens()[devId]?.token : null
+  const stored = devId ? loadTokens()[devId] : null
+  // deviceId viaja en el anuncio UDP — falsificable. El fingerprint también
+  // se anuncia, así que no es prueba criptográfica, pero un host que no
+  // conozca el fingerprint emparejado no puede suplantar al dispositivo
+  // ni atraer nuestro token hacia su URL.
+  if (stored?.fingerprint && stored.fingerprint !== (device?.fingerprint || '')) return null
+  const token = stored?.token
   const me = token ? await getDeviceInfo() : null
   if (!token || !me?.deviceId) return null
   return { 'X-Device-Id': me.deviceId, 'X-Pair-Token': token }
@@ -235,6 +241,9 @@ export async function pingDevice(deviceUrl) {
 // Con token de emparejamiento va autenticado; sin él intenta /pair primero
 // (diálogo con alias+fingerprint en el receptor) y reintenta solo.
 export async function sendPlay(deviceUrl, { url, title, type = 'hls', mode = 'live', imdbId, season, episode, partyId }, device = null, signal = null) {
+  // Solo http:// LAN claro — el protocolo de sync no usa https y el token
+  // no debe salir a URLs arbitrarias que pudieran colarse por `device.url`.
+  if (!/^http:\/\/[^/?#]+(:\d+)?$/i.test(deviceUrl || '')) return false
   const body = JSON.stringify({ url, title, type, mode, imdbId, season, episode, partyId })
   const devId = device?.deviceId || null
   const headers = { 'Content-Type': 'application/json' }

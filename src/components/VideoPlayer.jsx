@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
 import { sanitizeUrl, sanitizeHttpUrl } from '../utils/sanitizeUrl.js'
+import { isFetchableUrl } from '../plugins/netguard.js'
 import { inferStreamType } from '../utils/streamType.js'
 import { parseStreamLang } from '../utils/streamMeta.js'
 import { isAndroidNative, isElectron } from '../utils/platform.js'
@@ -73,6 +74,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
   // Ocultar el cursor tras idle cuando mpv está embebido (como un player).
   const [cursorHidden, setCursorHidden] = useState(false)
   const cursorTimerRef = useRef(null)
+  const copiedTimerRef = useRef(null)
   const [playing, setPlaying] = useState(false)
   const playingRef = useRef(playing)
   useEffect(() => { playingRef.current = playing }, [playing])
@@ -209,6 +211,13 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
   const durationRef = useRef(0)
   const currentTimeRef = useRef(0)
   const playerOpenTimerRef = useRef(null)
+  // Los timers de UI (cursor idle, badge "copiado", rearmado de setPlayerOpen)
+  // sobrevivían al desmontar y disparaban setState sobre un componente muerto.
+  useEffect(() => () => {
+    clearTimeout(cursorTimerRef.current)
+    clearTimeout(copiedTimerRef.current)
+    clearTimeout(playerOpenTimerRef.current)
+  }, [])
   const cleanupRef = useRef(null)
   // Cleanup del path nativo devuelto desde dentro de init() (async): el return
   // de init() se pierde — el cleanup real del useEffect llama a este ref.
@@ -467,7 +476,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
           setResolvingEmbed(true)
           lastPlayAt = Date.now()
           setPlaybackStateListener(onEmbedState) // stopPlayback() lo limpia
-          setZapListener(onZapChannel)
+          setZapListener((...a) => onZapRef.current?.(...a))
           return playEmbed(stream.url, title || '', embedReferer, true, embedWaitUntil, stream._wvOnly).then(result => {
             if (embedCancelled) return
             setResolvingEmbed(false)
@@ -495,7 +504,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
           setResolvingEmbed(true)
           lastPlayAt = Date.now()
           setPlaybackStateListener(onEmbedState)
-          setZapListener(onZapChannel)
+          setZapListener((...a) => onZapRef.current?.(...a))
           return playRelay(ctx.url, ctx.referer || '', title || '', mode === 'live' ? 'live' : 'vod')
             .then(r => {
               if (embedCancelled) return
@@ -548,7 +557,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
         // El resolver visible abre ExoPlayer desde nativo (sin playStream) —
         // el listener debe estar puesto antes de que lleguen sus estados.
         setPlaybackStateListener(onEmbedState)
-        setZapListener(onZapChannel)
+        setZapListener((...a) => onZapRef.current?.(...a))
 
         // Embeds con CDN bloqueado a no-Chromium (DLive/tiestep): la URL
         // extraída da 403 en ExoPlayer directo — ir directo al relay local
@@ -623,7 +632,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
               title: title || '',
               headers,
               mode: mode === 'live' ? 'live' : 'vod',
-              onZap: onZapChannel,
+              onZap: (...a) => onZapRef.current?.(...a),
               // Misma clave que saveBookmarkAtCurrentPos: sin meta la URL
               // del enlace original (no la resuelta) es la clave estable.
               bookmarks: getBookmarks(
@@ -661,6 +670,10 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
             if (!closedRef.current) { closedRef.current = true; markPlayerClosed(); onClose?.() }
             return
           }
+          // 'resolved'/'playing' = la ventana detectó el vídeo y reproduce
+          // dentro — no es error (antes pintaba overlay de fallo sobre una
+          // ventana que sí estaba reproduciendo).
+          if (result?.status === 'resolved' || result?.status === 'playing') return
           setError('El vídeo no se pudo cargar')
         }).catch(e => {
           if (embedCancelled) return
@@ -769,7 +782,12 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
       })
       if (cancelled) {
         // El motor ya arrancó durante el await y el cleanup del efecto ya
-        // corrió — pararlo aquí o sigue descargando huérfano.
+        // corrió — pararlo aquí o sigue descargando huérfano. El listener
+        // asignado arriba tampoco se desregistró (el cleanup corrió antes
+        // de que el ref existiera) → quitarlo o escribe en el overlay del
+        // stream siguiente.
+        try { torrentListenerRef.current?.remove?.() } catch { /* noop */ }
+        torrentListenerRef.current = null
         try { TorrentEngine.stop?.() } catch { /* noop */ }
         return null
       }
@@ -940,7 +958,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
         // Logo del canal actual: fallback para cuando no hay lista de canales
         // (historial, favoritos, reproducción directa en móvil)
         logo: currentChannel?.logo || currentChannel?.poster || meta?.poster || '',
-        onZap: onZapChannel,
+        onZap: (...a) => onZapRef.current?.(...a),
         mode,
         // Idioma detectado del stream — el player lo usa para lanzar los
         // subtítulos en español automáticos cuando no es ESP/LAT.
@@ -1230,8 +1248,11 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
             hasEps: !!(playArgs.episodes?.length > 1),
             hasNext: !!nextEpisodeRef.current,
           })
-        } else if (state.state === 'position' && meta) {
-          // Position update - save progress
+        } else if (state.state === 'position' && (currentMetaRef.current || meta)) {
+          // Position update - save progress. El guard NO puede ser la prop
+          // `meta` (congelada del render del efecto): si el meta llega tarde
+          // (catálogo/EPG en background) la telemetría entera se perdía —
+          // sin currentTimeRef se rompen seeks, resume y watch-party.
           const pos = state.position / 1000 // ms → seconds
           const dur = state.duration / 1000
           // Use currentMetaRef (locked to the playing stream) to avoid saving
@@ -1264,7 +1285,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
       const launchPlayback = async () => {
         if (android && stream._viaRelay) {
           setPlaybackStateListener(onPlaybackState)
-          setZapListener(onZapChannel)
+          setZapListener((...a) => onZapRef.current?.(...a))
           const rr = await playRelay(
             playArgs.url, stream.headers?.Referer || stream.referer || '',
             title || '', mode === 'live' ? 'live' : 'vod').catch(() => null)
@@ -1346,6 +1367,10 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
         const root = document.getElementById('root')
         if (root) root.style.display = ''
       } catch { /* noop */ }
+      // Cancel llegó DURANTE launchPlayback (zap rápido A→B): exoCleanupRef
+      // aún no se asignó pero ExoPlayer/mpv ya pudo abrirse — sin este stop
+      // el player nativo del stream viejo sigue sonando sobre el nuevo.
+      stopPlayback().catch(() => {})
       try {
         if (typeof cleanupRef.current === 'function') cleanupRef.current()
       } catch (e) { console.warn('[Player] cleanup error:', e?.message) }
@@ -1663,7 +1688,10 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
       castSessionRef.current = null
     }
     if (remoteDevice) {
-      sendStop(remoteDevice.url)
+      // Mismo fallback que el cleanup de unmount: url puede faltar y solo
+      // venir ip — sin él sendStop(undefined) no paraba el receptor.
+      const rdUrl = remoteDevice.url || (remoteDevice.ip ? `http://${remoteDevice.ip}:8765` : '')
+      if (rdUrl) sendStop(rdUrl, remoteDevice).catch(() => {})
       setRemoteDevice(null)
     }
     setCasting(false)
@@ -1674,7 +1702,8 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
     try {
       await navigator.clipboard.writeText(stream.url)
       setCopiedUrl(true)
-      setTimeout(() => setCopiedUrl(false), 2000)
+      clearTimeout(copiedTimerRef.current)
+      copiedTimerRef.current = setTimeout(() => setCopiedUrl(false), 2000)
     } catch {
       // clipboard not available
     }
@@ -1710,7 +1739,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
       d: durationRef.current,
       title: title || m?.name || '',
     })
-  }, [mode, meta, title])
+  }, [mode, meta, title, stream])
 
   useEffect(() => {
     if (!isAndroidNative()) return undefined
@@ -1935,7 +1964,10 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
         </div>
       )}
 
-      {webEmbed && isEmbed && sanitizeHttpUrl(stream.url) && (
+      {/* isFetchableUrl (netguard): un iframe embed que apunte a
+          192.168.x/169.254.x sería SSRF del contexto de la app — el
+          navegador/WebView cargaría páginas internas de la LAN. */}
+      {webEmbed && isEmbed && sanitizeHttpUrl(stream.url) && isFetchableUrl(stream.url) && (
         <iframe
           src={sanitizeHttpUrl(stream.url)}
           className="w-full h-full"
@@ -2036,7 +2068,7 @@ export default function VideoPlayer(props) {
             return
           }
         } catch { /* fallthrough */ }
-        if (!cancelled) onClose?.()
+        if (!cancelled) onCloseRef.current?.()
         return
       }
       // 1) Resolver headless — el equivalente del resolveEmbed de Android.
@@ -2081,7 +2113,7 @@ export default function VideoPlayer(props) {
       try {
         if (stream._wvPlayback) {
           const r = await playEmbed(url, title || '', referer, true, waitUntil)
-          if (!cancelled && r?.status === 'closed') { onClose?.(); return }
+          if (!cancelled && r?.status === 'closed') { onCloseRef.current?.(); return }
         } else {
           const r = await playEmbed(url, title || '', referer, false, waitUntil)
           if (cancelled) return

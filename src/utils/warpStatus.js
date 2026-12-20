@@ -256,8 +256,11 @@ async function _rotateTo(exitLoc) {
     // ¿La salida pedida quedó aplicada? El plugin cae a 'auto' cuando la
     // fija no valida — entonces la rotación no cambió la IP de salida y
     // cualquier otra salida del pool tampoco podrá (mim/gool muertos).
+    // 'random' nunca cuadra con el exitLoc reportado (es un país real) —
+    // sin saltarlo, una rotación 'random' exitosa marcaba TODO el pool
+    // como fútil durante 10 min.
     const st = await getWarpDetails().catch(() => null)
-    if (st?.exitLoc && st.exitLoc !== exitLoc) {
+    if (exitLoc !== 'random' && st?.exitLoc && st.exitLoc !== exitLoc) {
       console.warn(`[WARP] salida ${exitLoc} no quedó aplicada (real: ${st.exitLoc}) — pool fútil 10 min`)
       _futileUntil = Date.now() + 10 * 60 * 1000
       return false

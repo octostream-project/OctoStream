@@ -177,7 +177,13 @@ class TorrentEngine {
 
   _addTorrent(client, source, { deselect = false, path: addPath } = {}) {
     return new Promise((resolve, reject) => {
-      const to = setTimeout(() => reject(new Error('Timeout buscando metadata del torrent (45s) — puede no tener seeds')), META_TIMEOUT_MS)
+      // Al expirar hay que destruir el torrent — sin deselect en start() el
+      // torrent seguía bajando TODAS las piezas en background para siempre
+      // (this.torrent nunca se asignó → stop() no lo alcanzaba).
+      const to = setTimeout(() => {
+        try { t?.destroy() } catch { /* no-op */ }
+        reject(new Error('Timeout buscando metadata del torrent (45s) — puede no tener seeds'))
+      }, META_TIMEOUT_MS)
       let t
       try {
         t = client.add(source, { path: addPath || this.downloadDir, deselect })

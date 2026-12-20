@@ -97,6 +97,7 @@ export default function DownloadsList() {
 
   const handlePlay = async (file) => {
     try {
+      if (!file?.path) return // entradas de listado legacy sin ruta
       // URIs SAF (modo carpeta sin all-files) se pasan tal cual — el
       // player las abre por ContentResolver; rutas de archivo van con file://.
       const uri = file.path.startsWith('content://')

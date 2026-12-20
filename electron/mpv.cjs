@@ -84,7 +84,10 @@ function ensureOscScript() {
   if (oscFileCached) return oscFileCached
   try {
     const src = path.join(__dirname, 'mpv-osc.lua')
-    const dir = path.join(os.tmpdir(), 'octo-mpv-scripts')
+    // mkdtemp privado: un nombre fijo en /tmp compartido podía ser
+    // pre-creado por otro usuario con un osc.lua hostil que mpv
+    // ejecutaría al cargar --scripts-append.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'octo-mpv-'))
     const dst = path.join(dir, 'octo-osc.lua')
     const body = fs.readFileSync(src)
     let same = false

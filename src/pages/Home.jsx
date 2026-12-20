@@ -213,7 +213,9 @@ export default function Home() {
       const initial = cats.slice(0, INITIAL_COUNT)
 
       // Orden de las filas = orden configurado por el usuario, no orden de
-      // llegada de la red — las respuestas resuelven en paralelo.
+      // llegada de la red — las respuestas resuelven en paralelo. `ord`
+      // viaja en la fila: el sort del efecto de plataformas lo respeta y
+      // las filas streaming- no saltan por encima de las TMDB.
       const rowOrder = new Map(cats.map((c, i) => [c.id, i]))
       const loadOne = async (cat) => {
         try {
@@ -221,8 +223,8 @@ export default function Home() {
           if (myReqId !== reqIdRef.current) return
           const safeItems = (items || []).filter(item => isAllowedInProfile(item, profile))
           if (safeItems.length > 0) {
-            setRows(prev => [...prev, { title: cat.name, items: safeItems, key: cat.id }]
-              .sort((a, b) => (rowOrder.get(a.key) ?? 1e9) - (rowOrder.get(b.key) ?? 1e9)))
+            setRows(prev => [...prev, { title: cat.name, items: safeItems, key: cat.id, ord: rowOrder.get(cat.id) ?? 1e9 }]
+              .sort((a, b) => (a.ord ?? 1e9) - (b.ord ?? 1e9)))
           }
         } catch (e) { /* skip */ }
       }
@@ -240,7 +242,7 @@ export default function Home() {
           if (myReqId !== reqIdRef.current) return
           const safeItems = (items || []).filter(item => isAllowedInProfile(item, profile))
           if (safeItems.length > 0) {
-            setRows(prev => [{ title: 'Últimos episodios', items: safeItems, key: 'anime-latest-eps' }, ...prev])
+            setRows(prev => [{ title: 'Últimos episodios', items: safeItems, key: 'anime-latest-eps', ord: -1 }, ...prev])
           }
         } catch (e) { /* skip */ }
       }
@@ -252,48 +254,61 @@ export default function Home() {
           if (myReqId !== reqIdRef.current) return
           const safeItems = (items || []).filter(item => isAllowedInProfile(item, profile))
           if (safeItems.length > 0) {
-            setRows(prev => [{ title: 'Últimos episodios', items: safeItems, key: 'series-latest-eps' }, ...prev])
+            setRows(prev => [{ title: 'Últimos episodios', items: safeItems, key: 'series-latest-eps', ord: -1 }, ...prev])
           }
         } catch (e) { /* skip */ }
       }
 
-      // Streaming-service catalogs are opt-in and loaded separately so they
-      // don't delay the standard Home rows or query unselected platforms.
-      const selectedPlatforms = new Set(homePrefs.platforms?.[tab] || [])
-      const selectedGenres = new Set(homePrefs.platformGenres?.[tab] || [])
-      const enabledCatalogs = platformCatalogs.filter(c =>
-        c.type === type && selectedPlatforms.has(c.key))
-      const platOrder = new Map(enabledCatalogs.map((c, i) => [`streaming-${c.key}`, i]))
-      Promise.allSettled(enabledCatalogs.map(async catalog => {
-        const items = await getStreamingPlatformCatalogContent(catalog, {
-          limit: selectedGenres.size ? 96 : 20,
-        })
-        if (myReqId !== reqIdRef.current) return
-        const safeItems = items.filter(item => isAllowedInProfile(item, profile))
-        const prefix = `streaming-${catalog.key}`
-        const catalogRows = safeItems.length
-          ? [{ title: catalog.name, items: safeItems.slice(0, 20), key: prefix }]
-          : []
-        for (const genre of STREAMING_GENRES) {
-          if (!selectedGenres.has(genre.id)) continue
-          const matches = filterStreamingCatalogByGenre(safeItems, genre.id)
-          if (matches.length) {
-            catalogRows.push({
-              title: `${catalog.name} · ${genre.name}`,
-              items: matches.slice(0, 20),
-              key: `${prefix}:genre:${genre.id}`,
-            })
-          }
-        }
-        setRows(prev => [
-          ...prev.filter(row => row.key !== prefix && !row.key.startsWith(`${prefix}:genre:`)),
-          ...catalogRows,
-        ].sort((a, b) => (platOrder.get(a.key.replace(/:genre:.*$/, '')) ?? 1e9)
-                       - (platOrder.get(b.key.replace(/:genre:.*$/, '')) ?? 1e9)))
-      }))
     }
     loadContent()
-  }, [tab, selectedCat, homePrefs, profile, platformCatalogs])
+    // Deps acotadas: `homePrefs` entero recargaba la home al tocar
+    // cualquier toggle de Personalizar; `platformCatalogs` tiene su
+    // propio efecto abajo (antes re-disparaba TODA la carga al resolverse).
+  }, [tab, selectedCat, profile, homePrefs?.order?.[tab], homePrefs?.hidden?.[tab]])
+
+  // Filas de plataformas streaming: efecto propio — cargarlas dentro de
+  // loadContent obligaba a re-fetchear los catálogos TMDB cada vez que
+  // cambiaba platformCatalogs o un toggle de plataforma.
+  const platReqRef = useRef(0)
+  useEffect(() => {
+    const myPlat = ++platReqRef.current
+    const type = TAB_TYPE[tab] || 'movie'
+    const selectedPlatforms = new Set(homePrefs.platforms?.[tab] || [])
+    const selectedGenres = new Set(homePrefs.platformGenres?.[tab] || [])
+    // Quitar filas de plataformas deseleccionadas o del tab anterior.
+    setRows(prev => prev.filter(r => !String(r.key).startsWith('streaming-')))
+    const enabledCatalogs = platformCatalogs.filter(c =>
+      c.type === type && selectedPlatforms.has(c.key))
+    if (!enabledCatalogs.length) return
+    const platOrder = new Map(enabledCatalogs.map((c, i) => [`streaming-${c.key}`, i]))
+    Promise.allSettled(enabledCatalogs.map(async catalog => {
+      const items = await getStreamingPlatformCatalogContent(catalog, {
+        limit: selectedGenres.size ? 96 : 20,
+      })
+      if (myPlat !== platReqRef.current) return
+      const safeItems = items.filter(item => isAllowedInProfile(item, profile))
+      const prefix = `streaming-${catalog.key}`
+      const catalogRows = safeItems.length
+        ? [{ title: catalog.name, items: safeItems.slice(0, 20), key: prefix, ord: 1000 + (platOrder.get(prefix) ?? 0) }]
+        : []
+      for (const genre of STREAMING_GENRES) {
+        if (!selectedGenres.has(genre.id)) continue
+        const matches = filterStreamingCatalogByGenre(safeItems, genre.id)
+        if (matches.length) {
+          catalogRows.push({
+            title: `${catalog.name} · ${genre.name}`,
+            items: matches.slice(0, 20),
+            key: `${prefix}:genre:${genre.id}`,
+            ord: 1000 + (platOrder.get(prefix) ?? 0),
+          })
+        }
+      }
+      setRows(prev => [
+        ...prev.filter(row => row.key !== prefix && !row.key.startsWith(`${prefix}:genre:`)),
+        ...catalogRows,
+      ].sort((a, b) => (a.ord ?? 1e9) - (b.ord ?? 1e9)))
+    }))
+  }, [tab, profile, platformCatalogs, homePrefs?.platforms?.[tab], homePrefs?.platformGenres?.[tab]])
 
   const allCats = orderedCategories(TAB_CATS[tab] || MOVIE_CATS, homePrefs, tab)
   const hiddenCats = new Set(homePrefs.hidden?.[tab] || [])
