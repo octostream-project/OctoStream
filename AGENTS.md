@@ -1611,6 +1611,63 @@ alfaresolver*.py estan ofuscados en base64, usar los .py individuales).
     `statusMisses=0` bajo lock; `getStatusSync` probeUp reset idem;
     `stopAether()` no-arg y `ACTION_STOP` eliminados (código muerto).
   - Compila `:octostream-cloud-proxy` — BUILD SUCCESSFUL.
+- Tercera auditoría dedicada de CloudProxyPlugin (~13 fixes): los agentes
+  ya no encuentran fallos de severidad alta — quedaban huérfanos de
+  proceso y detalles de atomicidad:
+  - **Registro de proceso = ownership**: `startAether`/`startPsiphon`
+    verifican `generation == connectionGeneration` justo tras registrar el
+    campo — si la generación murió antes del registro, el proceso se
+    desregistra y se destruye **dentro** de start* (antes quedaba huérfano
+    cuando el catch del caller era `!own`: el proxy system+override se
+    limpiaban pero el proceso seguía reteniendo el puerto).
+  - **`psiphonTunnelUp` atómico**: write junto al registro del proceso
+    dentro del mismo lock, y el drain-loop de notices ahora hace
+    recheck+write bajo PROCESS_LOCK (la ventana entre check suelto y
+    escritura flipaba el flag del proceso nuevo).
+  - **`setProxyHeld(boolean)`**: setter que persiste el pref `proxyHeld` —
+    un disconnect limpio antes marcaba `proxyHeld=false` solo en memoria,
+    y un restart posterior con strict leía el pref viejo `true` = falso
+    rearme fail-closed con proxy muerto (app sin internet). Todos los
+    `proxyHeld = X` pasan por el setter.
+  - **load() strict**: además de rearmar props, re-aplica el
+    `setProxyOverride` con `buildProxyConfig()` — el override persistido
+    del WebView puede perderse por update del provider/datos borrados y
+    entonces el WebView arrancaba fail-open con proxy "retenido".
+  - **setAppProxy**: las system props ahora se escriben dentro de UN solo
+    PROCESS_LOCK junto al gen-check (antes check suelto + writes sueltos
+    → props de sesión muerta reinstaladas). `buildProxyConfig()` extraído
+    y compartido con load().
+  - **Watchdog `setProxyOverride` (~15s)**: si el provider WebView no
+    invoca el callback (observer nunca dispara), `webViewProxyFailed` se
+    marca y `onReady` corre — antes el PluginCall quedaba colgado para
+    siempre sin resolución.
+  - **Anti-leak `ensureAntiLeakScript()`**: helper reinstala el
+    ScriptHandler cuando la instancia de WebView cambia — llamado también
+    desde `handleOnResume` (tras doblar/recargar, el flag estático dejaba
+    el WebView nuevo sin bloqueo WebRTC = STUN leak).
+  - **Sweep stale llama `markDisconnected()` tras el bump**: el barrido
+    invalidaba la generación pero dejaba props+override wedgeados.
+  - **`isPrivateV4()`**: denylist ampliada — CGNAT `100.64/10` (¡la red
+    celular real de `physicalNetwork()`!), `0/8`, doc ranges
+    `192.0.0/24`+`198.51.100`+`203.0.113`, benchmarking `198.18/15`,
+    multicast/reservado `224+`. `isPublicDestination` parsea con
+    `Uri.getHost()` (mismo parser que la conexión — no regex propio que
+    divergía en userinfo/puerto). Comentario TOCTOU DNS rebinding
+    documentado como residual aceptado.
+  - **directFetch**: body+headers solo se reenvían a **mismo origen**
+    (scheme+host+port) tras redirect — antes un 302 a otro host recibía
+    Authorization/cookies/body del original. Flag `truncated:true` en la
+    respuesta cuando el body corta en el cap de 8MB.
+  - **Fast-path payload completo**: resolve incluye `socksPort`/
+    `httpPort`/`protocol`/`innerPeer` igual que el camino lento (los
+    consumidores leían campos undefined en la vía rápida).
+  - **`AetherGuardService`**: `START_STICKY` → `START_NOT_STICKY` (Android
+    resucitaba el servicio+notificación de guardián con el túnel muerto).
+  - **Perf**: `TUNNEL_STATUS_OK` pattern compilado — `String.matches()`
+    recompilaba la regex en cada iteración de los bucles de espera (cada
+    500ms). `Log.w` si `clearProxyOverride` lanza (provider no listo =
+    override muerto silencioso).
+  - Compila `:octostream-cloud-proxy` — BUILD SUCCESSFUL.
 
 ## Releases de GitHub
 

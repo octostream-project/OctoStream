@@ -227,6 +227,10 @@ public class CloudProxyPlugin extends Plugin {
     private static final java.util.regex.Pattern PSI_ZERO_TUNNELS =
         // (?![0-9.]): "count":0.5 o "count":01 no son cero túneles.
         java.util.regex.Pattern.compile("\"count\"\\s*:\\s*0(?![0-9.])");
+    // String.matches() compila el pattern EN CADA llamada — isTunnelAlive
+    // corre cada 500ms en los bucles de espera.
+    private static final java.util.regex.Pattern TUNNEL_STATUS_OK =
+        java.util.regex.Pattern.compile("HTTP/\\d(?:\\.\\d)? [23]\\d\\d(?: .*)?");
     // Static: markDisconnected() (estático) también debe poder retirar el
     // handler — solo se tocan desde el hilo principal.
     private static volatile boolean antiLeakScriptInstalled = false;
@@ -239,6 +243,31 @@ public class CloudProxyPlugin extends Plugin {
     // apuntando al puerto muerto a propósito — getHttpProxy() debe seguir
     // devolviéndolo para que ExoPlayer/OkHttp tampoco salgan en claro.
     private static volatile boolean proxyHeld = false;
+    // Context de aplicación para persistir proxyHeld desde métodos
+    // estáticos (markDisconnected, killAetherProcess).
+    private static volatile android.content.Context appContext = null;
+
+    // proxyHeld persistido: load() solo rearma el dead-proxy si la sesión
+    // anterior lo tenía retenido de verdad — sin el pref, un disconnect()
+    // limpio + relanzamiento dejaba la app sin internet bajo strict.
+    private static void setProxyHeld(boolean held) {
+        proxyHeld = held;
+        android.content.Context ctx = appContext;
+        if (ctx != null) {
+            try {
+                ctx.getSharedPreferences(PREFS_WARP, 0).edit()
+                        .putBoolean("proxyHeld", held).apply();
+            } catch (Exception ignored) {}
+        }
+    }
+
+    // Fail-closed COMPLETO: flag + props Java armadas al puerto muerto.
+    // Sin las props, HttpURLConnection/CapacitorHttp salía EN CLARO con
+    // strict activo (split-brain: WebView/ExoPlayer bloqueados, Java no).
+    private static void holdDeadProxy() {
+        setProxyHeld(true);
+        applySystemProxyProps();
+    }
     // El override del WebView falló (PROXY_OVERRIDE no soportado o excepción):
     // onReady lo consulta para NO declarar "connected" — reportar éxito con
     // el WebView sin proxy era una fuga de IP silenciosa (fail-open).
@@ -250,23 +279,50 @@ public class CloudProxyPlugin extends Plugin {
     @Override
     public void load() {
             Log.i(TAG, "CloudProxyPlugin loaded");
+            appContext = getContext().getApplicationContext();
+            android.content.SharedPreferences prefs = null;
             try {
-                strictKill = getContext().getSharedPreferences(PREFS_WARP, 0)
-                        .getBoolean("strictKill", false);
+                prefs = getContext().getSharedPreferences(PREFS_WARP, 0);
+                strictKill = prefs.getBoolean("strictKill", false);
             } catch (Exception ignored) {}
             // El override del WebView PERSISTE entre procesos (lo guarda el
             // provider). Si la app murió con WARP apagado o matado a traición
             // (swipe de recents, restart), el override sigue apuntando al
             // puerto muerto → toda la app sin internet al relanzar.
-            // Con kill-switch el dead-proxy es deliberado: proxyHeld=true y
-            // se rearman las props Java (el WebView ya lo trae persistido).
-            // Sin kill-switch se reconcilia limpiando todo el plano proxy.
-            if (strictKill) {
+            // Solo se rearma si la sesión anterior RETENÍA el proxy de
+            // verdad (pref proxyHeld): un disconnect() limpio + relanzar
+            // antes rearmaba props a puerto muerto = app sin internet.
+            boolean held = strictKill && prefs != null
+                    && prefs.getBoolean("proxyHeld", false);
+            if (held) {
                 proxyHeld = true;
                 applySystemProxyProps();
+                // El override persistido pudo perderse (update del provider,
+                // datos borrados) — sin re-aplicarlo el WebView arrancaba
+                // fail-open aunque JS cree el proxy retenido.
+                new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+                    try {
+                        if (androidx.webkit.WebViewFeature.isFeatureSupported(
+                                androidx.webkit.WebViewFeature.PROXY_OVERRIDE)) {
+                            ProxyController.getInstance().setProxyOverride(
+                                    buildProxyConfig(), DIRECT_EXECUTOR, () -> {});
+                        }
+                    } catch (Exception e) {
+                        Log.w(TAG, "load: re-apply proxy override failed: " + e.getMessage());
+                    }
+                });
             } else {
                 markDisconnected();
             }
+            // appInForeground real: el bridge puede instanciarse con la app
+            // ya en background (recreación) y el default `true` impedía
+            // arrancar el guardián → phantom-kill determinista del scan.
+            try {
+                android.app.Activity a = getActivity();
+                appInForeground = a == null || ((androidx.lifecycle.LifecycleOwner) a)
+                        .getLifecycle().getCurrentState()
+                        .isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED);
+            } catch (Throwable ignored) {}
     }
 
 @Override
@@ -286,6 +342,14 @@ public class CloudProxyPlugin extends Plugin {
         // Pararlo aquÃ­ quita la notificaciÃ³n permanente y el gasto de
         // baterÃ­a mientras el usuario usa la app.
         stopAetherGuard();
+        // Si el bridge recreó el WebView (foldable, reload) con WARP vivo,
+        // el document-start anti-leak quedó en la instancia muerta — la
+        // reinstalación solo ocurría en el próximo connect → ventana de
+        // STUN leak. Reinstalar aquí si el WebView cambió.
+        try {
+            android.webkit.WebView wv = getBridge() != null ? getBridge().getWebView() : null;
+            if (connected && wv != null && antiLeakWebView != wv) installAntiLeak(wv);
+        } catch (Throwable ignored) {}
         super.handleOnResume();
     }
 
@@ -401,7 +465,10 @@ public class CloudProxyPlugin extends Plugin {
                         }
                         connecting = false;
                     }
-                    call.resolve(new JSObject().put("status", "connected"));
+                    // Mismo payload que el camino normal — result.socks/
+                    // http llegaban undefined a JS por el fast-path.
+                    call.resolve(new JSObject().put("status", "connected")
+                            .put("socks", socksAddr()).put("http", httpProxyAddr()));
                     return;
                 }
                 // Parar el proceso viejo fuera del lock y del hilo del bridge:
@@ -544,6 +611,14 @@ public class CloudProxyPlugin extends Plugin {
                                 : new RuntimeException("no aether protocol worked");
                     }
                 }
+                // Cadena + psiphon agotados sin éxito: sin este throw el
+                // flujo continuaba a setAppProxy con startedProc=null —
+                // instalaba el proxy muerto de balde y rechazaba con un
+                // mensaje genérico en vez del lastErr real.
+                if (!started) {
+                    throw lastErr != null ? lastErr
+                            : new RuntimeException("no aether protocol worked");
+                }
                 // startedProc es NUESTRO proceso (devuelto por start*) — no
                 // re-leer el campo fuera del lock: si una generación nueva ya
                 // publicó el suyo, el get devolvía ese proceso ajeno, se
@@ -611,7 +686,7 @@ public class CloudProxyPlugin extends Plugin {
                         // kill-switch el proxy muerto se conserva — limpiarlo
                         // aquí abría la red aunque el usuario pidió strict.
                         if (!strictKill) clearAppProxy();
-                        else proxyHeld = true;
+                        else holdDeadProxy();
                         call.reject(lastError != null ? lastError : "WARP process stopped before proxy setup completed");
                     }
                 }, generation);
@@ -635,7 +710,7 @@ public class CloudProxyPlugin extends Plugin {
                     // (fail-closed) â€” sin Ã©l se abre la red para no dejar
                     // la app colgada si el usuario decide seguir sin WARP.
                     if (!strictKill) clearAppProxy();
-                    else proxyHeld = true;
+                    else holdDeadProxy();
                     stopAetherGuard();
                 }
                 call.reject("Failed to start WARP proxy: " + e.getMessage());
@@ -669,7 +744,7 @@ public class CloudProxyPlugin extends Plugin {
             // Background/battery-save disconnect â†’ keep proxy pointing to dead port
             // so requests FAIL instead of leaking the real IP.
             // ProxyController + System properties stay set to 127.0.0.1:1820
-            proxyHeld = true;
+            setProxyHeld(true);
             // which is now dead â†’ all requests fail safely.
             Log.i(TAG, "Proxy kept (dead) to prevent IP leak during reconnect");
         }
@@ -729,6 +804,7 @@ public class CloudProxyPlugin extends Plugin {
         // A protocol fallback is bounded globally; stale worker cleanup uses the same ceiling.
         long connectStale = EXIT_CONNECT_MAX_MS;
         if (connecting && System.currentTimeMillis() - connectingSince > connectStale) {
+            boolean swept = false;
             // Además del flag hay que INVALIDAR al worker: sin el bump seguía
             // vivo compartiendo campos con el connect nuevo (masquePeerOverride,
             // preferredProtocol…) y podía completar su startAether después de
@@ -741,7 +817,15 @@ public class CloudProxyPlugin extends Plugin {
                         && System.currentTimeMillis() - connectingSince > connectStale) {
                     connecting = false;
                     connectionGeneration++;
+                    swept = true;
                 }
+            }
+            if (swept) {
+                // El worker barrido ya no es dueño (own=false en su catch):
+                // sin reconciliar el plano proxy aquí, las props/override de
+                // la sesión anterior quedaban apuntando a puerto muerto con
+                // proxyHeld=false — red wedged en modo no-strict.
+                markDisconnected();
             }
         }
         boolean processAlive = psiphonActive
@@ -922,7 +1006,7 @@ public class CloudProxyPlugin extends Plugin {
                     .getBytes(java.nio.charset.StandardCharsets.US_ASCII));
             String status = new java.io.BufferedReader(new java.io.InputStreamReader(
                     tls.getInputStream(), java.nio.charset.StandardCharsets.US_ASCII)).readLine();
-            if (status == null || !status.matches("HTTP/\\d(?:\\.\\d)? [23]\\d\\d(?: .*)?")) {
+            if (status == null || !TUNNEL_STATUS_OK.matcher(status).matches()) {
                 return false;
             }
             return true;
@@ -972,7 +1056,7 @@ public class CloudProxyPlugin extends Plugin {
             // Fail-closed: el proxy sigue apuntando al puerto muerto â€” las
             // peticiones FALLAN en vez de salir por la IP real hasta que
             // el tÃºnel reconecte.
-            proxyHeld = true;
+            holdDeadProxy();
             Log.i(TAG, "markDisconnected: kill-switch estricto â€” proxy muerto conservado");
             return;
         }
@@ -982,7 +1066,7 @@ public class CloudProxyPlugin extends Plugin {
         // igualmente al puerto muerto â€” bytes truncados que se manifestaban
         // como errores de decoder (FfmpegAudioRenderer audio/ac3). El
         // fail-closed de JS no se rompe: waitForWarp ya gatea las peticiones.
-        proxyHeld = false;
+        setProxyHeld(false);
         System.clearProperty("http.proxyHost");
         System.clearProperty("http.proxyPort");
         System.clearProperty("https.proxyHost");
@@ -995,7 +1079,11 @@ public class CloudProxyPlugin extends Plugin {
                         androidx.webkit.WebViewFeature.PROXY_OVERRIDE)) {
                     ProxyController.getInstance().clearProxyOverride(DIRECT_EXECUTOR, () -> {});
                 }
-            } catch (Exception ignored) {}
+            // Sin log: si el provider no está listo el override persistido
+            // quedaba a puerto muerto silenciosamente (app wedged).
+            } catch (Exception e) {
+                Log.w(TAG, "clearProxyOverride failed (provider not ready?): " + e.getMessage());
+            }
             // Mismo desmontaje que clearAppProxy: sin retirar el handler, el
             // script siguió deshabilitando WebRTC en toda navegación futura
             // aunque WARP estuviera apagado.
@@ -1041,22 +1129,53 @@ public class CloudProxyPlugin extends Plugin {
         System.setProperty("https.nonProxyHosts", directHosts);
     }
 
+    // Mismo ProxyConfig para setAppProxy y el rearme fail-closed de load().
+    private static ProxyConfig buildProxyConfig() {
+        return new ProxyConfig.Builder()
+            .addProxyRule(proxyAddrHost() + ":" + HTTP_PROXY_PORT)
+            .addBypassRule("localhost")
+            .addBypassRule("127.0.0.1")
+            .addBypassRule("*.local")
+            // LAN privada: SyncServer/descubrimiento OctoStream va directo
+            .addBypassRule("192.168.*")
+            .addBypassRule("10.*")
+            .addBypassRule("169.254.*")
+            .addBypassRule("172.16.*")
+            .addBypassRule("172.17.*")
+            .addBypassRule("172.18.*")
+            .addBypassRule("172.19.*")
+            .addBypassRule("172.20.*")
+            .addBypassRule("172.21.*")
+            .addBypassRule("172.22.*")
+            .addBypassRule("172.23.*")
+            .addBypassRule("172.24.*")
+            .addBypassRule("172.25.*")
+            .addBypassRule("172.26.*")
+            .addBypassRule("172.27.*")
+            .addBypassRule("172.28.*")
+            .addBypassRule("172.29.*")
+            .addBypassRule("172.30.*")
+            .addBypassRule("172.31.*")
+            .build();
+    }
+
     private void setAppProxy(Runnable onReady, long generation) {
-        // Re-check de generacion ANTES de tocar props: si un disconnect()
-        // corrio entre el check del worker y aqui, reescribir las props
-        // dejaba el proxy muerto reinstalado sobre una sesion desconectada
-        // (red wedged hasta el proximo connect).
+        // Check + escritura de props ATÓMICOS en el mismo lock: un
+        // disconnect() que corría tras el check y antes de las escrituras
+        // dejaba el proxy muerto reinstalado sobre la sesión cerrada (red
+        // wedged), y con disconnect(keepProxy) el proxyHeld=false pisaba
+        // el fail-closed que disconnect acababa de fijar.
         synchronized (PROCESS_LOCK) {
             if (generation != connectionGeneration) {
                 if (onReady != null) onReady.run();
                 return;
             }
+            setProxyHeld(false);
+            webViewProxyFailed = false;
+            // 1. System properties for HttpURLConnection (CapacitorHttp)
+            // These affect all HTTP/HTTPS requests via HttpURLConnection
+            applySystemProxyProps();
         }
-        // 1. System properties for HttpURLConnection (CapacitorHttp)
-        // These affect all HTTP/HTTPS requests made via HttpURLConnection
-        proxyHeld = false;
-        webViewProxyFailed = false;
-        applySystemProxyProps();
         Log.i(TAG, "System proxy set: " + httpProxyAddr());
 
         // 2. WebView proxy via ProxyController (API 29+)
@@ -1073,41 +1192,33 @@ public class CloudProxyPlugin extends Plugin {
                     return;
                 }
             }
+            // Exactly-once + watchdog: si setProxyOverride no llama su
+            // callback ni lanza (quirk del provider de algunos WebView), el
+            // PluginCall quedaba colgado PARA SIEMPRE y `connecting` clavado
+            // hasta el sweep de 420s. 15s bastan para el callback real.
+            final java.util.concurrent.atomic.AtomicBoolean readyFired =
+                    new java.util.concurrent.atomic.AtomicBoolean(false);
+            final Runnable fireReady = () -> {
+                if (readyFired.compareAndSet(false, true) && onReady != null) onReady.run();
+            };
+            new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
+                if (readyFired.compareAndSet(false, true)) {
+                    Log.e(TAG, "setProxyOverride callback never arrived — treating as failed");
+                    webViewProxyFailed = true;
+                    new Thread(() -> stopAether(generation), "aether-stop").start();
+                    if (onReady != null) onReady.run();
+                }
+            }, 15_000L);
             try {
                 if (androidx.webkit.WebViewFeature.isFeatureSupported(
                         androidx.webkit.WebViewFeature.PROXY_OVERRIDE)) {
-                    ProxyConfig proxyConfig = new ProxyConfig.Builder()
-                        .addProxyRule(proxyAddrHost() + ":" + HTTP_PROXY_PORT)
-                        .addBypassRule("localhost")
-                        .addBypassRule("127.0.0.1")
-                        .addBypassRule("*.local")
-                        // LAN privada: SyncServer/descubrimiento OctoStream va directo
-                        .addBypassRule("192.168.*")
-                        .addBypassRule("10.*")
-                        .addBypassRule("169.254.*")
-                        .addBypassRule("172.16.*")
-                        .addBypassRule("172.17.*")
-                        .addBypassRule("172.18.*")
-                        .addBypassRule("172.19.*")
-                        .addBypassRule("172.20.*")
-                        .addBypassRule("172.21.*")
-                        .addBypassRule("172.22.*")
-                        .addBypassRule("172.23.*")
-                        .addBypassRule("172.24.*")
-                        .addBypassRule("172.25.*")
-                        .addBypassRule("172.26.*")
-                        .addBypassRule("172.27.*")
-                        .addBypassRule("172.28.*")
-                        .addBypassRule("172.29.*")
-                        .addBypassRule("172.30.*")
-                        .addBypassRule("172.31.*")
-                        .build();
+                    ProxyConfig proxyConfig = buildProxyConfig();
                     ProxyController.getInstance().setProxyOverride(proxyConfig, DIRECT_EXECUTOR, () -> {
                         Log.i(TAG, "WebView proxy set: " + httpProxyAddr());
                         // onReady SOLO cuando el override ya está aplicado —
                         // resolver antes dejaba un hueco en que JS creía WARP
                         // arriba y el WebView seguía sin proxy.
-                        if (onReady != null) onReady.run();
+                        fireReady.run();
                     });
                 } else {
                     lastError = "WebView proxy override is not supported on this device";
@@ -1117,38 +1228,21 @@ public class CloudProxyPlugin extends Plugin {
                     // Con la generación propia: stopAether(-1) mataría el
                     // proceso de un connect posterior que sí tuvo éxito.
                     new Thread(() -> stopAether(generation), "aether-stop").start();
-                    if (onReady != null) onReady.run();
+                    fireReady.run();
                 }
             } catch (Exception e) {
                 lastError = "Failed to set WebView proxy: " + e.getMessage();
                 Log.e(TAG, lastError);
                 webViewProxyFailed = true;
                 new Thread(() -> stopAether(generation), "aether-stop").start();
-                if (onReady != null) onReady.run();
+                fireReady.run();
             }
 
             // 3. Anti-leak: Disable WebRTC in WebView (prevents IP leak via STUN/TURN)
             // WebRTC can bypass the proxy and reveal the real IP address.
             try {
                 android.webkit.WebView webView = getBridge().getWebView();
-                if (webView != null) {
-                    webView.evaluateJavascript(ANTI_LEAK_SCRIPT, null);
-                    // El handler va ligado al WebView donde se instaló:
-                    // tras una recreación del bridge el flag seguía true y
-                    // el WebView nuevo quedaba SIN el script document-start
-                    // (WebRTC/STUN leak en navegaciones futuras).
-                    if ((!antiLeakScriptInstalled || antiLeakWebView != webView)
-                            && androidx.webkit.WebViewFeature.isFeatureSupported(
-                                androidx.webkit.WebViewFeature.DOCUMENT_START_SCRIPT)) {
-                        try { if (antiLeakScriptHandler != null) antiLeakScriptHandler.remove(); }
-                        catch (Exception ignored) {}
-                        antiLeakScriptHandler = androidx.webkit.WebViewCompat.addDocumentStartJavaScript(
-                            webView, ANTI_LEAK_SCRIPT, java.util.Collections.singleton("*"));
-                    }
-                    antiLeakScriptInstalled = true;
-                    antiLeakWebView = webView;
-                    Log.i(TAG, "WebRTC disabled in WebView (anti-leak)");
-                }
+                if (webView != null) installAntiLeak(webView);
             } catch (Exception e) {
                 Log.e(TAG, "Failed to disable WebRTC: " + e.getMessage());
             }
@@ -1195,11 +1289,36 @@ public class CloudProxyPlugin extends Plugin {
     }
 
     /**
+     * Anti-leak WebRTC sobre el WebView del bridge. Reinstala el handler
+     * document-start si el flag está apagado O si el WebView cambió
+     * (recreación del bridge — el handler viejo murió con la instancia).
+     * Llamar SIEMPRE en el hilo principal.
+     */
+    private void installAntiLeak(android.webkit.WebView webView) {
+        webView.evaluateJavascript(ANTI_LEAK_SCRIPT, null);
+        // El handler va ligado al WebView donde se instaló: tras una
+        // recreación del bridge el flag seguía true y el WebView nuevo
+        // quedaba SIN el script document-start (WebRTC/STUN leak en
+        // navegaciones futuras).
+        if ((!antiLeakScriptInstalled || antiLeakWebView != webView)
+                && androidx.webkit.WebViewFeature.isFeatureSupported(
+                    androidx.webkit.WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            try { if (antiLeakScriptHandler != null) antiLeakScriptHandler.remove(); }
+            catch (Exception ignored) {}
+            antiLeakScriptHandler = androidx.webkit.WebViewCompat.addDocumentStartJavaScript(
+                webView, ANTI_LEAK_SCRIPT, java.util.Collections.singleton("*"));
+        }
+        antiLeakScriptInstalled = true;
+        antiLeakWebView = webView;
+        Log.i(TAG, "WebRTC disabled in WebView (anti-leak)");
+    }
+
+    /**
      * Removes the app-wide proxy routing.
      */
     private void clearAppProxy() {
         // 1. Clear system properties
-        proxyHeld = false;
+        setProxyHeld(false);
         System.clearProperty("http.proxyHost");
         System.clearProperty("http.proxyPort");
         System.clearProperty("https.proxyHost");
@@ -1404,6 +1523,7 @@ public class CloudProxyPlugin extends Plugin {
             }
         }, "aether-exit-watch").start();
 
+        try {
         // Wait only within the remaining total WARP connection budget.
         int attempts = 0;
         int maxAttempts = isExitChain ? 360 : (isMasque ? 70 : 120); // protocol-specific cap
@@ -1448,6 +1568,34 @@ public class CloudProxyPlugin extends Plugin {
         }
         Log.i(TAG, "Aether proxies up: SOCKS " + socksAddr() + ", HTTP " + httpProxyAddr());
         return spawned;
+        } catch (Exception e) {
+            // Cualquier error post-registro (cancel por generación stale,
+            // timeout, validación de data-plane) dejaba el proceso
+            // REGISTRADO si el caller ya no es dueño: el catch del worker
+            // con own=false salta stopAether y el proceso quedaba corriendo
+            // indefinidamente (CPU/batería + puertos 1819/1820 retenidos).
+            // Aquí sí tenemos la referencia `spawned`: desregistrar si
+            // sigue siendo nuestro y matarlo. Un stopAether posterior es
+            // idempotente (campos ya nulos).
+            boolean ours;
+            synchronized (PROCESS_LOCK) {
+                ours = aetherProcess == spawned;
+                if (ours) aetherProcess = null;
+            }
+            if (ours) {
+                spawned.destroy();
+                try {
+                    if (!spawned.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)
+                            && spawned.isAlive()) {
+                        spawned.destroyForcibly();
+                    }
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    spawned.destroyForcibly();
+                }
+            }
+            throw e;
+        }
     }
 
     /**
@@ -1621,12 +1769,17 @@ public class CloudProxyPlugin extends Plugin {
         Map<String, String> env = builder.environment();
         env.put("TMPDIR", getContext().getCacheDir().getAbsolutePath());
 
-        psiphonTunnelUp = false;
         final Process spawned = builder.start();
         boolean staleSpawn;
         synchronized (PROCESS_LOCK) {
             staleSpawn = !connecting || generation != connectionGeneration;
-            if (!staleSpawn) psiphonProcess = spawned;
+            // psiphonTunnelUp dentro del lock junto al registro: un reset
+            // suelto antes del staleSpawn-check podía apagar el flag de un
+            // psiphon NUEVO que acababa de levantar túnel.
+            if (!staleSpawn) {
+                psiphonProcess = spawned;
+                psiphonTunnelUp = false;
+            }
         }
         if (staleSpawn) {
             spawned.destroy();
@@ -1642,6 +1795,7 @@ public class CloudProxyPlugin extends Plugin {
             throw new InterruptedException("connect cancelled");
         }
 
+        try {
         // Drenar logs + detectar el tunel: el listener local sube al
         // instante pero el data-plane solo vive tras "Tunnels count >= 1"
         // (iteracion de servidores: 30-120s la primera vez, menos con el
@@ -1654,17 +1808,23 @@ public class CloudProxyPlugin extends Plugin {
                     // Los notices solo mutan el estado si `spawned` sigue
                     // siendo el proceso actual: un psiphon viejo muriendo en
                     // background emitía notices que flipaban el flag de la
-                    // sesión nueva.
+                    // sesión nueva. Recheck + write bajo lock — la ventana
+                    // entre el check suelto y la escritura flipaba el flag
+                    // del proceso nuevo.
                     if (psiphonProcess != spawned) break;
                     if (line.contains("\"noticeType\":\"Tunnels\"")) {
                         // Regex, no substring: "count":0 con espacio u otro
                         // orden de claves no casaba y un notice count:0 se
                         // leía como túnel arriba.
-                        if (!PSI_ZERO_TUNNELS.matcher(line).find()) {
-                            if (!psiphonTunnelUp) Log.i(TAG, "psiphon tunnel established");
-                            psiphonTunnelUp = true;
-                        } else {
-                            psiphonTunnelUp = false;
+                        boolean zero = PSI_ZERO_TUNNELS.matcher(line).find();
+                        synchronized (PROCESS_LOCK) {
+                            if (psiphonProcess != spawned) break;
+                            if (!zero) {
+                                if (!psiphonTunnelUp) Log.i(TAG, "psiphon tunnel established");
+                                psiphonTunnelUp = true;
+                            } else {
+                                psiphonTunnelUp = false;
+                            }
                         }
                     } else if (line.contains("\"noticeType\":\"Error\"")
                             || line.contains("\"noticeType\":\"Warning\"")) {
@@ -1721,6 +1881,32 @@ public class CloudProxyPlugin extends Plugin {
         tunnelFailStreak = 0;
         Log.i(TAG, "psiphon fallback plane ACTIVE on " + socksAddr() + " / " + httpProxyAddr());
         return spawned;
+        } catch (Exception e) {
+            // Igual que startAether: con generación stale el caller no
+            // ejecuta stopAether y el proceso registrado quedaba huérfano.
+            boolean ours;
+            synchronized (PROCESS_LOCK) {
+                ours = psiphonProcess == spawned;
+                if (ours) {
+                    psiphonProcess = null;
+                    psiphonActive = false;
+                    psiphonTunnelUp = false;
+                }
+            }
+            if (ours) {
+                spawned.destroy();
+                try {
+                    if (!spawned.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)
+                            && spawned.isAlive()) {
+                        spawned.destroyForcibly();
+                    }
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    spawned.destroyForcibly();
+                }
+            }
+            throw e;
+        }
     }
 
     private void startAetherGuard() {
@@ -2007,27 +2193,49 @@ public class CloudProxyPlugin extends Plugin {
      * sin ella un host remoto podía leer 127.0.0.1:1820 (nuestro CONNECT
      * proxy → exfiltración por WARP), el sync LAN :8765 o el router.
      * Resuelve TODAS las A/AAAA: basta una privada para rechazar.
+     * NOTA residual: TOCTOU de DNS rebinding inherente (el host se
+     * re-resuelve al conectar) — mitigarlo requeriría conectar al IP
+     * validado conservando Host/SNI; aceptado por bajo impacto práctico.
      */
+    // Rangos IPv4 no públicos que InetAddress.isXxx NO cubre: CGNAT
+    // 100.64/10 (¡la red celular real de physicalNetwork()!), "this" 0/8,
+    // docs/benchmarking/reservados.
+    private static boolean isPrivateV4(int a0, int a1) {
+        if (a0 == 0 || a0 == 10 || a0 == 127) return true;              // 0/8, 10/8, 127/8
+        if (a0 == 100 && (a1 & 0xC0) == 0x40) return true;              // CGNAT 100.64/10
+        if (a0 == 169 && a1 == 254) return true;                        // link-local
+        if (a0 == 172 && (a1 & 0xF0) == 0x10) return true;              // 172.16/12
+        if (a0 == 192 && (a1 == 0 || a1 == 168)) return true;           // 192.0/24 + 192.168/16
+        if (a0 == 198 && (a1 == 18 || a1 == 19 || a1 == 51)) return true; // bench + doc
+        if (a0 == 203 && a1 == 0) return true;                          // doc 203.0.113
+        if (a0 >= 224) return true;                                     // multicast + reservado
+        return false;
+    }
+
     private static boolean isPublicDestination(String urlStr) {
         try {
-            String host = android.net.Uri.parse(urlStr).getHost();
+            // MISMO parser que el que abre la conexión (java.net.URL) — dos
+            // parsers distintos (Uri vs URL) divergían en autoridades con
+            // backslash/userinfo raros y el check validaba un host distinto
+            // del que se conectaba.
+            String host = new java.net.URL(urlStr).getHost();
             if (host == null || host.isEmpty()) return false;
             for (java.net.InetAddress a : java.net.InetAddress.getAllByName(host)) {
                 byte[] b = a.getAddress();
                 if (a.isAnyLocalAddress() || a.isLoopbackAddress()
                         || a.isLinkLocalAddress() || a.isSiteLocalAddress()
                         || a.isMulticastAddress()) return false;
+                if (b.length == 4 && isPrivateV4(b[0] & 0xff, b[1] & 0xff)) return false;
                 // IPv6 ULA fc00::/7 — isSiteLocalAddress no lo cubre.
                 if (b.length == 16 && (b[0] & 0xfe) == 0xfc) return false;
-                // IPv4-mapped (::ffff:192.168.x) — isSiteLocal sí lo cubre en
-                // Android, pero el prefijo mapped explícito es defensa extra.
-                if (b.length == 16 && b[10] == (byte) 0xff && b[11] == (byte) 0xff) {
-                    int v4 = ((b[12] & 0xff) << 24) | ((b[13] & 0xff) << 16)
-                            | ((b[14] & 0xff) << 8) | (b[15] & 0xff);
-                    if ((v4 >>> 24) == 127 || (v4 >>> 24) == 10
-                            || (v4 >>> 16) == 0xC0A8 || (v4 >>> 16) == 0xA9FE
-                            || (v4 >>> 20) == 0xAC1) return false;
-                }
+                // IPv4-mapped (::ffff:192.168.x): evaluar los 4 bytes finales
+                // con la misma denylist — isSiteLocal no lo cubre siempre.
+                if (b.length == 16 && b[10] == (byte) 0xff && b[11] == (byte) 0xff
+                        && isPrivateV4(b[12] & 0xff, b[13] & 0xff)) return false;
+                // NAT64 64:ff9b::/96 embebiendo IPv4 privada.
+                if (b.length == 16 && b[0] == 0x00 && b[1] == 0x64
+                        && (b[2] & 0xff) == 0xff && (b[3] & 0xff) == 0x9b
+                        && isPrivateV4(b[12] & 0xff, b[13] & 0xff)) return false;
             }
             return true;
         } catch (Exception e) { return false; }
@@ -2111,8 +2319,14 @@ public class CloudProxyPlugin extends Plugin {
                 // aunque el caller JS ya hubiera abandonado la promesa.
                 long fetchDeadline = android.os.SystemClock.elapsedRealtime()
                         + Math.min(120_000L, (long) ct + rt + 30_000L);
-                String firstHost = null;
-                try { firstHost = new java.net.URL(url).getHost(); } catch (Exception ignored) {}
+                String firstHost = null, firstScheme = null;
+                int firstPort = -1;
+                try {
+                    java.net.URL fu = new java.net.URL(url);
+                    firstHost = fu.getHost();
+                    firstScheme = fu.getProtocol();
+                    firstPort = fu.getPort() == -1 ? fu.getDefaultPort() : fu.getPort();
+                } catch (Exception ignored) {}
                 String current = url;
                 int hops = 0;
                 int code;
@@ -2128,11 +2342,17 @@ public class CloudProxyPlugin extends Plugin {
                     c.setReadTimeout((int) Math.min(rt, remaining));
                     c.setInstanceFollowRedirects(false);
                     c.setRequestMethod(method);
-                    // Headers solo al host original: reenviarlos a un host
-                    // distinto tras redirect filtraba Authorization/cookies.
-                    boolean sameHost = firstHost != null
-                            && firstHost.equalsIgnoreCase(u.getHost());
-                    if (headers != null && (hops == 0 || sameHost)) {
+                    // Headers solo al MISMO ORIGEN (host+esquema+puerto):
+                    // reenviarlos a otro host tras redirect filtraba
+                    // Authorization/cookies; un redirect same-host a otro
+                    // puerto o a http:// los exponía igualmente.
+                    int uPort = u.getPort() == -1 ? u.getDefaultPort() : u.getPort();
+                    boolean sameOrigin = firstHost != null
+                            && firstHost.equalsIgnoreCase(u.getHost())
+                            && firstScheme != null
+                            && firstScheme.equalsIgnoreCase(u.getProtocol())
+                            && firstPort == uPort;
+                    if (headers != null && (hops == 0 || sameOrigin)) {
                         java.util.Iterator<String> it = headers.keys();
                         while (it.hasNext()) {
                             String k = it.next();
@@ -2150,7 +2370,9 @@ public class CloudProxyPlugin extends Plugin {
                     // rechazaban.
                     boolean bodyMethod = "POST".equalsIgnoreCase(method) || "PUT".equalsIgnoreCase(method)
                             || "PATCH".equalsIgnoreCase(method) || "DELETE".equalsIgnoreCase(method);
-                    if (data != null && bodyMethod) {
+                    // El body también se gatea al mismo origen: un POST que
+                    // 302→host ajeno reenviaba las credenciales del cuerpo.
+                    if (data != null && bodyMethod && (hops == 0 || sameOrigin)) {
                         byte[] bytes = String.valueOf(data).getBytes("UTF-8");
                         c.setDoOutput(true);
                         c.getOutputStream().write(bytes);
@@ -2171,6 +2393,7 @@ public class CloudProxyPlugin extends Plugin {
                 }
                 java.io.InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
                 java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                boolean truncated = false;
                 try {
                     if (in != null) {
                         byte[] buf = new byte[16384]; int n;
@@ -2178,6 +2401,7 @@ public class CloudProxyPlugin extends Plugin {
                         // buffer sin lÃ­mite (OOM) y `in` nunca se cerraba.
                         while ((n = in.read(buf)) > 0 && bos.size() < 8 * 1024 * 1024)
                             bos.write(buf, 0, n);
+                        truncated = n > 0;
                     }
                 } finally {
                     try { if (in != null) in.close(); } catch (Exception ignored) {}
@@ -2185,6 +2409,9 @@ public class CloudProxyPlugin extends Plugin {
                 byte[] raw = bos.toByteArray();
                 JSObject ret = new JSObject();
                 ret.put("status", code);
+                // Sin el flag, un JSON cortado fallaba el parse downstream
+                // como error opaco en vez de "respuesta truncada".
+                ret.put("truncated", truncated);
                 JSObject hh = new JSObject();
                 for (java.util.Map.Entry<String, java.util.List<String>> e : c.getHeaderFields().entrySet()) {
                     if (e.getKey() != null && e.getValue() != null && !e.getValue().isEmpty())
