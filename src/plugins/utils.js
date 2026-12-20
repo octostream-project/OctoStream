@@ -57,12 +57,13 @@ export async function safeFetchText(url, headers = {}, signal) {
  * Race a promise against a timeout.
  */
 export function withTimeout(promise, ms, message = 'Operation timed out') {
+  let timer
   return Promise.race([
     promise,
-    new Promise((_, reject) =>
-      setTimeout(() => reject(new Error(message)), ms)
-    ),
-  ])
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(message)), ms)
+    }),
+  ]).finally(() => clearTimeout(timer))
 }
 
 /**

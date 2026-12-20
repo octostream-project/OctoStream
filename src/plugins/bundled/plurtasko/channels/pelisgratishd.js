@@ -21,13 +21,13 @@ export const pelisgratishd = {
     { id: 'pelisgratishd-series', name: 'PelisGratishD: Series', type: CONTENT_TYPES.SERIES },
   ],
 
-  async getCatalog({ id, skip = 0, top = 50 }) {
+  async getCatalog({ id, skip = 0, top = 50, signal }) {
     let url = id === 'pelisgratishd-movies' ? `${HOST}peliculas`
       : id === 'pelisgratishd-series' ? `${HOST}series`
       : null
     if (!url) return []
 
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     if (!html) return []
 
     const items = []
@@ -56,15 +56,19 @@ export const pelisgratishd = {
     return items
   },
 
-  async getMeta({ id }) {
+  async getMeta({ id, signal }) {
     const url = id.replace(/^pelisgratishd:/, '')
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     if (!html) return null
 
     const title = findSingleMatch(html, '<h1[^>]*>(.*?)</h1>') || ''
     const poster = findSingleMatch(html, '<img[^>]*src="([^"]*)"[^>]*alt="[^"]*poster')
     const description = findSingleMatch(html, '<p[^>]*>(.*?)</p>') || ''
-    const year = findSingleMatch(html, '(\\d{4})')
+    // Año anclado al bloque del h1 — un (\d{4}) suelto captura el primer
+    // número de 4 cifras de la página (menús, copyright, datos de scripts).
+    const h1m = html.search(/<h1[\s>]/)
+    const yearScope = h1m >= 0 ? html.slice(h1m, h1m + 3000) : ''
+    const year = findSingleMatch(yearScope, '(\\d{4})')
 
     const isSeries = url.includes('/serie/')
     const meta = {
@@ -107,49 +111,64 @@ export const pelisgratishd = {
     return episodes.sort((a, b) => a.season - b.season || a.episode - b.episode)
   },
 
-  async getStreams({ id }) {
+  async getStreams({ id, signal }) {
     const url = id.replace(/^pelisgratishd:/, '')
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     if (!html) return []
 
-    // Find iframe embed
-    let embedUrl = findSingleMatch(html, '<iframe[^>]*src="(.*?)"')
-    if (!embedUrl) embedUrl = findSingleMatch(html, 'data-src="(.*?)"')
-    if (!embedUrl) return []
-
-    embedUrl = absoluteUrl(embedUrl, HOST)
-    if (!embedUrl || /youtube\.com\/embed|trailer/i.test(embedUrl)) return []
-
-    // embed69 / vidurl — use shared resolver (handles POW + AES decryption)
-    if (/embed69\.|\/vidurl\//.test(embedUrl)) {
-      const resolved = await resolveEmbed69All(embedUrl)
-      return resolved.map(r => ({
-        name: `${r.server}${r.lang ? ` (${r.lang})` : ''}`,
-        url: r.url,
-        streamType: normalizeServer(r.server),
-        quality: '',
-        server: r.server,
-        lang: r.lang,
-        pluginName: 'PelisGratishD',
-        pluginId: 'plurtasko',
-      }))
+    // Iterate ALL iframe/data-src embeds (before: only the first — when the
+    // first iframe was a trailer or dead player the channel returned 0).
+    const embedUrls = []
+    const seenEmbeds = new Set()
+    for (const pat of ['<iframe[^>]*src=["\']([^"\']+)', 'data-src=["\']([^"\']+)']) {
+      for (const m of findMultipleMatches(html, pat)) {
+        const u = absoluteUrl(m[1], HOST)
+        if (!u || seenEmbeds.has(u) || /youtube\.com\/embed|trailer/i.test(u)) continue
+        seenEmbeds.add(u)
+        embedUrls.push(u)
+      }
     }
+    if (!embedUrls.length) return []
 
-    // Other embeds - try resolver
-    const server = this._detectServer(embedUrl)
-    if (server) {
-      return [{
-        name: `${server} (?)`,
-        url: embedUrl,
-        streamType: normalizeServer(server),
-        quality: '',
-        server,
-        pluginName: 'PelisGratishD',
-        pluginId: 'plurtasko',
-      }]
+    const streams = []
+    const seen = new Set()
+    for (const embedUrl of embedUrls) {
+      // embed69 / vidurl — use shared resolver (handles POW + AES decryption)
+      if (/embed69\.|\/vidurl\//.test(embedUrl)) {
+        const resolved = await resolveEmbed69All(embedUrl, signal).catch(() => [])
+        for (const r of resolved) {
+          if (!r?.url || seen.has(r.url)) continue
+          seen.add(r.url)
+          streams.push({
+            name: `${r.server}${r.lang ? ` (${r.lang})` : ''}`,
+            url: r.url,
+            streamType: normalizeServer(r.server),
+            quality: '',
+            server: r.server,
+            lang: r.lang,
+            pluginName: 'PelisGratishD',
+            pluginId: 'plurtasko',
+          })
+        }
+        continue
+      }
+
+      // Other embeds - try resolver
+      const server = this._detectServer(embedUrl)
+      if (server && !seen.has(embedUrl)) {
+        seen.add(embedUrl)
+        streams.push({
+          name: `${server} (?)`,
+          url: embedUrl,
+          streamType: normalizeServer(server),
+          quality: '',
+          server,
+          pluginName: 'PelisGratishD',
+          pluginId: 'plurtasko',
+        })
+      }
     }
-
-    return []
+    return streams
   },
 
   _parseEmbed69(html, embedUrl) {

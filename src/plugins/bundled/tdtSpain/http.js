@@ -10,15 +10,15 @@ import { logWarn } from '../../../utils/logger.js'
 import { isAndroidNative } from '../../../utils/platform.js'
 import { proxied } from './constants.js'
 
-export async function fetchGzJson(url) {
+export async function fetchGzJson(url, signal) {
   const fetchUrl = proxied(url)
   try {
-    return await httpGetJson(fetchUrl, { 'Accept-Encoding': 'gzip' }, undefined, true)
+    return await httpGetJson(fetchUrl, { 'Accept-Encoding': 'gzip' }, signal, true)
   } catch (e) {
     if (typeof DecompressionStream !== 'undefined' && !isAndroidNative()) {
       try {
         const res = await fetch(fetchUrl, {
-          signal: AbortSignal.timeout ? AbortSignal.timeout(30000) : undefined,
+          signal: signal || (AbortSignal.timeout ? AbortSignal.timeout(30000) : undefined),
         })
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
         const ds = new DecompressionStream('gzip')
@@ -33,12 +33,12 @@ export async function fetchGzJson(url) {
   }
 }
 
-export async function fetchJson(url, headers = {}) {
-  return httpGetJson(proxied(url), headers, undefined, true)
+export async function fetchJson(url, headers = {}, signal) {
+  return httpGetJson(proxied(url), headers, signal, true)
 }
 
-export async function fetchText(url, headers = {}) {
-  return httpGetText(proxied(url), headers, undefined, true)
+export async function fetchText(url, headers = {}, signal) {
+  return httpGetText(proxied(url), headers, signal, true)
 }
 
 export function httpPostJson(url, body, headers = {}, form = false, signal) {

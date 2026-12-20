@@ -89,7 +89,7 @@ export const gnulatv = {
     const page = Math.floor(skip / 50) + 1
     const html = await fetchHtml(`${base}?page=${page}`)
     if (!html) return []
-    return this._parseCards(html, type).slice(0, top)
+    return this._parseCards(html, type).slice(skip % 50, skip % 50 + top)
   },
 
   async getMeta({ id }) {

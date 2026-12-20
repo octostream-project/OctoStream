@@ -116,7 +116,7 @@ export const magistv24 = {
     const page = Math.floor(skip / 20) + 1
     const url = page > 1 ? `${cat.url}page/${page}/` : cat.url
     const html = await fetchHtml(url, signal).catch(() => '')
-    return parseCards(html).slice(0, top)
+    return parseCards(html).slice(skip % 20, skip % 20 + top)
   },
 
   async getMeta({ id, signal }) {

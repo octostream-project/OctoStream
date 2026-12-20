@@ -30,7 +30,7 @@ function cleanTitle(raw) {
     .trim()
 }
 
-function parseSeriesCards(html) {
+function parseSeriesCards(html, type = CONTENT_TYPES.DORAMA) {
   const items = []
   const seen = new Set()
   for (const m of html.matchAll(SERIES_CARD_RE)) {
@@ -42,7 +42,7 @@ function parseSeriesCards(html) {
     items.push({
       id: `kissasian:${slug}`,
       url,
-      type: CONTENT_TYPES.DORAMA,
+      type,
       name: yearM ? fullTitle.slice(0, fullTitle.length - yearM[0].length).trim() : fullTitle,
       title: yearM ? fullTitle.slice(0, fullTitle.length - yearM[0].length).trim() : fullTitle,
       year: yearM ? parseInt(yearM[1], 10) : null,
@@ -71,7 +71,7 @@ export const kissasian = {
     const url = page > 1 ? `${HOST}/${base}/page/${page}/` : `${HOST}/${base}/`
     const html = await fetchHtml(url, signal)
     if (!html) return []
-    const items = parseSeriesCards(html)
+    const items = parseSeriesCards(html, catId === 'kissasian-movies' ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.DORAMA)
     return items.slice(skip % perPage, skip % perPage + top)
   },
 

@@ -74,7 +74,10 @@ async function playerUrlsFrom(html, referer, signal) {
     if (/iframe|player|embed/i.test(t)) { urls.add(absoluteUrl(t, HOST)); continue }
     try {
       const res = await postJson(`${HOST}api/player-url`, { t }, signal, { Referer: referer, 'X-Requested-With': 'XMLHttpRequest' })
-      const u = typeof res === 'string' ? res : (res?.url || res?.player_url || res?.data || '')
+      let u = typeof res === 'string' ? res : (res?.url || res?.player_url || res?.data || '')
+      // La API a veces devuelve la URL percent-encoded — decodificarla o
+      // absoluteUrl la trata como path relativo y la corrompe.
+      try { if (u && !u.startsWith('http')) u = decodeURIComponent(u) } catch { /* malformed % */ }
       if (u) urls.add(absoluteUrl(u.replace(/\\\//g, '/'), HOST))
     } catch { /* CSRF/token caído → fallback imdb */ }
   }
@@ -90,7 +93,7 @@ const emitEmbed69 = async (urls, signal) => {
   for (let u of urls) {
     if (/\/player\.pelisserieshoy\.com\//i.test(u)) u = u.replace('/player.pelisserieshoy.com/', '/embed69.org/')
     try {
-      const servers = await resolveEmbed69All(u)
+      const servers = await resolveEmbed69All(u, signal)
       for (const s of servers || []) {
         if (!s?.url || seen.has(s.url)) continue
         seen.add(s.url)
@@ -100,7 +103,7 @@ const emitEmbed69 = async (urls, signal) => {
         streams.push({
           name: `${server} (${lang || 'embed69'})`,
           url: s.url,
-          streamType: normalizeServer('embed'),
+          streamType: normalizeServer(server),
           quality: 'HD',
           server,
           lang,
@@ -124,10 +127,10 @@ export const sololatino = {
     { id: 'sololatino-series', name: 'SoloLatino: Series', type: CONTENT_TYPES.SERIES },
   ],
 
-  async getCatalog({ id, skip = 0, top = 50 }) {
+  async getCatalog({ id, skip = 0, top = 50, signal }) {
     const path = id === 'sololatino-series' ? 'series' : 'peliculas'
     const page = Math.floor(skip / 24) + 1
-    const html = await fetchHtml(`${HOST}${path}${page > 1 ? `?page=${page}` : ''}`)
+    const html = await fetchHtml(`${HOST}${path}${page > 1 ? `?page=${page}` : ''}`, signal)
     const typeFilter = id === 'sololatino-series' ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE
     return parseCards(html, typeFilter).slice(skip % 24, skip % 24 + top)
   },
@@ -137,9 +140,9 @@ export const sololatino = {
     return parseCards(html, type)
   },
 
-  async getMeta({ id }) {
+  async getMeta({ id, signal }) {
     const url = id.replace(/^sololatino:/, '')
-    const html = cleanHtml(await fetchHtml(url))
+    const html = cleanHtml(await fetchHtml(url, signal))
     if (!html) return null
     const title = decodeEntities(
       findSingleMatch(html, '<h1[^>]*>([\\s\\S]*?)</h1>') ||

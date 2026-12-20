@@ -71,7 +71,7 @@ export const mundodonghua = {
     const url = this._catalogUrl(catId, page)
     if (!url) return []
     const html = cleanHtml(await fetchHtml(url, signal, HEADERS))
-    return parseItems(html).slice(0, top)
+    return parseItems(html).slice(skip % 24, skip % 24 + top)
   },
 
   async search({ query, signal }) {

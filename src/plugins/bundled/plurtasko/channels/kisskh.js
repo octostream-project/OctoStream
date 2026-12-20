@@ -29,12 +29,23 @@ const slugify = (title) => String(title || '')
   .replace(/-+/g, '-')
   .replace(/^-|-$/g, '') || 'Item'
 
+// fetchHtml devuelve texto crudo: una página de error HTML rompe JSON.parse
+// y tiraba todo el método. Parse seguro → null.
+async function apiJson(url, signal) {
+  const raw = await fetchHtml(url, signal)
+  if (!raw) return null
+  try { return JSON.parse(raw) } catch { return null }
+}
+
+const typeOf = (t) => /movie/i.test(String(t || '')) || t === 2
+  ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.DORAMA
+
 function toItem(entry) {
   const title = (entry.title || '').trim()
   return {
     id: `kisskh:${entry.id}`,
     url: `${HOST}/Drama/${slugify(title)}?id=${entry.id}`,
-    type: CONTENT_TYPES.DORAMA,
+    type: typeOf(entry.type),
     name: title,
     title,
     poster: entry.thumbnail || null,
@@ -59,7 +70,7 @@ export const kisskh = {
     const url = catId === 'kisskh-recent'
       ? `${API}/LastUpdate?ispc=true`
       : `${API}/MostView?ispc=true&c=${page}`
-    const data = JSON.parse((await fetchHtml(url, signal)) || "null")
+    const data = await apiJson(url, signal)
     if (!Array.isArray(data)) return []
     const items = data.filter(e => e && e.id && e.title).map(toItem)
     return items.slice(skip % perPage, skip % perPage + top)
@@ -67,14 +78,14 @@ export const kisskh = {
 
   async search({ query, type, signal }) {
     if (type && type !== CONTENT_TYPES.DORAMA && type !== CONTENT_TYPES.SERIES && type !== CONTENT_TYPES.MOVIE) return []
-    const data = JSON.parse((await fetchHtml(`${API}/Search?q=${encodeURIComponent(query)}`, signal)) || "null")
+    const data = await apiJson(`${API}/Search?q=${encodeURIComponent(query)}`, signal)
     if (!Array.isArray(data)) return []
     return data.filter(e => e && e.id && e.title).map(toItem)
   },
 
   async getMeta({ id, signal }) {
     const dramaId = String(id).replace(/^kisskh:/, '').split(':')[0]
-    const d = JSON.parse((await fetchHtml(`${API}/Drama/${dramaId}`, signal)) || "null")
+    const d = await apiJson(`${API}/Drama/${dramaId}`, signal)
     if (!d || !d.title) return null
     const episodes = (Array.isArray(d.episodes) ? d.episodes : [])
       .filter(e => e && e.id)
@@ -87,7 +98,7 @@ export const kisskh = {
       }))
     return {
       id,
-      type: CONTENT_TYPES.DORAMA,
+      type: typeOf(d.type),
       name: d.title,
       title: d.title,
       poster: d.thumbnail || null,
@@ -109,7 +120,7 @@ export const kisskh = {
     // de la ficha (episodes[].number por id). Sin el, el SPA carga el 1.
     let epNum = '1'
     let slug = 'Item'
-    const d = JSON.parse((await fetchHtml(`${API}/Drama/${dramaId}`, signal)) || "null")
+    const d = await apiJson(`${API}/Drama/${dramaId}`, signal)
     if (d && d.title) {
       slug = slugify(d.title)
       const ep = (d.episodes || []).find(e => String(e.id) === episodeId)

@@ -63,7 +63,7 @@ export const seriesdonghua = {
     const url = this._catalogUrl(catId, page)
     if (!url) return []
     const html = cleanHtml(await fetchHtml(url, signal, HEADERS))
-    return parseCards(html).slice(0, top)
+    return parseCards(html).slice(skip % 24, skip % 24 + top)
   },
 
   async search({ query, signal }) {

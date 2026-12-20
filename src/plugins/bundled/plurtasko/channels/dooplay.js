@@ -83,11 +83,11 @@ export function makeDooplayChannel({ id, name, host, defaultLang = 'ESP', paths 
     for (const m of rawHtml.matchAll(OPTION_LI_RE)) {
       const tag = m[0]
       const inner = m[1]
-      const post = tag.match(/data-post='(\d+)'/)?.[1]
-      const dtype = tag.match(/data-type='(\w+)'/)?.[1]
-      const nume = tag.match(/data-nume='([^']+)'/)?.[1]
+      const post = tag.match(/data-post=["'](\d+)["']/)?.[1]
+      const dtype = tag.match(/data-type=["'](\w+)["']/)?.[1]
+      const nume = tag.match(/data-nume=["']([^"']+)["']/)?.[1]
       if (!post || !nume || nume === 'trailer') continue
-      const optTitle = decodeEntities(findSingleMatch(inner, "<span class='title'>([\\s\\S]*?)</span>")).trim()
+      const optTitle = decodeEntities(findSingleMatch(inner, "<span class=[\"']title[\"']>([\\s\\S]*?)</span>")).trim()
       options.push({ post, dtype, nume, optTitle })
     }
     const streams = []
@@ -123,7 +123,7 @@ export function makeDooplayChannel({ id, name, host, defaultLang = 'ESP', paths 
     // página expone data-id del post y el embed sale de la REST API
     // /wp-json/dooplayer/v2/{post}/{type}/{nume} → {embed_url}.
     if (playerApi && !streams.length) {
-      const postId = findSingleMatch(rawHtml, /data-id='(\d+)'/.source)
+      const postId = findSingleMatch(rawHtml, /data-id=["'](\d+)["']/.source)
       if (postId) {
         const dtype = /\/(?:episodios?|capitulos?|tvshows|series)\//i.test(url) ? 'tv' : 'movie'
         const tries = await Promise.all([1, 2, 3, 4].map(async (nume) => {
@@ -167,7 +167,9 @@ export function makeDooplayChannel({ id, name, host, defaultLang = 'ESP', paths 
         const item = await parseCard(m[1], type)
         if (item) items.push(item)
       }
-      return items.slice(page > 1 ? 0 : skip % 24, (page > 1 ? 0 : skip % 24) + top)
+      // El offset intra-página aplica SIEMPRE (skip%24) — antes con page>1
+      // se ignoraba y se devolvían los primeros `top` items de la página.
+      return items.slice(skip % 24, skip % 24 + top)
     },
 
     async getMeta({ id: metaId, signal }) {
@@ -197,8 +199,8 @@ export function makeDooplayChannel({ id, name, host, defaultLang = 'ESP', paths 
 
       if (isSeries) {
         const episodes = []
-        const epMatches = findMultipleMatches(html, "class='episodiotitle'><a href='([^']+)'[^>]*>([\\s\\S]*?)</a>")
-        const numMatches = findMultipleMatches(html, "class='numerando'>(\\d+)\\s*-\\s*(\\d+)")
+        const epMatches = findMultipleMatches(html, "class=[\"']episodiotitle[\"']><a href=[\"']([^\"']+)[\"'][^>]*>([\\s\\S]*?)</a>")
+        const numMatches = findMultipleMatches(html, "class=[\"']numerando[\"']>(\\d+)\\s*-\\s*(\\d+)")
         epMatches.forEach((m, i) => {
           const epUrl = m[1]
           const epTitle = decodeEntities(m[2]).replace(/<[^>]*>/g, '').trim()

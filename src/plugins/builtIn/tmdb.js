@@ -573,7 +573,10 @@ export const tmdbPlugin = createPlugin(
         ? [...(data.parts || [])].sort((a, b) =>
             String(a.release_date || '9999').localeCompare(String(b.release_date || '9999')))
         : (data.results || [])
-      return items.map(item => mapper(item, { includeRaw: false }))
+      // skip intra-página: con skip no alineado a 20 la página remota se
+      // repetía entera (resultados duplicados al "cargar más").
+      const sliced = config.collection ? items.slice(skip) : items.slice(skip % 20)
+      return sliced.map(item => mapper(item, { includeRaw: false }))
     },
 
     getMeta: async ({ type, id, signal }) => {

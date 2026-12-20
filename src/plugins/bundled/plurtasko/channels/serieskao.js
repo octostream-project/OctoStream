@@ -156,7 +156,7 @@ export const serieskao = {
     // Extract go_to_player links
     const goToMatches = findMultipleMatches(embedHtml, 'onclick="go_to_player.*?\'(.*?)\'')
     for (const m of goToMatches) {
-      let link = m
+      let link = m[1]
       if (!link || link === '#') continue
       // Try base64 decode
       try {

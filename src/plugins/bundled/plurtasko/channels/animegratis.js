@@ -27,10 +27,10 @@ export const animegratis = {
     { id: 'animegratis-series', name: 'AnimeGratis: Catálogo', type: CONTENT_TYPES.SERIES },
   ],
 
-  async getCatalog({ skip = 0, top = 50 }) {
+  async getCatalog({ skip = 0, top = 50, signal }) {
     const page = Math.floor(skip / 24) + 1
     const url = `${HOST}directorio?page=${page}`
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     if (!html) return []
 
     const items = []
@@ -51,9 +51,9 @@ export const animegratis = {
         url: fullUrl,
         pluginId: 'plurtasko',
       })
-      if (items.length >= top) break
+      if (items.length >= skip % 24 + top) break
     }
-    return items
+    return items.slice(skip % 24, skip % 24 + top)
   },
 
   async search({ query, signal }) {
@@ -86,9 +86,9 @@ export const animegratis = {
     return items
   },
 
-  async getMeta({ id }) {
+  async getMeta({ id, signal }) {
     const url = id.replace(/^animegratis:/, '')
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     if (!html) return null
 
     // JSON-LD TVSeries/Movie: metadatos ricos incluido numberOfEpisodes
@@ -168,9 +168,9 @@ export const animegratis = {
     return eps
   },
 
-  async getStreams({ id, episode }) {
+  async getStreams({ id, episode, signal }) {
     let url = id.replace(/^animegratis:/, '')
-    let html = await fetchHtml(url)
+    let html = await fetchHtml(url, signal)
     if (!html) return []
 
     // Si la id es la ficha del anime, construir la URL del episodio pedido
@@ -181,14 +181,14 @@ export const animegratis = {
       if (!slug) return []
       const n = Number(episode) > 0 ? Number(episode) : 1
       url = `${HOST}anime/${slug}/episodio-${n}`
-      html = await fetchHtml(url)
+      html = await fetchHtml(url, signal)
       if (!html || !html.includes('player-ui-data')) {
         // Fallback: enlazar desde la ficha por si el slug difiere
-        const base = await fetchHtml(id.replace(/^animegratis:/, ''))
+        const base = await fetchHtml(id.replace(/^animegratis:/, ''), signal)
         const epHref = base && findSingleMatch(base, `href="(/anime/[a-z0-9-]+/episodio-${n})"`)
         if (!epHref) return []
         url = absoluteUrl(epHref, HOST)
-        html = await fetchHtml(url)
+        html = await fetchHtml(url, signal)
         if (!html) return []
       }
     }

@@ -73,7 +73,7 @@ function listFromPage(html, forceType) {
 
 async function embedsToStreams(pageUrl, signal) {
   // página embed69/vidurl cifrada → resolveEmbed69All saca {server,url,lang}
-  const links = await resolveEmbed69All(pageUrl).catch(() => [])
+  const links = await resolveEmbed69All(pageUrl, signal).catch(() => [])
   const streams = []
   const seen = new Set()
   for (const l of links) {

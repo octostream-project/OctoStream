@@ -292,10 +292,11 @@ async function traktGetCatalog({ id, skip = 0, top = 50, signal }) {
   const page = Math.floor(skip / top) + 1
   const headers = TRAKT_HEADERS(apiKey)
 
-  // Listas de usuario: id "user-{user}-{slug}"
+  // Listas de usuario: id "user-list-{user}/{slug}" — el ref va literal
+  // (codificar '/' como '-' rompía usuarios/slugs que ya contienen '-').
   const userList = id.match(/^user-list-(.+)$/)
   if (userList) {
-    const ref = userList[1].replace(/-/g, '/') // user/slug (slugs no contienen '/')
+    const ref = userList[1] // user/slug
     const data = await fetchJson(
       `https://api.trakt.tv/users/${ref}/items?page=${page}&limit=${top}`, { signal, headers })
     return (data || []).map(it => mapTraktItem(it, it.type === 'show' ? 'show' : 'movie')).filter(Boolean)
@@ -365,7 +366,7 @@ Object.defineProperty(traktManifest, 'catalogs', {
     if (!getTraktKey()) return []
     const fixed = TRAKT_LISTS.map(([id, name, , type]) => ({ id, name: `Trakt · ${name}`, type }))
     const custom = getTraktUserLists().map(l => ({
-      id: `user-list-${l.ref.replace(/\//g, '-')}`,
+      id: `user-list-${l.ref}`,
       name: `Trakt · ${l.name}`,
       type: CONTENT_TYPES.MOVIE,
     }))

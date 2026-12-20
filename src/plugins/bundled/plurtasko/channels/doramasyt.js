@@ -18,12 +18,13 @@ export const doramasyt = {
 
   catalogs: [
     { id: 'doramasyt-doramas', name: 'DoramasYT: Doramas', type: CONTENT_TYPES.SERIES },
+    { id: 'doramasyt-movies', name: 'DoramasYT: Películas', type: CONTENT_TYPES.MOVIE },
   ],
 
-  async getCatalog({ id, skip = 0, top = 50 }) {
+  async getCatalog({ id, skip = 0, top = 50, signal }) {
     const path = id === 'doramasyt-movies' ? 'peliculas' : 'doramas'
     const url = `${HOST}${path}`
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     if (!html) return []
 
     const items = []
@@ -64,7 +65,7 @@ export const doramasyt = {
 
   async getMeta({ id, signal }) {
     const url = id.replace(/^doramasyt:/, '')
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     if (!html) return null
 
     const title = findSingleMatch(html, '<h1[^>]*>(.*?)</h1>') || findSingleMatch(html, '<title>(.*?)</title>') || ''
@@ -148,9 +149,9 @@ export const doramasyt = {
     return episodes
   },
 
-  async getStreams({ id }) {
+  async getStreams({ id, signal }) {
     const url = id.replace(/^doramasyt:/, '')
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     if (!html) return []
     // Idioma de la página (el <title> lleva "Sub Español"/"Latino"…);
     // sin pista el stream queda sin etiqueta en vez de asumir VOSE.
@@ -173,7 +174,7 @@ export const doramasyt = {
       try {
         // Build the reproductor URL
         const reproUrl = `${playerKey}${playerData}&player=${encodeURIComponent(serverName)}&token=`
-        const reproHtml = await fetchHtml(reproUrl, null, { 'Referer': url })
+        const reproHtml = await fetchHtml(reproUrl, signal, { 'Referer': url })
         if (!reproHtml) continue
 
         // Extract the real iframe URL
@@ -323,7 +324,7 @@ export const doramasyt = {
     // Fallback: if search returned nothing usable, filter the catalog
     if (results.length === 0) {
       const cat = type === CONTENT_TYPES.MOVIE ? 'doramasyt-movies' : 'doramasyt-doramas'
-      const all = await this.getCatalog({ id: cat, skip: 0, top: 200 })
+      const all = await this.getCatalog({ id: cat, skip: 0, top: 200, signal })
       const q = query.toLowerCase()
       return all.filter(item => item.name.toLowerCase().includes(q))
     }

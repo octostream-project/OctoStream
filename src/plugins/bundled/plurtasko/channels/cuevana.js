@@ -160,9 +160,10 @@ export const cuevana = {
     const html = await fetchHtml(`${HOST}/search?q=${encodeURIComponent(query)}`, signal)
     const pp = nextDataOf(html)
     if (!pp) return []
-    // la busqueda mezcla todo en movies[] — se distingue por url.slug
+    // la busqueda mezcla todo en movies[] (y a veces series[]) — se
+    // distingue por url.slug
     const items = []
-    for (const entry of pp.movies || []) {
+    for (const entry of [...(pp.movies || []), ...(pp.series || [])]) {
       const serie = isSerieEntry(entry)
       if (type === CONTENT_TYPES.MOVIE && serie) continue
       if (type === CONTENT_TYPES.SERIES && !serie) continue
@@ -236,16 +237,21 @@ export const cuevana = {
       const [, name, season, epNum] = epM
       const html = await fetchHtml(`${HOST}/episodio/${name}-temporada-${season}-episodio-${epNum}`, signal)
       const pp = nextDataOf(html)
-      if (!pp?.episode?.videos) return []
-      return videosToStreams(pp.episode.videos, signal)
+      // El payload del episodio ha cambiado de nombre entre despliegues —
+      // aceptar cualquier campo que traiga .videos.
+      const ep = pp?.episode || pp?.thisEpisode
+        || Object.values(pp || {}).find(v => v && Array.isArray(v.videos))
+      if (!ep?.videos) return []
+      return videosToStreams(ep.videos, signal)
     }
     // película
     const movieM = raw.match(/^cuevana:movie:([a-z0-9-]+)$/)
     if (movieM) {
       const html = await fetchHtml(`${HOST}/ver-pelicula/${movieM[1]}`, signal)
       const pp = nextDataOf(html)
-      if (!pp?.thisMovie?.videos) return []
-      return videosToStreams(pp.thisMovie.videos, signal)
+      const movie = pp?.thisMovie || Object.values(pp || {}).find(v => v && Array.isArray(v.videos))
+      if (!movie?.videos) return []
+      return videosToStreams(movie.videos, signal)
     }
     return []
   },

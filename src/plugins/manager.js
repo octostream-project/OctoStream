@@ -250,7 +250,12 @@ export class PluginManager {
   async addExternalPluginByUrl(manifestUrl) {
     await this.ensureReady()
     const manifest = await fetchManifest(manifestUrl)
-    const config = { manifestUrl, manifest, baseUrl: manifestUrl.replace(/\/manifest\.json$/, '') }
+    // baseUrl = directorio del manifest (los endpoints Stremio son relativos
+    // a él) — el replace anterior solo servía si el path era /manifest.json.
+    let baseUrl
+    try { baseUrl = new URL('.', manifestUrl).href.replace(/\/$/, '') }
+    catch { baseUrl = manifestUrl.replace(/\/manifest\.json$/, '') }
+    const config = { manifestUrl, manifest, baseUrl }
     return this.addExternalPlugin(config)
   }
 
@@ -466,12 +471,14 @@ export class PluginManager {
 
   async getStreams(type, id, name, signal, genres, season, episode, originalName, originCountry, originalLanguage, englishName, year) {
     await this.ensureReady()
-    // Check cache first - avoids re-fetching when navigating back
-    const cacheKey = `${type}:${id}${season ? `:S${season}E${episode || ''}` : ''}`
+    // Check cache first - avoids re-fetching when navigating back.
+    // S/E siempre explícitos: `season ? …` colisionaba episodios sueltos
+    // (season=0/sin season) con la entrada sin sufijo.
+    const cacheKey = `${type}:${id}:S${season ?? ''}E${episode ?? ''}`
     PluginManager._loadDiskCache()
     const cached = PluginManager.streamCache.get(cacheKey)
     if (PluginManager._cacheValid(cached)) {
-      return cached.streams
+      return cached.streams.slice()
     }
 
     const candidates = this.plugins.filter(p =>
@@ -533,12 +540,12 @@ export class PluginManager {
 
     await this.ensureReady()
     // Check cache first
-    const cacheKey = `${type}:${id}${season ? `:S${season}E${episode || ''}` : ''}`
+    const cacheKey = `${type}:${id}:S${season ?? ''}E${episode ?? ''}`
     PluginManager._loadDiskCache()
     const cached = PluginManager.streamCache.get(cacheKey)
     if (PluginManager._cacheValid(cached)) {
       if (onBatch) onBatch(cached.streams)
-      return cached.streams
+      return cached.streams.slice()
     }
 
     const candidates = this.plugins.filter(p =>

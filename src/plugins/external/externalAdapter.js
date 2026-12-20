@@ -75,7 +75,9 @@ function normalizeStremioStream(stream) {
   if (!url) return null
   // .m3u8/.mpd deben ir como hls/dash — si se etiquetan mp4 el player intenta
   // reproducción progresiva y falla.
-  const streamType = !stream.url ? 'embed'
+  // Magnet (infoHash) → torrent: como 'embed' el resolver lo descartaba.
+  const streamType = /^magnet:/i.test(url) ? 'torrent'
+    : !stream.url ? 'embed'
     : /\.m3u8($|[?#])/i.test(url) ? 'hls'
     : /\.mpd($|[?#])/i.test(url) ? 'dash'
     : 'mp4'
@@ -100,7 +102,9 @@ function deriveBaseUrl(config, isStremio) {
     const manifestUrl = sanitizeUrl(config.manifestUrl)
     if (!manifestUrl) return ''
     try {
-      return new URL('..', manifestUrl).href.replace(/\/$/, '')
+      // Directorio del manifest ('.'), no el padre ('..') — los endpoints
+      // cuelgan del mismo path que manifest.json.
+      return new URL('.', manifestUrl).href.replace(/\/$/, '')
     } catch {
       return manifestUrl.replace(/\/manifest\.json$/i, '')
     }
@@ -150,7 +154,10 @@ export function createExternalPlugin(config) {
 
     async getCatalog({ type, id, skip = 0, top = 50, signal }) {
       if (!api.catalog) return []
-      const url = `${baseUrl}${replaceParams(api.catalog, { type, id, skip, top })}`
+      let url = `${baseUrl}${replaceParams(api.catalog, { type, id, skip, top })}`
+      // Paginación Stremio: /catalog/{type}/{id}/skip={N}.json — el adapter
+      // nunca la enviaba y "cargar más" repetía la primera página.
+      if (isStremio && skip > 0) url = url.replace(/\.json($|\?)/, `/skip=${skip}.json$1`)
       try {
         const data = await fetchJson(url, {}, signal)
         if (isStremio) {

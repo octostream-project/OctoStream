@@ -482,7 +482,7 @@ const DIRECT_FIRST_HOSTS = new Set(['latanime.org', 'www.mundodonghua.xyz', 'dor
 // 4.5KB vía WARP). Para estos dominios el fetch va direct-first: si la
 // salida directa funciona nos ahorramos el captcha; si el ISP los bloquea
 // (TCP timeout/TLS reset), se cae al flujo normal vía WARP.
-const EMBED_HOSTER_RE = /(?:^|\.)(?:dood[a-z0-9]*\.|doo\.lat|my3cloud|voe|voex|allison[a-z]+|streamtape|streamwish|uqload|mp4upload|mixdrop|mxdrop|upstream|waaw|netu|filelions|vidhide|vidmoly|lulustream|luluvdo|fastream|turbovid|supervideo|vidoza|okru|fembed|sendvid|fivemanage|filemoon|streamvid|d-s\.io|dooodster|embed69|player4u|vidmoly|vidora|vidara|turbovid|vidxen|hdmoli|ruanwen|movearnpre|smoothpre|kinoger|strmup|strm8|byse|dsvplay|ds2play|ds2video|do7go|vidply|all3do|myvidplay|dooood|doply|vvide0|vide0|playmogo|savefiles|streamhls|bigwings|youdbox|youdboox)/i
+const EMBED_HOSTER_RE = /(?:^|\.)(?:dood[a-z0-9]*\.|doo\.lat|my3cloud|voe|voex|allison[a-z]+|streamtape|streamwish|uqload|mp4upload|mixdrop|mxdrop|upstream|waaw|netu|filelions|vidhide|vidmoly|lulustream|luluvdo|fastream|turbovid|supervideo|vidoza|ok\.ru|okru|fembed|sendvid|fivemanage|filemoon|streamvid|d-s\.io|dooodster|embed69|player4u|vidora|vidara|vidxen|hdmoli|ruanwen|movearnpre|smoothpre|kinoger|strmup|strm8|byse|dsvplay|ds2play|ds2video|do7go|vidply|all3do|myvidplay|dooood|doply|vvide0|vide0|playmogo|savefiles|streamhls|bigwings|youdbox|youdboox|vidsonic|streamplay|powvideo|vudeo|wolfstream|vidguard|yourupload|maxstream|embedgram|vidfast|streamoupload|embedrise|anonstream|highstream|streamruby|gostream|morencius|hglink|vgembed|vgfplay|vidnest)/i
 
 function isEmbedHoster(url) {
   try { return EMBED_HOSTER_RE.test(new URL(url).hostname) } catch { return false }
@@ -603,6 +603,8 @@ async function fetchHtmlInner(url, signal, extraHeaders) {
 
     return result || ''
   } catch (e) {
+    // Aborto del caller: no disparar WARP connect/rotación ni reintentos.
+    if (signal?.aborted || e?.name === 'AbortError') return ''
     const status = classifyResponse(null, e)
 
     if (status === 'down') {
@@ -665,6 +667,7 @@ export async function postHtml(url, body, signal, extraHeaders) {
     }
     return text
   } catch (e) {
+    if (signal?.aborted || e?.name === 'AbortError') return ''
     if (await connectWarpForBlocked()) {
       try {
         const r3 = await httpPostWithHeaders(url, body, withCookies(url, headers), signal)
@@ -707,10 +710,11 @@ export function absoluteUrl(url, baseHost) {
 }
 
 // Decode HTML entities: named common/Spanish ones plus generic numeric forms.
+// &amp; y &#38; van AL FINAL — decodificarlos antes produce double-decode
+// ("&amp;ntilde;" → "&ntilde;" → "ñ" en vez de quedarse "&ntilde;").
 export function decodeEntities(text) {
   if (!text) return ''
   return text
-    .replace(/&amp;/g, '&')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
@@ -718,14 +722,15 @@ export function decodeEntities(text) {
     .replace(/&#8211;|&ndash;/g, '–')
     .replace(/&#821[67];|&[lr]squo;/g, '’')
     .replace(/&#822[01];|&[lr]dquo;/g, '”')
-    .replace(/&#0?38;/g, '&')
-    .replace(/&ntilde;/g, 'ñ')
-    .replace(/&aacute;/g, 'á')
-    .replace(/&eacute;/g, 'é')
-    .replace(/&iacute;/g, 'í')
-    .replace(/&oacute;/g, 'ó')
-    .replace(/&uacute;/g, 'ú')
+    .replace(/&ntilde;/gi, 'ñ')
+    .replace(/&aacute;/gi, 'á')
+    .replace(/&eacute;/gi, 'é')
+    .replace(/&iacute;/gi, 'í')
+    .replace(/&oacute;/gi, 'ó')
+    .replace(/&uacute;/gi, 'ú')
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, n) => String.fromCharCode(parseInt(n, 16)))
     .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(+n))
+    .replace(/&amp;/g, '&')
 }
 
 // Rotación de hosts con memoria para webs con dominios que rotan o caen

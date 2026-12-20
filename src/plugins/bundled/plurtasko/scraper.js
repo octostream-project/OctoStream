@@ -51,6 +51,8 @@ export function findMultipleMatches(text, pattern) {
     let m
     while ((m = re.exec(text)) !== null) {
       results.push(m)
+      // Un match de longitud cero no avanza lastIndex → bucle infinito.
+      if (m[0] === '') re.lastIndex++
     }
     return results
   } catch {
@@ -149,7 +151,9 @@ export const isSerieUrl = (url) => /\/series\//.test(url)
 
 // Shape de stream compartido por los canales torrent (grantorrent, subtorrents…)
 export function makeTorrentStream(provider, torrentUrl, quality, title) {
-  const file = decodeURIComponent(torrentUrl.split('/').pop() || '')
+  const rawFile = torrentUrl.split('/').pop() || ''
+  let file = rawFile
+  try { file = decodeURIComponent(rawFile) } catch { /* escapes %xx malformados */ }
   const label = title || file.replace(/\.torrent$/i, '')
   // El idioma se detecta del nombre del release (LATINO/Castellano/VOSE…);
   // sin pista queda sin etiqueta en vez de asumir un idioma.

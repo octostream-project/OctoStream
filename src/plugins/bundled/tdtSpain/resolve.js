@@ -253,12 +253,12 @@ async function resolvePostUrl(url) {
   }
 }
 
-export async function resolveLiveStream(ch, cache) {
+export async function resolveLiveStream(ch, cache, signal) {
   const st = String(ch.streamtype || '')
   const url = String(ch.url || '')
 
   if (st === 'stream1') {
-    const rtveMap = await getRtveHls(cache)
+    const rtveMap = await getRtveHls(cache, signal)
     return resolveRtveHls(ch, rtveMap)
   }
   if (st === 'stream11') {
@@ -338,14 +338,14 @@ export async function resolveLiveStream(ch, cache) {
   return null
 }
 
-export async function resolveU7dStream(itemId, cache) {
+export async function resolveU7dStream(itemId, cache, signal) {
   const parts = itemId.match(/^u7d-(.+?)-(\d+(?:\.\d+)?)(?:-([A-Za-z0-9_]+|NOGUID))?$/)
   if (!parts) return null
   const chKey = parts[1]
   const startTs = parseFloat(parts[2])
   const embeddedGuid = parts[3] && parts[3] !== 'NOGUID' ? parts[3] : ''
 
-  cache = await getU7d(cache)
+  cache = await getU7d(cache, signal)
   const u7d = cache.u7d || {}
   const u7dConf = u7d.U7dConf || {}
   const chData = u7dConf[chKey]

@@ -18,10 +18,10 @@ export const flizzmovies = {
     { id: 'flizzmovies-movies', name: 'FlizzMovies: Películas', type: CONTENT_TYPES.MOVIE },
   ],
 
-  async getCatalog({ id, skip = 0, top = 50 }) {
+  async getCatalog({ id, skip = 0, top = 50, signal }) {
     if (id !== 'flizzmovies-movies') return []
     const url = `${HOST}peliculas`
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     if (!html) return []
 
     const items = []
@@ -38,8 +38,8 @@ export const flizzmovies = {
                    || findSingleMatch(html, `href="${itemUrl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[\\s\\S]{0,300}?src="([^"]+)"`)
       const poster = thumbMatch ? absoluteUrl(thumbMatch, HOST) : null
 
-      // Title from slug
-      const slug = itemUrl.split('/pelicula/')[1].replace(/_/g, ' ')
+      // Title from slug (guiones y guiones bajos = espacios)
+      const slug = itemUrl.split('/pelicula/')[1].replace(/[-_]/g, ' ')
       const title = decodeEntities(slug.trim())
 
       items.push({
@@ -55,9 +55,9 @@ export const flizzmovies = {
     return items.slice(skip, skip + top)
   },
 
-  async getMeta({ id }) {
+  async getMeta({ id, signal }) {
     const url = id.replace(/^flizzmovies:/, '')
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     if (!html) return null
 
     const title = findSingleMatch(html, '<h1[^>]*>(.*?)</h1>') || findSingleMatch(html, '<title>(.*?)</title>') || ''
@@ -80,9 +80,9 @@ export const flizzmovies = {
     }
   },
 
-  async getStreams({ id }) {
+  async getStreams({ id, signal }) {
     const url = id.replace(/^flizzmovies:/, '')
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     if (!html) return []
 
     const streams = []
@@ -101,7 +101,7 @@ export const flizzmovies = {
 
       try {
         // POST to get the actual link
-        const resp = await postHtml(url, `ajax=1&idF=${dataId}`, null, {
+        const resp = await postHtml(url, `ajax=1&idF=${dataId}`, signal, {
           'Referer': url,
           'X-Requested-With': 'XMLHttpRequest',
         })
@@ -186,7 +186,7 @@ export const flizzmovies = {
       seen.add(itemUrl)
       // Find title near the link
       const titleMatch = findSingleMatch(html, `href="${itemUrl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[\\s\\S]{0,200}?<h[1-6][^>]*>(.*?)</h`)
-      const slug = itemUrl.split('/pelicula/')[1].replace(/_/g, ' ')
+      const slug = itemUrl.split('/pelicula/')[1].replace(/[-_]/g, ' ')
       const title = titleMatch ? decodeEntities(titleMatch.trim()) : decodeEntities(slug)
       items.push({
         id: `flizzmovies:${itemUrl}`,

@@ -216,6 +216,9 @@ export const kitsuFactory = (config) => {
           if (!epCount && !isMovieSubtype && tmdb?.seasonsList?.length) {
             epCount = tmdb.seasonsList.reduce((n, s) => n + (s.episodeCount || 0), 0)
           }
+          // Toque: un meta.count disparatado (API rota) no puede inflar el
+          // array de placeholders — 2000 cubre sobrado a One Piece (~1150).
+          if (epCount > 2000) epCount = 2000
           if (isMovieSubtype || epCount === 1) {
             base.seasonsList = [{ seasonNumber: 1, name, episodeCount: 1, poster: base.poster }]
             base.episodes = [{ id: `${base.id}-ep1`, season: 1, episode: 1, name, poster: epPoster }]

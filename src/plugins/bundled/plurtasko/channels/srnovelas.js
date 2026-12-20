@@ -20,9 +20,9 @@ import { findSingleMatch, findMultipleMatches, normalizeServer } from '../scrape
 const HOST = 'https://srnovelas.com/'
 
 const HOSTER_REWRITES = [
-  [/api\.mycdn\.moe\/uqlink\.php\?id=/, 'uqload.com/embed-'],
-  [/api\.mycdn\.moe\/dourl\.php\?id=/, 'dood.to/e/'],
-  [/api\.mycdn\.moe\/dl\/\?uptobox=/, 'uptobox.com/'],
+  [/api\.mycdn\.moe\/uqlink\.php\?id=/, 'https://uqload.com/embed-'],
+  [/api\.mycdn\.moe\/dourl\.php\?id=/, 'https://dood.to/e/'],
+  [/api\.mycdn\.moe\/dl\/\?uptobox=/, 'https://uptobox.com/'],
   [/https?:\/\/vidmoly\/w\//, 'https://vidmoly/embed-'],
   [/https:\/\/(?:sr\.ennovelas\.net|sr\.ennovelas\.watch|video\.ennovelas\.net|reproductor\.telenovelas-turcas\.com\.es|novelas360\.cyou(?:\/player)?)\//, 'https://waaw.to/'],
 ]

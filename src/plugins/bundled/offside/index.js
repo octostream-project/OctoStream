@@ -57,7 +57,8 @@ function flattenEvents(json) {
       if (!prev) { bySlug.set(key, e); continue }
       const seen = new Set((prev.sources || []).map(x => x.url))
       for (const src of e.sources || []) {
-        if (src.url && !seen.has(src.url)) { prev.sources.push(src); seen.add(src.url) }
+        // prev.sources puede venir undefined del JSON — ??= evita el crash.
+        if (src.url && !seen.has(src.url)) { (prev.sources ??= []).push(src); seen.add(src.url) }
       }
     }
   }

@@ -112,14 +112,15 @@ export const lamovie = {
     }
     const data = await apiGet(`/single/episodes/list?_id=${numId}&season=1&page=1`, signal)
     const seasons = Array.isArray(data?.seasons) ? data.seasons : []
-    if (!seasons.length && !Array.isArray(data?.posts)) {
-      // película o serie sin episodios publicados
+    // Solo degradar a MOVIE cuando la API respondió con contenido vacío —
+    // si data es null (fallo transitorio) degradaría una serie real.
+    if (data && !seasons.length && !(data.posts || []).length) {
       meta.type = CONTENT_TYPES.MOVIE
       return meta
     }
     const episodes = []
     const seasonNums = seasons.length
-      ? seasons.map(s => s.season_number ?? s).filter(Boolean)
+      ? seasons.map(s => Number(s.season_number ?? s)).filter(Boolean)
       : [1]
     for (const sn of seasonNums.slice(0, 12)) {
       let page = 1
@@ -134,13 +135,13 @@ export const lamovie = {
             id: `lamovie:${ep._id}`,
             name: ep.title || `Episodio ${ep.episode_number || episodes.length + 1}`,
             overview: ep.overview || '',
-            season: ep.season_number || sn,
-            episode: ep.episode_number || undefined,
+            season: Number(ep.season_number ?? sn) || sn,
+            episode: ep.episode_number != null ? Number(ep.episode_number) : undefined,
             poster: ep.still_path ? `https://image.tmdb.org/t/p/w300${ep.still_path}` : null,
           })
         }
         const total = d?.pagination?.total ?? d?.pagination?.total_posts ?? 0
-        if (!total || episodes.filter(e => (e.season || sn) === sn).length >= total || page > 20) break
+        if (!total || episodes.filter(e => e.season === sn).length >= total || page > 20) break
         page++
       }
     }

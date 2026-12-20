@@ -126,8 +126,10 @@ export const homecine = {
     for (const sm of findMultipleMatches(compact, '<div class="les-title">[\\s\\S]*?(?:Season|Temporada)\\s*(\\d+)[\\s\\S]*?</div><div class="les-content"[^>]*>([\\s\\S]*?)</div></div>')) {
       const season = parseInt(sm[1], 10) || 1
       for (const am of findMultipleMatches(sm[2], 'href="([^"]*episode[^"]*)"[^>]*>[\\s\\S]*?(?:Episode|Capitulo|Episodio)\\s*(\\d+)')) {
+        let epUrl = am[1]
+        if (!epUrl.startsWith('http')) epUrl = HOST + (epUrl.startsWith('/') ? '' : '/') + epUrl
         episodes.push({
-          id: `homecine:ep:${am[1]}`,
+          id: `homecine:ep:${epUrl}`,
           name: `${season}x${am[2]}`,
           season,
           episode: parseInt(am[2], 10),

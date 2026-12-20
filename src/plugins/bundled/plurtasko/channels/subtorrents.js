@@ -21,7 +21,9 @@ const fetchHost = makeHtmlFetcher(rotator, fetchHtml)
 // domain — rewrite them to the host that actually answered.
 function decodeDataSrc(b64) {
   try {
-    const url = atob(b64)
+    // padding + alphabet base64url — atob rechaza cadenas sin '=' o con -_
+    const norm = String(b64).replace(/-/g, '+').replace(/_/g, '/')
+    const url = atob(norm + '='.repeat((4 - (norm.length % 4)) % 4))
     if (!/^https?:/i.test(url)) return null
     const path = url.replace(/^https?:\/\/[^/]+/i, '')
     return rotator.working.replace(/\/$/, '') + path
@@ -40,15 +42,15 @@ export const subtorrents = {
     { id: 'subtorrents-series', name: 'SubTorrents: Series', type: CONTENT_TYPES.SERIES },
   ],
 
-  async getCatalog({ id, skip = 0, top = 50 }) {
-    const { html, host } = await fetchHost(id === 'subtorrents-series' ? 'series/' : 'peliculas/')
+  async getCatalog({ id, skip = 0, top = 50, signal }) {
+    const { html, host } = await fetchHost(id === 'subtorrents-series' ? 'series/' : 'peliculas/', signal)
     if (!html) return []
     return parseSearchRows(html, host).slice(skip, skip + top)
   },
 
-  async getMeta({ id }) {
+  async getMeta({ id, signal }) {
     const url = id.replace(/^subtorrents:/, '')
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     if (!html) return null
     const isSeries = isSerieUrl(url)
 
@@ -71,7 +73,7 @@ export const subtorrents = {
     return meta
   },
 
-  async getStreams({ id, season, episode }) {
+  async getStreams({ id, season, episode, signal }) {
     const pageUrl = id.replace(/^subtorrents:/, '')
 
     // Episode ids embed the decoded torrent: "subtorrents:{.torrent url}"
@@ -79,7 +81,7 @@ export const subtorrents = {
       return [makeStream(pageUrl, 'HDTV')]
     }
 
-    const html = await fetchHtml(pageUrl)
+    const html = await fetchHtml(pageUrl, signal)
     if (!html) return []
     const isSeries = isSerieUrl(pageUrl)
 
@@ -103,7 +105,7 @@ export const subtorrents = {
       streams.push(makeStream(u, extractQualityFromText(decodeURIComponent(u)) || 'HD'))
     }
     if (streams.length === 0) {
-      const encoded = findMultipleMatches(html, /data-src="([A-Za-z0-9+/=]{40,})"/)
+      const encoded = findMultipleMatches(html, /data-src="([A-Za-z0-9+/=_-]{40,})"/)
       for (const d of encoded) {
         const u = decodeDataSrc(d[1])
         if (!u || !/\.torrent/i.test(u) || seen.has(u)) continue
@@ -174,7 +176,7 @@ function parseSearchRows(html, host) {
 function parseEpisodeRows(html, pageUrl) {
   const episodes = []
   const rows = findMultipleMatches(html,
-    /data-src="([A-Za-z0-9+/=]{40,})"[^>]*title="([^"]*?(\d+)x(\d+)[^"]*)"/)
+    /data-src="([A-Za-z0-9+/=_-]{40,})"[^>]*title="([^"]*?(\d+)x(\d+)[^"]*)"/)
   for (const m of rows) {
     const torrent = decodeDataSrc(m[1])
     if (!torrent) continue

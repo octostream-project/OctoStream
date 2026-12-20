@@ -20,11 +20,11 @@ export const jkanime = {
     { id: 'jkanime-series', name: 'JKAnime: Catálogo', type: CONTENT_TYPES.SERIES },
   ],
 
-  async getCatalog({ id, skip = 0, top = 50 }) {
+  async getCatalog({ id, skip = 0, top = 50, signal }) {
     const page = Math.floor(skip / 24) + 1
     const isMovie = id === 'jkanime-movies'
     const url = `${HOST}directorio/${page}/`
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     if (!html) return []
 
     const items = []
@@ -56,7 +56,7 @@ export const jkanime = {
       } catch { /* ignorado */ }
     }
 
-    if (items.length > 0) return items.slice(0, top)
+    if (items.length > 0) return items.slice(skip % 24, skip % 24 + top)
 
     // Fallback: parsear HTML si no viene JSON
     const matches = findMultipleMatches(html, '<div[^>]*class="[^"]*(?:card|d-thumb|anime__item)[^"]*"[\\s\\S]*?<a[^>]*href="([^"]+)"[\\s\\S]*?<img[^>]*src="([^"]+)"[\\s\\S]*?<h5[^>]*>([^<]+)</h5>')
@@ -75,7 +75,7 @@ export const jkanime = {
         pluginId: 'plurtasko',
       })
     }
-    return items.slice(0, top)
+    return items.slice(skip % 24, skip % 24 + top)
   },
 
   async getMeta({ id }) {

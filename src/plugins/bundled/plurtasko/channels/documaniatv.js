@@ -28,7 +28,9 @@ const CATEGORIES = [
   ['deporte', 'Deporte'],
 ]
 
-const fetchHtml = (url, signal) => httpGetText(url, { headers: UA_HEADERS }, signal).catch(() => '')
+// httpGetText(url, headers, signal) — headers van planos, no anidados bajo
+// `headers` (con el wrapper anterior nunca se enviaban).
+const fetchHtml = (url, signal) => httpGetText(url, UA_HEADERS, signal).catch(() => '')
 
 // Tarjeta del listado: schema.org/Movie + enlace itemprop="url".
 function parseCards(html) {
@@ -152,7 +154,7 @@ export const documaniatv = {
       if (!/^[a-z0-9-]+$/i.test(slug)) return []
       url = `${HOST}/documentales-${slug}-videos-${page}-date.html`
     }
-    return parseCards(await fetchHtml(url, signal)).slice(0, top)
+    return parseCards(await fetchHtml(url, signal)).slice(skip % PAGE_SIZE, skip % PAGE_SIZE + top)
   },
 
   async getMeta({ id, signal }) {

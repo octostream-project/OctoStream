@@ -80,7 +80,7 @@ function parsePlayerOptions(html, signal) {
         streams.push({
           name: `${srv === 'player' || srv === 'embed' ? 'embed' : srv} (${lang})`,
           url: embed,
-          streamType: normalizeServer('embed'),
+          streamType: normalizeServer(srv),
           quality: (quality || 'HD').replace(/CALIDAD/i, '').trim() || 'HD',
           server: srv === 'player' || srv === 'embed' ? 'embed' : srv,
           lang,
@@ -111,10 +111,10 @@ export const poseidonhd2 = {
     { id: 'poseidonhd2-series', name: 'PoseidonHD2: Series', type: CONTENT_TYPES.SERIES },
   ],
 
-  async getCatalog({ id, skip = 0, top = 50 }) {
+  async getCatalog({ id, skip = 0, top = 50, signal }) {
     const path = id === 'poseidonhd2-series' ? 'series' : 'peliculas'
     const page = Math.floor(skip / 24) + 1
-    const html = await fetchHtml(`${HOST}${path}${page > 1 ? `?page=${page}` : ''}`)
+    const html = await fetchHtml(`${HOST}${path}${page > 1 ? `?page=${page}` : ''}`, signal)
     const typeFilter = id === 'poseidonhd2-series' ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE
     return parseCards(html, typeFilter).slice(skip % 24, skip % 24 + top)
   },
@@ -126,9 +126,9 @@ export const poseidonhd2 = {
     return parseCards(html, type).filter(it => (matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title)))
   },
 
-  async getMeta({ id }) {
+  async getMeta({ id, signal }) {
     const url = id.replace(/^poseidonhd2:/, '')
-    const html = cleanHtml(await fetchHtml(url))
+    const html = cleanHtml(await fetchHtml(url, signal))
     if (!html) return null
     const title = decodeEntities(
       findSingleMatch(html, '<h1[^>]*>([\\s\\S]*?)</h1>') ||
@@ -158,7 +158,7 @@ export const poseidonhd2 = {
         if (s !== 1 && seasons.length > 1) {
           // Si falla o viene vacía se omite la temporada: caer a `html` (la
           // temporada 1) fabricaba episodios con el número de temporada mal.
-          return cleanHtml(await fetchHtml(`${url.replace(/\/+$/, '')}/temporada/${s}`).catch(() => '')) || ''
+          return cleanHtml(await fetchHtml(`${url.replace(/\/+$/, '')}/temporada/${s}`, signal).catch(() => '')) || ''
         }
         return html
       }))

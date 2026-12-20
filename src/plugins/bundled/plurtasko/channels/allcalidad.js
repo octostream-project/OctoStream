@@ -78,13 +78,13 @@ export const allcalidad = {
 
   async getMeta({ id, signal }) {
     const numId = String(id).replace(/^allcalidad:/, '').split(':')[0]
-    if (!/^\d+$/.test(numId)) return null
-    return { id, type: CONTENT_TYPES.MOVIE, pluginId: 'plurtasko' }
+    if (!/^[\w-]+$/.test(numId)) return null
+    return { id, type: CONTENT_TYPES.MOVIE, episodes: [], pluginId: 'plurtasko' }
   },
 
   async getStreams({ id, signal }) {
     const numId = String(id).replace(/^allcalidad:/, '').split('#')[0]
-    if (!/^\d+$/.test(numId)) return []
+    if (!/^[\w-]+$/.test(numId)) return []
     const data = await apiGet(`/api/rest/player?post_id=${numId}&_any=1`, signal)
     const embeds = Array.isArray(data?.embeds) ? data.embeds : []
     const streams = []

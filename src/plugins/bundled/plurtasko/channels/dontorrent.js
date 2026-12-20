@@ -94,11 +94,11 @@ export const dontorrent = {
     { id: 'dontorrent-series', name: 'DonTorrent: Series', type: CONTENT_TYPES.SERIES },
   ],
 
-  async getCatalog({ id, skip = 0, top = 50 }) {
+  async getCatalog({ id, skip = 0, top = 50, signal }) {
     const path = id === 'dontorrent-movies4k' ? 'peliculas/4k'
       : id === 'dontorrent-series' ? 'series'
       : 'peliculas'
-    const { html, host } = await fetchHost(path)
+    const { html, host } = await fetchHost(path, signal)
     if (!html) return []
 
     const items = []
@@ -123,9 +123,9 @@ export const dontorrent = {
     return items
   },
 
-  async getMeta({ id }) {
+  async getMeta({ id, signal }) {
     const url = id.replace(/^dontorrent:/, '')
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     if (!html) return null
 
     const title = findSingleMatch(html, /<h2[^>]*>([^<]{3,120})<\/h2>/)
@@ -168,7 +168,7 @@ export const dontorrent = {
     return meta
   },
 
-  async getStreams({ id, season, episode }) {
+  async getStreams({ id, season, episode, signal }) {
     // Episode ids carry the per-row content-id: "dontorrent:URL#cid=NNN"
     const cidMatch = id.match(/#cid=(\d+)/)
     let contentId, tabla, pageUrl
@@ -178,7 +178,7 @@ export const dontorrent = {
       pageUrl = id.replace(/^dontorrent:/, '').replace(/#cid=\d+$/, '')
     } else {
       pageUrl = id.replace(/^dontorrent:/, '')
-      const info = await contentIdFor(pageUrl)
+      const info = await contentIdFor(pageUrl, signal)
       if (!info.contentId) return []
       contentId = info.contentId
       tabla = info.tabla
@@ -197,7 +197,7 @@ export const dontorrent = {
       }
     }
 
-    const torrentUrl = await solvePowDownload(contentId, tabla)
+    const torrentUrl = await solvePowDownload(contentId, tabla, signal)
     if (!torrentUrl) return []
 
     // Quality hints live in the slug and page title ([4K], [DVDRip], [1080p]…)

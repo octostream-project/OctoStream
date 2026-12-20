@@ -119,7 +119,7 @@ export const estrenosanime = {
     const html = cleanHtml(await fetchHtml(url, signal, DESKTOP_HEADERS))
     const type = catId === 'estrenosanime-peliculas' ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.ANIME
     const items = this._parseCards(html, { typeFilter: type })
-    return items.slice(page > 1 ? 0 : skip % 24, (page > 1 ? 0 : skip % 24) + top)
+    return items.slice(skip % 24, skip % 24 + top)
   },
 
   async search({ query, type, signal }) {
@@ -200,7 +200,8 @@ export const estrenosanime = {
       findSingleMatch(html, '<div class="description"[^>]*>([\\s\\S]*?)</div>') ||
       findSingleMatch(html, 'og:description"\\s*content="([^"]*)"')
     ).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
-    const year = parseInt(findSingleMatch(html, '(19|20)\\d{2}'), 10) || null
+    // (19|20) capturaba solo el siglo → año 20. El grupo debe envolver todo.
+    const year = parseInt(findSingleMatch(html, '((?:19|20)\\d{2})'), 10) || null
     const episodes = /\/anime\//.test(url) ? await this._episodes(url, signal) : []
     return {
       id,
