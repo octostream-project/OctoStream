@@ -31,7 +31,7 @@ public class AetherGuardService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         // El stop es stopService() directo desde el plugin — no hay ACTION_STOP.
         NotificationManager nm = getSystemService(NotificationManager.class);
-        if (Build.VERSION.SDK_INT >= 26) {
+        if (Build.VERSION.SDK_INT >= 26 && nm != null) {
             nm.createNotificationChannel(new NotificationChannel(
                     CHANNEL_ID, "OctoStream WARP", NotificationManager.IMPORTANCE_LOW));
         }
@@ -44,7 +44,17 @@ public class AetherGuardService extends Service {
                 .setContentText("La conexión de OctoStream sale por Cloudflare")
                 .setOngoing(true)
                 .build();
-        startForeground(NOTIF_ID, n);
+        try {
+            startForeground(NOTIF_ID, n);
+        } catch (Exception e) {
+            // SecurityException (foregroundServiceType/permiso faltante en
+            // API 34+) o IllegalState: un crash aquí tumbaba la APP entera
+            // justo al ir a background con WARP arriba. Mejor servicio vivo
+            // sin foreground (aún sube la prioridad del proceso) que crash.
+            Log.e(TAG, "startForeground failed: " + e.getMessage());
+            stopSelf();
+            return START_NOT_STICKY;
+        }
         running = true;
         Log.i(TAG, "aether guard up — proceso de la app marcado foreground");
         // NOT_STICKY: con STICKY, si el sistema mataba el proceso el guard
