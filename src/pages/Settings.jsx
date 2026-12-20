@@ -1,6 +1,6 @@
 import { useState, useRef, useCallback, useEffect } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
-import { Palette, Settings as SettingsIcon, Key, Check, ExternalLink, AlertCircle, Captions, Monitor, Play, ArrowUp, ArrowDown, Languages, Download, Globe, Image, RefreshCw, Puzzle, ChevronRight, Magnet, List, TrendingUp } from 'lucide-react'
+import { Palette, Settings as SettingsIcon, Key, Check, ExternalLink, AlertCircle, Captions, Monitor, Play, ArrowUp, ArrowDown, Languages, Download, Globe, Image, RefreshCw, Puzzle, ChevronRight, Magnet, List, TrendingUp, Users, Search } from 'lucide-react'
 import { invalidateImageQuality } from '../plugins/builtIn/tmdb.js'
 import { traktDeviceCode, traktDeviceToken, traktMe, clearTraktTokens, getTraktToken } from '../plugins/builtIn/extProviders.js'
 import OctoLoader from '../components/OctoLoader.jsx'
@@ -49,9 +49,7 @@ function getDefaultLangPriority() {
 const LEGACY_TAB_IDS = {
   autoplay: 'playback',
   apis: 'accounts',
-  subs: 'playback',
   sync: 'devices',
-  profiles: 'devices',
   misc: 'system',
 }
 
@@ -59,7 +57,10 @@ const TABS = [
   { id: 'general', name: 'General', icon: Monitor },
   { id: 'appearance', name: 'Apariencia', icon: Palette },
   { id: 'playback', name: 'Reproducción', icon: Play },
+  { id: 'subs', name: 'Subtítulos', icon: Captions },
+  { id: 'buscador', name: 'Buscador', icon: Search },
   { id: 'accounts', name: 'Cuentas', icon: Key },
+  { id: 'profiles', name: 'Perfiles', icon: Users },
   { id: 'red', name: 'Red', icon: Globe },
   { id: 'devices', name: 'Dispositivos', icon: RefreshCw },
   { id: 'system', name: 'Sistema', icon: SettingsIcon },
@@ -475,10 +476,43 @@ const [autoBkMsg, setAutoBkMsg] = useState('')
       )}
 
       <div className="settings-content">
-      {/* Tab: Reproducción — autoplay e idioma (los ajustes de
-          subtítulos de la pestaña 'subs' se renderizan también aquí) */}
+      {/* Tab: Apariencia — tema, fondos, acentos y calidad de imágenes */}
       {activeTab === 'appearance' && (
-        <AppearanceSettings />
+        <div className="space-y-6">
+          <AppearanceSettings />
+          <div className="bg-dark-800 rounded-xl p-5 border border-dark-700">
+            <div className="flex items-center gap-3 mb-4">
+              <div className="w-10 h-10 bg-primary-600/20 rounded-lg flex items-center justify-center">
+                <Image className="text-primary-400" size={22} />
+              </div>
+              <div>
+                <h3 className="text-white font-bold">Calidad de imágenes</h3>
+                <p className="text-dark-400 text-sm">
+                  Baja la resolución de pósters y fondos para ahorrar datos y memoria
+                </p>
+              </div>
+            </div>
+
+            <div className="flex gap-2">
+              {[['high', 'Alta'], ['medium', 'Media'], ['low', 'Baja']].map(([value, label]) => (
+                <button
+                  key={value}
+                  data-tv-card
+                  onClick={() => {
+                    setImgQuality(value)
+                    setItemSync('octostream_image_quality', value)
+                    invalidateImageQuality()
+                  }}
+                  className={`flex-1 px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
+                    imgQuality === value ? 'bg-primary-600 text-white' : 'bg-dark-700 text-dark-300 hover:text-white'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
       )}
 
       {activeTab === 'playback' && (
@@ -785,8 +819,8 @@ const [autoBkMsg, setAutoBkMsg] = useState('')
         </div>
       )}
 
-      {/* Subtítulos — forma parte de Reproducción */}
-      {activeTab === 'playback' && (
+      {/* Tab: Subtítulos */}
+      {activeTab === 'subs' && (
         <div className="space-y-6">
           {/* Subtítulos automáticos en español */}
           <div className="bg-dark-800 rounded-xl p-5 border border-dark-700">
@@ -1060,7 +1094,14 @@ const [autoBkMsg, setAutoBkMsg] = useState('')
         </div>
       )}
 
-      {/* Tab: Dispositivos — sincronización LAN + perfiles de usuario */}
+      {/* Tab: Perfiles — perfiles de usuario (infantil, PIN, avatar) */}
+      {activeTab === 'profiles' && (
+        <div className="space-y-6">
+          <ProfileSettings />
+        </div>
+      )}
+
+      {/* Tab: Dispositivos — sincronización LAN */}
       {activeTab === 'devices' && (
         <div className="space-y-6">
           {(isAndroidNative() || isElectron()) ? (
@@ -1078,7 +1119,6 @@ const [autoBkMsg, setAutoBkMsg] = useState('')
               </div>
             </div>
           )}
-          <ProfileSettings />
         </div>
       )}
 
@@ -1272,6 +1312,12 @@ const [autoBkMsg, setAutoBkMsg] = useState('')
             )}
           </div>
 
+        </div>
+      )}
+
+      {/* Tab: Buscador — qué fuentes participan al buscar enlaces */}
+      {activeTab === 'buscador' && (
+        <div className="space-y-6">
           <div className="bg-dark-800 rounded-xl p-5 border border-dark-700">
             <div className="flex items-center gap-3 mb-4">
               <div className="w-10 h-10 bg-primary-600/20 rounded-lg flex items-center justify-center">
@@ -1394,39 +1440,6 @@ const [autoBkMsg, setAutoBkMsg] = useState('')
                 <Check size={18} />
                 Guardar
               </button>
-            </div>
-          </div>
-
-          <div className="bg-dark-800 rounded-xl p-5 border border-dark-700">
-            <div className="flex items-center gap-3 mb-4">
-              <div className="w-10 h-10 bg-primary-600/20 rounded-lg flex items-center justify-center">
-                <Image className="text-primary-400" size={22} />
-              </div>
-              <div>
-                <h3 className="text-white font-bold">Calidad de imágenes</h3>
-                <p className="text-dark-400 text-sm">
-                  Baja la resolución de pósters y fondos para ahorrar datos y memoria
-                </p>
-              </div>
-            </div>
-
-            <div className="flex gap-2">
-              {[['high', 'Alta'], ['medium', 'Media'], ['low', 'Baja']].map(([value, label]) => (
-                <button
-                  key={value}
-                  data-tv-card
-                  onClick={() => {
-                    setImgQuality(value)
-                    setItemSync('octostream_image_quality', value)
-                    invalidateImageQuality()
-                  }}
-                  className={`flex-1 px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
-                    imgQuality === value ? 'bg-primary-600 text-white' : 'bg-dark-700 text-dark-300 hover:text-white'
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
             </div>
           </div>
 
