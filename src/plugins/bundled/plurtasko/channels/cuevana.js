@@ -87,7 +87,7 @@ async function resolvePlayerToken(playerUrl, signal) {
   // hosters habituales de la red cuevana — voe, doodstream, streamwish,
   // filemoon, mixdrop, vidhide, upstream… patrón genérico de embed externo
   const m = html.match(/https?:\/\/(?:[a-z0-9-]+\.)*(?:voe\.sx|voesx|doodstream|dood\.|dsvplay|streamwish|swish|filemoon|mixdrop|vidhide|upstream|luluvdo|hexupload|vidmoly|userload|embedrise|ultrastream)[^"'\s\\<>]*/i)
-    || html.match(/https?:\/\/(?!player\.cuevana3|cuevana3|www\.google|fonts|cloudflare)[a-z0-9.-]+\.[a-z]{2,}\/(?:e|embed|v|d|f)\/[a-z0-9]+[^"'\s\\<>]*/i)
+    || html.match(/https?:\/\/(?!player\.cuevana3|cuevana3|www\.google|fonts|cloudflare|ajax|api\.|ads|analytics|disqus|facebook|twitter|gstatic|jquery)[a-z0-9.-]+\.[a-z]{2,}\/(?:e|embed|v|d|f)\/[a-z0-9]+[^"'\s\\<>]*/i)
   return m ? m[0] : null
 }
 

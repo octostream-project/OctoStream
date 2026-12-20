@@ -23,13 +23,18 @@ const HOST = 'https://ver.cuevana3.one'
 const LANG_OF = (t) => /latino/i.test(t) ? 'LAT' : /castellano|español/i.test(t) ? 'ESP' : /subtitulado|vose|sub/i.test(t) ? 'VOSE' : ''
 
 function articleToItem(html, forceType) {
-  const url = findSingleMatch(html, 'href="(https:[^"]+)"')
+  // El anchor del TÍTULO (no el primero del card — puede haber links de
+  // imagen/genre antes). hrefs https?: cualquiera de los dos esquemas.
+  const url = findSingleMatch(html, '<h2[^>]*>[\\s\\S]*?href="(https?:[^"]+)"')
+    || findSingleMatch(html, 'href="(https?:[^"]+)"')
   const title = decodeEntities(
     findSingleMatch(html, 'alt="([^"]+)"') ||
     findSingleMatch(html, '<h2[^>]*>([\\s\\S]*?)</h2>')
   ).trim()
-  if (!url || !title || !url.includes('/movies/') && !url.includes('/series/') && !url.includes('/episode/')) return null
-  const isSerie = !url.includes('/movies/')
+  if (!url || !title || !url.includes('/movies/') && !url.includes('/series/')) return null
+  // Un card a /episode/ ya no entra como "serie" (getMeta la trataba de
+  // ficha y devolvía episodios vacíos).
+  const isSerie = url.includes('/series/')
   if (forceType === CONTENT_TYPES.MOVIE && isSerie) return null
   if (forceType === CONTENT_TYPES.SERIES && !isSerie) return null
   const langs = []
@@ -74,7 +79,7 @@ async function resolveTrembed(trembedUrl, lang, signal) {
   const seen = new Set()
   for (const m of findMultipleMatches(page2, 'data-src="([^"]+)"')) {
     const src = m[1].replace(/&amp;/g, '&')
-    if (!src.includes('http') || seen.has(src)) continue
+    if (!/^https?:/i.test(src) || seen.has(src)) continue // 'javascript:…http' colaba
     seen.add(src)
     const hashLang = src.match(/#(?:lang|idioma)=(\w+)/i)?.[1]
     const server = (src.match(/^https?:\/\/(?:www\.)?([a-z0-9-]+)/i) || [])[1] || 'embed'

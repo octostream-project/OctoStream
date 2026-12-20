@@ -80,7 +80,7 @@ export const grantorrent = {
     const { html, host } = await fetchHost(page > 1 ? `${base}page/${page}/` : base, signal)
     if (!html) return []
     const type = id === 'grantorrent-series' ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE
-    return parseCards(html, host).slice(skip, skip + top).map(card => ({
+    return parseCards(html, host).slice(skip % top, skip % top + top).map(card => ({
       id: `grantorrent:${card.url}`,
       type,
       name: card.name + (card.quality ? ` [${card.quality}]` : ''),

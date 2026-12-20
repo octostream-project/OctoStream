@@ -88,12 +88,14 @@ export const pelisgratishd = {
     }
 
     if (isSeries) {
-      meta.episodes = await this._getEpisodes(url, html)
+      meta.episodes = await this._getEpisodes(url, html, signal)
     }
     return meta
   },
 
-  async _getEpisodes(url, html) {
+  async _getEpisodes(url, html, signal) {
+    // index.js pasa html=null — refetchear (con signal para abort/timeout).
+    html = html || await fetchHtml(url, signal)
     const episodes = []
     const seen = new Set()
     const addEpisode = (rawUrl, season, episode) => {
@@ -274,7 +276,8 @@ export const pelisgratishd = {
         type: itemType === 'series' ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE,
         name: title,
         title,
-        poster: absoluteUrl(poster, HOST),
+        // data:/blob: src absolutizarlos producía 'host/data:…' corrupto.
+        poster: /^https?:|^\/|^\//.test(poster || '') ? absoluteUrl(poster, HOST) : (poster || null),
         url: itemUrl,
         pluginId: 'plurtasko',
       })

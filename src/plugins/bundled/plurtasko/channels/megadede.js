@@ -227,7 +227,10 @@ export const megadede = {
       const vid = findSingleMatch(epHtml, '<iframe[^>]+src="([^"]+)"')
         || findSingleMatch(epHtml, 'data-url="([^"]+)"')
       if (!vid) return []
-      const pageUrl = vid.startsWith('/') ? HOST + vid : vid
+      // Orden: '//' protocol-relative antes que '/': '//vidurl.net/…' con el
+      // check '/' solo producía 'https://host//vidurl.net/…' (muerto).
+      const pageUrl = vid.startsWith('//') ? 'https:' + vid
+        : vid.startsWith('/') ? HOST + vid : vid
       return embedsToStreams(pageUrl, signal)
     }
     const m = raw.match(/^megadede:(?:movie|serie|anime):(.+)$/)

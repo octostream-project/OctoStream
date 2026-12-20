@@ -45,7 +45,8 @@ export const animeflvone = {
       // Only return anime pages from this provider, not external news articles.
       try {
         const itemHost = new URL(itemUrl, HOST).hostname
-        if (itemHost !== new URL(HOST).hostname || !itemUrl.includes('/anime/')) continue
+        const path = new URL(itemUrl, HOST).pathname
+        if (itemHost !== new URL(HOST).hostname || !/^\/anime\//.test(path)) continue
       } catch { continue }
 
       title = title.replace('#8217;', "'").replace('Ver ', '').replace(/\s+Online.*$/i, '').trim()
@@ -132,9 +133,10 @@ export const animeflvone = {
 
     const cleanTitle = decodeEntities(title).replace(/^Ver\s+/i, '').replace(/\s+(Sub\s+español|Online|latino|Sub español latino).*$/i, '').trim()
 
+    const isMovie = />Pelicula</i.test(html) || /pelicula/i.test(url)
     const meta = {
       id: `animeflvone:${url}`,
-      type: CONTENT_TYPES.SERIES,
+      type: isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.ANIME,
       name: cleanTitle || url,
       title: cleanTitle || url,
       poster: poster || null,
@@ -346,7 +348,7 @@ export const animeflvone = {
 
       items.push({
         id: `animeflvone:${itemUrl}`,
-        type: CONTENT_TYPES.SERIES,
+        type: /pelicula/i.test(itemUrl) ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.ANIME,
         name: decodeEntities(title),
         title: decodeEntities(title),
         poster: thumb || null,

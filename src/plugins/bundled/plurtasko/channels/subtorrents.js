@@ -49,7 +49,10 @@ export const subtorrents = {
   },
 
   async getMeta({ id, signal }) {
+    // La URL guardada puede llevar un host retirado — reescribir al host
+    // vivo del rotator (getMeta antes fetcheaba el dominio muerto → null).
     const url = id.replace(/^subtorrents:/, '')
+      .replace(/^https?:\/\/[^/]+/, rotator.working.replace(/\/$/, ''))
     const html = await fetchHtml(url, signal)
     if (!html) return null
     const isSeries = isSerieUrl(url)
@@ -81,12 +84,13 @@ export const subtorrents = {
       return [makeStream(pageUrl, 'HDTV')]
     }
 
-    const html = await fetchHtml(pageUrl, signal)
+    const liveUrl = pageUrl.replace(/^https?:\/\/[^/]+/, rotator.working.replace(/\/$/, ''))
+    const html = await fetchHtml(liveUrl, signal)
     if (!html) return []
-    const isSeries = isSerieUrl(pageUrl)
+    const isSeries = isSerieUrl(liveUrl)
 
     if (isSeries) {
-      const rows = parseEpisodeRows(html, pageUrl)
+      const rows = parseEpisodeRows(html, liveUrl)
       const row = (season != null && episode != null)
         ? rows.find(r => r.season === season && r.episode === episode)
         : rows[0]
@@ -178,16 +182,23 @@ function parseSearchRows(html, host) {
 // Serie page episode rows: anchor with data-src="b64" and title="Name SxEE".
 function parseEpisodeRows(html, pageUrl) {
   const episodes = []
-  const rows = findMultipleMatches(html,
-    /data-src="([A-Za-z0-9+/=_-]{40,})"[^>]*title="([^"]*?(\d+)x(\d+)[^"]*)"/)
+  // title= puede preceder a data-src (orden de atributos variable) — atrapar
+  // el anchor entero y extraer attrs por nombre.
+  const rows = findMultipleMatches(html, /<a[^>]+data-src="([A-Za-z0-9+/=_-]{40,})"[^>]*>/)
+  const seen = new Set()
   for (const m of rows) {
+    const titleM = m[0].match(/title="([^"]*?(\d+)x(\d+)[^"]*)"/)
+    if (!titleM) continue
     const torrent = decodeDataSrc(m[1])
     if (!torrent) continue
-    const season = parseInt(m[3], 10)
-    const episode = parseInt(m[4], 10)
+    const season = parseInt(titleM[2], 10)
+    const episode = parseInt(titleM[3], 10)
+    const k = `${season}x${episode}`
+    if (seen.has(k)) continue
+    seen.add(k)
     episodes.push({
       id: `subtorrents:${torrent}`,
-      name: `${decodeEntities(m[2]).trim()}`,
+      name: `${decodeEntities(titleM[1]).trim()}`,
       season,
       episode,
       torrent,

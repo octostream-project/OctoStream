@@ -22,8 +22,28 @@ function isFetchableUrl(u) {
     if (p.protocol !== 'http:' && p.protocol !== 'https:') return false
     let h = p.hostname.toLowerCase()
     if (h.startsWith('[') && h.endsWith(']')) h = h.slice(1, -1)
-    if (h === 'localhost' || h === '::1' || h.endsWith('.localhost') || h.endsWith('.internal')) return false
+    if (h === 'localhost' || h === '::1' || h === '::' || h.endsWith('.localhost')
+      || h.endsWith('.internal') || h.endsWith('.local') || h.endsWith('.lan') || h.endsWith('.home')) return false
     if (/^fc|^fd/.test(h)) return false // IPv6 ULA
+    if (/^fe[89ab]/.test(h)) return false // IPv6 link-local fe80::/10
+    // IPv4-mapeada embebida en IPv6 (::ffff:7f00:1 o ::ffff:127.0.0.1):
+    // extraer la cola y aplicar los mismos checks v4.
+    if (h.includes(':')) {
+      const tail = h.split(':').pop()
+      if (tail && (tail.includes('.') || /^[0-9a-f]{1,8}$/i.test(tail))) {
+        const v4hex = tail.includes('.') ? null : tail.padStart(8, '0')
+        const dec = tail.includes('.')
+          ? tail.split('.').map(Number)
+          : [0, 2, 4, 6].map(i => parseInt(v4hex.slice(i, i + 2), 16))
+        if (dec.length === 4 && dec.every(n => Number.isInteger(n))) {
+          const [a, b] = dec
+          if (a === 0 || a === 10 || a === 127 || (a === 169 && b === 254)
+            || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31)
+            || (a === 100 && b >= 64 && b <= 127) || a >= 224) return false
+        }
+      }
+      return true // IPv6 pública — no v4 checks aplicables
+    }
     const v4 = h.split('.')
     if (v4.length === 4 && v4.every(o => /^\d+$/.test(o))) {
       const [a, b] = v4.map(Number)
@@ -1056,7 +1076,8 @@ function fmSolvePow(nonce, difficulty) {
   // Por encima de 20 el bucle bloquearía el hilo minutos: rechazar.
   if (difficulty > 20) return null
   const enc = s => { const b = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) b[i] = s.charCodeAt(i); return b }
-  const prefix = nonce + ':'
+  // Nonce hostil multi-KB → cada intento reservaría MBs en el bucle.
+  const prefix = String(nonce || '').slice(0, 256) + ':'
   // Tope: 4x los intentos esperados (2^dif) ï¿½ no hallarlo en 4x la media es ~2%.
   const cap = Math.floor(2 ** difficulty * 4)
   const needWords = Math.min(8, Math.floor(difficulty / 32) + 1)
@@ -1181,7 +1202,10 @@ async function fmDecryptPlayback(pb) {
     for (const a of arrs) { o.set(a, off); off += a.length }
     return o
   }
-  let key = concat(chosen.map(b64uDecode))
+  // Charset base64(url) antes de atob — un key_parts con basura ("!!!")
+  // lanzaba fuera del try y mataba el descifrado entero.
+  const b64ok = p => typeof p === 'string' && /^[A-Za-z0-9_\-+/]+={0,2}$/.test(p)
+  let key = concat(chosen.filter(b64ok).map(b64uDecode))
   if (![16, 24, 32].includes(key.length)) {
     // Filtrar a strings ANTES de decodificar — un key_parts con elementos
     // no-string hacía throw en b64uDecode fuera del try y abortaba el
@@ -2585,6 +2609,7 @@ export async function resolveEmbed69All(url, signal, depth = 0) {
   if (challenge && salt && difficulty <= 5) {
     console.log('[embed69] POW challenge found, difficulty=' + difficulty + ', solving...')
     const prefix = '0'.repeat(difficulty)
+    const powStart = Date.now()
     for (let n = 0; n < 10000000; n++) {
       const powData = challenge + n
       const powHash = Array.from(
@@ -2599,6 +2624,7 @@ export async function resolveEmbed69All(url, signal, depth = 0) {
       }
       if (n % 1000 === 0) {
         if (signal?.aborted) return []
+        if (Date.now() - powStart > 30000) break // wall-clock cap (hostias PoW lentos)
         await new Promise(r => setTimeout(r, 0))
       }
     }
@@ -2798,6 +2824,9 @@ export async function resolveEmbed(url, depth = 0, signal) {
       // javascript:/data:/file: extraídos del HTML hostil no salen de aquí.
       if (result && /^\/\//.test(result)) result = 'https:' + result
       if (result && !/^https?:\/\//i.test(result) && !/^magnet:/i.test(result)) result = ''
+      // La URL final llega al player (ExoPlayer/mpv): sin este gate un
+      // embed hostil devuelve http://127.0.0.1/:8765 → SSRF vía playback.
+      if (result && /^https?:/i.test(result) && !isFetchableUrl(result)) result = ''
       if (result) {
         // Resolver que se devuelve a sÃ­ mismo (mega, vimeoâ€¦): el embed es la
         // respuesta â€” re-resolverlo quema el depth y devuelve ''.
@@ -2820,6 +2849,7 @@ export async function resolveEmbed(url, depth = 0, signal) {
     let result = await genericResolve(url, signal)
     if (result && /^\/\//.test(result)) result = 'https:' + result
     if (result && !/^https?:\/\//i.test(result) && !/^magnet:/i.test(result)) result = ''
+    if (result && /^https?:/i.test(result) && !isFetchableUrl(result)) result = ''
     if (result) {
       if (findResolver(result) && !/\.(?:m3u8|mp4|mkv)(\?|$)/i.test(result) && !/magnet:/.test(result) && !/\/get_video\?/i.test(result)) {
         return await resolveEmbed(result, depth + 1, signal)

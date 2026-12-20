@@ -16,8 +16,8 @@
 //             redireccion ocurre sola en el WebView de playback.
 
 import { CONTENT_TYPES } from '../../../base.js'
-import { fetchHtml } from '../http.js'
-import { normalizeServer } from '../scraper.js'
+import { fetchHtml, decodeEntities, absoluteUrl } from '../http.js'
+import { normalizeServer, findSingleMatch } from '../scraper.js'
 
 const HOST = 'https://www2.pelisforte.se'
 
@@ -78,7 +78,7 @@ function parsePlayers(html) {
   }
   // iframes por options-N
   const iframes = {}
-  const ifRe = /<div id="options-(\d+)"[^>]*>[\s\S]{0,900}?<iframe[^>]*(?:data-src|src)="https:\/\/mp4\.nu\/\?h=([A-Za-z0-9+/=]+)"/gi
+  const ifRe = /<div id="options-(\d+)"[^>]*>[\s\S]{0,900}?<iframe[^>]*(?:data-src|src)=["'](?:https?:)?\/\/mp4\.nu\/\?h=([A-Za-z0-9+/=]+)["']/gi
   let ifM
   while ((ifM = ifRe.exec(html))) {
     iframes[ifM[1]] = ifM[2]
@@ -116,9 +116,22 @@ export const pelisforte = {
     const m = String(id).match(/^pelisforte:(movie|serie):([a-z0-9-]+)$/)
     if (!m) return null
     const [, kind, slug] = m
-    if (kind === 'movie') return { id, type: CONTENT_TYPES.MOVIE, pluginId: 'plurtasko' }
+    if (kind === 'movie') {
+      const html = await fetchHtml(`${HOST}/pelicula/${slug}`, signal)
+      const meta = { id, type: CONTENT_TYPES.MOVIE, pluginId: 'plurtasko' }
+      if (!html) return meta
+      meta.name = meta.title = decodeEntities(findSingleMatch(html, 'property="og:title"[^>]*content="([^"]+)"')
+        || findSingleMatch(html, '<h1[^>]*>([\\s\\S]*?)</h1>') || slug.replace(/-/g, ' ')).replace(/\s*[-–|].*pelisforte.*$/i, '').trim()
+      meta.poster = absoluteUrl(findSingleMatch(html, 'property="og:image"[^>]*content="([^"]+)"'), HOST) || null
+      return meta
+    }
     const html = await fetchHtml(`${HOST}/serie/${slug}`, signal)
     const meta = { id, type: CONTENT_TYPES.SERIES, pluginId: 'plurtasko', episodes: [] }
+    if (html) {
+      meta.name = meta.title = decodeEntities(findSingleMatch(html, 'property="og:title"[^>]*content="([^"]+)"')
+        || findSingleMatch(html, '<h1[^>]*>([\\s\\S]*?)</h1>') || slug.replace(/-/g, ' ')).replace(/\s*[-–|].*pelisforte.*$/i, '').trim()
+      meta.poster = absoluteUrl(findSingleMatch(html, 'property="og:image"[^>]*content="([^"]+)"'), HOST) || null
+    }
     if (!html) return meta
     const epRe = new RegExp(`href="https:\\/\\/www2\\.pelisforte\\.se\\/episodio\\/(${slug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})-(\\d+)x(\\d+)"`, 'gi')
     const eps = new Map()

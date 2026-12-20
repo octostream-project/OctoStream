@@ -53,7 +53,7 @@ export const gnulatv = {
     const items = []
     const seen = new Set()
     for (const m of findMultipleMatches(html, '<a class="gnrd-card" href="([^"]+)"[^>]*title="([^"]+)"')) {
-      const itemUrl = m[1]
+      const itemUrl = absoluteUrl(m[1], HOST)
       if (!itemUrl || !itemUrl.includes('/ver/') || seen.has(itemUrl)) continue
       seen.add(itemUrl)
       items.push({
@@ -70,7 +70,7 @@ export const gnulatv = {
     // Pósters: el title va en el <a>, la <img> dentro — segunda pasada sobre
     // el bloque de cada tarjeta para no perderlos.
     for (const m of findMultipleMatches(html, '(<a class="gnrd-card" href="[^"]+"[\\s\\S]*?</a>)')) {
-      const cardUrl = findSingleMatch(m[1], 'href="([^"]+)"')
+      const cardUrl = absoluteUrl(findSingleMatch(m[1], 'href="([^"]+)"'), HOST)
       const item = items.find(it => it.url === cardUrl)
       if (!item || item.poster) continue
       const img = findSingleMatch(m[1], '<img[^>]*(?:data-src|src)="([^"]+)"')

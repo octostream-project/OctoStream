@@ -14,7 +14,7 @@
 //              waaw.to, vidmoly/w/ → embed-
 
 import { CONTENT_TYPES } from '../../../base.js'
-import { fetchHtml, decodeEntities } from '../http.js'
+import { fetchHtml, decodeEntities, absoluteUrl } from '../http.js'
 import { findSingleMatch, findMultipleMatches, normalizeServer } from '../scraper.js'
 
 const HOST = 'https://srnovelas.com/'
@@ -42,7 +42,9 @@ function cleanTitle(t) {
 }
 
 function articleToItem(html) {
-  const url = findSingleMatch(html, '<a href="([^"]+)"')
+  // Hrefs relativos: sin absolutizar, el id/url quedaba relativo y el
+  // guard startsWith('http') de getStreams/getMeta devolvía vacío.
+  const url = absoluteUrl(findSingleMatch(html, '<a href="([^"]+)"'), HOST)
   let title = cleanTitle(findSingleMatch(html, ' title="([^"]+)"') || findSingleMatch(html, ' alt="([^"]+)"'))
   if (!url || !title) return null
   const yearM = title.match(/\((\d{4})[-\d]*\)/)
@@ -110,9 +112,14 @@ export const srnovelas = {
       blocks = findMultipleMatches(compact, '<ul class="su-posts su-posts-list-loop([\\s\\S]*?)</ul>')
         .map(m => ({ season: 1, html: m[1] }))
     }
+    const seenEp = new Set()
     for (const { season, html: b } of blocks) {
       for (const m of findMultipleMatches(b, '<a href="([^"]+)"[^>]*>([^<]*)</a>')) {
-        const epUrl = m[1]
+        // '#'/'javascript:' no son episodios; hrefs relativos absolutizar.
+        if (/^#|^javascript:/i.test(m[1])) continue
+        const epUrl = absoluteUrl(m[1], HOST)
+        if (seenEp.has(epUrl)) continue
+        seenEp.add(epUrl)
         const epTitle = m[2]
         const numM = epTitle.match(/Capitulo\s*(\d+)/i) || epUrl.match(/capitulo-(\d+)/i)
         episodes.push({
@@ -120,6 +127,7 @@ export const srnovelas = {
           name: decodeEntities(epTitle).trim() || `Capítulo ${numM?.[1] || episodes.length + 1}`,
           season,
           episode: numM ? parseInt(numM[1], 10) : undefined,
+          url: epUrl,
         })
       }
     }

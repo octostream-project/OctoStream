@@ -78,6 +78,7 @@ export const kisskh = {
 
   async search({ query, type, signal }) {
     if (type && type !== CONTENT_TYPES.DORAMA && type !== CONTENT_TYPES.SERIES && type !== CONTENT_TYPES.MOVIE) return []
+    if (type === CONTENT_TYPES.MOVIE) return [] // kisskh no tiene películas — sin este gate los doramas se colaban en búsquedas movie
     const data = await apiJson(`${API}/Search?q=${encodeURIComponent(query)}`, signal)
     if (!Array.isArray(data)) return []
     return data.filter(e => e && e.id && e.title).map(toItem)

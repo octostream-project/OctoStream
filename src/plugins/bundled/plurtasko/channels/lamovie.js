@@ -107,6 +107,8 @@ export const lamovie = {
     // Aquí solo se resuelven los episodios de series/anime.
     const meta = {
       id,
+      // El tipo real se decide con la respuesta (anime items quedaban
+      // etiquetados SERIES); name/title llegan del item vía index.js.
       type: CONTENT_TYPES.SERIES,
       pluginId: 'plurtasko',
     }
@@ -118,6 +120,7 @@ export const lamovie = {
       meta.type = CONTENT_TYPES.MOVIE
       return meta
     }
+    if (data?.type === 'anime' || data?.post_type === 'anime') meta.type = CONTENT_TYPES.ANIME
     const episodes = []
     const seasonNums = seasons.length
       ? seasons.map(s => Number(s.season_number ?? s)).filter(Boolean)

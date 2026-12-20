@@ -87,7 +87,10 @@ export const pelispedia = {
   // POST admin-ajax action=action_select_season (post, season). El selector
   // de temporada lleva <a data-post="N" data-season="S">. URLs de episodio:
   // /capitulo/{slug}-temporada-{S}-capitulo-{E}/
-  async _getEpisodes(url, signal) {
+  // Firma del contrato index.js: (url, html, signal) — el html se ignora
+  // (se refetchea) pero sin el hueco el signal llegaba en el parámetro
+  // html y los fetches quedaban INABORTABLES.
+  async _getEpisodes(url, _html, signal) {
     const html = await fetchHtml(url, signal)
     if (!html) return []
     const post = findSingleMatch(html, 'data-post="(\\d+)"[^>]*data-season="1"') ||
@@ -144,6 +147,7 @@ export const pelispedia = {
     const streams = []
 
     // Find all option sections with their language
+    const seen = new Set()
     const optMatches = findMultipleMatches(rawHtml, 'id="options-(\\d+)"[^>]*>([\\s\\S]*?)(?=id="options-\\d+"|$)')
     for (const m of optMatches) {
       const block = m[2]
@@ -159,13 +163,15 @@ export const pelispedia = {
       const iframeSrc = findSingleMatch(block, 'src="([^"]*trembed=[^"]*)"')
       if (!iframeSrc) continue
 
-      const embedUrl = absoluteUrl(iframeSrc.replace(/&#038;/g, '&').replace(/&/g, '&'), HOST)
+      const embedUrl = absoluteUrl(iframeSrc.replace(/&#038;/g, '&').replace(/&amp;/g, '&'), HOST)
+      if (seen.has(embedUrl)) continue
+      seen.add(embedUrl)
       // Fetch the embed page to get the actual video iframe
       try {
         const embedHtml = await fetchHtml(embedUrl, signal)
         let videoUrl = findSingleMatch(embedHtml, '<IFRAME SRC="(.*?)"') || findSingleMatch(embedHtml, '<iframe src="(.*?)"')
         if (videoUrl) {
-          videoUrl = videoUrl.replace(/&/g, '&')
+          videoUrl = videoUrl.replace(/&amp;/g, '&')
           const server = detectServerFromUrl(videoUrl)
           streams.push({
             name: `${server}${lang ? ` (${lang})` : ""}`,
@@ -197,9 +203,11 @@ export const pelispedia = {
     // Fallback: direct iframe extraction
     if (streams.length === 0) {
       const pageLang = detectLangFromText(findSingleMatch(rawHtml, '<title[^>]*>(.*?)</title>') || '')
-      const iframeMatches = findMultipleMatches(rawHtml, '<iframe[^>]*src="(https?://[^"]*trembed=[^"]*)"')
+      const iframeMatches = findMultipleMatches(rawHtml, '<iframe[^>]*src="([^"]*trembed=[^"]*)"')
       for (const m of iframeMatches) {
-        const embedUrl = m[1].replace(/&#038;/g, '&').replace(/&/g, '&')
+        const embedUrl = absoluteUrl(m[1].replace(/&#038;/g, '&').replace(/&amp;/g, '&'), HOST)
+        if (seen.has(embedUrl)) continue
+        seen.add(embedUrl)
         try {
           const embedHtml = await fetchHtml(embedUrl, signal)
           const videoUrl = findSingleMatch(embedHtml, '<IFRAME SRC="(.*?)"') || findSingleMatch(embedHtml, '<iframe src="(.*?)"')
@@ -208,7 +216,7 @@ export const pelispedia = {
             streams.push({
               name: `${server}${pageLang ? ` (${pageLang})` : ''}`,
               lang: pageLang,
-              url: videoUrl.replace(/&/g, '&'),
+              url: videoUrl.replace(/&amp;/g, '&'),
               streamType: normalizeServer(server),
               quality: '',
               server,

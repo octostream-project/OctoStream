@@ -40,7 +40,9 @@ function parseSeriesCards(html, type = CONTENT_TYPES.DORAMA) {
     const fullTitle = cleanTitle(rawTitle)
     const yearM = fullTitle.match(/\((\d{4})\)\s*$/)
     items.push({
-      id: `kissasian:${slug}`,
+      // Prefijo m: para películas — el catálogo movies emite slugs
+      // indistinguibles de series y getMeta siempre fetchaba /series/ (404).
+      id: type === CONTENT_TYPES.MOVIE ? `kissasian:m:${slug}` : `kissasian:${slug}`,
       url,
       type,
       name: yearM ? fullTitle.slice(0, fullTitle.length - yearM[0].length).trim() : fullTitle,
@@ -103,8 +105,12 @@ export const kissasian = {
   },
 
   async getMeta({ id, signal }) {
-    const slug = String(id).replace(/^kissasian:/, '').split(':')[0]
-    const html = await fetchHtml(`${HOST}/series/${slug}/`, signal)
+    const raw = String(id).replace(/^kissasian:/, '')
+    const isMovie = raw.startsWith('m:')
+    const slug = raw.replace(/^m:/, '').split(':')[0]
+    // Movies: probar /movie/ primero (su catálogo enlaza ahí), luego /series/.
+    let html = isMovie ? await fetchHtml(`${HOST}/movie/${slug}/`, signal) : null
+    if (!html) html = await fetchHtml(`${HOST}/series/${slug}/`, signal)
     if (!html) return null
     const titleM = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/) || html.match(/<title>([^<|]+)/)
     const title = cleanTitle((titleM?.[1] || slug.replace(/-/g, ' ')).replace(/<[^>]+>/g, ''))
@@ -128,7 +134,7 @@ export const kissasian = {
       }))
     return {
       id,
-      type: CONTENT_TYPES.DORAMA,
+      type: isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.DORAMA,
       name: title.replace(/\s*\(\d{4}\)\s*$/, ''),
       title: title.replace(/\s*\(\d{4}\)\s*$/, ''),
       poster: posterM?.[1] || null,

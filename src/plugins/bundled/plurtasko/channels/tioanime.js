@@ -17,7 +17,7 @@ export const tioanime = {
   host: HOST + '/',
 
   catalogs: [
-    { id: 'tioanime-series', name: 'TioAnime: Series', type: CONTENT_TYPES.SERIES },
+    { id: 'tioanime-series', name: 'TioAnime: Series', type: CONTENT_TYPES.ANIME },
   ],
 
   async getCatalog({ id, skip = 0, top = 50 , signal }) {
@@ -73,12 +73,13 @@ export const tioanime = {
     }
 
     if (!isMovie) {
-      meta.episodes = await this._getEpisodes(url, html)
+      meta.episodes = await this._getEpisodes(url, html, signal)
     }
     return meta
   },
 
-  async _getEpisodes(url, html) {
+  async _getEpisodes(url, html, signal) {
+    html = html || await fetchHtml(url, signal)
     const episodes = []
     // TioAnime stores episodes in JS arrays
     const infoMatch = findSingleMatch(html, 'var anime_info = (\\[.*?\\])')
@@ -122,7 +123,7 @@ export const tioanime = {
     // Si es una página /anime/ (no /ver/), no tiene player.
     // Obtener el primer episodio y usar esa URL.
     if (/\/anime\//.test(url) && !/var videos/.test(html)) {
-      const eps = await this._getEpisodes(url, html)
+      const eps = await this._getEpisodes(url, html, signal)
       if (eps.length > 0 && eps[0].url) {
         url = eps[0].url
         html = await fetchHtml(url, signal)

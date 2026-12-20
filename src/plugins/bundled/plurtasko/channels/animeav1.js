@@ -81,11 +81,12 @@ export const animeav1 = {
       pluginId: 'plurtasko',
     }
 
-    meta.episodes = await this._getEpisodes(url, html)
+    meta.episodes = await this._getEpisodes(url, html, signal)
     return meta
   },
 
-  async _getEpisodes(url, html) {
+  async _getEpisodes(url, html, signal) {
+    html = html || await fetchHtml(url, signal)
     const episodes = []
     // Episode data is in a JS array: const data = [[1,"4437-1"],[2,"4437-2"]];
     // El array cierra con ']]' — un lazy cualquiera cortaba en el primer ']'
@@ -142,7 +143,7 @@ export const animeav1 = {
     // Si es una página /anime/ (no /ver/), no tiene el player.
     // Obtener el primer episodio y usar esa URL.
     if (/\/anime\//.test(url) && !/data-encrypt=/.test(html)) {
-      const eps = await this._getEpisodes(url, html)
+      const eps = await this._getEpisodes(url, html, signal)
       if (eps.length > 0 && eps[0].url) {
         url = eps[0].url
         html = await fetchHtml(url, signal)
