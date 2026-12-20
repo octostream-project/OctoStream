@@ -18,7 +18,7 @@ const CATALOGS = [
 ]
 
 // Enlaces que nunca son descarga (subs, trailers, widgets, sociales, créditos).
-const SKIP_HOST = /subdivx|imdb\.com|disqus|feedspot|afthemes|identi\.li|stats\.fm|instagram|facebook|twitter|x\.com|pinterest|whatsapp|telegram|reddit|youtube|youtu\.be|vimeo|t\.co|wordpress|gravatar|bloghorror/i
+const SKIP_HOST = /subdivx|imdb\.com|disqus|feedspot|afthemes|identi\.li|stats\.fm|instagram|facebook|twitter|(?:\/\/|\.)x\.com|pinterest|whatsapp|telegram|reddit|youtube|youtu\.be|vimeo|t\.co|wordpress|gravatar|bloghorror/i
 
 export const bloghorror = {
   id: 'bloghorror',
@@ -90,7 +90,11 @@ export const bloghorror = {
         const key = (href.match(/btih:([0-9a-f]+)/i) || [])[1] || href
         if (seen.has(key)) continue
         seen.add(key)
-        const q = extractQualityFromText(decodeURIComponent(href)) || quality || 'HD'
+        // decodeURIComponent lanza con '%' suelto en el dn del magnet —
+        // un magnet mal formado no debe tumbar la extracción entera.
+        let dec = href
+        try { dec = decodeURIComponent(href) } catch { /* usar crudo */ }
+        const q = extractQualityFromText(dec) || quality || 'HD'
         streams.push(makeTorrentStream('BlogHorror', href, q, label || undefined))
         if (lang && streams[streams.length - 1]) {
           streams[streams.length - 1].lang = lang
@@ -127,7 +131,7 @@ export const bloghorror = {
 
   async search({ query, type, signal }) {
     if (type && type !== CONTENT_TYPES.MOVIE) return []
-    const html = await fetchHtml(`${HOST}?s=${encodeURIComponent(query, signal).replace(/%20/g, '+')}`, signal)
+    const html = await fetchHtml(`${HOST}?s=${encodeURIComponent(query).replace(/%20/g, '+')}`, signal)
     if (!html) return []
     return parseArticleCards(html)
   },

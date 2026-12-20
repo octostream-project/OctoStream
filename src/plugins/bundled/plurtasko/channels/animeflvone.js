@@ -21,9 +21,10 @@ export const animeflvone = {
 
   async getCatalog({ id, skip = 0, top = 50 , signal }) {
     let url
-    if (id === 'animeflvone-latest') url = `${HOST}latest`
+    if (id === 'animeflvone-all') url = HOST
+    else if (id === 'animeflvone-latest') url = `${HOST}latest`
     else if (id === 'animeflvone-peliculas') url = `${HOST}peliculas`
-    else url = HOST
+    else return [] // id desconocido: no devolver la home mezclada
 
     const items = await this._listAll(url, signal)
     return items.slice(skip, skip + top)
@@ -222,8 +223,10 @@ export const animeflvone = {
         const epUrl = m[1].replace(/^\.\//, HOST)
         if (seen.has(epUrl) || epUrl.includes("${")) continue
         seen.add(epUrl)
-        const epMatch = epUrl.match(/-(\d+)(?:-|$)/)
-        const epNum = epMatch ? parseInt(epMatch[1], 10) : episodes.length + 1
+        // El número de episodio es el ÚLTIMO tramo -N de la URL: slugs con
+        // dígitos internos ("7-seeds-2") cogían el 7 en vez del 2.
+        const epMatch = epUrl.match(/-\d+/g)?.pop()
+        const epNum = epMatch ? parseInt(epMatch.slice(1), 10) : episodes.length + 1
         episodes.push({
           id: `animeflvone:${epUrl}`,
           name: `Episodio ${epNum}`,

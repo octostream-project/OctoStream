@@ -109,7 +109,10 @@ export const pelisgratishd = {
     if (episodes.length === 0) {
       for (const m of findMultipleMatches(html, 'href=["\']([^"\']*)["\'][^>]*>([\\s\\S]*?)</a>')) {
         const sm = m[2].match(/(\\d+)x(\\d+)/)
-        if (sm) addEpisode(m[1], parseInt(sm[1], 10), parseInt(sm[2], 10))
+        // Sin filtro de href, los "recomendados"/sidebar con texto NxM
+        // inyectaban episodios de OTRA serie (su id apunta a su ficha).
+        if (sm && /capitulo|episodio|episode/i.test(m[1]))
+          addEpisode(m[1], parseInt(sm[1], 10), parseInt(sm[2], 10))
       }
     }
     return episodes.sort((a, b) => a.season - b.season || a.episode - b.episode)

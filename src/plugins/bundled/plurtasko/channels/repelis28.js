@@ -31,7 +31,8 @@ function parseCards(html, typeFilter) {
       .replace(/online en HD/i, '').trim()
     if (!title) continue
     const url = absoluteUrl(href, HOST)
-    const isSeries = /\/serie\//.test(url) || /\/anime\//.test(url)
+    const isAnime = /\/anime\//.test(url)
+    const isSeries = /\/serie\//.test(url) || isAnime
     if (typeFilter === CONTENT_TYPES.MOVIE && isSeries) continue
     if ((typeFilter === CONTENT_TYPES.SERIES || typeFilter === CONTENT_TYPES.ANIME) && !isSeries) continue
     const poster = findSingleMatch(block, 'src="([^"]+)"')
@@ -40,7 +41,7 @@ function parseCards(html, typeFilter) {
     seen.add(href)
     items.push({
       id: `repelis28:${url}`,
-      type: isSeries ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE,
+      type: isAnime ? CONTENT_TYPES.ANIME : (isSeries ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE),
       name: title,
       title,
       year: year ? parseInt(year, 10) || undefined : undefined,
@@ -120,7 +121,7 @@ export const repelis28 = {
       findSingleMatch(html, '<img[^>]*src="([^"]+)"')
     const isSeries = /\/serie\//.test(url) || /\/anime\//.test(url)
     const meta = {
-      id, type: isSeries ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE,
+      id, type: isAnime ? CONTENT_TYPES.ANIME : (isSeries ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE),
       name: title, title, url,
       poster: poster ? absoluteUrl(poster, HOST) : null,
       pluginId: 'plurtasko',

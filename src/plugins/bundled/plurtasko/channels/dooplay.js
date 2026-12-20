@@ -52,7 +52,12 @@ export function makeDooplayChannel({ id, name, host, defaultLang = 'ESP', paths 
   const seriesPath = paths.series || 'tvshows'
 
   async function parseCard(block, typeFilter) {
-    const itemUrl = findSingleMatch(block, `href=["'](${HOST.replace(/\//g, '\\/')}(?:${moviesPath}|${seriesPath})\\/[a-z0-9-]+\\/?)["']`)
+    // Host entre paréntesis opcional (hrefs relativos "/movies/x" cuentan)
+    // y metacaracteres del host escapados ('.' matcheaba cualquier char).
+    const escHost = HOST.replace(/[./]/g, '\\$&')
+    const itemUrl = absoluteUrl(
+      findSingleMatch(block, `href=["']((?:${escHost})?(?:${moviesPath}|${seriesPath})\\/[a-z0-9-]+\\/?)["']`),
+      HOST)
     if (!itemUrl) return null
     const isSeries = itemUrl.includes(`/${seriesPath}/`)
     if (typeFilter === CONTENT_TYPES.MOVIE && isSeries) return null

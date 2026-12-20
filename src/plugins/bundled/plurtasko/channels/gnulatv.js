@@ -227,7 +227,7 @@ export const gnulatv = {
     // title/url/img/type/year — y el tipo viene marcado, así que el filtrado
     // no necesita abrir cada ficha.
     let json = null
-    try { json = JSON.parse(await fetchHtml(`${HOST}wp-json/gnrd/v1/search?q=${encodeURIComponent(query, signal)}`, signal)) } catch { return [] }
+    try { json = JSON.parse(await fetchHtml(`${HOST}wp-json/gnrd/v1/search?q=${encodeURIComponent(query)}`, signal)) } catch { return [] }
     const results = json?.results
     if (!Array.isArray(results)) return []
     const items = []

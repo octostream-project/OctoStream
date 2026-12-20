@@ -129,7 +129,10 @@ const torrentSearchEnabled = () => getItemSync('octostream_torrent_search') !== 
 // matar un canal por un timeout aislado.
 const sessionDeadChannels = new Set()
 const channelErrorCounts = new Map()
-const noteChannelError = (id) => {
+const noteChannelError = (id, err) => {
+  // AbortError = timeout por canal o cancelación del caller — no es un
+  // fallo del canal: 5 zaps rápidos mataban un canal sano para la sesión.
+  if (err?.name === 'AbortError') return
   const n = (channelErrorCounts.get(id) || 0) + 1
   channelErrorCounts.set(id, n)
   if (n >= 5) sessionDeadChannels.add(id)
@@ -293,10 +296,13 @@ async function latestEpisodesCatalog({ top = 20, type, signal } = {}) {
     activeChannels()
       .filter(ch => typeof ch.getLatestEpisodes === 'function' && (!type || ch.types.includes(type)))
       .filter(ch => type !== CONTENT_TYPES.ANIME || LATEST_ANIME_SOURCES.has(ch.id))
-      .map(ch => Promise.race([
-        ch.getLatestEpisodes({ top, signal }),
-        new Promise((_, rej) => setTimeout(() => rej(new Error('latest-src timeout')), LATEST_SOURCE_MS)),
-      ]))
+      .map(ch => {
+        let timer
+        return Promise.race([
+          ch.getLatestEpisodes({ top, signal }),
+          new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('latest-src timeout')), LATEST_SOURCE_MS); timer.unref?.() }),
+        ]).finally(() => clearTimeout(timer))
+      })
   )
   const lists = sources.filter(r => r.status === 'fulfilled').map(r => r.value || [])
   const seen = new Set()
@@ -416,7 +422,7 @@ export function rankSearchResults(query, items) {
 // Los sitios de anime indexan cada temporada como entrada aparte — el
 // marcador permite distinguir "Kusuriya 3rd Season" de la página vieja.
 // Devuelve el número, 'final', o null si el título no lleva marcador.
-export function titleSeasonMarker(s) {
+export function titleSeasonMarker(s, bare = true) {
   const t = normalizeTitle(s)
   if (!t) return null
   let m = t.match(/\b(\d+)(?:st|nd|rd|th)?\s+season\b/)
@@ -432,6 +438,10 @@ export function titleSeasonMarker(s) {
   // Número pelado al final ("One Punch Man 3", "Naruto 2") — las webs de
   // anime marcan así la mayoría de las temporadas. No años ni 3+ dígitos
   // (episodios/resoluciones), no el primer título de franquicia sin número.
+  // `bare=false`: en películas el número final es parte del título
+  // ("Apollo 13", "Distrito 9") y NO una temporada — tratarlo como marcador
+  // rechazaba todos los resultados sin marcador → cero streams.
+  if (!bare) return null
   m = t.match(/\b(\d{1,2})$/)
   if (m && !/^(19|20)\d{2}$/.test(m[1]) && Number(m[1]) > 1) return Number(m[1])
   return null
@@ -509,6 +519,9 @@ async function pageYearOf(url, signal) {
   } catch {
     // Página inalcanzable: sin dato de año, se conserva el match.
   }
+  // Abort del caller → ''→year null: NO cachear, o una ficha cancelada
+  // envenena el chequeo anti-homónimos durante 30 minutos.
+  if (signal?.aborted) return year
   if (pageYearCache.size > 300) pageYearCache.delete(pageYearCache.keys().next().value)
   pageYearCache.set(url, { year, ts: Date.now() })
   return year
@@ -814,7 +827,9 @@ async function resolveStreams(streams, onBatch, context = {}) {
       ? withDefaultTrackers(s.url) : s.url
     expanded.push(s.quality ? { ...s, url } : { ...s, url, quality })
   }
-  if (onBatch && expanded.length > 0) onBatch(expanded)
+  // Normalizar igual que los batches posteriores y el return — el primer
+  // batch iba sin normalizeStream y el picker mostraba filas sin etiquetas.
+  if (onBatch && expanded.length > 0) onBatch(expanded.map(s => normalizeStream(s, context.defaultLang)))
 
   // Torrent streams stay on the direct local P2P path, never the embed path.
   const embedStreams = limited.filter(s =>
@@ -1258,7 +1273,9 @@ export const plurtaskoFactory = (config) => {
             // pero la petición pide temporada (series TMDB con varias), solo
             // se rechazan los marcadores que difieran: una página sin
             // marcador puede listar todas las temporadas (episodio absoluto).
-            const nameMarker = titleSeasonMarker(name) ?? titleSeasonMarker(originalName) ?? titleSeasonMarker(englishName)
+            const nameMarker = titleSeasonMarker(name, isEpisodicType(type))
+              ?? titleSeasonMarker(originalName, isEpisodicType(type))
+              ?? titleSeasonMarker(englishName, isEpisodicType(type))
             const wantedMarker = nameMarker
               ?? ((seasonsList?.length ?? 0) > 1 && Number(season) > 0 ? Number(season) : null)
             const markerOk = (it) => {
@@ -1465,7 +1482,7 @@ export const plurtaskoFactory = (config) => {
                   }
                 }
               } catch (e) {
-                noteChannelError(ch.id)
+                noteChannelError(ch.id, e)
                 console.warn(`[Plurtasko] Channel ${ch.id}: failed to get episodes:`, e?.message)
               }
             }
@@ -1611,14 +1628,16 @@ export const plurtaskoFactory = (config) => {
               onBatch(allStreams)
             } : null
             const resolved = await resolveStreams(rawStreams, channelOnBatch, { season, episode, defaultLang: ch.defaultLang, signal: chSignal })
-            if (resolved && resolved.length > 0) {
+            // Canal descartado por timeout: su merge tardío sobre allStreams
+            // se colaba en el resultado final y en la caché.
+            if (resolved && resolved.length > 0 && !chSignal?.aborted) {
               allStreams = allStreams.filter(s => s._channelId !== ch.id)
               allStreams = allStreams.concat(resolved.map(tagStream))
               allStreams = dedupeTorrentStreams(allStreams)
-              if (onBatch && !chSignal?.aborted && !signal?.aborted) onBatch(allStreams)
+              if (onBatch && !signal?.aborted) onBatch(allStreams)
             }
           } catch (e) {
-            noteChannelError(ch.id)
+            noteChannelError(ch.id, e)
             logWarn(`[Plurtasko] Channel ${ch.id} failed:`, String(e?.message || e))
           }
         }
@@ -1694,7 +1713,9 @@ export const plurtaskoFactory = (config) => {
         console.log(`[Plurtasko] Total resolved streams for "${name}": ${allStreams.length}`)
         // No cachear resultados vacíos: un fallo temporal (WARP no listo,
         // timeout, red lenta) no debe bloquear búsquedas posteriores 5 min.
-        if (allStreams.length > 0) setCachedSearch(cacheKey, allStreams)
+        // Tampoco con caller abortado: el conjunto parcial (solo los canales
+        // rápidos) se serviría luego como "completo".
+        if (allStreams.length > 0 && !signal?.aborted) setCachedSearch(cacheKey, allStreams)
         return allStreams
       } catch (e) {
         logWarn(`[Plurtasko] getStreams failed for ${id} (${name})`, String(e?.message || e))
@@ -1744,7 +1765,7 @@ export const plurtaskoFactory = (config) => {
               sig => ch.search({ query, type: type || undefined, signal: sig }),
               20000, signal,
               `channel search timeout`
-            ).catch((e) => { noteChannelError(ch.id); return [] }))
+            ).catch((e) => { noteChannelError(ch.id, e); return [] }))
         )
         return rankSearchResults(query, results.flat())
       } catch (e) {

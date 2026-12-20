@@ -94,7 +94,7 @@ export const animeyt = {
   async search({ query, type, signal }) {
     // El buscador del sitio es un GET a /animes?buscar=<q> que devuelve la
     // misma parrilla de tarjetas que el catálogo.
-    const html = await fetchHtml(`${HOST}animes?buscar=${encodeURIComponent(query, signal)}`, signal)
+    const html = await fetchHtml(`${HOST}animes?buscar=${encodeURIComponent(query)}`, signal)
     const items = await this._parseSearch(html)
     return type && type !== CONTENT_TYPES.ANIME ? items.filter(item => item.type === type) : items
   },

@@ -40,9 +40,11 @@ function parseCards(html, typeFilter) {
     const url = m[1].replace(/\\\//g, '/')
     pushItem(items, seen, url, decodeEntities(m[2]), m[3].replace(/\\\//g, '/'), typeFilter)
   }
-  // 2. Anchors a fichas (búsqueda y páginas sin JSON-LD)
-  for (const m of findMultipleMatches(html, 'href="(https?:\\/\\/sololatino\\.net\\/(?:pelicula|serie|anime)\\/[a-z0-9-]+)"([\\s\\S]{0,600}?)</a>')) {
-    const url = m[1]
+  // 2. Anchors a fichas (búsqueda y páginas sin JSON-LD) — hrefs relativos
+  // también: el host entre paréntesis quedaba exigido y se saltaban
+  // tarjetas "/pelicula/x" enteras.
+  for (const m of findMultipleMatches(html, 'href="((?:https?:\\/\\/(?:www\\.)?sololatino\\.net)?\\/(?:pelicula|serie|anime)\\/[a-z0-9-]+)"([\\s\\S]{0,600}?)</a>')) {
+    const url = absoluteUrl(m[1], HOST)
     if (seen.has(url)) continue
     const near = m[2] || ''
     const title = decodeEntities(
@@ -68,6 +70,9 @@ async function playerUrlsFrom(html, referer, signal) {
   // va el fallback de Balandro: embed69.org/f/tt{imdbId} directo).
   const tokens = []
   for (const m of findMultipleMatches(html, 'data-(?:player-id|server-url|player-token)="([^"]+)"')) {
+    // Un data-server-url que ya ES una URL va directo — mandarlo como
+    // token {t:url} al POST era una petición desperdiciada.
+    if (/^(?:https?:)?\/\//.test(m[1])) { urls.add(absoluteUrl(m[1], HOST)); continue }
     if (!tokens.includes(m[1])) tokens.push(m[1])
   }
   for (const t of tokens.slice(0, 3)) {

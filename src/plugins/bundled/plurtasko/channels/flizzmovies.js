@@ -91,6 +91,7 @@ export const flizzmovies = {
     // Find server options: <a class="option" data-id="ID"> ... data-server="NAME" data-lang="LANG"
     const serverMatches = findMultipleMatches(html, 'data-id="(\\d+)"[^>]*data-type="Reproductor"[^>]*data-lang="([^"]+)"[^>]*data-num="(\\d+)"[^>]*data-server="([^"]+)"')
     const seen = new Set()
+    const jobs = []
     for (const m of serverMatches) {
       const dataId = m[1]
       const lang = m[2]
@@ -100,13 +101,21 @@ export const flizzmovies = {
 
       // Skip download-only servers
       if (/multiup|abyss|krakenfiles|rpmvid/.test(serverName)) continue
+      jobs.push({ dataId, lang, serverName })
+    }
 
+    // Un POST por opción, en paralelo — la cadena secuencial costaba
+    // ~1s × servidor dentro del presupuesto del canal.
+    const resps = await Promise.all(jobs.map(j =>
+      postHtml(url, `ajax=1&idF=${j.dataId}`, signal, {
+        'Referer': url,
+        'X-Requested-With': 'XMLHttpRequest',
+      }).catch(() => '')
+    ))
+    for (let i = 0; i < jobs.length; i++) {
+      const { lang, serverName } = jobs[i]
       try {
-        // POST to get the actual link
-        const resp = await postHtml(url, `ajax=1&idF=${dataId}`, signal, {
-          'Referer': url,
-          'X-Requested-With': 'XMLHttpRequest',
-        })
+        const resp = resps[i]
         if (!resp) continue
 
         let link = findSingleMatch(resp, '"link":"(.*?)"')

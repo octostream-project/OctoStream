@@ -73,7 +73,11 @@ export const grantorrent = {
   ],
 
   async getCatalog({ id, skip = 0, top = 50, signal }) {
-    const { html, host } = await fetchHost(id === 'grantorrent-series' ? 'series_p/' : 'peliculas/', signal)
+    // Paginación WP estándar "base/page/N/" — sin ella, cualquier skip>0
+    // re-rebanaba la primera página (duplicados/scroll infinito vacío).
+    const base = id === 'grantorrent-series' ? 'series_p/' : 'peliculas/'
+    const page = Math.floor(skip / top) + 1
+    const { html, host } = await fetchHost(page > 1 ? `${base}page/${page}/` : base, signal)
     if (!html) return []
     const type = id === 'grantorrent-series' ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE
     return parseCards(html, host).slice(skip, skip + top).map(card => ({

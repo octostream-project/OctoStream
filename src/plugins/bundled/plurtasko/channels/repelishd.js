@@ -197,7 +197,7 @@ export const repelishd = {
   async search({ query, type, signal }) {
     const html = await fetchHtml(`${HOST}buscar?q=${encodeURIComponent(query)}`, signal)
     // Las tarjetas ya distinguen /film/ de /serie/ — filtrar por el tipo pedido.
-    const cards = parseCards(html, type === CONTENT_TYPES.SERIES ? CONTENT_TYPES.SERIES : null)
+    const cards = parseCards(html, type || null)
     return cards.filter(it => (matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title)))
   },
 }

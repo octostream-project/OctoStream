@@ -55,7 +55,8 @@ function streamsFromTabs(html) {
   const streams = []
   const seen = new Set()
   for (const m of findMultipleMatches(compact, 'id="tab\\d+"[^>]*>[\\s\\S]*?SRC="([^"]+)"')) {
-    const src = m[1]
+    // Protocol-relative '//host/embed' se saltaba por el filtro 'http'.
+    const src = m[1].startsWith('//') ? 'https:' + m[1] : m[1]
     if (!src.includes('http') || seen.has(src)) continue
     seen.add(src)
     const server = (src.match(/^https?:\/\/(?:www\.)?([a-z0-9-]+)/i) || [])[1] || 'embed'

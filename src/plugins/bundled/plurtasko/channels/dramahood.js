@@ -47,7 +47,10 @@ async function fetchEpisodeLinks(seriesSlug, signal) {
   // cualquier pagina de episodio lista todos — usar el 1 como canonico
   const html = await fetchHtml(`${HOST}/${seriesSlug}-episode-1/`, signal)
   if (!html) return { episodes: [], html: null }
-  const re = new RegExp(`href="https:\\/\\/dramahood\\.mom\\/${seriesSlug}-episode-(\\d+)(?:-\\d+)?\\/"`, 'gi')
+  // El slug se interpola en un RegExp — escapar metacaracteres o un id
+  // con '.'/'(' guardado en biblioteca rompe la regex entera.
+  const escSlug = seriesSlug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const re = new RegExp(`href="https:\\/\\/dramahood\\.mom\\/${escSlug}-episode-(\\d+)(?:-\\d+)?\\/"`, 'gi')
   const nums = new Set()
   let m
   while ((m = re.exec(html))) nums.add(parseInt(m[1], 10))

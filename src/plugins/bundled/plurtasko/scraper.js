@@ -69,7 +69,8 @@ export function extractYear(title) {
 
 // Determine content type from URL path.
 export function detectType(url) {
-  if (/\/serie\//.test(url) || /\/animes?\//.test(url) || /\/series\//.test(url) || /\/doramas?\//.test(url)) return 'series'
+  if (/\/serie\//.test(url) || /\/animes?\//.test(url) || /\/series\//.test(url) || /\/doramas?\//.test(url)
+      || /\/tv\//.test(url) || /\/episodio\//.test(url) || /\/capitulo\//.test(url) || /\/episode\//.test(url)) return 'series'
   if (/\/pelicula\//.test(url) || /\/movie\//.test(url)) return 'movie'
   return 'movie'
 }

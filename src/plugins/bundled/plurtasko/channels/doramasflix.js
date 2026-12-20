@@ -161,10 +161,12 @@ export const doramasflix = {
     backdrop = seasons[0].serie_backdrop_path ? `${TMDB_IMG}${seasons[0].serie_backdrop_path}` : poster
     description = decodeEntities(seasons[0].overview || '')
     const seasonNums = [...new Set(seasons.map(s => s.season_number))]
-    const seasonData = [first]
-    for (const s of seasonNums.filter(n => n !== 1)) {
-      seasonData.push(await gql(query, { slug, season_number: s }, signal))
-    }
+    // Temporadas extra en paralelo — una serie de 5 temporadas costaba 5
+    // round-trips GraphQL en serie.
+    const extraSeasons = await Promise.all(
+      seasonNums.filter(n => n !== 1).map(s => gql(query, { slug, season_number: s }, signal))
+    )
+    const seasonData = [first, ...extraSeasons]
     for (const sd of seasonData) {
       for (const ep of sd?.data?.listEpisodes || []) {
         episodes.push({

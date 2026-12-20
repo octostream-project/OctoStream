@@ -42,6 +42,10 @@ export const serieskao = {
       const block = m[1]
       const itemUrl = absoluteUrl(findSingleMatch(block, '<a[^>]*href="([^"]+)"'), HOST)
       if (!itemUrl.includes('/serie/') && !itemUrl.includes('/pelicula/')) continue
+      // Cross-links del tema: una promo de /serie/ en el listado de
+      // películas no debe entrar en el catálogo de movies (ni al revés).
+      const wantSeries = id === 'serieskao-series'
+      if (itemUrl.includes('/serie/') !== wantSeries) continue
       const poster = findSingleMatch(block, '<img[^>]*src="([^"]+)"')
       const title = decodeEntities(findSingleMatch(block, '<img[^>]*alt="([^"]+)"').trim())
       if (!itemUrl || !title) continue
@@ -68,7 +72,11 @@ export const serieskao = {
     const title = findSingleMatch(html, '<h1[^>]*>(.*?)</h1>') || ''
     const poster = findSingleMatch(html, '<img[^>]*class="[^"]*poster[^"]*"[^>]*src="([^"]*)"')
     const description = findSingleMatch(html, '<p[^>]*>(.*?)</p>') || ''
-    const year = findSingleMatch(html, '(\\d{4})')
+    // Año anclado al bloque del h1 — un (\d{4}) sobre todo el documento
+    // captura el primer número de 4 cifras (menús, ids, timestamps).
+    const h1m = html.search(/<h1[\s>]/)
+    const yearScope = h1m >= 0 ? html.slice(h1m, h1m + 3000) : ''
+    const year = findSingleMatch(title, '(\\d{4})') || findSingleMatch(yearScope, '(\\d{4})')
 
     const isSeries = url.includes('/serie/')
     const meta = {
@@ -109,8 +117,11 @@ export const serieskao = {
       addEpisode(m[1], parseInt(m[2], 10), parseInt(m[3], 10))
     }
     // Compatibilidad con el formato antiguo 1x1 mostrado en el texto.
+    // Filtro de href: un NxM tras cualquier anchor (relacionados, footer)
+    // generaba episodios fantasma de otras series.
     if (episodes.length === 0) {
       for (const m of findMultipleMatches(html, 'href=["\']([^"\']+)["\'][^>]*>[\\s\\S]*?(\\d+)x(\\d+)')) {
+        if (!/temporada|capitulo|episodio|episode|ver-/i.test(m[1])) continue
         addEpisode(m[1], parseInt(m[2], 10), parseInt(m[3], 10))
       }
     }

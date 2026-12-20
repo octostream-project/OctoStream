@@ -185,7 +185,7 @@ export const entrepeliculasyseries = {
       const server = this._detectServer(link)
       if (server) {
         streams.push({
-          name: `${server} (?)`,
+          name: server,
           url: link,
           streamType: normalizeServer(server),
           quality: '',
@@ -209,7 +209,7 @@ export const entrepeliculasyseries = {
         const server = this._corregirServer(srv)
         if (server) {
           streams.push({
-            name: `${server} (?)`,
+            name: server,
             url: link,
             streamType: normalizeServer(server),
             quality: '',

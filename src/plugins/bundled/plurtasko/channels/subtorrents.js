@@ -97,12 +97,15 @@ export const subtorrents = {
     // Movie page: prefer direct .torrent hrefs, else data-src b64.
     const streams = []
     const seen = new Set()
+    // decodeURIComponent lanza con '%' suelto en URLs hostiles — calidad
+    // por texto es best-effort, el stream no debe perderse por ello.
+    const safeDec = (s) => { try { return decodeURIComponent(s) } catch { return s } }
     const direct = findMultipleMatches(html, /href="([^"]+\.torrent[^"]*)"/i)
     for (const d of direct) {
       const u = d[1]
       if (seen.has(u)) continue
       seen.add(u)
-      streams.push(makeStream(u, extractQualityFromText(decodeURIComponent(u)) || 'HD'))
+      streams.push(makeStream(u, extractQualityFromText(safeDec(u)) || 'HD'))
     }
     if (streams.length === 0) {
       const encoded = findMultipleMatches(html, /data-src="([A-Za-z0-9+/=_-]{40,})"/)
@@ -110,7 +113,7 @@ export const subtorrents = {
         const u = decodeDataSrc(d[1])
         if (!u || !/\.torrent/i.test(u) || seen.has(u)) continue
         seen.add(u)
-        streams.push(makeStream(u, extractQualityFromText(decodeURIComponent(u)) || 'HD'))
+        streams.push(makeStream(u, extractQualityFromText(safeDec(u)) || 'HD'))
       }
     }
     return streams

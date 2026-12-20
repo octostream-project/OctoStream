@@ -40,7 +40,7 @@ export const tioanime = {
 
       items.push({
         id: `tioanime:${fullUrl}`,
-        type: isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.SERIES,
+        type: isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.ANIME,
         name: title,
         title,
         poster: fullThumb,
@@ -63,7 +63,7 @@ export const tioanime = {
     const isMovie = url.includes('-movie-')
     const meta = {
       id,
-      type: isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.SERIES,
+      type: isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.ANIME,
       name: decodeEntities(title.trim()),
       title: decodeEntities(title.trim()),
       poster: poster ? absoluteUrl(poster, HOST) : null,
@@ -258,7 +258,7 @@ export const tioanime = {
 
       items.push({
         id: `tioanime:${fullUrl}`,
-        type: isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.SERIES,
+        type: isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.ANIME,
         name: title,
         title,
         poster: absoluteUrl(thumb, HOST),

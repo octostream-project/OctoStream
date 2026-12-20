@@ -61,7 +61,8 @@ function articleToItem(html, forceType) {
 }
 
 function listFromPage(html, forceType) {
-  const compact = String(html || '').replace(/[\n\r\t]|\s{2}|&nbsp;/g, '')
+  // Colapsar a un espacio (no ''): "Naruto  Shippuden" quedaba "NarutoShippuden".
+  const compact = String(html || '').replace(/[\n\r\t]|\s{2}|&nbsp;/g, ' ')
   const items = []
   const seen = new Set()
   for (const m of findMultipleMatches(compact, '<article(.*?)</article>')) {

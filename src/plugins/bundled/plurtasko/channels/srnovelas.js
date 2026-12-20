@@ -140,7 +140,9 @@ export const srnovelas = {
     if (!url.startsWith('http')) return []
     const html = await fetchHtml(url, signal)
     if (!html) return []
-    const compact = html.replace(/[\n\r\t]|\s{2}|&nbsp;/g, '')
+    // Colapsar a un espacio: pegar palabras/atributos ("Opción  1"→"Opción1")
+    // rompía los matches de data-title.
+    const compact = html.replace(/[\n\r\t]|\s{2}|&nbsp;/g, ' ')
     let embeds = findMultipleMatches(compact, 'data-title="Opción[^>]*data-src="([^"]+)"')
     if (!embeds.length) embeds = findMultipleMatches(compact, 'data-title="Opción[^>]*src="([^"]+)"')
     if (!embeds.length) embeds = findMultipleMatches(compact, '<iframe[^>]*data-src="([^"]+)"')
@@ -150,6 +152,9 @@ export const srnovelas = {
     for (const m of embeds) {
       const raw = m[1]
       if (raw.includes('/likessb.')) continue
+      // El fallback iframe suelto recoge trailers/widgets sociales — no
+      // son streams de vídeo.
+      if (/youtube|youtu\.be|facebook|twitter|googletagmanager|instagram|tiktok/i.test(raw)) continue
       const u = normalizeEmbed(raw)
       if (!u.includes('http') || seen.has(u)) continue
       seen.add(u)
