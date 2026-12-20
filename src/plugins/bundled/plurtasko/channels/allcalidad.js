@@ -15,7 +15,7 @@
 //             /wp-content/uploads (verificado live dic/2026)
 
 import { CONTENT_TYPES } from '../../../base.js'
-import { fetchHtml } from '../http.js'
+import { fetchHtml, decodeEntities } from '../http.js'
 import { normalizeServer } from '../scraper.js'
 
 const HOST = 'https://allcalidad.re'
@@ -38,7 +38,7 @@ const backdropUrl = (p) => p?.images?.backdrop
   : null
 
 function postToItem(p) {
-  const title = (p.title || '').replace(/\s*\((\d{4})\)\s*$/, '').trim()
+  const title = decodeEntities(p.title || '').replace(/\s*\((\d{4})\)\s*$/, '').trim()
   const year = (p.title || '').match(/\((\d{4})\)/)?.[1] || p.years?.[0] || ''
   return {
     id: `allcalidad:${p._id}${p.slug ? ':' + p.slug : ''}`,

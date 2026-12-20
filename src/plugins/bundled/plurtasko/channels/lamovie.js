@@ -161,7 +161,7 @@ export const lamovie = {
   },
 
   async getStreams({ id, signal }) {
-    const numId = String(id).replace(/^lamovie:/, '').split('#')[0]
+    const numId = String(id).replace(/^lamovie:/, '').split('#')[0].split(':')[0]
     if (!/^\d+$/.test(numId)) return []
     const data = await apiGet(`/player?postId=${numId}&demo=0`, signal)
     const embeds = Array.isArray(data?.embeds) ? data.embeds : []

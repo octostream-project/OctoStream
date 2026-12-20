@@ -681,6 +681,17 @@ async function fetchHtmlInner(url, signal, extraHeaders) {
   } catch (e) {
     // Aborto del caller: no disparar WARP connect/rotación ni reintentos.
     if (signal?.aborted || e?.name === 'AbortError') return ''
+    // Sitios que sirven página válida con HTTP 5xx (homecine.to ficha y
+    // ?s= devuelven 500 con el contenido dentro) — si el body parece un
+    // documento completo, clasificarlo como respuesta normal.
+    if (e?.httpStatus >= 500 && typeof e?.data === 'string'
+      && e.data.length > 5000 && /<html|<head|<body/i.test(e.data)) {
+      const rescued = e.data
+      if (classifyResponse(rescued, null) === 'ok') {
+        console.log(`[Plurtasko] ${hostOf(url)} → HTTP ${e.httpStatus} con body válido — rescatado`)
+        return rescued
+      }
+    }
     const status = classifyResponse(null, e)
 
     if (status === 'down') {

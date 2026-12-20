@@ -21,11 +21,15 @@ function parseItems(html) {
     if (seen.has(key)) continue
     seen.add(key)
     const inner = m[4]
+    // div.in_title lleva el título limpio — el fallback `text` arrastraba
+    // año+sinopsis completa ("Batman 2008 En cada episodio…").
+    const inTitle = inner.match(/class="[^"]*in_title[^"]*"[^>]*>([^<]{2,120})/i)?.[1]
     const alt = inner.match(/alt="([^"]{2,90})"/)?.[1]
     const text = inner.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
-    const name = (alt || text || m[3].replace(/-/g, ' ')).replace(/\s*online gratis.*$/i, '').trim()
+    const name = (inTitle || alt || text || m[3].replace(/-/g, ' ')).replace(/\s*online gratis.*$/i, '').trim()
     if (!name || name.length < 2) continue
-    const poster = inner.match(/(?:data-src|src)="(https:\/\/www\.cinecalidad\.am\/[^"]*\.(?:jpg|webp|png)[^"]*)"/i)?.[1] || null
+    // El CDN propio ya no sirve — los posters vienen de image.tmdb.org.
+    const poster = inner.match(/(?:data-src|src)="(https:\/\/(?:www\.cinecalidad\.am|image\.tmdb\.org)\/[^"]*\.(?:jpg|webp|png)[^"]*)"/i)?.[1] || null
     const isSerie = m[2] === 'ver-serie'
     items.push({
       id: `cinecalidad:${isSerie ? 'serie' : 'movie'}:${m[3]}`,
@@ -92,10 +96,18 @@ export const cinecalidad = {
     const [, kind, slug] = m
     const html = await fetchHtml(`${HOST}/ver-${kind === 'serie' ? 'serie' : 'pelicula'}/${slug}/`, signal)
     if (!html) return null
-    const name = (html.match(/<h1[^>]*>([^<]{2,90})<\/h1>/)?.[1] || slug.replace(/-/g, ' '))
-      .replace(/\s*online gratis.*$/i, '').trim()
+    // El primer h1 de la ficha es el logo "Cinecalidad" — tomar el primero
+    // que no sea la marca, con og:title como preferencia.
+    const ogTitle = html.match(/property="og:title" content="([^"]{2,150})"/)?.[1]
+    const h1s = [...html.matchAll(/<h1[^>]*>([^<]{2,90})<\/h1>/g)].map(x => x[1].trim())
+    const name = ((ogTitle || h1s.find(h => !/^cinecalidad$/i.test(h)) || slug.replace(/-/g, ' ')))
+      .replace(/^ver\s+/i, '')
+      .replace(/\s*online gratis.*$/i, '')
+      .replace(/\s*[-–|]\s*cinecalidad.*$/i, '')
+      .trim()
     const poster = html.match(/<img[^>]+src="(https:\/\/www\.cinecalidad\.am\/[^"]*\.(?:jpg|webp|png)[^"]*)"[^>]+class="[^"]*poster/i)?.[1]
-      || html.match(/(?:data-src|src)="(https:\/\/www\.cinecalidad\.am\/[^"]*\/uploads\/[^"]*\.(?:jpg|webp|png)[^"]*)"/i)?.[1] || null
+      || html.match(/(?:data-src|src)="(https:\/\/www\.cinecalidad\.am\/[^"]*\/uploads\/[^"]*\.(?:jpg|webp|png)[^"]*)"/i)?.[1]
+      || html.match(/(?:data-src|src)="(https:\/\/image\.tmdb\.org\/[^"]*\.(?:jpg|webp|png)[^"]*)"/i)?.[1] || null
     const desc = html.match(/<meta name="description" content="([^"]{10,300})"/)?.[1] || ''
     const episodes = []
     if (kind === 'serie') {

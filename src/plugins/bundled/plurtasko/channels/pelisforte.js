@@ -134,18 +134,22 @@ export const pelisforte = {
       meta.poster = absoluteUrl(findSingleMatch(html, 'property="og:image"[^>]*content="([^"]+)"'), HOST) || null
     }
     if (!html) return meta
-    const epRe = new RegExp(`href="https:\\/\\/www2\\.pelisforte\\.se\\/episodio\\/(${slug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})-(\\d+)x(\\d+)"`, 'gi')
+    // El slug de la ficha lleva sufijo numérico ("-1796626773") que los
+    // enlaces /episodio/ NO llevan — con el slug completo el regex nunca
+    // casaba y las series quedaban con 0 episodios.
+    const epSlug = slug.replace(/-\d{6,}$/, '')
+    const epRe = new RegExp(`href="https:\\/\\/www2\\.pelisforte\\.se\\/episodio\\/(${epSlug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})-(\\d+)x(\\d+)"`, 'gi')
     const eps = new Map()
     let epM
     while ((epM = epRe.exec(html))) {
       const key = `${epM[2]}x${epM[3]}`
       if (!eps.has(key)) {
         eps.set(key, {
-          id: `pelisforte:ep:${slug}-${epM[2]}x${epM[3]}`,
+          id: `pelisforte:ep:${epSlug}-${epM[2]}x${epM[3]}`,
           name: `T${epM[2]} E${epM[3]}`,
           season: parseInt(epM[2], 10),
           episode: parseInt(epM[3], 10),
-          url: `https://www2.pelisforte.se/episodio/${slug}-${epM[2]}x${epM[3]}`,
+          url: `https://www2.pelisforte.se/episodio/${epSlug}-${epM[2]}x${epM[3]}`,
         })
       }
     }

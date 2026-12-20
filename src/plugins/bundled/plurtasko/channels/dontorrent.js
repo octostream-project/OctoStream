@@ -152,7 +152,7 @@ export const dontorrent = {
       // link in the same row, then air date and password cells).
       const episodes = []
       const rows = findMultipleMatches(html,
-        /<td[^>]*>\s*(\d+)x(\d+)\s*<\/td>[\s\S]*?data-content-id="(\d+)"\s+data-tabla="series"/)
+        /<td[^>]*>\s*(\d+)x(\d+)\b[^<]*<\/td>[\s\S]*?data-content-id="(\d+)"\s+data-tabla="series"/)
       for (const m of rows) {
         const season = parseInt(m[1], 10)
         const episode = parseInt(m[2], 10)

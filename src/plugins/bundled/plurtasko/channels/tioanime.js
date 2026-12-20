@@ -233,6 +233,8 @@ export const tioanime = {
     if (/maxstream/.test(u)) return 'maxstream'
     if (/sendvid/.test(u)) return 'sendvid'
     if (/turbovid/.test(u)) return 'turbovid'
+    if (/mega\.nz|mega\.co/.test(u)) return 'mega'
+    if (/yourupload|yucache/.test(u)) return 'yourupload'
     if (/\.mp4|\.mkv|\.m3u8/.test(u)) return 'directo'
     return ''
   },
