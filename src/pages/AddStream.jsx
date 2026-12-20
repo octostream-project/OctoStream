@@ -127,11 +127,23 @@ export default function AddStream() {
   }
 
   const handleAdd = () => {
-    if (!url.trim()) return
+    const raw = url.trim()
+    if (!raw) return
+    // Solo http(s)/magnet persisten — cualquier otra cadena quedaba como
+    // entrada muerta (y un javascript:/file: no debe guardarse ni de lejos).
+    let ok = /^magnet:/i.test(raw)
+    if (!ok) {
+      try { ok = ['http:', 'https:'].includes(new URL(raw).protocol) } catch { ok = false }
+    }
+    if (!ok) {
+      setLocalError('URL no válida — usa http(s) o magnet')
+      return
+    }
+    setLocalError('')
     const stream = {
       id: `custom-${Date.now()}`,
-      url: url.trim(),
-      name: name.trim() || url.trim().substring(0, 40),
+      url: raw,
+      name: name.trim() || raw.substring(0, 40),
       addedAt: Date.now(),
     }
     const updated = [stream, ...customStreams]

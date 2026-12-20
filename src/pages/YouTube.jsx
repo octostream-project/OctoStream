@@ -63,6 +63,8 @@ export default function YouTube() {
   const suppressSuggestionsRef = useRef(false)
   const abortRef = useRef(null)
   const suggestTimerRef = useRef(null)
+  const suggestSeqRef = useRef(0)
+  const playBusyRef = useRef(false)
 
   const addToHistory = useStore(s => s.addToHistory)
   const watchHistory = useStore(s => s.watchHistory)
@@ -97,6 +99,8 @@ export default function YouTube() {
   // Debounced suggestions
   useEffect(() => {
     if (suggestTimerRef.current) clearTimeout(suggestTimerRef.current)
+    // Invalida cualquier fetch de sugerencias en vuelo al teclear.
+    const seq = ++suggestSeqRef.current
     const q = query.trim()
     if (q.length < 2 || suppressSuggestionsRef.current) {
       setSuggestions([])
@@ -106,6 +110,8 @@ export default function YouTube() {
     }
     suggestTimerRef.current = setTimeout(async () => {
       const sugg = await suggestYouTube(q)
+      // Respuesta tardía de una query vieja: no pisar la lista actual.
+      if (seq !== suggestSeqRef.current) return
       if (sugg && sugg.length > 0) {
         setSuggestions(sugg)
         setShowSuggestions(true)
@@ -287,6 +293,10 @@ export default function YouTube() {
   }, [nextPage, loadingMore, loading, query, page])
 
   const handlePlayVideo = async (item) => {
+    // Doble click/OK sobre la misma tarjeta disparaba dos resoluciones y el
+    // último setPlaying ganaba — guard de una resolución en vuelo.
+    if (playBusyRef.current) return
+    playBusyRef.current = true
     setResolving(item.url)
     try {
       const stream = await resolveYouTubeStream(item.url)
@@ -326,6 +336,7 @@ export default function YouTube() {
     } catch (e) {
       setError(`Error al resolver: ${e?.message || 'desconocido'}`)
     } finally {
+      playBusyRef.current = false
       setResolving(null)
     }
   }

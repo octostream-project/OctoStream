@@ -153,8 +153,11 @@ function mergeMediaLists(entry, wanted, counts, get, set) {
       if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue
       if (!merged[key] && count >= 5000) continue
       if (!merged[key]) count++
-      if (!merged[key] || (val.watchedAt || 0) > (merged[key].watchedAt || 0)) {
-        merged[key] = val
+      // Solo entradas con forma {watchedAt:number}: un peer malicioso podía
+      // inyectar cualquier tipo (string, null, array) como marca de episodio.
+      if (!val || typeof val !== 'object' || typeof val.watchedAt !== 'number') continue
+      if (!merged[key] || val.watchedAt > (merged[key].watchedAt || 0)) {
+        merged[key] = { watchedAt: val.watchedAt, progress: typeof val.progress === 'number' ? val.progress : undefined }
         counts.eps++
         changed = true
       }

@@ -71,6 +71,10 @@ export async function getItem(key) {
 export async function setItem(key, value) {
   try {
     localStorage.setItem(key, value)
+    // Escritura OK: cualquier resto _idbOnly viejo queda obsoleto — si no
+    // se invalidaba, un borrado posterior de localStorage resucitaba el
+    // valor stale de memoria.
+    _idbOnly.delete(key)
   } catch {
     // Cuota llena o storage bloqueado — la clave vive en IDB + memoria.
     if (_isShadowKey(key)) _idbOnly.set(key, value)
@@ -99,6 +103,7 @@ export function getItemSync(key) {
 export function setItemSync(key, value) {
   try {
     localStorage.setItem(key, value)
+    _idbOnly.delete(key)
   } catch {
     // Cuota llena o storage bloqueado — la clave vive en IDB + memoria.
     if (_isShadowKey(key)) _idbOnly.set(key, value)

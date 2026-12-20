@@ -382,13 +382,19 @@ class MpvSession {
   }
 
   _loadUrl(opts = {}) {
+    // mpv acepta file://, smb://, edl://, ytdl://… — un stream remoto malicioso
+    // no debe abrir recursos locales. Solo http(s), como el lado Android.
+    if (!/^https?:\/\//i.test(String(opts.url || ''))) {
+      console.log('[Mpv] URL rechazada (esquema no http):', hostOf(opts.url))
+      return
+    }
     const optsStr = []
     if (opts.startSec > 0) optsStr.push(`start=${Math.floor(opts.startSec)}`)
     const cmd = ['loadfile', opts.url, 'replace', -1, optsStr.join(',')]
     this._cmd(...cmd).catch(() => {})
     // Subtítulos side-load (URLs del proveedor / OpenSubtitles temporales).
     for (const sub of opts.subtitles || []) {
-      if (sub?.url) this._cmd('sub-add', sub.url, 'auto', sub.label || sub.lang || '', sub.lang || '').catch(() => {})
+      if (sub?.url && /^https?:\/\//i.test(sub.url)) this._cmd('sub-add', sub.url, 'auto', sub.label || sub.lang || '', sub.lang || '').catch(() => {})
     }
     this.ended = false
     this.lastPos = 0

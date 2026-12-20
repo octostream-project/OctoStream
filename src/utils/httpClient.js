@@ -139,7 +139,9 @@ export function httpGetJson(url, headers = {}, signal, bypassVpn = false, strict
 async function _httpGetJson(url, headers = {}, signal, bypassVpn = false, strictNative = false) {
   signal = effectiveSignal(signal)
   if (isAndroidNative()) {
-    const isGz = url.endsWith('.gz')
+    // Query/hash tras .gz (EPG ?date=…) rompía el endsWith → el blob se
+    // parseaba como JSON crudo. Comparar solo el path.
+    const isGz = /\.gz([?#]|$)/.test(url)
     let response
     try {
       response = await nativeRequest({

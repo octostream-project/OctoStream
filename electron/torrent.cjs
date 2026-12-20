@@ -85,8 +85,16 @@ function fetchTorrentFile(url, depth = 0, agents = null) {
         return resolve(fetchTorrentFile(loc.startsWith('http') ? loc : new URL(loc, url).href, depth + 1, agents))
       }
       if (res.statusCode !== 200) { res.resume(); return reject(new Error(`HTTP ${res.statusCode}`)) }
+      // Cap de tamaño: la URL viene de plugins/scrapers — un body gigante
+      // agotaría la memoria del proceso principal. Un .torrent/metainfo
+      // legítimo nunca pasa de unos pocos MB.
       const chunks = []
-      res.on('data', c => chunks.push(c))
+      let bytes = 0
+      res.on('data', (c) => {
+        bytes += c.length
+        if (bytes > 16 * 1024 * 1024) { req.destroy(new Error('response too large')); return }
+        chunks.push(c)
+      })
       res.on('end', () => resolve(Buffer.concat(chunks)))
     })
     req.on('timeout', () => req.destroy(new Error('timeout')))
@@ -280,6 +288,8 @@ class TorrentEngine {
         if (range && (range[1] || range[2])) {
           if (range[1]) start = parseInt(range[1], 10)
           if (range[2]) end = Math.min(parseInt(range[2], 10), total - 1)
+          // RFC 7233: "bytes=-N" pide los ÚLTIMOS N bytes, no los primeros.
+          if (!range[1]) { start = Math.max(0, total - parseInt(range[2], 10)); end = total - 1 }
           status = 206
         }
         if (start >= total || start > end) {
@@ -293,7 +303,8 @@ class TorrentEngine {
           'Accept-Ranges': 'bytes',
           'Content-Length': end - start + 1,
           ...(status === 206 ? { 'Content-Range': `bytes ${start}-${end}/${total}` } : {}),
-          'Access-Control-Allow-Origin': '*',
+          // Sin CORS: solo loopback, pero '*' dejaba que cualquier web abierta
+          // en el navegador leyera el contenido del stream por fetch.
           'Cache-Control': 'no-store',
         })
         if (req.method === 'HEAD') { res.end(); return }

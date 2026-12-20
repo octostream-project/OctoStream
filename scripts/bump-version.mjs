@@ -24,10 +24,14 @@ if (!versionName) {
 }
 const notes = notesParts.join(' ')
 
-// versionCode = digits of versionName appended: "1.1" -> 11, "1.2.3" -> 123
-const digits = versionName.replace(/\D/g, '')
-const versionCode = Number(digits)
-if (!versionCode) {
+// versionCode posicional, la MISMA fórmula que prepare-android.mjs
+// (major*10000 + minor*100 + patch): "2.13" → 21300, "2.13.1" → 21301.
+// Antes concatenaba dígitos ("2.14" → 214) y cualquier bump quedaba por
+// debajo del publicado — el script era inutilizable.
+const parts = versionName.split('.').map(Number)
+const [maj = 0, min = 0, pat = 0] = parts
+const versionCode = maj * 10000 + min * 100 + pat
+if (!versionCode || parts.some(n => !Number.isInteger(n) || n < 0)) {
   console.error(`no puedo derivar versionCode de "${versionName}"`)
   process.exit(1)
 }
@@ -39,7 +43,7 @@ const prevVersion = existsSync('version.json') ? JSON.parse(readFileSync('versio
 const isRehash = prevVersion?.versionName === versionName && prevVersion?.versionCode === versionCode
 if (prevVersion?.versionCode && versionCode <= prevVersion.versionCode && !isRehash) {
   console.error(`versionCode ${versionCode} no es mayor que el publicado ${prevVersion.versionCode} (v${prevVersion.versionName})`)
-  console.error('recuerda: el code son los dígitos concatenados — usa X.Y.Z completo (2.07.4 → 2074)')
+  console.error('recuerda: versionCode = major*10000+minor*100+patch (2.13.4 → 21304)')
   process.exit(1)
 }
 

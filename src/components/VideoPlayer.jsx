@@ -104,6 +104,8 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
   const [casting, setCasting] = useState(false)
   const [castDevice, setCastDevice] = useState(null)
   const [remoteDevice, setRemoteDevice] = useState(null) // OctoStream LAN
+  const remoteDeviceRef = useRef(null)
+  useEffect(() => { remoteDeviceRef.current = remoteDevice }, [remoteDevice])
   const [partyPeers, setPartyPeers] = useState([])
   const partyPeersRef = useRef([])
   const partyLastSentRef = useRef(0)
@@ -117,6 +119,11 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
       const url = device?.url || (device?.ip ? `http://${device.ip}:8765` : '')
       if (url) sendStop(url, device).catch(() => {})
     }
+    // Envío LAN suelto (sin party): remoteDevice no entra en partyPeers —
+    // sin este sendStop el dispositivo remoto sigue reproduciendo.
+    const rd = remoteDeviceRef.current
+    const rdUrl = rd?.url || (rd?.ip ? `http://${rd.ip}:8765` : '')
+    if (rdUrl) sendStop(rdUrl, rd).catch(() => {})
   }, [])
 
   useEffect(() => {
@@ -165,6 +172,14 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
   const episodesRef = useRef(episodes)
   const onPlayEpisodeRef = useRef(onPlayEpisode)
   const onLoadSeasonRef = useRef(onLoadSeason)
+  // El handler OSC se captura una vez en el efecto [stream,mode]: sin refs,
+  // los menús "Canales"/"Episodios" y next-ep leían props congeladas del
+  // render de montaje (el catálogo llega tarde en background).
+  const channelsRef = useRef(channels)
+  const nextEpisodeRef = useRef(nextEpisode)
+  const onPlayNextRef = useRef(onPlayNext)
+  const onEndedRef = useRef(onEnded)
+  const onCloseRef = useRef(onClose)
   // Reintento automático con otra fuente: el padre decide el siguiente
   // enlace no probado y lo asigna a su estado → la prop stream cambia y el
   // efecto principal re-inicia la reproducción sin salir del player.
@@ -177,6 +192,11 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
     episodesRef.current = episodes
     onPlayEpisodeRef.current = onPlayEpisode
     onLoadSeasonRef.current = onLoadSeason
+    channelsRef.current = channels
+    nextEpisodeRef.current = nextEpisode
+    onPlayNextRef.current = onPlayNext
+    onEndedRef.current = onEnded
+    onCloseRef.current = onClose
     // Si la prop episodes sigue correspondiendo a la temporada en pantalla,
     // sincroniza la vista del panel (watched marks, lista reordenada…).
     if (panelEpsRef.current.season === (meta?.season ?? 0)) {
@@ -305,7 +325,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
         break
       }
       case 'channels': {
-        const chs = playArgs?.channels?.length ? playArgs.channels : channels
+        const chs = playArgs?.channels?.length ? playArgs.channels : channelsRef.current
         if (!chs?.length) break
         mpvOscMenu({
           title: 'Canales', action: 'zapto',
@@ -314,26 +334,27 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
         break
       }
       case 'zapto': {
-        const chs = playArgs?.channels?.length ? playArgs.channels : channels
+        const chs = playArgs?.channels?.length ? playArgs.channels : channelsRef.current
         const ch = chs?.[idx]
-        if (ch && onZapChannel) onZapChannel({ index: idx, name: ch.name || ch.title || '' })
+        if (ch && onZapRef.current) onZapRef.current({ index: idx, name: ch.name || ch.title || '' })
         break
       }
       case 'episodes': {
-        if (!episodes?.length) break
+        const eps = episodesRef.current
+        if (!eps?.length) break
         mpvOscMenu({
           title: 'Episodios', action: 'eppick',
-          items: episodes.map(e => e.name || `Episodio ${e.episode}`),
+          items: eps.map(e => e.name || `Episodio ${e.episode}`),
         })
         break
       }
       case 'eppick': {
-        const ep = episodes?.[idx]
-        if (ep && onPlayEpisode) onPlayEpisode(ep)
+        const ep = episodesRef.current?.[idx]
+        if (ep && onPlayEpisodeRef.current) onPlayEpisodeRef.current(ep)
         break
       }
       case 'next-ep':
-        onPlayNext?.()
+        onPlayNextRef.current?.()
         break
       case 'cast':
         // El menú Cast es DOM — mpv cubre la ventana: se cierra la sesión
@@ -646,7 +667,14 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
           setResolvingEmbed(false)
           setError(e?.message || 'No se pudo abrir el embed')
         })
-        return () => { embedCancelled = true; setPlayerOpen(false) }
+        return () => {
+          embedCancelled = true
+          setPlayerOpen(false)
+          // La BrowserWindow del embed queda huérfana reproduciendo si el
+          // desmontaje ocurre con ella abierta — cerrarla igual que el path
+          // Android (stopPlayback → embed.closeAll).
+          window.octostream?.embed?.closeAll?.()?.catch?.(() => {})
+        }
       }
 
       // Web sin app: el iframe del proveedor (no es player interno — es la
@@ -720,6 +748,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
             console.warn('[Player] torrent sin peers durante 75s — abortando')
             setLoadingText('Sin fuentes (0 peers) — cerrando…')
             setTimeout(() => {
+              if (cancelled) return
               stopTorrentEngine()
               stopPlayback().catch(() => {})
               setPlayerOpen(false)
@@ -738,7 +767,12 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
         fileIndex: stream.torrentFileIndex ?? undefined,
         title: title || '',
       })
-      if (cancelled) return null
+      if (cancelled) {
+        // El motor ya arrancó durante el await y el cleanup del efecto ya
+        // corrió — pararlo aquí o sigue descargando huérfano.
+        try { TorrentEngine.stop?.() } catch { /* noop */ }
+        return null
+      }
       torrentActiveRef.current = true
       return res
     }
@@ -990,10 +1024,14 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
         const isNowPlaying = state.state === 'playing' ? true
           : state.state === 'paused' ? false
             : playingRef.current
+        // currentMetaRef: onPlayNext adelanta `meta` al episodio siguiente
+        // antes de que termine el actual — el party sync debe reportar lo
+        // que suena, no lo que viene.
+        const pm = currentMetaRef.current || meta
         const payload = {
           command: 'state',
-          mediaKey: meta?.imdbId || meta?.id || title || '',
-          title: title || meta?.name || '',
+          mediaKey: pm?.imdbId || pm?.id || title || '',
+          title: title || pm?.name || '',
           position,
           playing: isNowPlaying,
           sentAt: now,
@@ -1134,8 +1172,8 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
           // siguiente sea otro stream (start() re-inicia el motor si toca).
           stopTorrentEngine()
           console.log('[Player] Playback ended, calling onEnded')
-          if (onEnded) onEnded()
-          else if (!closedRef.current) { closedRef.current = true; onClose?.() }
+          if (onEndedRef.current) onEndedRef.current()
+          else if (!closedRef.current) { closedRef.current = true; onCloseRef.current?.() }
         } else if (state.state === 'closed') {
           // Guard against duplicate 'closed' events: the native player sends
           // 'closed' when the user presses Back, and the cleanup also calls
@@ -1169,7 +1207,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
             // sin esperar al desmontaje del componente.
             stopTorrentEngine()
             console.log('[Player] calling onClose from closed event')
-            onClose?.()
+            onCloseRef.current?.()
           }
         } else if (state.state === 'osc') {
           // Acciones del OSC embebido (estilo controles Android).
@@ -1190,7 +1228,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
             canZap: !!(playArgs.channels?.length > 1),
             hasImdb: !!playArgs.imdbId,
             hasEps: !!(playArgs.episodes?.length > 1),
-            hasNext: !!nextEpisode,
+            hasNext: !!nextEpisodeRef.current,
           })
         } else if (state.state === 'position' && meta) {
           // Position update - save progress
@@ -1236,6 +1274,10 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
         startNative()
       }
       await launchPlayback()
+      // Si el cancel llegó durante playRelay/startNative, no armar el
+      // watchdog ni exoCleanupRef — el cleanup del efecto ya corrió y el
+      // intervalo quedaría sondeando isPlayerActive() para siempre.
+      if (cancelled) return
 
       // Watchdog: si el player nativo muere sin emitir 'closed' (excepción en
       // el hilo de UI, crash del Activity…), el WebView queda oculto para
@@ -1494,7 +1536,9 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
 
   const openInExternal = async (player) => {
     if (!stream) return
-    const safeStreamUrl = sanitizeUrl(stream.url)
+    // sanitizeHttpUrl (no sanitizeUrl): los players externos solo entienden
+    // http(s) — un data:/magnet: llegaba igualmente a window.open abajo.
+    const safeStreamUrl = sanitizeHttpUrl(stream.url)
     if (!safeStreamUrl) {
       setError('URL del stream no válida')
       return
@@ -1503,7 +1547,11 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
     // principal lanza el binario real.
     if (window.octostream?.isElectron && window.octostream?.openExternalPlayer) {
       if (player === 'system') {
-        window.open(safeStreamUrl, '_blank', 'noopener,noreferrer')
+        // sanitizeUrl permite data:/blob: — window.open sobre data:text/html
+        // abre HTML arbitrario en una ventana de la app (phishing).
+        const httpUrl = sanitizeHttpUrl(stream.url)
+        if (!httpUrl) { setError('URL del stream no válida'); return }
+        window.open(httpUrl, '_blank', 'noopener,noreferrer')
         return
       }
       try {
@@ -1887,7 +1935,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
         </div>
       )}
 
-      {webEmbed && isEmbed && (
+      {webEmbed && isEmbed && sanitizeHttpUrl(stream.url) && (
         <iframe
           src={sanitizeHttpUrl(stream.url)}
           className="w-full h-full"
@@ -1959,6 +2007,10 @@ export default function VideoPlayer(props) {
   // sin el ref el efecto de resolución se re-lanzaba en cada re-render.
   const onCloseRef = useRef(onClose)
   onCloseRef.current = onClose
+  // title cambia cuando selectedEpisode llega (Details) — en deps re-lanzaba
+  // la cadena resolver→relay de hasta 15s en plena reproducción. Por ref.
+  const titleRef = useRef(title)
+  titleRef.current = title
 
   useEffect(() => {
     if (!canResolve) return undefined
@@ -2008,7 +2060,7 @@ export default function VideoPlayer(props) {
       // 2) Relay de origen — el m3u8 solo se sirve al documento del embed
       // (TLS/cookies del navegador). Solo con media URL ya resuelta.
       if (res?.status === 'resolved' && res.url) try {
-        const r = await playRelay(res.url, res.referer || referer || url, title || '', mode === 'live' ? 'live' : 'vod')
+        const r = await playRelay(res.url, res.referer || referer || url, titleRef.current || '', mode === 'live' ? 'live' : 'vod')
         if (cancelled) {
           if (r?.id) window.octostream?.embed?.relayStop?.({ id: r.id })?.catch?.(() => {})
           return
@@ -2058,7 +2110,7 @@ export default function VideoPlayer(props) {
         relayIdRef.current = null
       }
     }
-  }, [stream, canResolve, needsExtract, mode, title])
+  }, [stream, canResolve, needsExtract, mode])
 
   if (canResolve && resolving && !resolvedStream) {
     return (

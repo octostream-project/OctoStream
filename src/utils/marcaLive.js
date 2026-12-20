@@ -148,8 +148,12 @@ async function scrapeLeague(slug, signal) {
 
   // ¿Hay partidos hoy sin resultado? Entonces el marcador puede cambiar en
   // minutos — caché corta; fuera de jornada, la página no cambia en horas.
-  const now = new Date()
-  const today = `${String(now.getDate()).padStart(2, '0')}/${String(now.getMonth() + 1).padStart(2, '0')}`
+  // Marca publica fechas en hora España: en zonas UTC- el día local corre
+  // uno atrás/adelante y la caché corta nunca se activaba (o se activaba
+  // un día antes/después).
+  const today = new Intl.DateTimeFormat('es-ES', {
+    timeZone: 'Europe/Madrid', day: '2-digit', month: '2-digit',
+  }).format(new Date())
   const openMatch = jornadas.some(j => j.matches.some(m => !m.result && m.date === today))
   return { jornadas, ttl: openMatch ? CACHE_TTL_LIVE : CACHE_TTL }
 }

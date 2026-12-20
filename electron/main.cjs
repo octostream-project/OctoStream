@@ -1176,13 +1176,29 @@ function startProxyServer() {
         res.end('Invalid or forbidden url')
         return
       }
-      Embed.handleRelayRequest(parsed, res)
+      // Anti-SSRF por DNS rebinding: ses.fetch es Chromium (sin safeLookup),
+      // así que resolvemos en Node y rechazamos IPs privadas antes de
+      // delegar. TOCTOU residual: la resolución de Chromium puede diferir.
+      dns.promises.lookup(new URL(relayTarget).hostname, { all: true }).then((addrs) => {
+        const bad = addrs.some(a => /^127\.|0\.0\.0\.0|::1|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|f[cd]|fe80:/i.test(a.address))
+        if (bad) { res.writeHead(403); res.end('Blocked private IP'); return }
+        Embed.handleRelayRequest(parsed, res)
+      }).catch(() => { res.writeHead(403); res.end('DNS lookup failed') })
       return
     }
 
     if (req.url.startsWith('/raw/')) {
       // Raw proxy: everything after /raw/ is the target URL (preserves query params)
-      const targetUrl = req.url.substring(5) // strip '/raw/'
+      let targetUrl = req.url.substring(5) // strip '/raw/'
+      // El token de auth puede venir embebido como ?token= dentro de la URL
+      // destino y viajaba íntegro al host remoto. Quitarlo SOLO cuando es
+      // nuestro token — un token= legítimo del CDN firmado se conserva.
+      if (targetUrl.includes(PROXY_TOKEN)) {
+        try {
+          const u = new URL(targetUrl)
+          if (u.searchParams.get('token') === PROXY_TOKEN) { u.searchParams.delete('token'); targetUrl = u.href }
+        } catch {}
+      }
       if (!targetUrl || !/^https?:\/\//.test(targetUrl)) {
         res.writeHead(400)
         res.end('Invalid url')
@@ -1720,7 +1736,14 @@ ipcMain.handle('update:open', (_e, arg) => {
 ipcMain.handle('update:download', async (e, arg) => {
   const url = typeof arg === 'string' ? arg : arg?.url
   const expectedSha = (typeof arg === 'object' && arg?.sha256) ? String(arg.sha256).toLowerCase() : ''
-  if (!url || !/^https:\/\/github\.com\//i.test(url)) return { ok: false, error: 'url no permitida' }
+  // Restringir al repo del proyecto: "https://github.com/" a secas admitía
+  // assets de CUALQUIER release público → binario arbitrario descargado.
+  if (!url || !/^https:\/\/github\.com\/octostream-project\/OctoStream\//i.test(url)) {
+    return { ok: false, error: 'url no permitida' }
+  }
+  // sha256 OBLIGATORIO: sin verificación de integridad, un renderer
+  // comprometido podía descargar y ejecutar un binario manipulado.
+  if (!expectedSha) return { ok: false, error: 'sha256 requerido' }
   try {
     const name = path.basename(new URL(url).pathname) || 'octostream-update.bin'
     // Linux AppImage: descargar junto al binario actual (mismo fs → rename).
@@ -1753,12 +1776,10 @@ ipcMain.handle('update:download', async (e, arg) => {
     await new Promise((res, rej) => { file.end(res); file.on('error', rej) })
     // Integridad: el manifest publica sha256 por asset — sin match no
     // instalar nada (auto-update ejecuta el binario descargado).
-    if (expectedSha) {
-      const got = crypto.createHash('sha256').update(fs.readFileSync(dest)).digest('hex')
-      if (got !== expectedSha) {
-        try { fs.unlinkSync(dest) } catch {}
-        return { ok: false, error: 'sha256 mismatch: descarga corrupta o manipulada' }
-      }
+    const got = crypto.createHash('sha256').update(fs.readFileSync(dest)).digest('hex')
+    if (got !== expectedSha) {
+      try { fs.unlinkSync(dest) } catch {}
+      return { ok: false, error: 'sha256 mismatch: descarga corrupta o manipulada' }
     }
     return { ok: true, path: dest, size: done }
   } catch (err) {
@@ -1865,7 +1886,10 @@ function createWindow() {
 
   win.webContents.setWindowOpenHandler(({ url }) => {
     const parsed = (() => { try { return new URL(url) } catch { return null } })()
-    const allowed = ['http:', 'https:', 'vlc:', 'mpv:', 'magnet:']
+    // Solo http(s): vlc:/mpv:/magnet: dejaban que cualquier contenido lanzara
+    // handlers externos del SO con URLs arbitrarias (superficie de ataque
+    // histórica de esos protocol handlers).
+    const allowed = ['http:', 'https:']
     if (parsed && allowed.includes(parsed.protocol)) {
       shell.openExternal(url).catch(() => {})
     }
@@ -1875,7 +1899,12 @@ function createWindow() {
   win.webContents.on('will-navigate', (event, url) => {
     // El build empaquetado carga http://127.0.0.1:PROXY_PORT/app/ — sin
     // permitirlo las recargas/navegación same-origin quedan bloqueadas.
-    if (url.startsWith('http://localhost:5173') || url.startsWith('file://')
+    // file:// solo dentro del propio directorio de la app — un file://
+    // libre permitía navegar la ventana a C:/… o /etc/… con el preload
+    // completo cargado en contexto.
+    const appFilePrefix = 'file://' + app.getAppPath().replace(/\\/g, '/')
+    if (url.startsWith('http://localhost:5173')
+        || (url.startsWith('file://') && url.startsWith(appFilePrefix))
         || url.startsWith(`http://127.0.0.1:${PROXY_PORT}`)) return
     event.preventDefault()
   })
@@ -2001,6 +2030,9 @@ function createWindow() {
 
 app.on('activate', () => {
   if (BrowserWindow.getAllWindows().length === 0) {
+    // macOS: la app sigue viva tras window-all-closed pero el proxy se cerró —
+    // sin reiniciarlo la ventana recreada carga contra un servidor muerto.
+    if (!proxyServer) startProxyServer()
     createWindow()
   }
 })

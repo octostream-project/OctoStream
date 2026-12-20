@@ -84,12 +84,17 @@ export const useStore = create((set, get) => ({
     const current = get().profiles.find(p => p.id === get().activeProfileId)
     if (!(await canLeaveProfile(current, pin))) throw new Error('PIN incorrecto.')
     setActiveProfileId(id)
+    // Guards de forma: una versión antigua pudo persistir otro esquema y
+    // getJsonSync no valida — un watchHistory objeto rompería
+    // updateProgress (findIndex) en runtime.
+    const arr = (k) => { const v = getJsonSync(profileDataKey(k, id), []); return Array.isArray(v) ? v : [] }
+    const obj = (k) => { const v = getJsonSync(profileDataKey(k, id), {}); return v && typeof v === 'object' && !Array.isArray(v) ? v : {} }
     set({
       activeProfileId: id,
-      favorites: getJsonSync(profileDataKey(PERSISTED_KEYS.favorites, id), []),
-      watchlist: getJsonSync(profileDataKey(PERSISTED_KEYS.watchlist, id), []),
-      watchHistory: getJsonSync(profileDataKey(PERSISTED_KEYS.watchHistory, id), []),
-      watchedEpisodes: getJsonSync(profileDataKey(PERSISTED_KEYS.watchedEpisodes, id), {}),
+      favorites: arr(PERSISTED_KEYS.favorites),
+      watchlist: arr(PERSISTED_KEYS.watchlist),
+      watchHistory: arr(PERSISTED_KEYS.watchHistory),
+      watchedEpisodes: obj(PERSISTED_KEYS.watchedEpisodes),
       youtubeSearchHistory: [],
       youtubeLiveSearchHistory: [],
       _ytHistoryHydrated: false,
@@ -133,6 +138,24 @@ export const useStore = create((set, get) => ({
       _ytHistoryHydrated: true,
       youtubeSearchHistory: loadPersisted(PERSISTED_KEYS.youtubeSearchHistory, []),
       youtubeLiveSearchHistory: loadPersisted(PERSISTED_KEYS.youtubeLiveSearchHistory, []),
+    })
+  },
+
+  // Tras importSettings()/un sync externo, localStorage ya tiene los datos
+  // nuevos pero el store sigue con los viejos en memoria (sin esto había
+  // que reiniciar la app para ver la restauración). Misma forma que
+  // switchProfile: arrays validados, watchedEpisodes objeto.
+  reloadPersisted: () => {
+    const id = get().activeProfileId
+    const arr = (k) => { const v = getJsonSync(profileDataKey(k, id), []); return Array.isArray(v) ? v : [] }
+    const obj = (k) => { const v = getJsonSync(profileDataKey(k, id), {}); return v && typeof v === 'object' && !Array.isArray(v) ? v : {} }
+    set({
+      profiles: getProfiles(),
+      favorites: arr(PERSISTED_KEYS.favorites),
+      watchlist: arr(PERSISTED_KEYS.watchlist),
+      watchHistory: arr(PERSISTED_KEYS.watchHistory),
+      watchedEpisodes: obj(PERSISTED_KEYS.watchedEpisodes),
+      _ytHistoryHydrated: false,
     })
   },
 
@@ -195,7 +218,9 @@ export const useStore = create((set, get) => ({
   setActiveCatalog: (catalog) => set({ activeCatalog: catalog }),
 
   setSearchQuery: (query) => set({ searchQuery: query }),
-  clearSearch: () => set({ searchQuery: '', searchResults: [], loading: false }),
+  // ++searchGeneration: sin él, una búsqueda en vuelo repoblaba los
+  // resultados que el usuario acababa de limpiar al resolver.
+  clearSearch: () => { searchGeneration++; set({ searchQuery: '', searchResults: [], loading: false }) },
 
   search: async (query, signal) => {
     const gen = ++searchGeneration
@@ -220,11 +245,14 @@ export const useStore = create((set, get) => ({
       }
       // Si la query era una categoría, sus resultados van primero (el usuario
       // pidió el género, no un título que se llame igual); dedup por id.
+      // Dedupe por type:id — movie y tv comparten el espacio numérico de
+      // ids TMDB; una peli y una serie con el mismo id colapsaban en una.
       const seen = new Set()
       const merged = []
       for (const item of [...categoryResults, ...tmdbResults]) {
-        if (seen.has(item.id)) continue
-        seen.add(item.id)
+        const key = `${item.type}:${item.id}`
+        if (seen.has(key)) continue
+        seen.add(key)
         merged.push(item)
       }
       set({ searchResults: [...merged, ...searchLocalChannels(query)], loading: false })

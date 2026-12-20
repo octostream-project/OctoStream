@@ -634,7 +634,11 @@ export async function openMiracast() {
  * Devuelve { sent, device } — sent=false si no se encontró ninguna TV.
  */
 export async function openDlna(url, title) {
-  if (!url) return { sent: false }
+  // La URL va por SOAP/AVTransport a una TV de la LAN — solo http(s), un
+  // data:/file: podía llegar a la tele o a un dispositivo ajeno.
+  const safe = sanitizeHttpUrl(url)
+  if (!safe) return { sent: false }
+  url = safe
   // Electron: SSDP + AVTransport en electron/dlna.cjs — misma superficie.
   if (isElectron()) {
     try {

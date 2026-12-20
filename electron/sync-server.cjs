@@ -151,7 +151,10 @@ class SyncServer {
           deviceId: this.deviceId, alias: this.deviceAlias, secret: this.deviceSecret,
         },
         paired: Object.fromEntries(this.pairedDevices),
-        allowedIps: [...this.allowedIps],
+        // allowedIps NO se persiste: una IP aprobada ad-hoc quedaba en la
+        // whitelist para siempre y tras reasignación DHCP daba auth completa
+        // a otro dispositivo. La aprobación por IP muere con la sesión; los
+        // dispositivos emparejados usan token y sí sobreviven.
         deniedIps: [...this.deniedIps],
         deniedDevices: [...this.deniedDevices],
       }))

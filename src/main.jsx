@@ -3,17 +3,17 @@ import { applyUiScale } from './utils/uiScale.js'
 import React from 'react'
 import ReactDOM from 'react-dom/client'
 import { HashRouter } from 'react-router-dom'
-import App from './App.jsx'
 import './index.css'
 import { initStorageMirror } from './utils/storage.js'
 
 applyUiScale()
 
-// Hidratar el espejo IndexedDB antes del render: favoritos/historial solo
-// en IDB (localStorage borrado o cuota llena) se restauran/sirven en
-// memoria. ~5-15ms — sin la espera, una lectura temprana podría
-// "no encontrar" un favorito y sobrescribirlo vacío.
-initStorageMirror().finally(() => {
+// Hidratar el espejo IndexedDB ANTES de evaluar App.jsx: useStore se crea
+// en tiempo de módulo y lee favoritos/historial con getItemSync — con el
+// import estático, el store nacía antes de la hidratación y una escritura
+// temprana pisaba con [] datos que solo vivían en IDB.
+initStorageMirror().finally(async () => {
+  const { default: App } = await import('./App.jsx')
   ReactDOM.createRoot(document.getElementById('root')).render(
     <React.StrictMode>
       <HashRouter>

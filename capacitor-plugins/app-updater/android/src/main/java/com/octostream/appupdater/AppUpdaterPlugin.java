@@ -166,9 +166,12 @@ public class AppUpdaterPlugin extends Plugin {
             if (Build.VERSION.SDK_INT >= 28) {
                 PackageInfo pi = ctx.getPackageManager().getPackageInfo(
                         ctx.getPackageName(), PackageManager.GET_SIGNING_CERTIFICATES);
-                Signature[] signers = pi.signingInfo.hasMultipleSigners()
-                        ? pi.signingInfo.getApkContentsSigners()
-                        : pi.signingInfo.getSigningCertificateHistory();
+                // getApkContentsSigners() = firmantes actuales del APK.
+                // getSigningCertificateHistory()[0] devuelve el cert MÁS
+                // ANTIGUO de la línea de firma — tras una rotación de clave
+                // (Google Play App Signing / lineage) comparaba contra el
+                // certificado viejo, no contra el actual.
+                Signature[] signers = pi.signingInfo.getApkContentsSigners();
                 if (signers == null || signers.length == 0) {
                     call.reject("no signing info");
                     return;

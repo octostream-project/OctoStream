@@ -95,6 +95,9 @@ function loadTokens() {
   try { return JSON.parse(getItemSync(TOKENS_KEY) || '{}') } catch { return {} }
 }
 function saveToken(deviceId, info) {
+  // Sin deviceId el token se guardaba bajo la clave "undefined" — reusable
+  // por cualquier dispositivo que respondiera sin identidad.
+  if (!deviceId) return
   try {
     const t = loadTokens()
     t[deviceId] = { token: info.token, alias: info.alias || '', fingerprint: info.fingerprint || '' }
