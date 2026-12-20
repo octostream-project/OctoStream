@@ -96,7 +96,9 @@ export const mirandogratis = {
       : /<strong>Audio<\/strong>[\s:<>\w/]{0,40}Subtitulado/i.test(html) ? 'VOSE' : ''
     const streams = []
     const seen = new Set()
-    for (const blockM of findMultipleMatches(compact, 'id="op([\\s\\S]*?)(?=id="op|$)')) {
+    // id="op\d+" exacto — el prefijo op casaba id="options"/"open-*" y
+    // tragaba iframes ajenos (trailer de YouTube, ads) como streams.
+    for (const blockM of findMultipleMatches(compact, 'id="op\\d+"([\\s\\S]*?)(?=id="op\\d+"|$)')) {
       for (const srcM of findMultipleMatches(blockM[1], '<iframe[^>]*src="([^"]+)"')) {
         // Normalizar '//' protocol-relative y '/path' antes del check http.
         const raw = srcM[1]

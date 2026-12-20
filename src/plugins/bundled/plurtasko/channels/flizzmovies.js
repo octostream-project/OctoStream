@@ -67,7 +67,11 @@ export const flizzmovies = {
     const poster = findSingleMatch(html, '<img[^>]*data-src="([^"]*image\\.tmdb[^"]*)"')
                    || findSingleMatch(html, '<img[^>]*src="([^"]*image\\.tmdb[^"]*)"')
     const description = findSingleMatch(html, '<p[^>]*>(.*?)</p>') || ''
-    const year = findSingleMatch(html, '(\\d{4})')
+    // El primer \d{4} del documento puede ser de un menú/script — preferir
+    // un campo de año marcado y acotar a rangos plausibles tras el h1.
+    const h1 = html.search(/<h1/i)
+    const year = findSingleMatch(html, 'class="[^"]*(?:year|fecha|date)[^"]*"[^>]*>\\s*(1[89]\\d{2}|20\\d{2})')
+      || findSingleMatch(h1 >= 0 ? html.slice(h1, h1 + 3000) : html, '(1[89]\\d{2}|20\\d{2})')
 
     return {
       id,

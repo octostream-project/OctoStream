@@ -152,6 +152,10 @@ export const pelisgratishd = {
         }
       } catch { /* api caída */ }
     } else {
+      // Ficha de serie sin #s-e: los iframes/vidurl son del player
+      // precargado (episodio ambiguo) — fallar para que la ruta por meta
+      // resuelva la SxE pedida.
+      if (/\/(serie|anime)\//i.test(raw)) return []
       const html = await fetchHtml(raw, signal)
       if (!html) return []
       // Iterate ALL iframe/data-src embeds (before: only the first — when the

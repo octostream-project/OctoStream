@@ -94,8 +94,9 @@ export const jkanime = {
       || ''
 
     // Mismo criterio que el search: -ova/-film/-final cuentan como movie
-    // (meta los tipaba ANIME e intentaba listar episodios).
-    const isMovie = /\b(pelicula|movie|film|ova|final)\b/i.test(url)
+    // (meta los tipaba ANIME e intentaba listar episodios). Anclado a
+    // sufijo — '\bfinal\b' casaba "final-fantasy" y lo marcaba movie.
+    const isMovie = /-(pelicula|movie|film|ova|final)\/?$/i.test(url)
     const meta = {
       id,
       type: isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.ANIME,
@@ -228,7 +229,7 @@ export const jkanime = {
     return episodes.length ? episodes : fallbackEps()
   },
 
-  async getStreams({ id , signal }) {
+  async getStreams({ id, season, episode, signal }) {
     let url = id.replace(/^jkanime:/, '')
     let html = await fetchHtml(url, signal)
     if (!html) return []
@@ -237,11 +238,15 @@ export const jkanime = {
     // JKAnime usa /<slug>/ para anime y /<slug>/<num>/ para episodios.
     if (/\/$/.test(url) && !url.match(/\/\d+\/?$/)) {
       const eps = await this._getEpisodes(url, html, signal)
-      if (eps.length > 0 && eps[0].url) {
-        url = eps[0].url
-        html = await fetchHtml(url, signal)
-        if (!html) return []
-      }
+      const wanted = episode != null
+        ? eps.find(e => Number(e.episode) === Number(episode)
+            && (season == null || Number(e.season || 1) === Number(season)))
+          || eps.find(e => Number(e.episode) === Number(episode))
+        : eps[0]
+      if (!wanted?.url) return []
+      url = wanted.url
+      html = await fetchHtml(url, signal)
+      if (!html) return []
     }
 
     const streams = []
@@ -390,13 +395,15 @@ export const jkanime = {
       // sueltos en los títulos — solo quitar comillas y decodificar.
       title = decodeEntities(title.replace(/"/g, '').trim())
       const fullUrl = absoluteUrl(itemUrl, HOST)
-      const isMovie = /\b(pelicula|movie|film|ova|final)\b/i.test(fullUrl) || /\b(Película|Movie|OVA|Final)\b/i.test(title)
+      // Sufijo anclado — '\bfinal\b' casaba títulos tipo "Final Fantasy".
+      const isMovie = /-(pelicula|movie|film|ova|final)\/?$/i.test(fullUrl)
+        || /(Película|Movie|OVA|Final)\s*$/i.test(title)
 
       if (type === CONTENT_TYPES.MOVIE && !isMovie) continue
       if (type === CONTENT_TYPES.ANIME && isMovie) continue
-      // Todo el contenido episódico es ANIME — una búsqueda SERIES se
-      // llevaba items tipados ANIME por la puerta de atrás.
-      if (type === CONTENT_TYPES.SERIES) continue
+      // Todo el contenido episódico es ANIME — una búsqueda SERIES/DORAMA
+      // se llevaba items tipados ANIME por la puerta de atrás.
+      if (type === CONTENT_TYPES.SERIES || type === CONTENT_TYPES.DORAMA) continue
 
       items.push({
         id: `jkanime:${fullUrl}`,

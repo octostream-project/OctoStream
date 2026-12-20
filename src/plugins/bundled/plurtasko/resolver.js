@@ -12,74 +12,10 @@ import { extractPageMeta } from './meta.js'
 const MAX_PAGE_META = 80
 const recentPageMetas = [] // ring buffer: { url, meta, ts }
 
-// URL apta para fetch interno: solo http(s) a hosts públicos. Las páginas
-// hostiles controlan los redirects JS que seguimos (location.href=...) —
-// sin esto un embed podía redirigir a 127.0.0.1:PORT (el propio proxy
-// Aether), a la LAN (sync :8765) o a link-local → SSRF desde el WebView.
-export function isFetchableUrl(u) {
-  try {
-    const p = new URL(u)
-    if (p.protocol !== 'http:' && p.protocol !== 'https:') return false
-    let h = p.hostname.toLowerCase().replace(/\.$/, '') // 'localhost.' FQDN
-    if (h.startsWith('[') && h.endsWith(']')) h = h.slice(1, -1)
-    if (h === 'localhost' || h === '::1' || h === '::' || h.endsWith('.localhost')
-      || h.endsWith('.internal') || h.endsWith('.local') || h.endsWith('.lan') || h.endsWith('.home')
-      // DNS wildcard→loopback conocidos (nip.io, sslip.io, lvh.me…)
-      || h.endsWith('.nip.io') || h.endsWith('.sslip.io') || h === 'lvh.me'
-      || h.endsWith('.lvh.me') || h === 'localtest.me' || h.endsWith('.localtest.me')) return false
-    if (h.includes(':')) {
-      // Solo dentro del ramal IPv6 — fc2.com/fdx… son dominios públicos.
-      if (/^fc|^fd/.test(h)) return false // IPv6 ULA
-      if (/^fe[89a-f]/.test(h)) return false // fe80::/10 link-local + fec0::/10 site-local
-      // 6to4: el v4 va embebido en los hextetos 2-3 (2002:7f00:1:: = 127.0.0.1)
-      // Teredo 2001::/32 codifica el v4 XOReado — se rechaza el prefijo entero.
-      if (/^2001:0{0,3}:/.test(h)) return false
-      const sixToFour = h.match(/^2002:([0-9a-f]{1,4}):([0-9a-f]{1,4})/)
-      const mapped = h.match(/(^|:)ffff:([0-9a-f]{1,4}):?([0-9a-f]{0,4})$/)
-      // NAT64 64:ff9b::/96 — el v4 va en el último hexteto par
-      // (64:ff9b::7f00:1 = 127.0.0.1); también la forma dotted.
-      const nat64 = h.match(/^64:ff9b::([0-9a-f]{1,4}):([0-9a-f]{1,4})$/)
-      // ::/96 IPv4-compatible (obsoleto pero parseable: ::7f00:1)
-      const v4compat = h.match(/^::([0-9a-f]{1,4}):([0-9a-f]{1,4})$/)
-      let dec = null
-      if (sixToFour) {
-        dec = [...sixToFour[1].padStart(4, '0'), ...sixToFour[2].padStart(4, '0')]
-          .join('').match(/.{2}/g).map(x => parseInt(x, 16))
-      } else if (nat64) {
-        const hex = (nat64[1].padStart(4, '0') + nat64[2].padStart(4, '0'))
-        dec = [0, 2, 4, 6].map(i => parseInt(hex.slice(i, i + 2), 16))
-      } else if (v4compat) {
-        const hex = (v4compat[1].padStart(4, '0') + v4compat[2].padStart(4, '0'))
-        dec = [0, 2, 4, 6].map(i => parseInt(hex.slice(i, i + 2), 16))
-      } else if (mapped || h.includes('.')) {
-        // ::ffff:x o IPv4 dotted en la cola
-        const tail = h.split(':').pop()
-        if (tail && tail.includes('.')) dec = tail.split('.').map(Number)
-        else if (mapped) {
-          const hex = ((mapped[2] || '0').padStart(4, '0') + (mapped[3] || '0').padStart(4, '0'))
-          dec = [0, 2, 4, 6].map(i => parseInt(hex.slice(i, i + 2), 16))
-        }
-      }
-      if (dec?.length === 4 && dec.every(n => Number.isInteger(n) && n >= 0 && n <= 255)) {
-        const [a, b] = dec
-        if (a === 0 || a === 10 || a === 127 || (a === 169 && b === 254)
-          || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31)
-          || (a === 100 && b >= 64 && b <= 127) || (a === 198 && (b === 18 || b === 19))
-          || a >= 224) return false
-      }
-      return true // IPv6 pública — no v4 checks aplicables
-    }
-    const v4 = h.split('.')
-    if (v4.length === 4 && v4.every(o => /^\d+$/.test(o))) {
-      const [a, b] = v4.map(Number)
-      if (a === 0 || a === 10 || a === 127 || a === 169 && b === 254
-        || a === 192 && b === 168 || a === 172 && b >= 16 && b <= 31
-        || a === 100 && b >= 64 && b <= 127 || a === 198 && (b === 18 || b === 19)
-        || a === 192 && b === 0 || a >= 224) return false
-    }
-    return true
-  } catch { return false }
-}
+// Guarda SSRF compartida (http.js también gatea fetchHtml/postHtml) —
+// vive en netguard.js para evitar el ciclo http↔resolver.
+import { isFetchableUrl } from './netguard.js'
+export { isFetchableUrl }
 
 // Signals derivados (timeoutSignal) → signal raíz del caller: las metas se
 // etiquetan con la raíz para que resolveEmbedWithMeta las encuentre con
@@ -401,7 +337,7 @@ function scrapeSources(html) {
     /file\s*:\s*["']([^"']+\.(?:m3u8|mp4|mkv)[^"']*)["']/gi,
     /source\s+src=["']([^"']+)/gi,
     /<source[^>]+src=["']([^"']+)/gi,
-    /["']?file["']?\s*[:=]\s*["']([^"']+\.(?:m3u8|mp4)[^"']*)["']/gi,
+    /\bfile["']?\s*[:=]\s*["']([^"']+\.(?:m3u8|mp4)[^"']*)["']/gi,
   ]
   for (const p of patterns) {
     const matches = reAll(html, p.source, p.flags)
@@ -2689,12 +2625,15 @@ export async function resolveEmbed69All(url, signal, depth = 0) {
   }
 
   const resolved = []
+  const seenUrl = new Set()
   for (const file of dataLink) {
     if (!file.sortedEmbeds) continue
     for (const embed of file.sortedEmbeds) {
       if (embed.link && typeof embed.link === 'string') {
         const decrypted = await decryptAES(embed.link)
-        if (decrypted) {
+        // Duplicados entre sortedEmbeds salían como servers distintos.
+        if (decrypted && !seenUrl.has(decrypted)) {
+          seenUrl.add(decrypted)
           resolved.push({ server: embed.servername, url: decrypted, lang: file.video_language })
         }
       }
@@ -2820,7 +2759,7 @@ export async function resolveEmbed(url, depth = 0, signal) {
   if (/^https?:/i.test(url) && !isFetchableUrl(url)) return ''
   // Already direct
   if (/\.(?:m3u8|mp4|mkv)(\?|$)/i.test(url)) return url
-  if (/magnet:/.test(url)) return url
+  if (/^magnet:/i.test(url)) return url
   if (/videoplayback/.test(url)) return url
   // Prevent infinite recursion
   if (depth >= 3) return ''
@@ -2873,7 +2812,7 @@ export async function resolveEmbed(url, depth = 0, signal) {
         // If the result is still an embed URL, resolve recursively.
         // /get_video? (streamtape) ya es el stream final â€” sirve el vÃ­deo
         // con redirect 302; re-resolverlo lo fetchÃ©a como pÃ¡gina y muere.
-        if (findResolver(result) && !/\.(?:m3u8|mp4|mkv)(\?|$)/i.test(result) && !/magnet:/.test(result) && !/\/get_video\?/i.test(result)) {
+        if (findResolver(result) && !/\.(?:m3u8|mp4|mkv)(\?|$)/i.test(result) && !/^magnet:/i.test(result) && !/\/get_video\?/i.test(result)) {
           return await resolveEmbed(result, depth + 1, signal)
         }
         return result
@@ -2890,7 +2829,7 @@ export async function resolveEmbed(url, depth = 0, signal) {
     if (result && !/^https?:\/\//i.test(result) && !/^magnet:/i.test(result)) result = ''
     if (result && /^https?:/i.test(result) && !isFetchableUrl(result)) result = ''
     if (result) {
-      if (findResolver(result) && !/\.(?:m3u8|mp4|mkv)(\?|$)/i.test(result) && !/magnet:/.test(result) && !/\/get_video\?/i.test(result)) {
+      if (findResolver(result) && !/\.(?:m3u8|mp4|mkv)(\?|$)/i.test(result) && !/^magnet:/i.test(result) && !/\/get_video\?/i.test(result)) {
         return await resolveEmbed(result, depth + 1, signal)
       }
       return result
@@ -2968,7 +2907,7 @@ export async function probeM3u8Quality(m3u8Url, referer, signal) {
 export function isResolvable(url) {
   if (!url) return false
   if (/\.(?:m3u8|mp4|mkv)(\?|$)/i.test(url)) return true
-  if (/magnet:/.test(url)) return true
+  if (/^magnet:/i.test(url)) return true
   return findResolver(url) !== null
 }
 

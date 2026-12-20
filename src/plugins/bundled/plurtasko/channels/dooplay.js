@@ -68,14 +68,14 @@ export function makeDooplayChannel({ id, name, host, defaultLang = 'ESP', paths 
     const title = decodeEntities(
       findSingleMatch(block, "<h3[^>]*>([\\s\\S]*?)</h3>") || findSingleMatch(block, 'alt="([^"]*)"')
     ).replace(/<[^>]*>/g, '').trim()
-    const poster = findSingleMatch(block, '<img[^>]*src="([^"]*)"')
+    const poster = findSingleMatch(block, '<img[^>]*(?:data-src|src)="([^"]*)"')
     const year = findSingleMatch(block, '<span[^>]*>(\\d{4})</span>') || (title.match(/\((\d{4})\)/) || [])[1] || ''
     return {
       id: `${id}:${itemUrl}`,
       type: isSeries ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE,
       name: title,
       title,
-      poster: poster || null,
+      poster: poster ? absoluteUrl(poster, HOST) : null,
       year: year ? parseInt(year, 10) : null,
       url: itemUrl,
       pluginId: 'plurtasko',

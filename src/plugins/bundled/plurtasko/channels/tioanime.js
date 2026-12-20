@@ -115,7 +115,7 @@ export const tioanime = {
     return episodes
   },
 
-  async getStreams({ id , signal }) {
+  async getStreams({ id, season, episode, signal }) {
     let url = id.replace(/^tioanime:/, '')
     let html = await fetchHtml(url, signal)
     if (!html) return []
@@ -124,11 +124,16 @@ export const tioanime = {
     // Obtener el primer episodio y usar esa URL.
     if (/\/anime\//.test(url) && !/var videos/.test(html)) {
       const eps = await this._getEpisodes(url, html, signal)
-      if (eps.length > 0 && eps[0].url) {
-        url = eps[0].url
-        html = await fetchHtml(url, signal)
-        if (!html) return []
-      }
+      // Resolver el episodio PEDIDO (antes siempre el 1º → SxE equivocado).
+      const wanted = episode != null
+        ? eps.find(e => Number(e.episode) === Number(episode)
+            && (season == null || Number(e.season || 1) === Number(season)))
+          || eps.find(e => Number(e.episode) === Number(episode))
+        : eps[0]
+      if (!wanted?.url) return []
+      url = wanted.url
+      html = await fetchHtml(url, signal)
+      if (!html) return []
     }
 
     const streams = []

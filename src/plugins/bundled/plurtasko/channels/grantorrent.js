@@ -177,7 +177,10 @@ export const grantorrent = {
   },
 
   async search({ query, type, signal }) {
-    const wantsSeries = type === CONTENT_TYPES.SERIES || type === CONTENT_TYPES.DORAMA || type === CONTENT_TYPES.ANIME
+    // GranTorrent no tiene anime/dorama — devolver series tipadas SERIES
+    // en una búsqueda ANIME era fuga de tipo (ruido en el feed).
+    if (type === CONTENT_TYPES.ANIME || type === CONTENT_TYPES.DORAMA) return []
+    const wantsSeries = type === CONTENT_TYPES.SERIES
     const path = `?s=${encodeURIComponent(query).replace(/%20/g, '+')}${wantsSeries ? '&filtro=series' : ''}`
     const { html, host } = await fetchHost(path, signal)
     if (!html) return []
@@ -218,7 +221,7 @@ function parseCards(html, host) {
     items.push({
       url: absoluteUrl(href, host),
       name: decodeEntities(title).trim(),
-      poster: img || null,
+      poster: img ? absoluteUrl(img, host) : null,
       quality: decodeEntities(quality || '').trim(),
     })
   }

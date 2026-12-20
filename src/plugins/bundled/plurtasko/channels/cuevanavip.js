@@ -78,7 +78,8 @@ async function resolveTrembed(trembedUrl, lang, signal) {
   const streams = []
   const seen = new Set()
   for (const m of findMultipleMatches(page2, 'data-src="([^"]+)"')) {
-    const src = m[1].replace(/&amp;/g, '&')
+    let src = m[1].replace(/&amp;/g, '&')
+    if (src.startsWith('//')) src = 'https:' + src // protocol-relative común en fiuxy2
     if (!/^https?:/i.test(src) || seen.has(src)) continue // 'javascript:…http' colaba
     seen.add(src)
     const hashLang = src.match(/#(?:lang|idioma)=(\w+)/i)?.[1]

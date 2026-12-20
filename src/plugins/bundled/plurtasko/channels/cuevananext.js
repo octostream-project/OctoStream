@@ -22,7 +22,7 @@ import { fetchHtml } from '../http.js'
 const LANG_MAP = { latino: 'Lat', spanish: 'Esp', english: 'ENG', japanese: 'Jap' }
 
 function nextDataOf(html) {
-  const m = html?.match(/<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/)
+  const m = html?.match(/<script[^>]*id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/)
   if (!m) return null
   try { return JSON.parse(m[1]).props?.pageProps || null } catch { return null }
 }

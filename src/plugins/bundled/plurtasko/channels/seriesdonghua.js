@@ -88,8 +88,12 @@ export const seriesdonghua = {
     const episodes = []
     const seen = new Set()
     const epBlock = findSingleMatch(html, 'episodes-list-mode" id="episodes-grid"([\\s\\S]*?)</section>') || html
+    // Fallback a todo el documento: los <article data-ep> de relacionados
+    // también casaban — acotar por la slug de la ficha en ese caso.
+    const ownSlug = (url.match(/\/(serie|anime|donghua)s?\/([^/?#]+)/) || [])[2] || ''
     for (const m of findMultipleMatches(epBlock, '<article[^>]*data-ep="(\\d+)"[\\s\\S]*?<a href="([^"]+)"')) {
       const epUrl = absoluteUrl(m[2], HOST)
+      if (epBlock === html && ownSlug && !epUrl.includes(ownSlug)) continue
       if (seen.has(epUrl)) continue
       seen.add(epUrl)
       const epNum = parseInt(m[1], 10) || episodes.length + 1

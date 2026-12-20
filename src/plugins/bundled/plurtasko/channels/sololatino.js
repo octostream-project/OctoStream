@@ -92,7 +92,9 @@ async function playerUrlsFrom(html, referer, signal) {
   // episodio equivocado; la ruta correcta pasa por las páginas de episodio
   // del meta.
   const imdb = findSingleMatch(html, '/title/tt(\\d+)')
-  if (imdb && !/\/(serie|anime)\//.test(String(referer))) urls.add(`https://embed69.org/f/tt${imdb}`)
+  // Solo en fichas /pelicula/: las rutas /episodio/, /serie/ y /anime/
+  // resuelven /f/tt al embed del show o a otra SxE — stream equivocado.
+  if (imdb && /\/pelicula\//.test(String(referer))) urls.add(`https://embed69.org/f/tt${imdb}`)
   return [...urls]
 }
 

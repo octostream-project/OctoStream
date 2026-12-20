@@ -78,7 +78,10 @@ export const pelispedia = {
     }
 
     if (meta.type === CONTENT_TYPES.SERIES) {
-      meta.episodes = await this._getEpisodes(url, signal)
+      // Firma del contrato: (url, html, signal) — llamar (url, signal)
+      // metía el AbortSignal en el parámetro html y la request iba sin
+      // señal (inabortable).
+      meta.episodes = await this._getEpisodes(url, null, signal)
     }
     return meta
   },

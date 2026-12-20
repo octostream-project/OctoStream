@@ -20,10 +20,15 @@ const withTimeout = (p, ms, label = '') => Promise.race([
 const T = (p, label) => withTimeout(p, TIMEOUT, label)
 
 const hostOf = (u) => { try { return new URL(u).hostname.toLowerCase() } catch { return '' } }
-// Mismo criterio que isBlockedStream de index.js: substring sobre url+server.
-const isBlocked = (u, srv = '') => {
-  const s = `${u || ''} ${srv || ''}`.toLowerCase()
-  return BLOCKED_SERVERS.some(b => s.includes(b.toLowerCase()))
+// Mismo criterio que isBlockedStream de index.js: hostname + server/name.
+const isBlocked = (u, srv = '', name = '') => {
+  const host = hostOf(u)
+  const serverLower = String(srv || name || '').toLowerCase()
+  return BLOCKED_SERVERS.some(b => {
+    const t = b.toLowerCase()
+    return (host && (host === t || host.endsWith('.' + t) || host.startsWith(t)))
+      || (serverLower && serverLower.includes(t))
+  })
 }
 
 async function probeChannel(ch, itemsPerChannel) {

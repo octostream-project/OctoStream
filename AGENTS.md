@@ -2080,6 +2080,73 @@ alfaresolver*.py estan ofuscados en base64, usar los .py individuales).
     CF legítimo, no typo); cuevananext ya tiene fallback `.videos`.
   - 395/395 tests + build OK.
 
+- Auditoría plurtasko ronda 5 dic/2026 (6 agentes, ~60 hallazgos, todo
+  revisado a mano; hubo un incidente de encoding: `Set-Content` de
+  PowerShell 5.1 reescribe en ANSI/1252 — **nunca** usarlo sobre los
+  fuentes; hubo que restaurar 10 canales desde HEAD y reaplicar):
+  - **HIGH core**: `markerOk` pasaba `titleSeasonMarker(it.name)` sin el
+    flag episódico → "Apollo 13"/"Distrito 9" perdían TODOS los matches
+    de stream; `dedupeTorrentStreams` colapsaba la expansión embed69 a
+    1 stream (key era `originalUrl` compartida → ahora url final +
+    server); `Math.max(…, originalName && Math.max(…))` → NaN con
+    originalName undefined (sort estable → match = primer resultado de
+    búsqueda del canal, no el mejor); `isBlockedStream` ahora gatea
+    `isFetchableUrl` en la url del stream (un canal hostil podía emitir
+    `http://169.254.169.254/…` al player); boundary de hostname
+    (`mega.` casaba `omega.com`); `isAnimeCentric` con types=[] era
+    true (every sobre vacío).
+  - **HIGH wiring (clase E1/último)**: ~10 canales de anime servían el
+    episodio 1 (o el ÚLTIMO publicado, latanime) al recibir id de ficha
+    sin params — getStreams ahora honra `season`/`episode`:
+    tioanime/animeav1/animeflvone/jkanime (wanted en _getEpisodes, [] si
+    no existe → siguiente canal), animeyt/monoschinos/latanime
+    (`-episodio-${ep}` en vez de hardcodeado), estrenosanime
+    (`_verUrl(url, ep)`), kisskh (episodes[].number), pelispanda
+    (`id#SxE` parseado — antes el fallback devolvía streams de TODOS
+    los episodios mezclados). index.js pasa S/E también en las llamadas
+    de fallback por episodio (:1538/:1599/:1653). sololatino `/f/tt`
+    restringido a fichas `/pelicula/` (las /episodio/ también pasaban);
+    repelis28/pelisgratishd/serieskao devuelven [] en ficha de serie
+    sin `#s-e` (el player precargado es show-level, episodio ambiguo).
+  - **Regresiones mías cazadas**: cinezo `tail` lazy `[\s\S]{0,500}?`
+    capturaba 0 chars (posters vacíos) + url `${HOST}${kind}` sin `/`;
+    pelispedia llamaba `_getEpisodes(url, signal)` con firma
+    `(url, _html, signal)` → signal en el parámetro html (inabortable).
+  - **netguard.js NUEVO**: `isFetchableUrl` extraída (resolver.js la
+    reexporta; http.js la gatea ahora en fetchHtml/postHtml/postJson —
+    los canales fetchean URLs del HTML sin pasar por el resolver).
+    IPv6 reescrito con expansor a 8 hextetos: cubre formas extendidas
+    `0:0:0:0:0:0:7f00:1`, `::ffff:0:7f00:1`, NAT64 sin `::`, 64:ff9b:1::,
+    multicast ff00::/8; trailing dots `/\.+$/`; sufijos .home.arpa/.corp.
+  - **resolver/http/httpClient**: `/^magnet:/i` anclado (`?u=magnet:…`
+    cortocircuitaba); embed69 dedupe por url descifrada; scrapeSources
+    `\bfile` (casaba `profile:`); fetchViaWebView respeta signal
+    (scrape de 25s bloqueaba la cola serializada); rotador con try
+    (excepción de un host abortaba toda la rotación); Max-Age negativo
+    borra; httpPostText/httpPostWithHeaders lanzan `httpError` con
+    `.data`+`.httpStatus` (rescate 5xx alcanzable también en POST).
+  - **Canales MED/LOW**: entrepeliculasyseries — sort DESPUÉS de los
+    pushes AJAX de temporada, data-src de <img> ya no corta el loop de
+    iframes, dataLink tolerante a espacios/orden de claves; ennovelas
+    strip de guion condicionado ("Spider-Man" → "Spider"); cinecalidad
+    parsePlayers por tag+atributos (orden y markup interno); dooplay
+    poster data-src+absoluteUrl; cuevanavip data-src `//`; cuevananext
+    `__NEXT_DATA__` en cualquier orden de atributos; dramahood
+    `class="…img…"` + vidnest `/movie/`; flizzmovies/gnulatv año por
+    campo marcado o tras h1 (primer `\d{4}` del doc era de menú);
+    allpeliculas type ANIME desde API; animeav1 hrefs relativos en
+    latest + url absolutizada; animeflvone thumb `//`; seriesdonghua
+    slug-scope en fallback de documento entero; seriesyonkissx tolera
+    1 temporada vacía intermedia; magistv24 degrada a [] cuando el slug
+    propio no aparece (top-1 por cuenta adoptaba episodios ajenos);
+    megadede slug-scope por href de anchor; srnovelas og:image;
+    latanime streamType 'embed' real; gnulatv defaultLang.
+  - **Descartados/verificados**: fail-open nativo→fetch en httpClient
+    (path de reintento intencional); DNS-rebinding TOCTOU (residual);
+    cookie Path ignorado en el jar (bajo); pelisforte slug-id hardcoded
+    (id del sitio volátil, sin fix offline posible); episode=0 coerce.
+  - 395/395 tests + build OK.
+
 - A petición del usuario (dic/2026) se borraron TODAS las releases anteriores a
   v2.13 — el repo solo conserva la última. No asumir que existen assets de
   versiones viejas ni enlaces de descarga históricos.

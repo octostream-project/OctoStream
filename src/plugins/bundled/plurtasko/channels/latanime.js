@@ -126,7 +126,7 @@ export const latanime = {
     return meta
   },
 
-  async getStreams({ id , signal }) {
+  async getStreams({ id, season, episode, signal }) {
     let url = id.replace(/^latanime:/, '')
     let html = cleanHtml(await fetchHtml(url, signal))
     if (!html) return []
@@ -134,7 +134,8 @@ export const latanime = {
     // data-player propio, seguir el primer enlace /ver/ del listado.
     if (!/data-player=/.test(html) && /\/anime\//.test(url)) {
       const ownSlug = url.split('/').filter(Boolean).pop() || ''
-      const ver = findSingleMatch(html, `href="([^" ]*/ver/${ownSlug}-episodio-[^" ]*)"`)
+      const ver = findSingleMatch(html, `href="([^" ]*/ver/${ownSlug}-episodio-${episode || 1}([^0-9][^" ]*)?)"`)
+        || (episode == null ? findSingleMatch(html, `href="([^" ]*/ver/${ownSlug}-episodio-[^" ]*)"`) : null)
       if (ver) {
         url = absoluteUrl(ver, HOST)
         html = cleanHtml(await fetchHtml(url, signal))
@@ -151,7 +152,7 @@ export const latanime = {
       streams.push({
         name: `${server} (${lang})`,
         url: playerUrl,
-        streamType: normalizeServer('embed'),
+        streamType: 'embed',
         quality: '720',
         server,
         lang,

@@ -117,11 +117,16 @@ export const allpeliculas = {
       const apiName = data?.name || data?.title || data?.post_title || data?.post?.title
       if (apiName) { meta.name = apiName; meta.title = apiName }
     }
+    // Un item ANIME del catálogo salía tipado SERIES en la ficha — la API
+    // declara el post_type cuando existe.
+    if (/anime/i.test(String(data?.type || data?.post_type || data?.post?.type || ''))) {
+      meta.type = CONTENT_TYPES.ANIME
+    }
     const seasons = Array.isArray(data?.seasons) ? data.seasons : []
     // Solo degradar a MOVIE si la API respondió de verdad: un data null
     // (timeout/WARP) dejaba las series como película en fallo transitorio.
     if (data && !seasons.length && !(data.posts || []).length) {
-      meta.type = CONTENT_TYPES.MOVIE
+      meta.type = /anime/i.test(String(data.type || data.post_type || '')) ? CONTENT_TYPES.ANIME : CONTENT_TYPES.MOVIE
       meta.episodes = []
       return meta
     }
