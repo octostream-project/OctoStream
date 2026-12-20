@@ -40,12 +40,12 @@ export const jkanime = {
           if (isMovie && !isItemMovie) continue
           if (!isMovie && isItemMovie) continue
 
-          const fullUrl = it.url || `${HOST}${it.slug}/`
+          const fullUrl = absoluteUrl(it.url || `${HOST}${it.slug}/`, HOST)
           const itemTitle = it.title || it.short_title || ''
           if (!itemTitle || /\{(?:titulo|title)\}/i.test(itemTitle) || !fullUrl || /\{[^}]+\}/.test(fullUrl)) continue
           items.push({
             id: `jkanime:${fullUrl}`,
-            type: isItemMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.SERIES,
+            type: isItemMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.ANIME,
             name: itemTitle,
             title: itemTitle,
             poster: it.image || null,
@@ -67,7 +67,7 @@ export const jkanime = {
       const fullUrl = absoluteUrl(itemUrl, HOST)
       items.push({
         id: `jkanime:${fullUrl}`,
-        type: isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.SERIES,
+        type: isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.ANIME,
         name: title,
         title,
         poster: thumb ? absoluteUrl(thumb, HOST) : null,
@@ -96,7 +96,7 @@ export const jkanime = {
     const isMovie = url.includes('pelicula')
     const meta = {
       id,
-      type: isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.SERIES,
+      type: isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.ANIME,
       name: decodeEntities(title).replace(/\s+-\s+anime\s+.*$/i, '').replace(/\s+-\s*JkAnime.*$/i, '').trim(),
       title: decodeEntities(title).replace(/\s+-\s+anime\s+.*$/i, '').replace(/\s+-\s*JkAnime.*$/i, '').trim(),
       poster: poster ? absoluteUrl(poster, HOST) : null,
@@ -313,7 +313,7 @@ export const jkanime = {
       if (!cleanUrl.startsWith('http')) {
         if (cleanUrl.startsWith('//')) cleanUrl = 'https:' + cleanUrl
         else if (cleanUrl.startsWith('/')) cleanUrl = HOST.slice(0, -1) + cleanUrl
-        else cleanUrl = 'https:' + cleanUrl
+        else cleanUrl = absoluteUrl(cleanUrl, HOST) // 'um.php?…' → 'https:um.php…' era basura
       }
 
       // Handle jkanime-specific URL rewrites
@@ -387,11 +387,11 @@ export const jkanime = {
       const isMovie = /\b(pelicula|movie|film|ova|final)\b/i.test(fullUrl) || /\b(Película|Movie|OVA|Final)\b/i.test(title)
 
       if (type === CONTENT_TYPES.MOVIE && !isMovie) continue
-      if (type === CONTENT_TYPES.SERIES && isMovie) continue
+      if ((type === CONTENT_TYPES.SERIES || type === CONTENT_TYPES.ANIME) && isMovie) continue
 
       items.push({
         id: `jkanime:${fullUrl}`,
-        type: isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.SERIES,
+        type: isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.ANIME,
         name: title,
         title,
         poster: thumb ? absoluteUrl(thumb, HOST) : null,

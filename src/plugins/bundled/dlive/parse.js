@@ -73,7 +73,9 @@ export function extractLiveLiveUrl(pageHtml) {
   // (?txSecret=…&txTime=…): coger TODO hasta el final del src, no parar en '&'.
   const u = src.match(/[?&]url=(.+)$/)
   if (!u) return null
-  let m3u8 = decodeURIComponent(u[1]).replace(/&amp;/g, '&')
+  let m3u8 = ''
+  try { m3u8 = decodeURIComponent(u[1]).replace(/&amp;/g, '&') }
+  catch { m3u8 = u[1].replace(/&amp;/g, '&') } // un % suelto no debe matar el HLS
   // Formato nuevo: url= lleva el m3u8 firmado en base64.
   if (!/^https?:\/\//.test(m3u8)) {
     try { m3u8 = atob(m3u8) } catch { return null }

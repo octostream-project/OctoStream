@@ -115,6 +115,7 @@ export const ennovelas = {
   },
 
   async search({ query, type, signal }) {
+    if (type === CONTENT_TYPES.MOVIE) return [] // novelas = series — una query movie no debe recibirlas
     const html = cleanHtml(await fetchHtml(`${HOST}search/${encodeURIComponent(query)}/`, signal, DESKTOP_HEADERS))
     // En búsqueda se mezclan fichas y episodios sueltos; el tipo episodio se
     // colapsa a su ficha si existe una entrada /capitulos/ equivalente.

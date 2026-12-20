@@ -104,8 +104,13 @@ export const latanime = {
       // número — si no, solo sobrevivía la primera variante encontrada.
       const episodes = []
       const seen = new Set()
+      // Acotar al slug de esta ficha — los anchors /ver/ de animes
+      // relacionados inyectaban episodios ajenos (y el dedupe ep|lang
+      // podía quedarse con el de la serie equivocada).
+      const ownSlug = url.split('/').filter(Boolean).pop() || ''
       for (const m of findMultipleMatches(html, 'href="([^"]*/ver/[^" ]*-episodio-(\\d+)[^" ]*)"')) {
         const epUrl = absoluteUrl(m[1], HOST)
+        if (ownSlug && !epUrl.includes(`/ver/${ownSlug}-episodio-`)) continue
         const episode = parseInt(m[2], 10)
         const lang = langFromSlug(epUrl) || 'VOSE'
         const key = `${episode}|${lang}`

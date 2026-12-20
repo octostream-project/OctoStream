@@ -30,9 +30,12 @@ function parseCards(html) {
     const seriesSlug = stripEp(slugEp)
     if (seen.has(seriesSlug)) continue
     seen.add(seriesSlug)
-    const title = rawTitle.replace(/&#038;/g, '&').replace(/&#8217;/g, "'").trim()
+    // "… Episode N" del card no es parte del nombre de la serie.
+    const title = rawTitle.replace(/&#038;/g, '&').replace(/&#8217;/g, "'")
+      .replace(/\s+Episode\s+\d+\s*$/i, '').trim()
     items.push({
       id: `dramahood:${seriesSlug}`,
+      url: `${HOST}/${seriesSlug}-episode-1/`,
       type: CONTENT_TYPES.DORAMA,
       name: title,
       title,
@@ -50,7 +53,7 @@ async function fetchEpisodeLinks(seriesSlug, signal) {
   // El slug se interpola en un RegExp — escapar metacaracteres o un id
   // con '.'/'(' guardado en biblioteca rompe la regex entera.
   const escSlug = seriesSlug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  const re = new RegExp(`href="https:\\/\\/dramahood\\.mom\\/${escSlug}-episode-(\\d+)(?:-\\d+)?\\/"`, 'gi')
+  const re = new RegExp(`href="(?:https:\\/\\/dramahood\\.mom)?\\/${escSlug}-episode-(\\d+)(?:-\\d+)?\\/"`, 'gi')
   const nums = new Set()
   let m
   while ((m = re.exec(html))) nums.add(parseInt(m[1], 10))
@@ -61,7 +64,7 @@ async function fetchEpisodeLinks(seriesSlug, signal) {
 export const dramahood = {
   id: 'dramahood',
   name: 'Dramahood',
-  defaultLang: 'VOSE',
+  defaultLang: 'ENG',
   types: [CONTENT_TYPES.DORAMA, CONTENT_TYPES.SERIES],
   host: HOST,
   catalogs: [
@@ -141,11 +144,11 @@ export const dramahood = {
     const vidnest = html.match(/(https:\/\/vidnest\.fun\/tv\/\d+\/\d+\/\d+)/i)?.[1]
     if (!vidnest) return []
     return [{
-      name: 'VidNest (VOSE)',
+      name: 'VidNest (ENG)',
       url: vidnest,
       streamType: 'embed',
       server: 'vidnest',
-      lang: 'VOSE',
+      lang: 'ENG',
       pluginName: 'Dramahood',
       pluginId: 'plurtasko',
     }]

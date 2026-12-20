@@ -237,7 +237,8 @@ export function offsideFactory(config = {}) {
       try {
         const events = await fetchAllEvents(signal)
         const items = events
-          .filter(e => id === 'offside-live' ? true : catFor(e.category) === id)
+          // "En directo" debe filtrar de verdad — antes listaba todo.
+          .filter(e => id === 'offside-live' ? e._isLive : catFor(e.category) === id)
           .map(e => toItem(e, id === 'offside-live' ? catFor(e.category) : id))
           .sort((a, b) => (b._isLive ? 1 : 0) - (a._isLive ? 1 : 0) || (a._matchDate || 0) - (b._matchDate || 0))
         return items.slice(skip, skip + top)
@@ -265,7 +266,8 @@ export function offsideFactory(config = {}) {
           streams.push({
             name: `Offside ${label || 'Web'}`,
             title: 'Offside · Web',
-            url: src.url.startsWith('http') ? src.url : `${HOST}${src.url}`,
+            url: src.url.startsWith('//') ? 'https:' + src.url
+              : src.url.startsWith('http') ? src.url : `${HOST}${src.url}`,
             referer: src.referer || `${HOST}/`,
             streamType: 'embed',
             quality: /hd/i.test(src.ppvLabel || '') ? 'HD' : undefined,

@@ -1856,6 +1856,75 @@ alfaresolver*.py estan ofuscados en base64, usar los .py individuales).
   - **Descartados tras revisar**: cookie-join `"; "` vs `","` (resolvers
     no dependen), DNS-rebinding TOCTOU, dead-code nits, `psiphonTunnelUp`
     en sondas (mata la histéresis). 400/400 tests + build OK.
+- Auditoría plurtasko ronda 2 dic/2026 (6 agentes re-verificando las
+  reescrituras de la ronda 1 + buscando lo que quedaba; ~40 hallazgos,
+  todos revisados a mano):
+  - **Regresiones de la ronda 1 (auto-introducidas)**: `repelis28`
+    `isAnime` se usaba en getMeta pero solo se declaraba en parseCards →
+    ReferenceError en cada meta; `grantorrent` derivaba la página de
+    `skip` y luego sliceaba con el MISMO skip absoluto → `[]` para
+    skip>0 (corregido a `skip % top`).
+  - **index.js**: `fetchImdbId` cacheaba `null` 10min cuando el abort
+    era del CALLER (safeFetchJson traga AbortError → la guard
+    anti-poison no distinguía) — ahora abort-guard antes de
+    `imdbIdCache.set`; `ctrl.abort()` por timeout cuenta como error de
+    canal (los AbortError del caller siguen ignorados) — un canal
+    colgado ya no sobrevive la sesión entera; `softYearFilter` ahora
+    pasa el flag `episodic` a `titleSeasonMarker` (el bug "Apollo 13"
+    seguía vivo en esa ruta); `resolveOneWithTimeout` limpia el timer y
+    solo loguea timeout real; `withSeasonsList` recibe `{...meta,type}`
+    en el path channel-id (el spread ya no machaca el `type` real del
+    canal); `isEpisodicType` permite ANIME sin marcador S/E (películas
+    de anime ya no devuelven `[]`); merge de torrentio gated en
+    `!signal?.aborted`.
+  - **resolver.js/http.js**: `isFetchableUrl` rechaza `::`, fe80-feff
+    (link-local), `::ffff:x.x.x.x` IPv4-mapped (con check v4 de la cola)
+    y `.local`/`.lan`/`.home` (SSRF); la URL FINAL resuelta vuelve a
+    pasar por `isFetchableUrl` — `http://127.0.0.1/…` ya no llega al
+    player (carve-out magnet preservado); `b64uDecode` dentro de try
+    (fmDecryptPlayback); embed69 PoW con cota wall-clock 45s;
+    `fmSolvePow` nonce ≤256 chars; cookie name/value sanitiza CTLs
+    `\x00-\x1f\x7f`.
+  - **Wiring**: `index.js:1428` llamaba `ch._getEpisodes(url, null,
+    signal)` pero pelispedia/seriesyonkissx tenían firma `(url, signal)`
+    — la señal se perdía (inabortable) o el showId recibía la URL de la
+    página → siempre `[]`. Uniformadas a `(url, _html, signal)`; otros
+    4 canales con `html=null` en ese path ganaron refetch+signal.
+  - **Canales HIGH**: `pelisplushd` regex de playurl ahora agnóstica al
+    orden de atributos + episodios acotados al slug; `sololatino` el
+    strip de sufijo `\s*[-–|].*$` truncaba "Spider-Man"→"Spider" (ahora
+    cota) + slice de 3 tokens eliminado; `dooplay` cards con href
+    `/movies/x` relativos ya matchean + decodeURIComponent con try +
+    año anclado al h1 + `data-id` exige dígitos+contexto;
+    `dlive/parse.js` decodeURIComponent guardado; `megadede`/`mirandogratis`
+    iframes `//host/...` normalizados (antes perdían el protocolo o se
+    prefijaban con HOST).
+  - **Canales MED**: `kissasian` ids de movies `kissasian:m:` (el
+    catálogo mezclaba movies con series y eran indistinguibles);
+    `pelispedia`/`seriesyonkissx` firma `_getEpisodes`; `matchora` no
+    cachea el vacío de un fetch fallido; `monoschinos`/`latanime`
+    escaneo de episodios acotado al slug; `srnovelas` absoluteUrl;
+    `seriesdonghua` idioma `\b(es|sub|vose)\b` (`/es|sub/i` comía
+    "Ingles"); `kisskh`/`ennovelas` search filtra por `type`;
+    `entrepeliculasyseries` dedupe+iframe; `pelisforte`/`cinezo` meta
+    fill.
+  - **Canales LOW**: animeflvone (replace guardado + typing de movies +
+    check de href relativo), animegratis (slug regex `_`/`.`),
+    homecine/gnulatv (absoluteUrl), pelisgratishd (poster scheme),
+    subtorrents (rotator en meta/streams + title/data-src agnóstico de
+    orden + dedupe SxE), dramahood (url en items de catálogo + hrefs de
+    episodio relativos + label ENG), seriesyonkissx (bail por season +
+    concat poster `wp-content/uploads/` con `/` garantizada), offside
+    (srcs `//` + filtro live), pelisforte (iframe regex más amplio),
+    doramaexpress (año anclado + fallback de episodio acotado), jkanime
+    (url normalize + tipo ANIME), tioanime (catálogo→ANIME),
+    documaniatv (join de poster), lamovie (resolución anime-vs-series),
+    cuevana (exclusión de embeds más amplia), repelis28 (sin fallback
+    grid→`html` entero — nav/footer se admitían como items),
+    serieskao (dedupe en search), flizzmovies (hrefs relativos/`//` +
+    attrs de server por nombre — el orden fijo rompía todo el parseo),
+    sololatino (`ep-num` leniente: E/Ep/Episodio + dígitos).
+  - 400/400 tests + build OK.
 
 ## Releases de GitHub
 

@@ -98,8 +98,11 @@ export const mirandogratis = {
     const seen = new Set()
     for (const blockM of findMultipleMatches(compact, 'id="op([\\s\\S]*?)(?=id="op|$)')) {
       for (const srcM of findMultipleMatches(blockM[1], '<iframe[^>]*src="([^"]+)"')) {
-        const src = srcM[1]
-        if (!src.includes('http') || seen.has(src)) continue
+        // Normalizar '//' protocol-relative y '/path' antes del check http.
+        const raw = srcM[1]
+        const src = raw.startsWith('//') ? 'https:' + raw
+          : raw.startsWith('/') ? HOST + raw : raw
+        if (!/^https?:/i.test(src) || seen.has(src)) continue
         seen.add(src)
         const server = (src.match(/^https?:\/\/(?:www\.)?([a-z0-9-]+)/i) || [])[1] || 'embed'
         streams.push({

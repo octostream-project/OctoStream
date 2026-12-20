@@ -92,12 +92,13 @@ export const serieskao = {
     }
 
     if (isSeries) {
-      meta.episodes = await this._getEpisodes(url, html)
+      meta.episodes = await this._getEpisodes(url, html, signal)
     }
     return meta
   },
 
-  async _getEpisodes(url, html) {
+  async _getEpisodes(url, html, signal) {
+    html = html || await fetchHtml(url, signal)
     const episodes = []
     const seen = new Set()
     const addEpisode = (rawUrl, season, episode) => {
@@ -319,13 +320,15 @@ export const serieskao = {
     if (!html) return []
 
     const items = []
+    const seen = new Set()
     // Parse <article class="card"><a href="URL"><img src="POSTER" alt="TITLE"/></a></article>
     const matches = findMultipleMatches(html, '<a[^>]*href="([^"]*(?:/serie/|/pelicula/|/movie/)[^"]*)"[^>]*>[\\s\\S]*?<img[^>]*src="([^"]*)"[^>]*alt="([^"]*)"[^>]*>')
     for (const m of matches) {
       const itemUrl = absoluteUrl(m[1], HOST)
       const poster = m[2]
       const title = decodeEntities(m[3].trim())
-      if (!itemUrl || !title) continue
+      if (!itemUrl || !title || seen.has(itemUrl)) continue
+      seen.add(itemUrl)
 
       const itemType = detectType(itemUrl)
       if (type === CONTENT_TYPES.MOVIE && itemType !== 'movie') continue

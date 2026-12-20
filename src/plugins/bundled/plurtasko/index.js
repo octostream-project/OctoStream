@@ -167,6 +167,9 @@ async function fetchImdbId(tmdbId, isMovie, signal) {
     const url = `https://api.themoviedb.org/3${endpoint}?api_key=${apiKey}`
     // httpClient: timeout por defecto + gate VPN/WARP en nativo.
     const data = await safeFetchJson(url, undefined, signal)
+    // safeFetchJson traga AbortError y devuelve null — sin este guard un
+    // abort en vuelo cachea null 10min (torrentio queda muerto al reabrir).
+    if (signal?.aborted) return null
     if (!data) { imdbIdCache.set(cacheKey, { value: null, ts: Date.now() }); return null }
     const imdbId = data.imdb_id || null
     imdbIdCache.set(cacheKey, { value: imdbId, ts: Date.now() })
@@ -470,13 +473,13 @@ function yearOfItem(it) {
 // claramente distinto solo cuando queda al menos un candidato compatible.
 // Si todos difieren (o ninguno trae año) se conserva la lista — el dato
 // del sitio puede estar mal y es preferible un match dudoso a ninguno.
-function softYearFilter(items, wantedYear) {
+function softYearFilter(items, wantedYear, episodic) {
   if (wantedYear == null || !items || items.length < 2) return items || []
   const ok = items.filter(it => {
     // Páginas por temporada ("One Punch Man 3" — 2025): su año es el de la
     // temporada, no el de la serie (TMDB manda el del estreno, 2015) — el
     // filtro las mataría injustamente.
-    if (titleSeasonMarker(it.name) != null || titleSeasonMarker(it.title) != null) return true
+    if (titleSeasonMarker(it.name, episodic) != null || titleSeasonMarker(it.title, episodic) != null) return true
     const y = yearOfItem(it)
     return y == null || Math.abs(y - wantedYear) <= 1
   })
@@ -1017,18 +1020,23 @@ async function resolveStreams(streams, onBatch, context = {}) {
   // ya resueltos. Al expirar, el embed se emite sin resolver: el WebView de
   // reproducción aún puede abrirlo (es el fallback natural).
   const RESOLVE_ONE_TIMEOUT_MS = 6000
-  const resolveOneWithTimeout = (s) => Promise.race([
-    resolveOne(s),
-    new Promise(res => setTimeout(() => {
-      logWarn(`[Plurtasko] resolveOne timeout (${hostOf(s.url || '')}) — emitido como embed sin resolver`)
-      const embedHost = (() => { try { return new URL(s.url).origin } catch { return '' } })()
-      const headers = {
-        'User-Agent': 'Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
-        ...(embedHost ? { Referer: embedHost + '/', Origin: embedHost } : {}),
-      }
-      res([{ ...s, streamType: 'embed', originalUrl: s.url, headers }])
-    }, RESOLVE_ONE_TIMEOUT_MS))
-  ])
+  const resolveOneWithTimeout = (s) => {
+    let t
+    const raced = Promise.race([
+      resolveOne(s),
+      new Promise(res => t = setTimeout(() => {
+        logWarn(`[Plurtasko] resolveOne timeout (${hostOf(s.url || '')}) — emitido como embed sin resolver`)
+        const embedHost = (() => { try { return new URL(s.url).origin } catch { return '' } })()
+        const headers = {
+          'User-Agent': 'Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
+          ...(embedHost ? { Referer: embedHost + '/', Origin: embedHost } : {}),
+        }
+        res([{ ...s, streamType: 'embed', originalUrl: s.url, headers }])
+      }, RESOLVE_ONE_TIMEOUT_MS))
+    ])
+    raced.finally(() => clearTimeout(t))
+    return raced
+  }
 
   // Process embeds in parallel batches, emitting as they arrive
   for (let i = 0; i < embedStreams.length; i += CONCURRENCY) {
@@ -1096,7 +1104,9 @@ export const plurtaskoFactory = (config) => {
         const channel = channelForId(id)
         if (!channel) return null
         const meta = await channel.getMeta({ type, id, signal })
-        return withSeasonsList(meta && type ? { ...meta, type } : meta)
+        // El type del canal manda cuando existe — machacarlo con el type
+        // pedido rompe labels/seasonsList en canales anime/dorama.
+        return withSeasonsList(meta ? { ...meta, type: meta.type || type } : meta)
       } catch (e) {
         logWarn(`[Plurtasko] getMeta failed for ${id}`, String(e?.message || e))
         return null
@@ -1116,13 +1126,14 @@ export const plurtaskoFactory = (config) => {
         if (channel) {
           let streamId = id
           if (isEpisodicType(type)) {
-            const providerMeta = withSeasonsList(await channel.getMeta({ type, id, signal }))
+            const chMeta = await channel.getMeta({ type, id, signal })
+            const providerMeta = withSeasonsList(chMeta ? { ...chMeta, type: chMeta.type || type } : chMeta)
             const providerEpisode = findProviderEpisode(providerMeta?.episodes, season, episode, seasonsList || providerMeta?.seasonsList)
             if (!providerEpisode?.id) return []
             streamId = providerEpisode.id
           }
           const rawStreams = await channel.getStreams({ type, id: streamId, season, episode, signal, name })
-          return await resolveStreams(rawStreams, onBatch, { season, episode, defaultLang: channel.defaultLang, signal })
+          return dedupeTorrentStreams(await resolveStreams(rawStreams, onBatch, { season, episode, defaultLang: channel.defaultLang, signal }))
         }
 
         // Caso 2: ID externo (ej: TMDB) - buscar por nombre en todos los canales
@@ -1298,7 +1309,7 @@ export const plurtaskoFactory = (config) => {
                 (englishName && (isTitleMatch(it.name, englishName) || isTitleMatch(it.title, englishName)))) &&
                 markerOk(it)
               )
-              titleMatches = softYearFilter(titleMatches, wantedYear)
+              titleMatches = softYearFilter(titleMatches, wantedYear, isEpisodicType(type))
               // Entre varios matches elegir el más cercano al título buscado
               // ("Naruto" sobre "Naruto Shippuden" cuando se pide "Naruto").
               match = titleMatches
@@ -1337,7 +1348,7 @@ export const plurtaskoFactory = (config) => {
                 if (idRejected.has(it)) return false
                 const slug = normalize((it.url || '').split('/').pop())
                 return slug === querySlug || slug === origSlug || slug === enSlug
-              }), wantedYear)[0] || null
+              }), wantedYear, isEpisodicType(type))[0] || null
               if (match) {
                 console.log(`[Plurtasko] Channel ${ch.id}: slug match found "${match.name}" for "${name}"`)
               }
@@ -1348,7 +1359,7 @@ export const plurtaskoFactory = (config) => {
             // "season"/"2nd" don't count, so "Ao no Hako 2nd Season" can't
             // accept "Edens Zero 2nd Season" — and it must carry the same
             // season marker so a franchise/old-season page can't win).
-            const markerItems = softYearFilter(items.filter(it => !idRejected.has(it) && markerOk(it)), wantedYear)
+            const markerItems = softYearFilter(items.filter(it => !idRejected.has(it) && markerOk(it)), wantedYear, isEpisodicType(type))
             if (!match && markerItems.length > 0) {
               const first = markerItems[0]
               const nameWords = significantWords(first.name || first.title)
@@ -1655,20 +1666,26 @@ export const plurtaskoFactory = (config) => {
           const onOuterAbort = () => ctrl.abort()
           if (signal?.aborted) ctrl.abort()
           else signal?.addEventListener('abort', onOuterAbort, { once: true })
-          return Promise.race([
+          let timeoutT
+          const raced = Promise.race([
             runStreamChannel(ch, ctrl.signal)
               .finally(() => {
                 finished = true
                 signal?.removeEventListener('abort', onOuterAbort)
+                clearTimeout(timeoutT)
               }),
-            new Promise(res => setTimeout(() => {
+            new Promise(res => timeoutT = setTimeout(() => {
               if (!finished) {
                 console.warn(`[Plurtasko] Channel ${ch.id} timeout (${CHANNEL_STREAMS_TIMEOUT_MS}ms) — canal descartado`)
+                // El abort auto-infligido se traga como AbortError — sin
+                // contarlo aquí un canal colgado nunca llega a session-death.
+                noteChannelError(ch.id, new Error('channel streams timeout'))
                 ctrl.abort()
               }
               res()
             }, CHANNEL_STREAMS_TIMEOUT_MS))
           ])
+          return raced
         })
 
         // Torrentio ES: providers españoles (MejorTorrent, Wolfmax4k,
@@ -1691,7 +1708,7 @@ export const plurtaskoFactory = (config) => {
               onBatch(allStreams)
             } : null
             const resolved = await resolveStreams(rawStreams, tioOnBatch, { season, episode, defaultLang: 'Esp', signal })
-            if (resolved && resolved.length > 0) {
+            if (resolved && resolved.length > 0 && !signal?.aborted) {
               allStreams = allStreams.filter(s => s._channelId !== 'torrentio')
               allStreams = allStreams.concat(resolved.map(tagTio))
               allStreams = dedupeTorrentStreams(allStreams)

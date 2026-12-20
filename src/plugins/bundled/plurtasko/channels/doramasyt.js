@@ -70,7 +70,10 @@ export const doramasyt = {
 
     const title = findSingleMatch(html, '<h1[^>]*>(.*?)</h1>') || findSingleMatch(html, '<title>(.*?)</title>') || ''
     const cleanTitle = decodeEntities(title.replace(/\s*[|·].*$/, '').replace(/\s*Sub.*$/i, '').trim())
-    const poster = findSingleMatch(html, '<img[^>]*src="([^"]*)"')
+    // og:image primero — el primer <img> de la página suele ser el logo.
+    const poster = findSingleMatch(html, 'property="og:image"[^>]*content="([^"]+)"')
+      || findSingleMatch(html, '<img[^>]*class="[^"]*(?:poster|cover|thumb)[^"]*"[^>]*src="([^"]*)"')
+      || findSingleMatch(html, '<img[^>]*src="([^"]*)"')
     const description = findSingleMatch(html, '<p[^>]*>(.*?)</p>') || ''
 
     const isMovie = url.includes('/pelicula/')
@@ -132,10 +135,11 @@ export const doramasyt = {
   _parseEpisodes(html) {
     const episodes = []
     // Episode URLs: /ver/slug-episodio-N
-    const matches = findMultipleMatches(html, 'href="(https://www\\.doramasyt\\.com/ver/[^"]+)"')
+    // Episode URLs /ver/slug-episodio-N — también relativas "/ver/…".
+    const matches = findMultipleMatches(html, 'href="((?:https:\\/\\/www\\.doramasyt\\.com)?\\/ver\\/[^"]+)"')
     const seen = new Set()
     for (const m of matches) {
-      const epUrl = m[1]
+      const epUrl = absoluteUrl(m[1], HOST)
       if (seen.has(epUrl)) continue
       seen.add(epUrl)
       // Extract episode number from URL

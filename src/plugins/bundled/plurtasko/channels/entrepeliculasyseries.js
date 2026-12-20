@@ -97,8 +97,12 @@ export const entrepeliculasyseries = {
     const seen = new Set()
     for (const m of findMultipleMatches(html, 'href=["\']([^"\']*/temporada/(\\d+)/capitulo/(\\d+)[^"\']*)["\']')) {
       const epUrl = absoluteUrl(m[1], HOST)
-      if (!epUrl || seen.has(epUrl)) continue
+      // Dedupe por URL Y por SxE — el mismo episodio sale en el HTML y en
+      // la respuesta AJAX de temporada con URLs distintas.
+      const key = `${m[2]}x${m[3]}`
+      if (!epUrl || seen.has(epUrl) || seen.has(key)) continue
       seen.add(epUrl)
+      seen.add(key)
       episodes.push({
         id: `entrepeliculasyseries:${epUrl}`,
         name: `S${m[2]}E${m[3]}`,
@@ -139,10 +143,14 @@ export const entrepeliculasyseries = {
     if (!html) return []
 
     const streams = []
+    const seenLinks = new Set()
 
-    // Find iframe embed
-    let embedUrl = findSingleMatch(html, '<iframe[^>]*src="(.*?)"')
-    if (!embedUrl) embedUrl = findSingleMatch(html, 'data-src="(.*?)"')
+    // Find iframe embed — saltar iframes no-player (ad/social) que
+    // aparecen antes del reproductor real.
+    const embeds = findMultipleMatches(html, '<iframe[^>]*src="(.*?)"').map(m => m[1])
+      .concat(findMultipleMatches(html, 'data-src="(.*?)"').map(m => m[1]))
+      .filter(s => !/facebook|youtube|twitter|instagram|doubleclick|googlesyndication|ads\.|adservice/i.test(s))
+    let embedUrl = embeds[0] || ''
     if (!embedUrl) return []
 
     embedUrl = embedUrl.replace(/&#0?38;/g, '&').replace(/&amp;/g, '&')
@@ -180,6 +188,8 @@ export const entrepeliculasyseries = {
       } catch { /* ignorado */ }
 
       if (/1fichier\.|short\.|plustream\.|player-cdn\.|embedsito|disable|xupalace|uploadfox/i.test(link)) continue
+      if (seenLinks.has(link)) continue
+      seenLinks.add(link)
 
       // Detect server from URL
       const server = this._detectServer(link)
@@ -205,6 +215,8 @@ export const entrepeliculasyseries = {
         const link = m[2]
         if (!srv || !link) continue
         if (/1fichier|plustream|embedsito|disable|xupalace|uploadfox|download|up2box/i.test(srv)) continue
+        if (seenLinks.has(link)) continue
+        seenLinks.add(link)
 
         const server = this._corregirServer(srv)
         if (server) {

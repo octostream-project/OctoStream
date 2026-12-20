@@ -97,9 +97,13 @@ export const pelisplushd = {
     // Hrefs relativos también ("/serie/x/temporada/1/capitulo/2") — exigir
     // https?:// dejaba la serie sin episodios cuando el tema los emite así.
     const matches = findMultipleMatches(html, 'href="([^"]*temporada[^"]*capitulo[^"]*)"')
+    // Acotar al slug de ESTA ficha — anchors /temporada/capitulo de
+    // "relacionados" inyectaban episodios de otra serie.
+    const slug = (url.split('/serie/')[1] || '').split('/')[0]
     let epNum = 0
     for (const m of matches) {
       const epUrl = absoluteUrl(m[1], HOST)
+      if (slug && !epUrl.includes(`/serie/${slug}/`)) continue
       const seasonMatch = epUrl.match(/temporada\/(\d+)\/capitulo\/(\d+)/i)
       epNum++
       const season = seasonMatch ? parseInt(seasonMatch[1], 10) : 1
@@ -130,11 +134,12 @@ export const pelisplushd = {
 
     // Opciones del reproductor: <li class="playurl" data-url="…"
     // data-name="Español Latino|Subtitulado|…"><a href="#optionN">server</a>.
-    const playurls = findMultipleMatches(html, 'data-url="([^"]+)"[^>]*data-name="([^"]*)"[^>]*class="playurl"[^>]*>[\\s\\S]*?<a[^>]*>([\\s\\S]*?)</a>')
+    const playurls = findMultipleMatches(html, '<li[^>]*class="playurl"[^>]*>[\\s\\S]*?<a[^>]*>([\\s\\S]*?)</a>')
     for (const m of playurls) {
-      const videoUrl = m[1]
-      const lang = detectLangFromText(m[2]) || pageLang
-      const serverName = m[3].replace(/<[^>]*>/g, '').toLowerCase().trim()
+      const tag = m[0]
+      const videoUrl = findSingleMatch(tag, 'data-url="([^"]+)"')
+      const lang = detectLangFromText(findSingleMatch(tag, 'data-name="([^"]*)"')) || pageLang
+      const serverName = m[1].replace(/<[^>]*>/g, '').toLowerCase().trim()
       if (!/^https?:/i.test(videoUrl)) continue
       streams.push({
         name: `${serverName || 'embed'}${lang ? ` (${lang})` : ''}`,

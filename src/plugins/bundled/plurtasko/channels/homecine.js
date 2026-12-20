@@ -11,13 +11,13 @@
 //   episodio  misma estructura #tabN de iframes que la película
 
 import { CONTENT_TYPES } from '../../../base.js'
-import { fetchHtml, decodeEntities } from '../http.js'
+import { fetchHtml, decodeEntities, absoluteUrl } from '../http.js'
 import { findSingleMatch, findMultipleMatches, normalizeServer } from '../scraper.js'
 
 const HOST = 'https://www3.homecine.to'
 
 function mlItemToItem(html, forceType) {
-  const url = findSingleMatch(html, 'href="([^"]+)"')
+  const url = absoluteUrl(findSingleMatch(html, 'href="([^"]+)"'), HOST)
   if (!url) return null
   const isSerie = url.includes('/series/') || url.includes('/episode/')
   if (forceType === CONTENT_TYPES.MOVIE && isSerie) return null
@@ -36,7 +36,7 @@ function mlItemToItem(html, forceType) {
     name: title,
     title,
     year: year ? parseInt(year, 10) : undefined,
-    poster: findSingleMatch(html, '<img[^>]+src="([^"]+)"') || null,
+    poster: absoluteUrl(findSingleMatch(html, '<img[^>]+src="([^"]+)"'), HOST) || null,
     pluginId: 'plurtasko',
   }
 }
@@ -55,9 +55,11 @@ function streamsFromTabs(html) {
   const streams = []
   const seen = new Set()
   for (const m of findMultipleMatches(compact, 'id="tab\\d+"[^>]*>[\\s\\S]*?SRC="([^"]+)"')) {
-    // Protocol-relative '//host/embed' se saltaba por el filtro 'http'.
-    const src = m[1].startsWith('//') ? 'https:' + m[1] : m[1]
-    if (!src.includes('http') || seen.has(src)) continue
+    // Protocol-relative '//host/embed' y rutas '/path' se saltaban por el
+    // filtro 'http'.
+    const src = m[1].startsWith('//') ? 'https:' + m[1]
+      : m[1].startsWith('/') ? HOST + m[1] : m[1]
+    if (!/^https?:/i.test(src) || seen.has(src)) continue
     seen.add(src)
     const server = (src.match(/^https?:\/\/(?:www\.)?([a-z0-9-]+)/i) || [])[1] || 'embed'
     streams.push({

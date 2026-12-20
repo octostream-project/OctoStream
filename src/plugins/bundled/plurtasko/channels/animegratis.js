@@ -46,7 +46,7 @@ export const animegratis = {
       if (!title) continue
       items.push({
         id: `animegratis:${fullUrl}`,
-        type: CONTENT_TYPES.SERIES,
+        type: /pelicula|movie/i.test(fullUrl) ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.ANIME,
         name: title,
         title,
         poster: `https://cdn.animegratis.net/anime/${m[2]}/images/cover.webp`,
@@ -179,7 +179,7 @@ export const animegratis = {
     // directamente por convención (/anime/<slug>/episodio-N) — si no, el
     // episodio 1. Las películas también cuelgan de episodio-1.
     if (!/episodio-\d+/.test(url)) {
-      const slug = (url.match(/\/anime\/([a-z0-9-]+?)(?:-anime)?\/?$/) || [])[1]
+      const slug = (url.match(/\/anime\/([a-z0-9-_.]+?)(?:-anime)?\/?$/) || [])[1]
       if (!slug) return []
       const n = Number(episode) > 0 ? Number(episode) : 1
       url = `${HOST}anime/${slug}/episodio-${n}`

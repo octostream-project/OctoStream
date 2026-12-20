@@ -62,7 +62,10 @@ export const doramaexpress = {
     const description = findSingleMatch(html, '<meta[^>]*property="og:description"[^>]*content="([^"]+)"')
       || findSingleMatch(html, '<p[^>]*>(.*?)</p>')
       || ''
-    const year = findSingleMatch(title, '(\\d{4})') || findSingleMatch(html, '(\\d{4})')
+    // Año: título → metadatos de ficha. Un (\d{4}) sobre el doc crudo
+    // capturaba scripts/cabecera antes que el año real.
+    const year = findSingleMatch(title, '(\\d{4})')
+      || findSingleMatch(html, '(?:año|year|estreno|release|fecha)[^\\d]{0,40}(\\d{4})')
 
     const isMovie = /\/(?:movies|pelicula)\//.test(url)
     const cleanTitle = decodeEntities(title)
@@ -108,14 +111,17 @@ export const doramaexpress = {
       })
     }
 
-    // Fallback: buscar enlaces con patrón SxE
+    // Fallback: buscar enlaces con patrón SxE — acotados a rutas de
+    // episodio o al slug propio ("otros también vieron" inyectaba SxE ajenos).
     if (episodes.length === 0) {
+      const ownSlug = (url.split('/').filter(Boolean).pop() || '')
       const epMatches = findMultipleMatches(html, '<a[^>]*href="([^"]*)"[^>]*>([\\s\\S]*?)</a>')
       for (const m of epMatches) {
         const epUrl = m[1]
         const text = m[2]
+        if (!epUrl || (!/episodio|episode|capitulo/i.test(epUrl) && !(ownSlug && epUrl.includes(ownSlug)))) continue
         const sxe = text.match(/(\d+)x(\d+)/) || epUrl.match(/(\d+)x(\d+)/)
-        if (!sxe || !epUrl) continue
+        if (!sxe) continue
         const fullUrl = absoluteUrl(epUrl, HOST)
         episodes.push({
           id: `doramaexpress:${fullUrl}`,

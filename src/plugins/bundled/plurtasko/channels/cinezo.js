@@ -16,7 +16,8 @@
 //   SIN busqueda server-side (SPA client-side) — solo catalogo.
 
 import { CONTENT_TYPES } from '../../../base.js'
-import { fetchHtml } from '../http.js'
+import { fetchHtml, decodeEntities } from '../http.js'
+import { findSingleMatch } from '../scraper.js'
 
 const HOST = 'https://cinezo.st'
 const PLAYER = 'https://player.cinezo.live'
@@ -83,9 +84,22 @@ export const cinezo = {
     const m = String(id).match(/^cinezo:(movie|tv):(\d+)$/)
     if (!m) return null
     const [, kind, tmdbId] = m
-    if (kind === 'movie') return { id, type: CONTENT_TYPES.MOVIE, pluginId: 'plurtasko' }
+    if (kind === 'movie') {
+      const html = await czFetch(`${HOST}/movie/${tmdbId}`, signal)
+      const meta = { id, type: CONTENT_TYPES.MOVIE, pluginId: 'plurtasko' }
+      if (!html) return meta
+      meta.name = meta.title = decodeEntities(findSingleMatch(html, 'property="og:title"[^>]*content="([^"]+)"')
+        || findSingleMatch(html, '<h1[^>]*>([\\s\\S]*?)</h1>') || '').replace(/\s*[-–|].*cinezo.*$/i, '').trim()
+      meta.poster = findSingleMatch(html, 'property="og:image"[^>]*content="([^"]+)"') || null
+      return meta
+    }
     const html = await czFetch(`${HOST}/tv/${tmdbId}`, signal)
     const meta = { id, type: CONTENT_TYPES.SERIES, pluginId: 'plurtasko', episodes: [] }
+    if (html) {
+      meta.name = meta.title = decodeEntities(findSingleMatch(html, 'property="og:title"[^>]*content="([^"]+)"')
+        || findSingleMatch(html, '<h1[^>]*>([\\s\\S]*?)</h1>') || '').replace(/\s*[-–|].*cinezo.*$/i, '').trim()
+      meta.poster = findSingleMatch(html, 'property="og:image"[^>]*content="([^"]+)"') || null
+    }
     if (!html) return meta
     // RSC payload: episode_count\":N ... name\":\"Season M — pares por orden
     const seasons = []

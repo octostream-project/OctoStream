@@ -58,9 +58,13 @@ export const monoschinos = {
     if (!isMovie) {
       const episodes = []
       const seen = new Set()
+      // Acotar al slug de ESTA ficha — el widget "últimos episodios" trae
+      // /ver/otro-anime-episodio-N y los admitía como episodios propios.
+      const ownSlug = url.split('/').filter(Boolean).pop() || ''
       const addEpisodes = (source) => {
         for (const m of findMultipleMatches(source, 'href="([^"]*/ver/[^" ]*-episodio-(\\d+)[^" ]*)"')) {
           const epUrl = absoluteUrl(m[1], HOST)
+          if (ownSlug && !epUrl.includes(`/ver/${ownSlug}-episodio-`)) continue
           const episode = parseInt(m[2], 10)
           if (seen.has(episode)) continue
           seen.add(episode)

@@ -67,7 +67,9 @@ async function fetchLive(signal) {
       // de un caller no debe tumbar el fetch para el resto.
       const json = await httpGetJson(`${API}/live?_t=${now}`, UA, shortSignal(null, 12000))
       const events = json?.events || []
-      liveCache = { ts: Date.now(), events }
+      // No cachear "vacío" cuando el fetch falló (json null) — un blip de
+      // red dejaba el rail vacío 90s/10min.
+      if (json) liveCache = { ts: Date.now(), events }
       return events
     } finally {
       liveInflight = null
@@ -85,7 +87,7 @@ async function fetchSchedule(signal) {
       // Timeout solo (sin signal del caller): petición compartida.
       const json = await httpGetJson(`${API}/schedule?_t=${now}`, UA, shortSignal(null, 15000))
       const events = json?.events || []
-      schedCache = { ts: Date.now(), events }
+      if (json) schedCache = { ts: Date.now(), events }
       return events
     } finally {
       schedInflight = null

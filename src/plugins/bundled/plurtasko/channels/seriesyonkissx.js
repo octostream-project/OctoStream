@@ -52,7 +52,7 @@ export const seriesyonkissx = {
       type: TYPE_MAP[postType],
       name: p.title || '',
       title: p.title || '',
-      poster: p.images?.poster ? (String(p.images.poster).startsWith('http') ? p.images.poster : `${HOST}wp-content/uploads${p.images.poster}`) : null,
+      poster: p.images?.poster ? (String(p.images.poster).startsWith('http') ? p.images.poster : `${HOST}wp-content/uploads/${String(p.images.poster).replace(/^\/+/, '')}`) : null,
       url: `${HOST}${postType === 'movies' ? 'peliculas' : postType === 'animes' ? 'animes' : 'series'}/${p.slug}/`,
       pluginId: 'plurtasko',
     }))
@@ -80,8 +80,8 @@ export const seriesyonkissx = {
       type,
       name: d.title || '',
       title: d.title || '',
-      poster: d.images?.poster ? (String(d.images.poster).startsWith('http') ? d.images.poster : `${HOST}wp-content/uploads${d.images.poster}`) : null,
-      backdrop: d.images?.backdrop ? (String(d.images.backdrop).startsWith('http') ? d.images.backdrop : `${HOST}wp-content/uploads${d.images.backdrop}`) : null,
+      poster: d.images?.poster ? (String(d.images.poster).startsWith('http') ? d.images.poster : `${HOST}wp-content/uploads/${String(d.images.poster).replace(/^\/+/, '')}`) : null,
+      backdrop: d.images?.backdrop ? (String(d.images.backdrop).startsWith('http') ? d.images.backdrop : `${HOST}wp-content/uploads/${String(d.images.backdrop).replace(/^\/+/, '')}`) : null,
       description: d.overview || '',
       year: d.release_date ? parseInt(d.release_date.slice(0, 4), 10) : null,
       url: `${HOST}${postType === 'movies' ? 'peliculas' : postType === 'animes' ? 'animes' : 'series'}/${d.slug}/`,
@@ -89,12 +89,26 @@ export const seriesyonkissx = {
     }
 
     if (type !== CONTENT_TYPES.MOVIE && d._id) {
-      meta.episodes = await this._getEpisodes(d._id, signal)
+      meta.episodes = await this._getEpisodes(d._id, null, signal)
     }
     return meta
   },
 
-  async _getEpisodes(showId, signal) {
+  // index.js invoca (url, html, signal): si `ref` es URL de ficha hay que
+  // resolver el _id por API primero (antes recibía la URL como _id → la
+  // ruta de episodios estaba muerta y el signal era null).
+  async _getEpisodes(ref, _html, signal) {
+    let showId = ref
+    if (/^https?:/.test(String(ref))) {
+      const m = String(ref).match(/\/(peliculas|animes|series)\/([^/?#]+)/)
+      if (!m) return []
+      const postType = m[1] === 'peliculas' ? 'movies' : m[1]
+      try {
+        const d = await getJson(`${API}single/${postType}?slug=${encodeURIComponent(m[2])}&postType=${postType}`, signal)
+        showId = d?.data?._id
+      } catch { return [] }
+      if (!showId) return []
+    }
     // La API pagina por temporada — antes se pedía solo la 1 (`season <= 1`)
     // y series multi-temporada mostraban únicamente S1 (Breaking Bad: 7/62).
     // Sondeo paralelo de las temporadas 1-15 conservando las consecutivas
@@ -106,9 +120,14 @@ export const seriesyonkissx = {
         return data?.data?.posts || []
       } catch { return [] }
     }
-    const seasonsPosts = await Promise.all(
-      Array.from({ length: 15 }, (_, i) => i + 1).map(fetchSeason)
-    )
+    // Sondar 3 en paralelo y seguir secuencial hasta la primera vacía —
+    // antes se disparaban 15 requests por getMeta (un show de 2 temporadas
+    // pagaba 15 llamadas igualmente).
+    const seasonsPosts = await Promise.all([1, 2, 3].map(fetchSeason))
+    for (let s = 4; s <= 15 && seasonsPosts[s - 2]?.length; s++) {
+      seasonsPosts.push(await fetchSeason(s))
+      if (signal?.aborted) break
+    }
     const episodes = []
     for (const posts of seasonsPosts) {
       if (!posts.length) break
@@ -245,7 +264,7 @@ export const seriesyonkissx = {
           type: TYPE_MAP[postType],
           name: p.title || '',
           title: p.title || '',
-          poster: p.images?.poster ? (String(p.images.poster).startsWith('http') ? p.images.poster : `${HOST}wp-content/uploads${p.images.poster}`) : null,
+          poster: p.images?.poster ? (String(p.images.poster).startsWith('http') ? p.images.poster : `${HOST}wp-content/uploads/${String(p.images.poster).replace(/^\/+/, '')}`) : null,
           url: `${HOST}${postType === 'movies' ? 'peliculas' : postType === 'animes' ? 'animes' : 'series'}/${p.slug}/`,
           pluginId: 'plurtasko',
         })

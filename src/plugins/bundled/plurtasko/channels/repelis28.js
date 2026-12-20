@@ -17,7 +17,10 @@ import { resolveEmbed69All } from '../resolver.js'
 const HOST = 'https://repelis28.org/'
 
 function parseCards(html, typeFilter) {
-  const grid = findSingleMatch(html, '<div class="nfx-grid">([\\s\\S]*?)</main>') || html
+  // Sin .nfx-grid NO caer a 'html' entero — nav/footer aportaban anchors
+  // que se admitían como items.
+  const grid = findSingleMatch(html, '<div class="nfx-grid">([\\s\\S]*?)</main>')
+  if (!grid) return []
   const items = []
   const seen = new Set()
   for (const m of findMultipleMatches(grid, '<a([\\s\\S]*?)</a>')) {
@@ -119,7 +122,8 @@ export const repelis28 = {
     const poster = findSingleMatch(html, 'property="og:image"[^>]*content="([^"]+)"') ||
       findSingleMatch(html, 'data-image="([^"]+)"') ||
       findSingleMatch(html, '<img[^>]*src="([^"]+)"')
-    const isSeries = /\/serie\//.test(url) || /\/anime\//.test(url)
+    const isAnime = /\/anime\//.test(url)
+    const isSeries = /\/serie\//.test(url) || isAnime
     const meta = {
       id, type: isAnime ? CONTENT_TYPES.ANIME : (isSeries ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE),
       name: title, title, url,

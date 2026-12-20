@@ -28,10 +28,10 @@ export const flizzmovies = {
 
     const items = []
     // Cards: <a href="URL"><img data-src="POSTER"></a> ... <h3>TITLE</h3>
-    const matches = findMultipleMatches(html, 'href="(https://flizzmovies\\.org/pelicula/[^"]+)"')
+    const matches = findMultipleMatches(html, 'href="((?:https?:)?//(?:www\\.)?flizzmovies\\.org/pelicula/[^"]+|/pelicula/[^"]+)"')
     const seen = new Set()
     for (const m of matches) {
-      const itemUrl = m[1]
+      const itemUrl = absoluteUrl(m[1].startsWith('//') ? 'https:' + m[1] : m[1], HOST)
       if (seen.has(itemUrl)) continue
       seen.add(itemUrl)
 
@@ -88,14 +88,16 @@ export const flizzmovies = {
     if (!html) return []
 
     const streams = []
-    // Find server options: <a class="option" data-id="ID"> ... data-server="NAME" data-lang="LANG"
-    const serverMatches = findMultipleMatches(html, 'data-id="(\\d+)"[^>]*data-type="Reproductor"[^>]*data-lang="([^"]+)"[^>]*data-num="(\\d+)"[^>]*data-server="([^"]+)"')
+    // Find server options — attrs por nombre (el orden data-id→type→
+    // lang→num→server era frágil: cualquier reordenamiento mataba todo).
+    const serverMatches = findMultipleMatches(html, '<a[^>]*data-type="Reproductor"[^>]*>')
     const seen = new Set()
     const jobs = []
     for (const m of serverMatches) {
-      const dataId = m[1]
-      const lang = m[2]
-      const serverName = m[4].toLowerCase().trim()
+      const tag = m[0]
+      const dataId = findSingleMatch(tag, 'data-id="(\\d+)"')
+      const lang = findSingleMatch(tag, 'data-lang="([^"]+)"')
+      const serverName = findSingleMatch(tag, 'data-server="([^"]+)"').toLowerCase().trim()
       if (!dataId || seen.has(dataId)) continue
       seen.add(dataId)
 
@@ -189,10 +191,10 @@ export const flizzmovies = {
     if (!html) return []
 
     const items = []
-    const matches = findMultipleMatches(html, 'href="(https://flizzmovies\\.org/pelicula/[^"]+)"')
+    const matches = findMultipleMatches(html, 'href="((?:https?:)?//(?:www\\.)?flizzmovies\\.org/pelicula/[^"]+|/pelicula/[^"]+)"')
     const seen = new Set()
     for (const m of matches) {
-      const itemUrl = m[1]
+      const itemUrl = absoluteUrl(m[1].startsWith('//') ? 'https:' + m[1] : m[1], HOST)
       if (seen.has(itemUrl)) continue
       seen.add(itemUrl)
       // Find title near the link

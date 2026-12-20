@@ -75,7 +75,7 @@ async function playerUrlsFrom(html, referer, signal) {
     if (/^(?:https?:)?\/\//.test(m[1])) { urls.add(absoluteUrl(m[1], HOST)); continue }
     if (!tokens.includes(m[1])) tokens.push(m[1])
   }
-  for (const t of tokens.slice(0, 3)) {
+  for (const t of tokens) {
     if (/iframe|player|embed/i.test(t)) { urls.add(absoluteUrl(t, HOST)); continue }
     try {
       const res = await postJson(`${HOST}api/player-url`, { t }, signal, { Referer: referer, 'X-Requested-With': 'XMLHttpRequest' })
@@ -152,7 +152,9 @@ export const sololatino = {
     const title = decodeEntities(
       findSingleMatch(html, '<h1[^>]*>([\\s\\S]*?)</h1>') ||
       findSingleMatch(html, 'property="og:title"[^>]*content="([^"]+)"') || ''
-    ).replace(/\s*[-–|].*$/,'').trim() || url
+    // Strip solo el sufijo del sitio ("- Solo Latino", "| ver online"),
+    // no cualquier guion — "Spider-Man: No Way Home" quedaba "Spider".
+    ).replace(/\s*[-–|]\s*(?:Solo\s*Latino|ver\s+online.*|pel[ií]cula.*)$/i,'').trim() || url
     const poster = findSingleMatch(html, 'property="og:image"[^>]*content="([^"]+)"') ||
       findSingleMatch(html, 'data-image="([^"]+)"') ||
       findSingleMatch(html, '<img[^>]*src="([^"]+)"')
@@ -168,7 +170,7 @@ export const sololatino = {
       const seen = new Set()
       for (const sm of findMultipleMatches(html, 'data-season-panel="(\\d+)"([\\s\\S]*?)(?:data-season-panel="\\d+"|$)')) {
         const s = parseInt(sm[1], 10) || 1
-        for (const em of findMultipleMatches(sm[2], '<a href="([^"]+)"[\\s\\S]*?ep-num">E(\\d+)</p>')) {
+        for (const em of findMultipleMatches(sm[2], '<a href="([^"]+)"[\\s\\S]*?ep-num">\\s*(?:E|Ep(?:isodio)?\\.?\\s*|)(\\d+)')) {
           const e = parseInt(em[2], 10)
           const key = `${s}x${e}`
           if (!e || seen.has(key)) continue

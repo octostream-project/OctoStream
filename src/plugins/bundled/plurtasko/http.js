@@ -41,8 +41,8 @@ function harvestCookies(url, respHeaders) {
     // Sanitizar: un Set-Cookie hostil con CR/LF se reinyectaba verbatim en
     // el header Cookie (header injection en la pila nativa); un nombre
     // fuera de la gramática token corrompe el header entero.
-    const name = pair.slice(0, eq).trim().replace(/[\r\n]/g, '')
-    const value = pair.slice(eq + 1).trim().replace(/[\r\n]/g, '')
+    const name = pair.slice(0, eq).trim().replace(/[\x00-\x1f\x7f]/g, '')
+    const value = pair.slice(eq + 1).trim().replace(/[\x00-\x1f\x7f]/g, '')
     if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name)) continue
     jar.set(name, value)
   }

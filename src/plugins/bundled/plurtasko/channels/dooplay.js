@@ -56,7 +56,7 @@ export function makeDooplayChannel({ id, name, host, defaultLang = 'ESP', paths 
     // y metacaracteres del host escapados ('.' matcheaba cualquier char).
     const escHost = HOST.replace(/[./]/g, '\\$&')
     const itemUrl = absoluteUrl(
-      findSingleMatch(block, `href=["']((?:${escHost})?(?:${moviesPath}|${seriesPath})\\/[a-z0-9-]+\\/?)["']`),
+      findSingleMatch(block, `href=["'](?:${escHost})?\\/?(?:${moviesPath}|${seriesPath})\\/[a-z0-9-]+\\/?["']`),
       HOST)
     if (!itemUrl) return null
     const isSeries = itemUrl.includes(`/${seriesPath}/`)
@@ -128,7 +128,10 @@ export function makeDooplayChannel({ id, name, host, defaultLang = 'ESP', paths 
     // página expone data-id del post y el embed sale de la REST API
     // /wp-json/dooplayer/v2/{post}/{type}/{nume} → {embed_url}.
     if (playerApi && !streams.length) {
-      const postId = findSingleMatch(rawHtml, /data-id=["'](\d+)["']/.source)
+      // data-id del POST — acotar a markup de contenido: un data-id de
+      // menú/widget pedía el _id equivocado a la API.
+      const postId = findSingleMatch(rawHtml, /(?:single|post|player)[^>]*data-id=["'](\d+)["']/.source)
+        || findSingleMatch(rawHtml, /data-id=["'](\d+)["']/.source)
       if (postId) {
         // DooPlay estándar usa rutas en inglés /episodes/{slug}-SxE/ —
         // episodios? no la cubría y se pedía dtype=movie → embed_url:null.
@@ -184,12 +187,20 @@ export function makeDooplayChannel({ id, name, host, defaultLang = 'ESP', paths 
       const html = cleanHtml(await fetchHtml(url, signal))
       const isSeries = url.includes(`/${seriesPath}/`)
       let title = decodeEntities(findSingleMatch(html, '<h1[^>]*>([\\s\\S]*?)</h1>') || findSingleMatch(html, '<title>([\\s\\S]*?)</title>'))
-        .replace(/\s*[|–-]\s*[^|–-]*$/, '').replace(/^Ver\s+/i, '').trim()
+        // Strip solo sufijos de sitio (2+ tokens o vocabulario típico) —
+        // sin esa condición "Spider-Man"/"X-Men" quedaban truncados.
+        .replace(/\s*[|–-]\s*([^|–-]*)$/, (m, tail) =>
+          /online|gratis|hd|linea|latino|castellano|subtitul|cuevana|pelis/i.test(tail) || tail.trim().split(/\s+/).length > 2 ? '' : m)
+        .replace(/^Ver\s+/i, '').trim()
       const poster = findSingleMatch(html, '<div[^>]*class="poster"[^>]*>[\\s\\S]*?<img[^>]*src="([^"]*)"') ||
         findSingleMatch(html, '<img[^>]*class="[^"]*poster[^"]*"[^>]*src="([^"]*)"')
       const description = decodeEntities(findSingleMatch(html, '<div[^>]*class="(?:wp-content|description|resumen|sinopsis)"[^>]*>([\\s\\S]*?)</div>')
         .replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ')).trim()
-      const year = findSingleMatch(html, '(\\d{4})')
+      // Año anclado a la ficha (h1/title o metadatos) — el primer \d{4}
+      // del doc podía ser un menú/© de cabecera.
+      const year = (title.match(/\((\d{4})\)/) || [])[1]
+        || findSingleMatch(html, '(?:año|year|estreno|release|datePublished)[^\\d]{0,30}(\\d{4})')
+        || findSingleMatch(html, '<span[^>]*class="[^"]*(?:year|date)[^"]*"[^>]*>(\\d{4})')
 
       const meta = {
         id: metaId,
@@ -254,7 +265,9 @@ export function makeDooplayChannel({ id, name, host, defaultLang = 'ESP', paths 
           if (!isSeries && !isMovie) continue
           if (type === CONTENT_TYPES.MOVIE && !isMovie) continue
           if (type === CONTENT_TYPES.SERIES && !isSeries) continue
-          const title = decodeURIComponent(itemUrl.split('/').filter(Boolean).pop() || '').replace(/-/g, ' ')
+          let title = ''
+          try { title = decodeURIComponent(itemUrl.split('/').filter(Boolean).pop() || '').replace(/-/g, ' ') }
+          catch { title = (itemUrl.split('/').filter(Boolean).pop() || '').replace(/-/g, ' ') }
           items.push({
             id: `${id}:${itemUrl}`,
             type: isSeries ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE,

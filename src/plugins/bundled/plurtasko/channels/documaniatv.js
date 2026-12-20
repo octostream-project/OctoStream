@@ -35,17 +35,21 @@ const fetchHtml = (url, signal) => httpGetText(url, UA_HEADERS, signal).catch(()
 // Tarjeta del listado: schema.org/Movie + enlace itemprop="url".
 function parseCards(html) {
   const items = []
+  const seen = new Set()
   const re = /itemtype="https?:\/\/schema\.org\/Movie"[\s\S]*?<meta itemprop="name" content="([^"]*)"[\s\S]*?<a itemprop="url" href="([^"]*-video_([a-z0-9]+)\.html)"[\s\S]*?<img[^>]+src="([^"]+)"/gi
   let m
   while ((m = re.exec(html)) !== null) {
     const [, name, rawUrl, vid, poster] = m
+    if (seen.has(vid)) continue
+    seen.add(vid)
     const url = rawUrl.startsWith('http') ? rawUrl : `${HOST}${rawUrl.startsWith('/') ? '' : '/'}${rawUrl}`
+    const posterUrl = poster.startsWith('http') ? poster : `${HOST}${poster.startsWith('/') ? '' : '/'}${poster}`
     items.push({
       id: `documaniatv:${vid}`,
       type: CONTENT_TYPES.MOVIE,
       name: name.trim(),
       title: name.trim(),
-      poster: poster.startsWith('http') ? poster : `${HOST}${poster}`,
+      poster: posterUrl,
       url,
       docUrl: url,
       pluginId: 'plurtasko',
