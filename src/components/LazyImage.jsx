@@ -5,6 +5,10 @@ export default function LazyImage({ src, alt, className, placeholder = null }) {
   const [inView, setInView] = useState(false)
   const imgRef = useRef(null)
 
+  // src nueva (reciclaje de card en grid virtualizado): la imagen anterior
+  // seguía marcada loaded y la nueva aparecía sin fade/skeleton.
+  useEffect(() => { setLoaded(false) }, [src])
+
   useEffect(() => {
     if (!imgRef.current || !src) return
     const observer = new IntersectionObserver(

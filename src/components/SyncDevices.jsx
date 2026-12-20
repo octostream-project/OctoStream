@@ -155,7 +155,19 @@ export default function SyncDevices() {
     }
   }, [])
 
-  useEffect(() => { updateLocalData() }, [favorites, watchHistory, watchedEpisodes, syncCats])
+  // Los stores cambian en ráfaga al hidratar; sin el guard las setLocalData
+  // concurrentes podían aterrizar desordenadas (payload viejo sobre el nuevo).
+  useEffect(() => {
+    let stale = false
+    ;(async () => {
+      const SyncServer = await getSyncServer()
+      if (!SyncServer || stale) return
+      const data = JSON.stringify(await localSyncPayload())
+      if (stale) return
+      try { await SyncServer.setLocalData({ data }) } catch { /* sync opcional */ }
+    })()
+    return () => { stale = true }
+  }, [favorites, watchHistory, watchedEpisodes, syncCats])
 
   // Push autorizado tras aceptar el diálogo de emparejamiento.
   useEffect(() => {

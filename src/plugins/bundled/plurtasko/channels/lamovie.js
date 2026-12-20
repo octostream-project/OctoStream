@@ -51,7 +51,7 @@ function postToItem(p) {
     title,
     overview: p.overview || '',
     poster: imageUrl(p),
-    backdrop: p.images?.backdrop ? `${HOST}/wp-content/uploads${p.images.backdrop}` : null,
+    backdrop: p.images?.backdrop ? (String(p.images.backdrop).startsWith('http') ? p.images.backdrop : `${HOST}/wp-content/uploads${p.images.backdrop}`) : null,
     year: year ? parseInt(year, 10) || undefined : undefined,
     rating: parseFloat(p.imdb_rating || p.rating) || undefined,
     pluginId: 'plurtasko',

@@ -50,6 +50,15 @@ async function runJson(args, timeoutMs) {
   return JSON.parse(out)
 }
 
+// Los args llegan del renderer por IPC sin shell, pero yt-dlp interpreta
+// cualquier argumento con '-' inicial como opción propia (--exec=… → RCE).
+// Las URLs que le pasamos deben ser http(s) explícitas.
+function safeUrlArg(u) {
+  const s = String(u || '')
+  if (!/^https?:\/\//i.test(s)) throw new Error('URL inválida')
+  return s
+}
+
 // ─── Mapeo a las definiciones del plugin ────────────────────────────────────
 
 function bestThumb(thumbnails, videoId) {
@@ -74,7 +83,7 @@ function mapItem(e) {
 }
 
 async function resolve({ url }) {
-  const d = await runJson(['-j', '--no-playlist', '--no-warnings', url], 90000)
+  const d = await runJson(['-j', '--no-playlist', '--no-warnings', safeUrlArg(url)], 90000)
   // Progresivos (audio+vídeo juntos) — el <video>/mpv los reproducen directo.
   const streams = (d.formats || [])
     .filter(f => f.url && f.vcodec && f.vcodec !== 'none' && f.acodec && f.acodec !== 'none' && /^https?$/.test(f.protocol || ''))
@@ -146,7 +155,7 @@ async function suggest({ query }) {
 }
 
 async function getChannel({ url }) {
-  let chUrl = url || ''
+  let chUrl = safeUrlArg(url)
   if (!/\/(videos|streams|shorts)\b/.test(chUrl)) chUrl = chUrl.replace(/\/+$/, '') + '/videos'
   const d = await runJson([chUrl, '--flat-playlist', '-J', '--no-warnings', '--playlist-end', '30'], 90000)
   const items = (d.entries || []).map(mapItem).filter(Boolean)
@@ -162,7 +171,7 @@ async function getChannel({ url }) {
 }
 
 async function getChannelInfo({ url }) {
-  let chUrl = url || ''
+  let chUrl = safeUrlArg(url)
   if (!/\/(videos|streams|shorts)\b/.test(chUrl)) chUrl = chUrl.replace(/\/+$/, '') + '/videos'
   const d = await runJson([chUrl, '--flat-playlist', '-J', '--no-warnings', '--playlist-end', '1'], 60000)
   return {

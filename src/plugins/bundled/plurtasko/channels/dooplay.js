@@ -204,8 +204,12 @@ export function makeDooplayChannel({ id, name, host, defaultLang = 'ESP', paths 
         epMatches.forEach((m, i) => {
           const epUrl = m[1]
           const epTitle = decodeEntities(m[2]).replace(/<[^>]*>/g, '').trim()
-          const snum = numMatches[i] ? parseInt(numMatches[i][1], 10) : 1
-          const enum_ = numMatches[i] ? parseInt(numMatches[i][2], 10) : i + 1
+          // Emparejar por posición (el numerando más cercano anterior), no por
+          // índice: si una entrada no tiene numerando, el índice desalineaba
+          // todos los pares siguientes.
+          const num = numMatches.filter(n => n.index < m.index).pop()
+          const snum = num ? parseInt(num[1], 10) : 1
+          const enum_ = num ? parseInt(num[2], 10) : i + 1
           episodes.push({
             id: `${id}:${epUrl}`,
             name: epTitle || `Episodio ${enum_}`,

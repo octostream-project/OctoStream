@@ -1397,6 +1397,55 @@ alfaresolver*.py estan ofuscados en base64, usar los .py individuales).
     demás con paginación remota usan `skip % 20`.
   - Tests: 399/400 verdes (`exoPlayer.test.js > playStream` falla desde
     `4c7bd90`, preexistente — no de la auditoría).
+- Auditoría plugin-a-plugin 2ª ronda dic/2026 (7 agentes, ~60 hallazgos):
+  - **Core**: `resolver.js` threading de `signal` por 44 resolvers + 60
+    calls `fetchPage/postPage/postPageJson` (`resolveEmbed(url, depth=0,
+    signal)`, `resolveEmbedWithMeta(url, signal)`, `resolveEmbed69All(url,
+    signal, depth=0)`); `recentPageMetas` etiquetado por signal del caller
+    (una resolución concurrente ya no se lleva metas ajenas); PoW con
+    dificultad clampada y checks `signal.aborted` (filemoon, embed69);
+    doodstream prefiere `dcplaytoken` del JSON sobre `token=` global;
+    mega/vimeo/dailymotion-fallback devuelven `''` para quedarse como
+    embed WebView (antes tipaban URLs embed como directas);
+    `findResolver` prefix-match solo para dominios ≥4 chars.
+  - **index.js**: `onBatch` tardío descartado si la resolución murió;
+    cacheKey incluye `id`; season/episode coercionados a Number una vez
+    (bug real: `absEp += s.episodeCount` concatenaba strings).
+  - **http.js**: bodies `#EXTM3U` cortos clasifican 'ok'; inflight
+    coalescing mergea signals; postHtml retry stringify; `meta.js`
+    `/1080/` bare-digit match endurecido.
+  - **httpClient.js**: bodies string verbatim, guard httpStatus,
+    listener de shortSignal; `remotePlay` linkSignal.
+  - **Canales**: megadede solo quita año entre paréntesis ("Blade Runner
+    2049" ya no pierde el "2049"); allcalidad id lleva slug → getMeta por
+    `/api/rest/single?post_name=`; allpeliculas (no hay endpoint single,
+    confirmado) usa meta del item; guards de backdrop; seriesyonkissx
+    sin doble-fetch; poseidonhd2 seasons del `<select id="select-season">`
+    sin el placeholder 0; kisskh LastUpdate `&c=`; signal plumbing en
+    ~14 canales (monoschinos, latanime, animeav1, animeflvone, animeyt,
+    gnulatv `_playerStreams(pid,tok,referer,signal)`…).
+  - **UI**: Modal solo el topmost consume Escape; LazyImage resetea al
+    cambiar `src`; Calendar check por lote; SyncDevices stale-guard;
+    VideoPlayer refs `onCloseRef`/`onZapChannelRef` (deps estables);
+    Catalog request-key guard; YouTube token de query; App screensaver
+    relee localStorage al armar el timer.
+  - **Electron**: `/proxy` body cap 413; `embed.cjs` `sentHeaders` con
+    clave `webContentsId+'\n'+url` + get diferido un tick (onBeforeRequest
+    corre antes que onBeforeSendHeaders → el relay salía sin headers y
+    dos ventanas a la misma URL se pisaban); `youtube.cjs` `safeUrlArg`
+    (args IPC con '-' inicial eran parseados como opciones de yt-dlp);
+    `sync-server.cjs` persiste `deniedIps`/`deniedDevices` (un reinicio
+    reabría el pairing a dispositivos denegados); `torrent-socks-peer.cjs`
+    `_fail` con guard único (doble 'error' en el Duplex).
+  - **utils**: `appUpdater` throttle solo marca check exitoso;
+    `aiSubs` session-capture en processChunk/processFrame (chunks del tap
+    viejo se inyectaban en los cues de la sesión nueva tras un await);
+    `tryExistingSubtitle` recibe signal; `torrentFile` `name` en utf-8
+    (latin1 corrompía el `dn` del magnet); `compatPolyfills` matchAll
+    con string arg; `tvNavigation` re-attach del observer si `<main>`
+    se remonta; gnulatv.test y exoPlayer.test actualizados.
+  - Tests: **400/400 verdes** (el fallo preexistente de exoPlayer era un
+    test desactualizado por el campo `bookmarks` — corregido).
 
 ## Releases de GitHub
 

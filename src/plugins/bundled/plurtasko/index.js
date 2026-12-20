@@ -838,7 +838,7 @@ async function resolveStreams(streams, onBatch, context = {}) {
               // Try JS resolver
               let srvMeta = {}
               try {
-                const res = await resolveEmbedWithMeta(srv.url)
+                const res = await resolveEmbedWithMeta(srv.url, context.signal)
                 const directUrl = res.url
                 srvMeta = res.meta || {}
                 if (directUrl === DEAD_LINK) return null
@@ -916,7 +916,7 @@ async function resolveStreams(streams, onBatch, context = {}) {
       let embedMeta = {}
       if (!isPremiumHost) {
         try {
-          const res = await resolveEmbedWithMeta(s.url)
+          const res = await resolveEmbedWithMeta(s.url, context.signal)
           directUrl = res.url
           embedMeta = res.meta || {}
           if (directUrl === DEAD_LINK) {
@@ -965,7 +965,7 @@ async function resolveStreams(streams, onBatch, context = {}) {
         // URL directa no la delata, leyendo la playlist m3u8.
         let quality = pickQuality(urlQuality, embedMeta.quality, s.quality)
         if ((!quality || quality === 'HD') && /\.m3u8/i.test(directUrl)) {
-          const probed = await probeM3u8Quality(directUrl, s.url)
+          const probed = await probeM3u8Quality(directUrl, s.url, context.signal)
           if (probed) quality = pickQuality(probed, quality)
         }
         const lang = s.lang || embedMeta.lang || ''
@@ -1016,8 +1016,8 @@ async function resolveStreams(streams, onBatch, context = {}) {
     for (const results of batchResults) {
       expanded.push(...results)
     }
-    // Emit progressive update after each batch
-    if (onBatch && expanded.length > 0) onBatch(expanded)
+    // Emit progressive update after each batch — normalized, igual que el return
+    if (onBatch && expanded.length > 0) onBatch(expanded.map(s => normalizeStream(s, context.defaultLang)))
   }
 
   console.log(`[Plurtasko] resolveStreams: ${streams.length} raw → ${expanded.length} expanded (direct: ${directStreams.length}, embed: ${embedStreams.length})`)
@@ -1085,6 +1085,10 @@ export const plurtaskoFactory = (config) => {
     async getStreams({ type, id, name, genres, season, episode, originalName, originCountry, originalLanguage, seasonsList, englishName, year, onBatch, signal }) {
       try {
         if (isEpisodicType(type) && (season == null || episode == null)) return []
+      // Los ids de Stremio traen season/episode como string ('1x5'): coerción
+      // única aquí para que `===`, `absEp +=` y `season > 1` no comparen strings.
+      if (season != null) season = Number(season)
+      if (episode != null) episode = Number(episode)
 
         // Caso 1: ID propio de un canal (ej: "hdfull:https://...")
         const channel = channelForId(id)
@@ -1105,7 +1109,7 @@ export const plurtaskoFactory = (config) => {
 
         // Check cache first (avoid re-searching the same title)
         // El flag de torrents cambia el resultado — forma parte de la clave.
-        const cacheKey = `${name.toLowerCase()}|${type}|${season || ''}|${episode || ''}|${year || ''}|t${torrentSearchEnabled() ? 1 : 0}`
+        const cacheKey = `${name.toLowerCase()}|${type}|${id || ''}|${season || ''}|${episode || ''}|${year || ''}|t${torrentSearchEnabled() ? 1 : 0}`
         const cached = getCachedSearch(cacheKey)
         if (cached) {
           console.log(`[Plurtasko] Cache hit for "${name}" S${season || '?'}E${episode || '?'} (${cached.length} streams)`)
@@ -1400,7 +1404,7 @@ export const plurtaskoFactory = (config) => {
                 if (episodes && episodes.length > 0) {
                   // Buscar el episodio concreto por season/episode
                   let ep = episodes.find(e =>
-                    e.season === season && e.episode === episode
+                    Number(e.season) === season && Number(e.episode) === episode
                   )
 
                   // Página específica de la temporada pedida ("One Punch Man
@@ -1411,7 +1415,7 @@ export const plurtaskoFactory = (config) => {
                   if (!ep && season > 1) {
                     const matchMarker = titleSeasonMarker(match.name) ?? titleSeasonMarker(match.title)
                     if (matchMarker != null && Number(matchMarker) === Number(season)) {
-                      ep = episodes.find(e => e.episode === episode)
+                      ep = episodes.find(e => Number(e.episode) === episode)
                       if (ep) console.log(`[Plurtasko] Channel ${ch.id}: season-specific page, relative ep ${episode}`)
                     }
                   }
@@ -1423,13 +1427,13 @@ export const plurtaskoFactory = (config) => {
                   if (!ep && seasonsList && season > 1) {
                     let absEp = episode || 1
                     for (const s of seasonsList) {
-                      if (s.seasonNumber < season) {
+                      if (Number(s.seasonNumber) < season) {
                         absEp += (s.episodeCount || 0)
                       }
                     }
                     console.log(`[Plurtasko] Channel ${ch.id}: no S${season}E${episode}, trying absolute ep ${absEp}`)
-                    ep = episodes.find(e => e.episode === absEp) ||
-                         episodes.find(e => e.episode === absEp - 1) // off-by-one tolerance
+                    ep = episodes.find(e => Number(e.episode) === absEp) ||
+                         episodes.find(e => Number(e.episode) === absEp - 1) // off-by-one tolerance
                   }
 
                   // Si todavía no hay match y el provider solo tiene S1,
@@ -1438,10 +1442,10 @@ export const plurtaskoFactory = (config) => {
                   // relativo siempre pertenece a la primera temporada en un
                   // provider absoluto — mejor no devolver nada que el episodio
                   // equivocado.
-                  if (!ep && season > 1 && episodes.every(e => e.season === 1) &&
+                  if (!ep && season > 1 && episodes.every(e => Number(e.season) === 1) &&
                       (!seasonsList || seasonsList.length <= 1)) {
                     console.log(`[Plurtasko] Channel ${ch.id}: provider only has S1, trying episode ${episode}`)
-                    ep = episodes.find(e => e.episode === episode)
+                    ep = episodes.find(e => Number(e.episode) === episode)
                   }
 
                   if (ep) {
@@ -1482,26 +1486,26 @@ export const plurtaskoFactory = (config) => {
                 // (con mapeo absoluto para anime). Si no, usar el primero.
                 let targetEpisode = episodes[0]
                 if (season != null && episodes.length > 0) {
-                  let ep = episodes.find(e => e.season === season && e.episode === episode)
+                  let ep = episodes.find(e => Number(e.season) === season && Number(e.episode) === episode)
                   // Página específica de temporada: episodios relativos (ver
                   // la nota del bloque principal) — antes que el absoluto.
                   if (!ep && season > 1) {
                     const matchMarker2 = titleSeasonMarker(match.name) ?? titleSeasonMarker(match.title)
                     if (matchMarker2 != null && Number(matchMarker2) === Number(season)) {
-                      ep = episodes.find(e => e.episode === episode)
+                      ep = episodes.find(e => Number(e.episode) === episode)
                     }
                   }
                   if (!ep && seasonsList && season > 1) {
                     let absEp = episode || 1
                     for (const s of seasonsList) {
-                      if (s.seasonNumber < season) absEp += (s.episodeCount || 0)
+                      if (Number(s.seasonNumber) < season) absEp += (s.episodeCount || 0)
                     }
-                    ep = episodes.find(e => e.episode === absEp) ||
-                         episodes.find(e => e.episode === absEp - 1)
+                    ep = episodes.find(e => Number(e.episode) === absEp) ||
+                         episodes.find(e => Number(e.episode) === absEp - 1)
                   }
-                  if (!ep && season > 1 && episodes.every(e => e.season === 1) &&
+                  if (!ep && season > 1 && episodes.every(e => Number(e.season) === 1) &&
                       (!seasonsList || seasonsList.length <= 1)) {
-                    ep = episodes.find(e => e.episode === episode)
+                    ep = episodes.find(e => Number(e.episode) === episode)
                   }
                   if (ep) targetEpisode = ep
                 }
@@ -1552,10 +1556,10 @@ export const plurtaskoFactory = (config) => {
                           let absEp = episode || 1
                           if (seasonsList && season > 1) {
                             for (const s of seasonsList) {
-                              if (s.seasonNumber < season) absEp += (s.episodeCount || 0)
+                              if (Number(s.seasonNumber) < season) absEp += (s.episodeCount || 0)
                             }
                           }
-                          vEp = vEps.find(e => e.episode === absEp) || vEps.find(e => e.episode === episode)
+                          vEp = vEps.find(e => Number(e.episode) === absEp) || vEps.find(e => Number(e.episode) === episode)
                         }
                         if (!vEp) vEp = vEps[0]
                       }
@@ -1590,6 +1594,8 @@ export const plurtaskoFactory = (config) => {
 
             // Resolver y emitir los streams de este canal inmediatamente
             const channelOnBatch = onBatch ? (batch) => {
+              // Canal ya timeout/cancelado: no emitir batches tardíos
+              if (chSignal?.aborted || signal?.aborted) return
               // Acumular streams de todos los canales y emitir el conjunto completo
               allStreams = allStreams.filter(s => s._channelId !== ch.id)
               allStreams = allStreams.concat(batch.map(tagStream))
@@ -1601,7 +1607,7 @@ export const plurtaskoFactory = (config) => {
               allStreams = allStreams.filter(s => s._channelId !== ch.id)
               allStreams = allStreams.concat(resolved.map(tagStream))
               allStreams = dedupeTorrentStreams(allStreams)
-              if (onBatch) onBatch(allStreams)
+              if (onBatch && !chSignal?.aborted && !signal?.aborted) onBatch(allStreams)
             }
           } catch (e) {
             noteChannelError(ch.id)
@@ -1651,6 +1657,7 @@ export const plurtaskoFactory = (config) => {
             if (!rawStreams.length) return
             const tagTio = (s) => ({ ...s, _channelId: 'torrentio' })
             const tioOnBatch = onBatch ? (batch) => {
+              if (signal?.aborted) return
               allStreams = allStreams.filter(s => s._channelId !== 'torrentio')
               allStreams = allStreams.concat(batch.map(tagTio))
               allStreams = dedupeTorrentStreams(allStreams)
@@ -1661,7 +1668,7 @@ export const plurtaskoFactory = (config) => {
               allStreams = allStreams.filter(s => s._channelId !== 'torrentio')
               allStreams = allStreams.concat(resolved.map(tagTio))
               allStreams = dedupeTorrentStreams(allStreams)
-              if (onBatch) onBatch(allStreams)
+              if (onBatch && !signal?.aborted) onBatch(allStreams)
             }
           } catch (e) {
             logWarn('[Plurtasko] Torrentio failed:', String(e?.message || e))

@@ -1,6 +1,6 @@
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, postHtml, cleanHtml, decodeEntities, absoluteUrl } from '../http.js'
-import { findSingleMatch, findMultipleMatches, normalizeServer } from '../scraper.js'
+import { findSingleMatch, findMultipleMatches, detectServerFromUrl } from '../scraper.js'
 import { detectLangFromText } from '../meta.js'
 
 const HOST = 'https://vww.monoschinos2.net/'
@@ -37,20 +37,20 @@ export const monoschinos = {
     return items
   },
 
-  async getCatalog({ id, skip = 0, top = 50 }) {
+  async getCatalog({ id, skip = 0, top = 50 , signal }) {
     const path = id === 'monoschinos-movies' ? 'animes?tipo=pelicula' : 'animes'
-    return (await this._parseItems(await fetchHtml(`${HOST}${path}`))).slice(skip, skip + top)
+    return (await this._parseItems(await fetchHtml(`${HOST}${path}`, signal))).slice(skip, skip + top)
   },
 
   async search({ query, type, signal }) {
-    const html = await fetchHtml(`${HOST}animes?buscar=${encodeURIComponent(query).replace(/%20/g, '+')}`, signal)
+    const html = await fetchHtml(`${HOST}animes?buscar=${encodeURIComponent(query, signal).replace(/%20/g, '+')}`, signal)
     const items = await this._parseItems(html)
     return type && type !== CONTENT_TYPES.ANIME ? items.filter(item => item.type === type) : items
   },
 
-  async getMeta({ id }) {
+  async getMeta({ id , signal }) {
     const url = id.replace(/^monoschinos:/, '')
-    const html = cleanHtml(await fetchHtml(url))
+    const html = cleanHtml(await fetchHtml(url, signal))
     if (!html) return null
     const title = decodeEntities(findSingleMatch(html, '<h1[^>]*>(.*?)</h1>') || findSingleMatch(html, '<title>(.*?)</title>') || url).replace(/^Ver Anime\s+/i, '').trim()
     const isMovie = /-movie-|tipo=pelicula|pelicula/i.test(url)
@@ -76,7 +76,7 @@ export const monoschinos = {
       if (total && internalId && slug) {
         const pages = Math.ceil(total / 50)
         for (let page = 1; page <= pages; page++) {
-          const body = await postHtml(`${HOST}ajax_pagination`, `acc=episodes&i=${encodeURIComponent(internalId)}&u=${encodeURIComponent(slug)}&p=${page}`, null, { Referer: url, 'X-Requested-With': 'XMLHttpRequest' })
+          const body = await postHtml(`${HOST}ajax_pagination`, `acc=episodes&i=${encodeURIComponent(internalId)}&u=${encodeURIComponent(slug)}&p=${page}`, signal, { Referer: url, 'X-Requested-With': 'XMLHttpRequest' })
           addEpisodes(body)
         }
       }
@@ -86,9 +86,9 @@ export const monoschinos = {
     return meta
   },
 
-  async getStreams({ id }) {
+  async getStreams({ id , signal }) {
     let url = id.replace(/^monoschinos:/, '')
-    let html = cleanHtml(await fetchHtml(url))
+    let html = cleanHtml(await fetchHtml(url, signal))
     if (!html) return []
     // Las películas de MonosChinos tienen una ficha y el player en /ver/...episodio-1.
     let encrypt = findSingleMatch(html, 'data-encrypt="([^"]+)"')
@@ -96,13 +96,13 @@ export const monoschinos = {
       const episodeUrl = findSingleMatch(html, 'href="([^" ]*/ver/[^" ]*-episodio-1[^" ]*)"')
       if (episodeUrl) {
         url = absoluteUrl(episodeUrl, HOST)
-        html = cleanHtml(await fetchHtml(url))
+        html = cleanHtml(await fetchHtml(url, signal))
         encrypt = findSingleMatch(html, 'data-encrypt="([^"]+)"')
       }
     }
     if (!encrypt) return []
     const endpoint = `${HOST}ajax_pagination`
-    const body = await postHtml(endpoint, `acc=opt&i=${encodeURIComponent(encrypt)}`, null, { Referer: url, 'X-Requested-With': 'XMLHttpRequest' })
+    const body = await postHtml(endpoint, `acc=opt&i=${encodeURIComponent(encrypt)}`, signal, { Referer: url, 'X-Requested-With': 'XMLHttpRequest' })
     const streams = []
     const seen = new Set()
     const matches = findMultipleMatches(body, 'data-player="([^"]+)"[^>]*>([\\s\\S]*?)</button>')
@@ -114,7 +114,8 @@ export const monoschinos = {
       // El idioma sale del label del botón (latino/subtitulado); sin pista
       // queda sin etiqueta en vez de asumir latino.
       const lang = detectLangFromText(label)
-      streams.push({ name: `${label}${lang ? ` (${lang})` : ''}`, url: playerUrl, streamType: normalizeServer('embed'), quality: '720', server: 'embed', lang, pluginName: 'MonosChinos', pluginId: 'plurtasko' })
+      const server = detectServerFromUrl(playerUrl) || 'embed'
+      streams.push({ name: `${label}${lang ? ` (${lang})` : ''}`, url: playerUrl, streamType: 'embed', quality: '720', server, lang, pluginName: 'MonosChinos', pluginId: 'plurtasko' })
     }
     return streams
   },

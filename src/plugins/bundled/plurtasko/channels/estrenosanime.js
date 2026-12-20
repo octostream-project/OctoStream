@@ -30,7 +30,10 @@ const LIST_PAGES = {
 function stripSerieName(t) {
   let s = ` ${t} `
   s = s.split(/\s(Season|season|Temporada|temporada|Movie|Especiales|Especial|Specials?|\(TV\)|\(Latino\)|Jap[oó]n[eé]s|2nd|3rd|[4-9]th|[ST]\d)/i)[0] || s
-  s = s.split(': ')[0]
+  // ': ' no se puede cortar a secas — "Re: Zero" quedaba "Re". Solo se
+  // descarta el sufijo si la primera parte tiene al menos dos palabras.
+  const colonIdx = s.indexOf(': ')
+  if (colonIdx > 0 && s.slice(0, colonIdx).trim().includes(' ')) s = s.slice(0, colonIdx)
   return s.trim() || t.trim()
 }
 

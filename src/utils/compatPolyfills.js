@@ -41,7 +41,11 @@ if (!String.prototype.replaceAll) {
 
 if (!String.prototype.matchAll) {
   String.prototype.matchAll = function* (re) {
-    const r = re.global ? re : new RegExp(re.source, re.flags + 'g')
+    // El nativo acepta string (lo convierte a regex literal escapado); con
+    // re.source/re.flags undefined el polyfill construía flags 'undefinedg'.
+    const r = re instanceof RegExp
+      ? (re.global ? re : new RegExp(re.source, re.flags + 'g'))
+      : new RegExp(String(re).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g')
     let m
     while ((m = r.exec(this)) !== null) {
       yield m

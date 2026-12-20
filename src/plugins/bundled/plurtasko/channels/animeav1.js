@@ -21,14 +21,14 @@ export const animeav1 = {
     { id: 'animeav1-popular', name: 'AnimeAV1: Populares', type: CONTENT_TYPES.SERIES },
   ],
 
-  async getCatalog({ id, skip = 0, top = 50 }) {
+  async getCatalog({ id, skip = 0, top = 50 , signal }) {
     const page = Math.floor(skip / 20) + 1
     let url
     if (id === 'animeav1-latest') url = `${HOST}catalogo?page=${page}`
     else if (id === 'animeav1-popular') url = `${HOST}catalogo?sort=popular&page=${page}`
     else return []
 
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     if (!html) return []
     const items = []
     // New structure: <article class="li"><figure>...<a href="./anime/<slug>"...>...
@@ -59,9 +59,9 @@ export const animeav1 = {
     return items.slice(0, top)
   },
 
-  async getMeta({ id }) {
+  async getMeta({ id , signal }) {
     const url = id.replace(/^animeav1:/, '')
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     if (!html) return null
 
     let title = findSingleMatch(html, '<h1[^>]*>(.*?)</h1>') || findSingleMatch(html, '<title>(.*?)</title>')
@@ -134,9 +134,9 @@ export const animeav1 = {
     return episodes
   },
 
-  async getStreams({ id }) {
+  async getStreams({ id , signal }) {
     let url = id.replace(/^animeav1:/, '')
-    let html = await fetchHtml(url)
+    let html = await fetchHtml(url, signal)
     if (!html) return []
 
     // Si es una página /anime/ (no /ver/), no tiene el player.
@@ -145,7 +145,7 @@ export const animeav1 = {
       const eps = await this._getEpisodes(url, html)
       if (eps.length > 0 && eps[0].url) {
         url = eps[0].url
-        html = await fetchHtml(url)
+        html = await fetchHtml(url, signal)
         if (!html) return []
       }
     }
@@ -159,7 +159,7 @@ export const animeav1 = {
              || findSingleMatch(html, 'data-encrypt="(.*?)"[^>]*class="[^"]*opt')
              || findSingleMatch(html, 'data-encrypt="(.*?)"')
     if (enc) {
-      const body = await postHtml(`${HOST}av1`, `acc=opt&i=${encodeURIComponent(enc)}`, null, {
+      const body = await postHtml(`${HOST}av1`, `acc=opt&i=${encodeURIComponent(enc)}`, signal, {
         'Referer': url,
         'X-Requested-With': 'XMLHttpRequest',
       })

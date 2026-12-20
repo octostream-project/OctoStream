@@ -81,8 +81,15 @@ export function makeCuevanaNext({ id, name, displayName, host, playerHost, route
     const html = await fetchHtml(playerUrl, signal, { referer: `${HOST}/` })
     if (!html) return null
     const m = html.match(/https?:\/\/(?:[a-z0-9-]+\.)*(?:voe\.sx|voesx|doodstream|dood\.|dsvplay|ds2play|streamwish|swish|filemoon|byse|mixdrop|vidhide|upstream|luluvdo|hexupload|vidmoly|userload|embedrise|ultrastream|vidara)[^"'\s\\<>]*/i)
-      || html.match(/https?:\/\/(?!player\.|www\.google|fonts|cloudflare|mc\.yandex|adme)[a-z0-9.-]+\.[a-z]{2,}\/(?:e|embed|v|d|f)\/[a-z0-9]+[^"'\s\\<>]*/i)
-    return m ? m[0] : null
+    if (m) return m[0]
+    // Fallback: solo URLs en atributos src/href — un match libre de /e|v|d|f/
+    // en el body capturaba endpoints de analytics/ads como si fueran embeds.
+    for (const am of html.matchAll(/(?:src|href|data-src)=["'](https?:\/\/[^"']+)/gi)) {
+      const u = am[1]
+      if (/\.[a-z]{2,}\/(?:e|embed|v|d|f)\/[a-z0-9]{5,}/i.test(u)
+        && !/player\.|google|fonts|cloudflare|yandex|adme|facebook|twitter|analytics/i.test(u)) return u
+    }
+    return null
   }
 
   async function videosToStreams(videos, signal) {

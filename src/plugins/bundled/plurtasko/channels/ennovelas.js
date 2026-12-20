@@ -72,7 +72,7 @@ export const ennovelas = {
       seen.add(url)
       const poster = absoluteUrl(findSingleMatch(block, 'data-img="(.*?)"'), HOST)
       const year = findSingleMatch(block, '(\\d{4})')
-      const isEp = conEps || /-capitulo-|capitulos?\b/i.test(url + ' ' + title)
+      const isEp = conEps || /-capitulo-\d+|capitulos?\s*[-:]?\s*\d+/i.test(url + ' ' + title)
       if (isEp) {
         const season = parseInt(findSingleMatch(block, '>Temporada\\s*(.*?)</span>') || findSingleMatch(title, '[Tt]emporada\\s*(\\d+)') || '1', 10)
         const episode = parseInt(findSingleMatch(block, '<span>Cap[^<]*<span>(.*?)</span>') || findSingleMatch(title, '[Cc]ap[ií]tulos?\\s*(\\d+)') || findSingleMatch(url, 'capitulo-(\\d+)') || '1', 10)

@@ -46,7 +46,7 @@ function articleToItem(html, forceType) {
   )
   if (!title) return null
   const yearM = title.match(/\((\d{4})\)/) || [null, findSingleMatch(html, '<span class="inf">(\\d{4})</span>')]
-  title = title.replace(/\s*\(\d{4}\)\s*/g, '').replace(/\s*\d{4}\s*/g, ' ').trim()
+  title = title.replace(/\s*\(\d{4}\)\s*/g, '').trim()
   const absUrl = url.startsWith('http') ? url : `${HOST}${url}`
   return {
     id: `megadede:${isMovie ? 'movie' : isAnime ? 'anime' : 'serie'}:${absUrl}`,

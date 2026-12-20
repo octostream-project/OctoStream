@@ -27,14 +27,14 @@ export const seriesyonkissx = {
     { id: 'seriesyonkissx-anime', name: 'SeriesYonkis: Anime', type: CONTENT_TYPES.ANIME },
   ],
 
-  async getCatalog({ id, skip = 0, top = 50 }) {
+  async getCatalog({ id, skip = 0, top = 50, signal }) {
     const postType = id === 'seriesyonkissx-movies' ? 'movies'
       : id === 'seriesyonkissx-anime' ? 'animes' : 'tvshows'
     const page = Math.floor(skip / top) + 1
     const url = `${API}listing/${postType}?postType=${postType}&range=day&orderBy=latest&order=desc&postsPerPage=${top}&page=${page}`
     let data
     try {
-      data = await httpGetJson(url, { 'User-Agent': 'Mozilla/5.0' })
+      data = await httpGetJson(url, { 'User-Agent': 'Mozilla/5.0' }, signal)
     } catch { return [] }
     if (!data || data.error || !data.data || !data.data.posts) return []
 
@@ -43,13 +43,13 @@ export const seriesyonkissx = {
       type: TYPE_MAP[postType],
       name: p.title || '',
       title: p.title || '',
-      poster: p.images?.poster ? `${HOST}wp-content/uploads${p.images.poster}` : null,
+      poster: p.images?.poster ? (String(p.images.poster).startsWith('http') ? p.images.poster : `${HOST}wp-content/uploads${p.images.poster}`) : null,
       url: `${HOST}${postType === 'movies' ? 'peliculas' : postType === 'animes' ? 'animes' : 'series'}/${p.slug}/`,
       pluginId: 'plurtasko',
     }))
   },
 
-  async getMeta({ id }) {
+  async getMeta({ id, signal }) {
     // ID format: seriesyonkissx:{postType}:{slug}
     const parts = id.replace(/^seriesyonkissx:/, '').split(':')
     if (parts.length < 2) return null
@@ -61,7 +61,7 @@ export const seriesyonkissx = {
     const url = `${API}single/${postType}?slug=${encodeURIComponent(slug)}&postType=${postType}`
     let data
     try {
-      data = await httpGetJson(url, { 'User-Agent': 'Mozilla/5.0' })
+      data = await httpGetJson(url, { 'User-Agent': 'Mozilla/5.0' }, signal)
     } catch { return null }
     if (!data || data.error || !data.data) return null
 
@@ -71,8 +71,8 @@ export const seriesyonkissx = {
       type,
       name: d.title || '',
       title: d.title || '',
-      poster: d.images?.poster ? `${HOST}wp-content/uploads${d.images.poster}` : null,
-      backdrop: d.images?.backdrop ? `${HOST}wp-content/uploads${d.images.backdrop}` : null,
+      poster: d.images?.poster ? (String(d.images.poster).startsWith('http') ? d.images.poster : `${HOST}wp-content/uploads${d.images.poster}`) : null,
+      backdrop: d.images?.backdrop ? (String(d.images.backdrop).startsWith('http') ? d.images.backdrop : `${HOST}wp-content/uploads${d.images.backdrop}`) : null,
       description: d.overview || '',
       year: d.release_date ? parseInt(d.release_date.slice(0, 4), 10) : null,
       url: `${HOST}${postType === 'movies' ? 'peliculas' : postType === 'animes' ? 'animes' : 'series'}/${d.slug}/`,
@@ -80,12 +80,12 @@ export const seriesyonkissx = {
     }
 
     if (type !== CONTENT_TYPES.MOVIE && d._id) {
-      meta.episodes = await this._getEpisodes(d._id)
+      meta.episodes = await this._getEpisodes(d._id, signal)
     }
     return meta
   },
 
-  async _getEpisodes(showId) {
+  async _getEpisodes(showId, signal) {
     // La API pagina por temporada — antes se pedía solo la 1 (`season <= 1`)
     // y series multi-temporada mostraban únicamente S1 (Breaking Bad: 7/62).
     // Sondeo paralelo de las temporadas 1-15 conservando las consecutivas
@@ -93,7 +93,7 @@ export const seriesyonkissx = {
     const fetchSeason = async (season) => {
       const url = `${API}single/episodes/list?_id=${showId}&season=${season}&page=1&postsPerPage=100`
       try {
-        const data = await httpGetJson(url, { 'User-Agent': 'Mozilla/5.0' })
+        const data = await httpGetJson(url, { 'User-Agent': 'Mozilla/5.0' }, signal)
         return data?.data?.posts || []
       } catch { return [] }
     }
@@ -118,24 +118,21 @@ export const seriesyonkissx = {
     return episodes
   },
 
-  async getStreams({ id }) {
+  async getStreams({ id, signal }) {
     // ID format: seriesyonkissx:{postType}:{slug} for movies
     // or seriesyonkissx:episodes:{postId} for episodes
     let postId
     if (id.startsWith('seriesyonkissx:episodes:')) {
       postId = id.replace('seriesyonkissx:episodes:', '')
     } else {
-      // Movie: need to get _id from meta
-      const meta = await this.getMeta({ id })
-      if (!meta || !meta.url) return []
-      // Extract _id from the meta URL
+      // Movie: resolver el _id desde el endpoint single
       const parts = id.replace(/^seriesyonkissx:/, '').split(':')
       const postType = parts[0]
       const slug = parts.slice(1).join(':')
       const url = `${API}single/${postType}?slug=${encodeURIComponent(slug)}&postType=${postType}`
       let data
       try {
-        data = await httpGetJson(url, { 'User-Agent': 'Mozilla/5.0' })
+        data = await httpGetJson(url, { 'User-Agent': 'Mozilla/5.0' }, signal)
       } catch { return [] }
       if (!data || data.error || !data.data) return []
       postId = data.data._id
@@ -147,7 +144,7 @@ export const seriesyonkissx = {
     const playerUrl = `${API}player?postId=${postId}&demo=0`
     let playerData
     try {
-      playerData = await httpGetJson(playerUrl, { 'User-Agent': 'Mozilla/5.0' })
+      playerData = await httpGetJson(playerUrl, { 'User-Agent': 'Mozilla/5.0' }, signal)
     } catch { return [] }
     if (!playerData || playerData.error || !playerData.data || !playerData.data.embeds) return []
 
@@ -236,7 +233,7 @@ export const seriesyonkissx = {
           type: TYPE_MAP[postType],
           name: p.title || '',
           title: p.title || '',
-          poster: p.images?.poster ? `${HOST}wp-content/uploads${p.images.poster}` : null,
+          poster: p.images?.poster ? (String(p.images.poster).startsWith('http') ? p.images.poster : `${HOST}wp-content/uploads${p.images.poster}`) : null,
           url: `${HOST}${postType === 'movies' ? 'peliculas' : postType === 'animes' ? 'animes' : 'series'}/${p.slug}/`,
           pluginId: 'plurtasko',
         })

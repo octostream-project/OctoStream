@@ -90,10 +90,13 @@ function httpError(response) {
 // durante los 20s del timeout por defecto.
 const _shortSignalTimers = new WeakMap()
 const releaseShortSignal = (signal) => {
-  const t = signal && _shortSignalTimers.get(signal)
-  if (t) {
+  const rec = signal && _shortSignalTimers.get(signal)
+  if (rec) {
     _shortSignalTimers.delete(signal)
-    clearTimeout(t)
+    clearTimeout(rec.timer)
+    // El listener sobre la señal padre también se suelta — sondas en ráfaga
+    // sobre una señal larga acumulaban listeners vivos.
+    rec.parent?.removeEventListener('abort', rec.onAbort)
   }
 }
 export function shortSignal(signal, ms) {
@@ -108,7 +111,7 @@ export function shortSignal(signal, ms) {
     ctl.abort(new Error(`probe timeout ${ms}ms`))
   }, ms)
   timer.unref?.() // en tests Node un timer pendiente no debe retener el proceso
-  _shortSignalTimers.set(ctl.signal, timer)
+  _shortSignalTimers.set(ctl.signal, { timer, parent: signal, onAbort: onOuterAbort })
   if (signal?.aborted) onOuterAbort()
   else signal?.addEventListener('abort', onOuterAbort, { once: true })
   return ctl.signal
@@ -225,7 +228,9 @@ async function _httpPostJson(url, body, headers = {}, form = false, signal, bypa
   const response = await fetch(url, {
     method: 'POST',
     headers: { 'User-Agent': DEFAULT_UA, ...headers },
-    body: form ? body : JSON.stringify(body),
+    // Body ya-stringificado se manda literal — doble stringify rompía
+    // remotePlay/pair en web y Electron (Android re-parseaba y zafaba).
+    body: form ? body : (typeof body === 'string' ? body : JSON.stringify(body)),
     signal,
   })
   if (!response.ok) throw httpError({
@@ -272,10 +277,15 @@ async function _httpGetWithHeaders(url, headers = {}, signal, bypassVpn = false)
         responseType: 'text',
         bypassVpn,
       }, signal)
-      if (response.status >= 400) throw new Error(`HTTP ${response.status}`)
+      if (response.status >= 400) {
+        // 4xx/5xx nativo no es un fallo de transporte: no reintentar por
+        // fetch (petición doble + posible fuga directa en modo fail-closed).
+        const err = new Error(`HTTP ${response.status}`); err.httpStatus = response.status
+        throw err
+      }
       return { data: toText(response.data), headers: response.headers || {} }
     } catch (e) {
-      if (bypassVpn || e?.name === 'AbortError' || e?.code === 'WARP_NOT_CONNECTED') throw e
+      if (bypassVpn || e?.name === 'AbortError' || e?.code === 'WARP_NOT_CONNECTED' || e?.httpStatus) throw e
       const res = await fetch(url, { headers: { 'User-Agent': DEFAULT_UA, ...headers }, signal })
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const text = await res.text()
@@ -422,7 +432,10 @@ async function _httpGetBlob(url, headers = {}, signal) {
         headers: { 'User-Agent': DEFAULT_UA, ...headers },
         responseType: 'blob',
       }, signal)
-      if (response.status >= 400) throw new Error(`HTTP ${response.status}`)
+      if (response.status >= 400) {
+        const err = new Error(`HTTP ${response.status}`); err.httpStatus = response.status
+        throw err
+      }
       if (isBase64(response.data)) return response.data
       // Contenido corrupto por decodificación de texto: reintentar con fetch
       // (los endpoints afectados exponen CORS abierto).
@@ -433,7 +446,7 @@ async function _httpGetBlob(url, headers = {}, signal) {
         return response.data
       }
     } catch (e) {
-      if (e?.name === 'AbortError' || e?.code === 'WARP_NOT_CONNECTED') throw e
+      if (e?.name === 'AbortError' || e?.code === 'WARP_NOT_CONNECTED' || e?.httpStatus) throw e
     }
   }
 
@@ -464,7 +477,10 @@ async function _httpGetBlobWithHeaders(url, headers = {}, signal, bypassVpn = fa
         responseType: 'blob',
         bypassVpn,
       }, signal)
-      if (response.status >= 400) throw new Error(`HTTP ${response.status}`)
+      if (response.status >= 400) {
+        const err = new Error(`HTTP ${response.status}`); err.httpStatus = response.status
+        throw err
+      }
       if (isBase64(response.data)) return { data: response.data, headers: response.headers || {} }
       // Mismo fallback de fetch que httpGetBlob (CORS abierto en el endpoint).
       try {
@@ -484,7 +500,7 @@ async function _httpGetBlobWithHeaders(url, headers = {}, signal, bypassVpn = fa
         return { data: response.data, headers: response.headers || {} }
       }
     } catch (e) {
-      if (e?.name === 'AbortError' || e?.code === 'WARP_NOT_CONNECTED') throw e
+      if (e?.name === 'AbortError' || e?.code === 'WARP_NOT_CONNECTED' || e?.httpStatus) throw e
     }
   }
 

@@ -62,6 +62,7 @@ export default function Calendar() {
       const BATCH = 8
       const results = []
       for (let i = 0; i < seriesList.length; i += BATCH) {
+        if (cancelled) return
         const batch = await Promise.all(
           seriesList.slice(i, i + BATCH).map(async (s) => {
             try {

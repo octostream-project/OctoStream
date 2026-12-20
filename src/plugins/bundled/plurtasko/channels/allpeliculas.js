@@ -50,7 +50,7 @@ function postToItem(p) {
     title,
     overview: p.overview || '',
     poster: imageUrl(p),
-    backdrop: p.images?.backdrop ? `${HOST}/wp-content/uploads${p.images.backdrop}` : null,
+    backdrop: p.images?.backdrop ? (String(p.images.backdrop).startsWith('http') ? p.images.backdrop : `${HOST}/wp-content/uploads${p.images.backdrop}`) : null,
     year: year ? parseInt(year, 10) || undefined : undefined,
     rating: parseFloat(p.imdb_rating || p.rating) || undefined,
     pluginId: 'plurtasko',
@@ -129,8 +129,8 @@ export const allpeliculas = {
             id: `allpeliculas:${ep._id}`,
             name: ep.title || `Episodio ${ep.episode_number || episodes.length + 1}`,
             overview: ep.overview || '',
-            season: ep.season_number || sn,
-            episode: ep.episode_number || undefined,
+            season: Number(ep.season_number ?? sn) || sn,
+            episode: ep.episode_number != null ? Number(ep.episode_number) : undefined,
             poster: ep.still_path ? `https://image.tmdb.org/t/p/w300${ep.still_path}` : null,
           })
         }

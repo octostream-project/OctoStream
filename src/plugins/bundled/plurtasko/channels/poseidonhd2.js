@@ -147,7 +147,10 @@ export const poseidonhd2 = {
       // Temporadas: <option value="N"> + episodios en JSON embebido
       // ("title":"…","number":N,…,"image":"…") por temporada.
       const episodes = []
-      const seasonNums = findMultipleMatches(html, '<option value="(\\d+)"').map(m => parseInt(m[1], 10)).filter(Boolean)
+      // Acotar al select de temporadas — la página lleva otros <select>
+      // (servidor/idioma) cuyos options se colaban como temporadas falsas.
+      const seasonSel = findSingleMatch(html, '<select[^>]*id="select-season"[^>]*>([\\s\\S]*?)</select>') || ''
+      const seasonNums = findMultipleMatches(seasonSel, '<option value="(\\d+)"').map(m => parseInt(m[1], 10)).filter(Boolean)
       const seasons = seasonNums.length ? seasonNums : [1]
       // Las temporadas son independientes: se piden en paralelo (antes una
       // por una — una serie de 10 temporadas pagaba 9 viajes en serie).

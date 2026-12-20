@@ -94,13 +94,13 @@ describe('gnulatv channel', () => {
     expect(items[0].name).toBe('La isla olvidada')
     expect(items[0].type).toBe('movie')
     expect(items[0].poster).toContain('poster1.jpg')
-    expect(fetchHtml).toHaveBeenCalledWith(`${HOST}ver/peliculas/?page=1`)
+    expect(fetchHtml).toHaveBeenCalledWith(`${HOST}ver/peliculas/?page=1`, undefined)
   })
 
   it('getCatalog series uses the series path', async () => {
     fetchHtml.mockResolvedValue(CATALOG_HTML)
     await gnulatv.getCatalog({ id: 'gnulatv-series' })
-    expect(fetchHtml).toHaveBeenCalledWith(`${HOST}ver/series/?page=1`)
+    expect(fetchHtml).toHaveBeenCalledWith(`${HOST}ver/series/?page=1`, undefined)
   })
 
   it('getMeta movie extracts title, poster and description', async () => {

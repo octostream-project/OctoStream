@@ -99,6 +99,7 @@ describe('playStream', () => {
       episodes: null,
       episodeIndex: -1,
       seasons: null,
+      bookmarks: null,
       longBuffering: false,
       fastStart: false,
       loadingText: null,

@@ -731,6 +731,18 @@ function onMainMutation() {
   }, MUTATION_DEBOUNCE)
 }
 
+// (Re)engancha el MutationObserver al <main> actual: si la ruta remontó el
+// elemento, el observer apuntaba a un nodo desconectado y el refoco
+// automático al cargar contenido quedaba muerto para el resto de la sesión.
+function attachMainObserver() {
+  const m = document.querySelector('main')
+  if (!m || m === mainScrollEl) return
+  mainObserver?.disconnect()
+  mainScrollEl = m
+  mainObserver = new MutationObserver(onMainMutation)
+  mainObserver.observe(m, { childList: true, subtree: true })
+}
+
 export function initTvNavigation() {
   if (initialized) return
   initialized = true
@@ -750,21 +762,14 @@ export function initTvNavigation() {
   document.addEventListener('scroll', onScroll, { capture: true, passive: true })
   scrollListeners.push(() => document.removeEventListener('scroll', onScroll, { capture: true }))
 
-  const attachMain = () => {
-    mainScrollEl = document.querySelector('main')
-    if (mainScrollEl) {
-      mainObserver = new MutationObserver(onMainMutation)
-      mainObserver.observe(mainScrollEl, { childList: true, subtree: true })
-    }
-  }
-  attachMain()
+  attachMainObserver()
   if (!mainScrollEl) {
     // Una página lazy puede tardar más de 300ms en montar <main>; un solo
     // reintento dejaba el observer muerto para toda la sesión (sin refoco
     // automático al cargar contenido).
     let tries = 0
     const retry = () => {
-      attachMain()
+      attachMainObserver()
       if (!mainScrollEl && ++tries < 20) setTimeout(retry, 300)
     }
     setTimeout(retry, 300)
@@ -779,6 +784,7 @@ export function refocusAfterPageChange() {
   currentFocus = null
   userNavigated = false
   cacheTs = 0
+  attachMainObserver()
   // Token de generación: si la ruta vuelve a cambiar antes de que la cadena
   // de reintentos termine, los timeouts de la ruta anterior se descartan.
   const gen = ++refocusGeneration

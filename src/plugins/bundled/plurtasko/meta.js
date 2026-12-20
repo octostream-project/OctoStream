@@ -55,10 +55,10 @@ export function normalizeLang(lang) {
 export function extractQualityFromUrl(url) {
   if (!url) return ''
   const u = url.toLowerCase()
-  if (/4k|2160p|uhd/.test(u)) return '4K'
-  if (/1080p|1080|fullhd|fhd/.test(u)) return '1080P'
-  if (/720p|720|hd720/.test(u)) return '720P'
-  if (/480p|480|sd/.test(u)) return '480P'
+  if (/4k|2160p|uhd|(?:^|[^\d])2160(?:[^\d]|$)/.test(u)) return '4K'
+  if (/1080p|fullhd|fhd|(?:^|[^\d])1080(?:[^\d]|$)/.test(u)) return '1080P'
+  if (/720p|hd720|(?:^|[^\d])720(?:[^\d]|$)/.test(u)) return '720P'
+  if (/480p|(?:^|[^\d])480(?:[^\d]|$)/.test(u)) return '480P'
   // HLS master playlists contain multiple qualities - default to HD
   if (/master\.m3u8|index\.m3u8/i.test(u)) return 'HD'
   return ''

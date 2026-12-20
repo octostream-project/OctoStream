@@ -20,7 +20,9 @@ export const flizzmovies = {
 
   async getCatalog({ id, skip = 0, top = 50, signal }) {
     if (id !== 'flizzmovies-movies') return []
-    const url = `${HOST}peliculas`
+    const perPage = 28
+    const page = Math.floor(skip / perPage) + 1
+    const url = page > 1 ? `${HOST}peliculas/page/${page}` : `${HOST}peliculas`
     const html = await fetchHtml(url, signal)
     if (!html) return []
 
@@ -52,7 +54,7 @@ export const flizzmovies = {
         pluginId: 'plurtasko',
       })
     }
-    return items.slice(skip, skip + top)
+    return items.slice(skip % perPage, skip % perPage + top)
   },
 
   async getMeta({ id, signal }) {

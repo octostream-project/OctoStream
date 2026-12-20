@@ -69,20 +69,20 @@ export const latanime = {
     return items
   },
 
-  async getCatalog({ skip = 0, top = 50 }) {
-    const html = await fetchHtml(`${HOST}animes`)
+  async getCatalog({ skip = 0, top = 50 , signal }) {
+    const html = await fetchHtml(`${HOST}animes`, signal)
     return this._parseItems(html).slice(skip, skip + top)
   },
 
   async search({ query, type, signal }) {
-    const html = await fetchHtml(`${HOST}buscar?q=${encodeURIComponent(query).replace(/%20/g, '+')}`, signal)
+    const html = await fetchHtml(`${HOST}buscar?q=${encodeURIComponent(query, signal).replace(/%20/g, '+')}`, signal)
     const items = this._parseItems(html)
     return type && type !== CONTENT_TYPES.ANIME ? items.filter(i => i.type === type) : items
   },
 
-  async getMeta({ id }) {
+  async getMeta({ id , signal }) {
     const url = id.replace(/^latanime:/, '')
-    const html = cleanHtml(await fetchHtml(url))
+    const html = cleanHtml(await fetchHtml(url, signal))
     if (!html) return null
     const title = decodeEntities(
       findSingleMatch(html, '<h1[^>]*>(.*?)</h1>') ||
@@ -114,9 +114,9 @@ export const latanime = {
     return meta
   },
 
-  async getStreams({ id }) {
+  async getStreams({ id , signal }) {
     let url = id.replace(/^latanime:/, '')
-    let html = cleanHtml(await fetchHtml(url))
+    let html = cleanHtml(await fetchHtml(url, signal))
     if (!html) return []
     // Las películas enlazan el player desde la ficha; si la página no trae
     // data-player propio, seguir el primer enlace /ver/ del listado.
@@ -124,7 +124,7 @@ export const latanime = {
       const ver = findSingleMatch(html, 'href="([^" ]*/ver/[^" ]*)"')
       if (ver) {
         url = absoluteUrl(ver, HOST)
-        html = cleanHtml(await fetchHtml(url))
+        html = cleanHtml(await fetchHtml(url, signal))
       }
     }
     const lang = langFromSlug(url) || 'VOSE'

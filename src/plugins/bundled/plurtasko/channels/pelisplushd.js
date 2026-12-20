@@ -22,13 +22,13 @@ export const pelisplushd = {
     { id: 'pelisplushd-series', name: 'PelisPlusHD: Series', type: CONTENT_TYPES.SERIES },
   ],
 
-  async getCatalog({ id, skip = 0, top = 50 }) {
+  async getCatalog({ id, skip = 0, top = 50 , signal }) {
     let url
     if (id === 'pelisplushd-movies') url = `${HOST}peliculas/populares`
     else if (id === 'pelisplushd-series') url = `${HOST}series/populares`
     else return []
 
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     const items = []
     const bloque = findSingleMatch(html, '<div class="Posters">(.*?)<div class="copyright">')
     const matches = findMultipleMatches(bloque, '<a(.*?)</a>')
@@ -37,7 +37,7 @@ export const pelisplushd = {
       const itemUrl = findSingleMatch(block, ' href="(.*?)"')
       let title = findSingleMatch(block, '<p>(.*?)</p>')
       if (!itemUrl || !title) continue
-      title = title.replace(/\n|\r|\t|\s{2}|&nbsp;/g, '').trim()
+      title = title.replace(/&nbsp;/gi, ' ').replace(/\n|\r|\t|\s{2,}/g, ' ').trim()
       const thumb = findSingleMatch(block, 'src="(.*?)"')
       let year = findSingleMatch(title, '\\((\\d{4})\\)') || findSingleMatch(title, '\\[(\\d{4})\\]')
       const fullUrl = itemUrl.startsWith('/') ? HOST.slice(0, -1) + itemUrl : itemUrl
@@ -56,14 +56,19 @@ export const pelisplushd = {
     return items.slice(skip, skip + top)
   },
 
-  async getMeta({ id }) {
+  async getMeta({ id, signal }) {
     const url = id.replace(/^pelisplushd:/, '')
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     let title = findSingleMatch(html, '<h1[^>]*>(.*?)</h1>') || findSingleMatch(html, '<title>(.*?)</title>')
     title = decodeEntities(title).replace(/\s*\|.*$/, '').trim()
     const poster = findSingleMatch(html, '<img[^>]*src="([^"]*)"[^>]*class="[^"]*poster[^"]*"')
     const description = findSingleMatch(html, '<p[^>]*class="[^"]*description[^"]*"[^>]*>(.*?)</p>') || findSingleMatch(html, '<div[^>]*class="[^"]*description[^"]*"[^>]*>(.*?)</div>')
-    const year = findSingleMatch(html, /(\d{4})/)
+    // El año suelto primero del HTML cogía cualquier número (timestamps,
+    // ids); priorizar el del título y elementos marcados antes de la página.
+    const year = findSingleMatch(title, '\\((\\d{4})\\)')
+      || findSingleMatch(title, '(\\d{4})')
+      || findSingleMatch(html, '<span[^>]*class="[^"]*(?:year|date|fecha)[^"]*"[^>]*>\\s*(\\d{4})')
+      || findSingleMatch(html, '(\\d{4})')
 
     const meta = {
       id,
@@ -79,14 +84,14 @@ export const pelisplushd = {
     }
 
     if (meta.type === CONTENT_TYPES.SERIES) {
-      meta.episodes = await this._getEpisodes(url, html)
+      meta.episodes = await this._getEpisodes(url, html, signal)
     }
     return meta
   },
 
-  async _getEpisodes(url, html = null) {
+  async _getEpisodes(url, html = null, signal) {
     // Reutiliza el HTML ya descargado por getMeta en vez de refetchear
-    html = html || await fetchHtml(url)
+    html = html || await fetchHtml(url, signal)
     const episodes = []
     const matches = findMultipleMatches(html, 'href="(https?://[^"]*temporada[^"]*capitulo[^"]*)"')
     let epNum = 0
@@ -105,9 +110,9 @@ export const pelisplushd = {
     return episodes
   },
 
-  async getStreams({ id }) {
+  async getStreams({ id , signal }) {
     const url = id.replace(/^pelisplushd:/, '')
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     if (!html) return []
 
     const streams = []

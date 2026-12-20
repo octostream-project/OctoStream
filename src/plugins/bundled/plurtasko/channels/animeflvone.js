@@ -19,18 +19,18 @@ export const animeflvone = {
     { id: 'animeflvone-all', name: 'AnimeFlvOne: Catálogo', type: CONTENT_TYPES.ANIME },
   ],
 
-  async getCatalog({ id, skip = 0, top = 50 }) {
+  async getCatalog({ id, skip = 0, top = 50 , signal }) {
     let url
     if (id === 'animeflvone-latest') url = `${HOST}latest`
     else if (id === 'animeflvone-peliculas') url = `${HOST}peliculas`
     else url = HOST
 
-    const items = await this._listAll(url)
+    const items = await this._listAll(url, signal)
     return items.slice(skip, skip + top)
   },
 
-  async _listAll(url) {
-    const html = cleanHtml(await fetchHtml(url))
+  async _listAll(url, signal) {
+    const html = cleanHtml(await fetchHtml(url, signal))
     const items = []
     const bloque = findSingleMatch(html, '<button>Filtrar</button>(.*?)$')
     const matches = findMultipleMatches(bloque || html, '<article(.*?)</article>')
@@ -111,9 +111,9 @@ export const animeflvone = {
     return items.slice(0, top)
   },
 
-  async getMeta({ id }) {
+  async getMeta({ id , signal }) {
     const url = id.replace(/^animeflvone:/, '')
-    const html = cleanHtml(await fetchHtml(url))
+    const html = cleanHtml(await fetchHtml(url, signal))
     if (!html) return null
 
     // OJO: en strings JS '\s' es 's' literal (escape inválido) — los
@@ -145,13 +145,13 @@ export const animeflvone = {
       pluginId: 'plurtasko',
     }
 
-    meta.episodes = await this._getEpisodes(url, html)
+    meta.episodes = await this._getEpisodes(url, html, signal)
     return meta
   },
 
-  async _getEpisodes(url, html = null) {
+  async _getEpisodes(url, html = null, signal) {
     // Reutiliza el HTML ya descargado por getMeta en vez de refetchear
-    html = html || cleanHtml(await fetchHtml(url))
+    html = html || cleanHtml(await fetchHtml(url, signal))
     const episodes = []
 
     // Episode data is in a JS array: var eps = [["1","0",""], ["2","1",""], ...]
@@ -186,7 +186,7 @@ export const animeflvone = {
       let next = Math.max(...episodes.map(e => e.episode)) + 1
       for (let probes = 0; probes < 3; probes++, next++) {
         const probeUrl = `${HOST.replace(/\/$/, '')}/ver/${slug}-${next}`
-        const probe = cleanHtml(await fetchHtml(probeUrl))
+        const probe = cleanHtml(await fetchHtml(probeUrl, signal))
         if (!probe || !/data-encrypt=/.test(probe)) break
         episodes.push({
           id: `animeflvone:${probeUrl}`,
@@ -238,18 +238,18 @@ export const animeflvone = {
     return episodes
   },
 
-  async getStreams({ id }) {
+  async getStreams({ id , signal }) {
     let url = id.replace(/^animeflvone:/, '')
-    let html = cleanHtml(await fetchHtml(url))
+    let html = cleanHtml(await fetchHtml(url, signal))
     if (!html) return []
 
     // Si es una página /anime/ (no /ver/), no tiene el player.
     // Obtener el primer episodio y usar esa URL.
     if (/\/anime\//.test(url) && !/data-encrypt=/.test(html)) {
-      const eps = await this._getEpisodes(url, html)
+      const eps = await this._getEpisodes(url, html, signal)
       if (eps.length > 0 && eps[0].url) {
         url = eps[0].url
-        html = cleanHtml(await fetchHtml(url))
+        html = cleanHtml(await fetchHtml(url, signal))
         if (!html) return []
       }
     }
@@ -289,7 +289,7 @@ export const animeflvone = {
              || findSingleMatch(html, 'data-encrypt="(.*?)"[^>]*class="[^"]*opt')
              || findSingleMatch(html, 'data-encrypt="(.*?)"')
     if (enc) {
-      const body = await postHtml(`${HOST}flv`, `acc=opt&i=${encodeURIComponent(enc)}`, null, {
+      const body = await postHtml(`${HOST}flv`, `acc=opt&i=${encodeURIComponent(enc)}`, signal, {
         'Referer': url,
         'X-Requested-With': 'XMLHttpRequest',
       })

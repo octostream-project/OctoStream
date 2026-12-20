@@ -50,7 +50,9 @@ function embedSes() {
   // watchers registrados por webContentsId.
   embedSession.webRequest.onBeforeSendHeaders((details, cb) => {
     if (details.webContentsId && watchers.has(details.webContentsId)) {
-      sentHeaders.set(details.url, { ...details.requestHeaders })
+      // Clave por ventana+URL: dos ventanas a la misma URL (resolve + relay)
+      // se pisaban los headers y el relay salía con los ajenos → 403.
+      sentHeaders.set(details.webContentsId + '\n' + details.url, { ...details.requestHeaders })
       if (sentHeaders.size > 500) {
         const first = sentHeaders.keys().next().value
         sentHeaders.delete(first)
@@ -188,7 +190,10 @@ async function resolve({ url, referer = '', timeout = 20000, waitUntil = 0 } = {
       }
       const timer = setTimeout(() => finish({ status: 'timeout' }), deadline)
       const onMedia = async (mediaUrl) => {
-        const headers = sentHeaders.get(mediaUrl) || {}
+        // onBeforeRequest corre antes que onBeforeSendHeaders: deferir un
+        // tick para que los headers de ESTA petición ya estén capturados.
+        await new Promise(r => setTimeout(r, 0))
+        const headers = sentHeaders.get(win.webContents.id + '\n' + mediaUrl) || {}
         const cookies = await cookiesFor([mediaUrl, url])
         finish({
           status: 'resolved',
@@ -254,7 +259,8 @@ async function play({ url, title = '', referer = '', playback = false, timeout =
           try { sendState?.({ state: 'embed_webview_playing', url: mediaUrl }) } catch {}
           return
         }
-        const headers = sentHeaders.get(mediaUrl) || {}
+        await new Promise(r => setTimeout(r, 0))
+        const headers = sentHeaders.get(win.webContents.id + '\n' + mediaUrl) || {}
         const cookies = await cookiesFor([mediaUrl, url])
         finish({ status: 'resolved', url: mediaUrl, referer: url, requestHeaders: headers, cookies, streamType: streamTypeFor(mediaUrl) })
       })
@@ -295,8 +301,11 @@ async function relay({ url, referer = '', mode = 'live', waitUntil = 0 } = {}) {
   // Los headers exactos que la página usa para el propio medio (Referer,
   // Origin, UA) son los que replicamos en cada fetch del relay.
   watchWindow(win, (mediaUrl) => {
-    const h = sentHeaders.get(mediaUrl)
-    if (h && !entry.headers) entry.headers = pickRelayHeaders(h)
+    // Deferir: los headers de esta request llegan en onBeforeSendHeaders.
+    setTimeout(() => {
+      const h = sentHeaders.get(win.webContents.id + '\n' + mediaUrl)
+      if (h && !entry.headers) entry.headers = pickRelayHeaders(h)
+    }, 0)
   })
   relaySessions.set(id, entry)
   const cleanup = () => stopRelay(id)

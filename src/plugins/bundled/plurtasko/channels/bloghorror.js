@@ -29,18 +29,18 @@ export const bloghorror = {
 
   catalogs: CATALOGS.map(c => ({ id: c.id, name: c.name, type: CONTENT_TYPES.MOVIE })),
 
-  async getCatalog({ id, skip = 0, top = 50 }) {
+  async getCatalog({ id, skip = 0, top = 50 , signal }) {
     const cat = CATALOGS.find(c => c.id === id) || CATALOGS[0]
     const page = Math.floor(skip / 15) + 1
     const url = `${HOST}${cat.path}${page > 1 ? `/page/${page}` : ''}`
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     if (!html) return []
     return parseArticleCards(html).slice(skip % 15, skip % 15 + top)
   },
 
-  async getMeta({ id }) {
+  async getMeta({ id , signal }) {
     const url = id.replace(/^bloghorror:/, '')
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     if (!html) return null
     const title = findSingleMatch(html, /<h1[^>]*class="[^"]*(?:entry-title|post-title)[^"]*"[^>]*>([\s\S]*?)<\/h1>/)
       || findSingleMatch(html, /og:title[^>]*content="([^"]+)"/)
@@ -66,9 +66,9 @@ export const bloghorror = {
     return meta
   },
 
-  async getStreams({ id }) {
+  async getStreams({ id , signal }) {
     const url = id.replace(/^bloghorror:/, '')
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     if (!html) return []
 
     const ficha = fichaBlock(html)
@@ -127,7 +127,7 @@ export const bloghorror = {
 
   async search({ query, type, signal }) {
     if (type && type !== CONTENT_TYPES.MOVIE) return []
-    const html = await fetchHtml(`${HOST}?s=${encodeURIComponent(query).replace(/%20/g, '+')}`, signal)
+    const html = await fetchHtml(`${HOST}?s=${encodeURIComponent(query, signal).replace(/%20/g, '+')}`, signal)
     if (!html) return []
     return parseArticleCards(html)
   },

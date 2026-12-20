@@ -204,7 +204,7 @@ export async function scanDevices(onProgress) {
   for (let i = 0; i < hosts.length; i += BATCH) {
     await Promise.allSettled(hosts.slice(i, i + BATCH).map(async (host) => {
       try {
-        const d = await httpGetJson(`http://${host}:8765/ping`, {}, AbortSignal.timeout(900))
+        const d = await httpGetJson(`http://${host}:8765/ping`, {}, linkSignal(null, 900))
         if (d?.ok) {
           found.set(host, {
             ip: host, url: `http://${host}:8765`,
@@ -221,7 +221,7 @@ export async function scanDevices(onProgress) {
 
 export async function pingDevice(deviceUrl) {
   try {
-    const d = await httpGetJson(`${deviceUrl}/ping`, {}, AbortSignal.timeout(3000))
+    const d = await httpGetJson(`${deviceUrl}/ping`, {}, linkSignal(null, 3000))
     return d?.ok === true ? d : null
   } catch { return null }
 }
@@ -275,7 +275,7 @@ export async function sendStop(deviceUrl, device = null) {
     const res = await httpPostJson(
       `${deviceUrl}/stop`, '{}',
       { 'Content-Type': 'application/json', ...(auth || {}) },
-      false, AbortSignal.timeout(4000))
+      false, linkSignal(null, 4000))
     return res?.ok === true
   } catch { return false }
 }

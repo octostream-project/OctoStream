@@ -421,6 +421,8 @@ function classifyResponse(result, error) {
   // el pass_md5 de doodstream devuelve una URL de texto plano (~60-120
   // chars). Sin esto se clasificaba 'down', marcaba el dominio caído y
   // envenenaba el resto de peticiones del host.
+  // Playlist m3u8 corta pero válida (variantes mínimas / playlist de 1 stream)
+  if (result.trimStart().startsWith('#EXTM3U')) return 'ok'
   if (result.length < 200) {
     return /^https?:\/\/\S+$/i.test(result.trim()) ? 'ok' : 'down'
   }
@@ -440,7 +442,15 @@ export async function fetchHtml(url, signal, extraHeaders) {
   const hit = pageCache.get(cacheKey)
   if (hit && Date.now() - hit.ts < PAGE_CACHE_TTL) return hit.html
   const inflight = inflightFetches.get(cacheKey)
-  if (inflight) return inflight
+  if (inflight) {
+    // El fetch compartido usa el signal del primer caller: envolver para que
+    // cada caller pueda abortar su espera sin tumbar el fetch de los demás.
+    if (!signal) return inflight
+    return Promise.race([inflight, new Promise((_, reject) => {
+      if (signal.aborted) reject(new DOMException('Aborted', 'AbortError'))
+      else signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true })
+    })])
+  }
   const promise = fetchHtmlInner(url, signal, extraHeaders)
     .then(html => {
       if (html) {
@@ -672,7 +682,7 @@ export async function postHtml(url, body, signal, extraHeaders) {
       try {
         const r3 = await httpPostWithHeaders(url, body, withCookies(url, headers), signal)
         harvestCookies(url, r3.headers)
-        return r3.data || ''
+        return typeof r3.data === 'string' ? r3.data : (r3.data == null ? '' : JSON.stringify(r3.data))
       } catch { /* ignorado */ }
     }
     console.warn(`[Plurtasko] postHtml failed: ${hostOf(url)}`, e?.message || e)
@@ -696,7 +706,7 @@ export async function postJson(url, body, signal, extraHeaders) {
 
 // Clean HTML for easier regex scraping: remove whitespace, newlines, tabs.
 export function cleanHtml(html) {
-  return html.replace(/\n|\r|\t|\s{2}|&nbsp;/g, '')
+  return html.replace(/&nbsp;/gi, ' ').replace(/\n|\r|\t|\s{2,}/g, '')
 }
 
 // Convert a possibly-relative URL to absolute using a base host.

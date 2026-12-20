@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useParams } from 'react-router-dom'
 import { pluginManager } from '../plugins/manager.js'
 import ContentCard from '../components/ContentCard.jsx'
@@ -17,7 +17,12 @@ export default function Catalog() {
   const [hasMore, setHasMore] = useState(true)
   const [catalogName, setCatalogName] = useState('')
 
+  // Generación: una respuesta tardía de un catálogo anterior no debe
+  // pisar el listado del nuevo.
+  const genRef = useRef(0)
+
   useEffect(() => {
+    genRef.current++
     setItems([])
     setSkip(0)
     setHasMore(true)
@@ -31,9 +36,11 @@ export default function Catalog() {
   }, [pluginId, catalogId, type, profile])
 
   const loadContent = async (offset, reset = false) => {
+    const gen = genRef.current
     setLoading(true)
     try {
       const newItems = await pluginManager.getCatalogContent(pluginId, catalogId, type, offset, 50)
+      if (gen !== genRef.current) return
       const safeItems = (newItems || []).filter(item => isAllowedInProfile(item, profile))
       if (reset) {
         setItems(safeItems)
@@ -42,9 +49,9 @@ export default function Catalog() {
       }
       setHasMore(newItems.length === 50)
     } catch (e) {
-      setHasMore(false)
+      if (gen === genRef.current) setHasMore(false)
     }
-    setLoading(false)
+    if (gen === genRef.current) setLoading(false)
   }
 
   const loadMore = () => {

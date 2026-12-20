@@ -68,7 +68,7 @@ function itemFromResult(r, typeOverride) {
     poster: r.featured ? r.featured.replace(/\\\//g, '/') : null,
     backdrop: r.background_image ? r.background_image.replace(/\\\//g, '/') : null,
     year: r.year ? parseInt(r.year, 10) : null,
-    url: `${HOST}${kind === 'movie' ? 'pelicula' : 'serie'}/${slug}/`,
+    url: `${HOST}${kind === 'movie' ? 'pelicula' : kind === 'anime' ? 'anime' : 'serie'}/${slug}/`,
     pluginId: 'plurtasko',
   }
 }
@@ -131,7 +131,7 @@ export const pelispanda = {
       backdrop: data.background_image ? data.background_image.replace(/\\\//g, '/') : null,
       description: data.overview || '',
       year: data.year ? parseInt(data.year, 10) : null,
-      url: `${HOST}${kind === 'movie' ? 'pelicula' : 'serie'}/${slug}/`,
+      url: `${HOST}${kind === 'movie' ? 'pelicula' : kind === 'anime' ? 'anime' : 'serie'}/${slug}/`,
       pluginId: 'plurtasko',
     }
 

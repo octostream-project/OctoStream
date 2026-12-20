@@ -20,9 +20,9 @@ export const tioanime = {
     { id: 'tioanime-series', name: 'TioAnime: Series', type: CONTENT_TYPES.SERIES },
   ],
 
-  async getCatalog({ id, skip = 0, top = 50 }) {
+  async getCatalog({ id, skip = 0, top = 50 , signal }) {
     const url = `${HOST}/directorio?q=`
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     if (!html) return []
 
     const items = []
@@ -51,9 +51,9 @@ export const tioanime = {
     return items
   },
 
-  async getMeta({ id }) {
+  async getMeta({ id , signal }) {
     const url = id.replace(/^tioanime:/, '')
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     if (!html) return null
 
     const title = findSingleMatch(html, '<h1[^>]*>(.*?)</h1>') || ''
@@ -114,9 +114,9 @@ export const tioanime = {
     return episodes
   },
 
-  async getStreams({ id }) {
+  async getStreams({ id , signal }) {
     let url = id.replace(/^tioanime:/, '')
-    let html = await fetchHtml(url)
+    let html = await fetchHtml(url, signal)
     if (!html) return []
 
     // Si es una página /anime/ (no /ver/), no tiene player.
@@ -125,7 +125,7 @@ export const tioanime = {
       const eps = await this._getEpisodes(url, html)
       if (eps.length > 0 && eps[0].url) {
         url = eps[0].url
-        html = await fetchHtml(url)
+        html = await fetchHtml(url, signal)
         if (!html) return []
       }
     }
@@ -182,7 +182,7 @@ export const tioanime = {
       if (serverName === 'umi') {
         try {
           link = link.replace('gocdn.html#', 'gocdn.php?v=')
-          const umiHtml = await fetchHtml(link)
+          const umiHtml = await fetchHtml(link, signal)
           if (umiHtml) {
             const fileUrl = findSingleMatch(umiHtml, '"file":"(.*?)"')
             if (fileUrl) link = fileUrl.replace(/\\\//g, '/')
