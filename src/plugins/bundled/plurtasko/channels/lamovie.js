@@ -45,10 +45,13 @@ function postToItem(p) {
   const year = (p.title || '').match(/\((\d{4})\)/)?.[1] || p.years?.[0] || ''
   const type = typeOf(p.type)
   return {
-    id: `lamovie:${p._id}`,
+    // slug en el id: getMeta lo usa para name/url (la API no expone
+    // single-post) y index.js lo necesita para el fallback de slug.
+    id: `lamovie:${p._id}${p.slug ? ':' + p.slug : ''}`,
     type,
     name: title,
     title,
+    url: p.slug ? `${HOST}/${p.slug}` : undefined,
     overview: p.overview || '',
     poster: imageUrl(p),
     backdrop: p.images?.backdrop ? (String(p.images.backdrop).startsWith('http') ? p.images.backdrop : `${HOST}/wp-content/uploads${p.images.backdrop}`) : null,
@@ -105,11 +108,15 @@ export const lamovie = {
     // la API no tiene endpoint single público — la ficha se reconstruye
     // desde lo que ya trae search/listing (lo pasa el caller en el item).
     // Aquí solo se resuelven los episodios de series/anime.
+    const slug = String(id).split(':')[2] || ''
     const meta = {
       id,
       // El tipo real se decide con la respuesta (anime items quedaban
-      // etiquetados SERIES); name/title llegan del item vía index.js.
+      // etiquetados SERIES); name se recupera del slug del id.
       type: CONTENT_TYPES.SERIES,
+      name: slug ? slug.replace(/-/g, ' ').replace(/\b\w/g, c => c.toUpperCase()) : undefined,
+      title: slug ? slug.replace(/-/g, ' ').replace(/\b\w/g, c => c.toUpperCase()) : undefined,
+      url: slug ? `${HOST}/${slug}` : undefined,
       pluginId: 'plurtasko',
     }
     const data = await apiGet(`/single/episodes/list?_id=${numId}&season=1&page=1`, signal)

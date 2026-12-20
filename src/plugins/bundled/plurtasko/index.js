@@ -311,18 +311,21 @@ async function latestEpisodesCatalog({ top = 20, type, signal } = {}) {
   const seen = new Set()
   const merged = []
   for (let i = 0; merged.length < top; i++) {
-    let added = false
+    // Cortar solo cuando TODAS las listas están agotadas: una ronda
+    // all-duplicates (latino+castellano normalizan a la misma key)
+    // dejaba sin mergear los items posteriores.
+    let any = false
     for (const list of lists) {
       const item = list[i]
       if (!item) continue
+      any = true
       if (type && item.type && item.type !== type) continue
       const key = normLatestKey(item.title, item.episode)
       if (seen.has(key)) continue
       seen.add(key)
       merged.push(item)
-      added = true
     }
-    if (!added) break
+    if (!any) break
   }
   return merged
 }
@@ -551,9 +554,13 @@ function channelForId(id) {
     const url = new URL(payload)
     const host = url.hostname.toLowerCase()
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return null
-    if (host === 'localhost' || host === '::1' || host.endsWith('.local') || host.endsWith('.localhost')) return null
-    if (/^(?:127\.|10\.|0\.|169\.254\.|192\.168\.)/.test(host)) return null
-    const match = host.match(/^(172)\.(\d+)\./)
+    // IPv6 siempre entre corchetes, IPv4 decimal/hex/octal se normaliza
+    // a dotted-quad por el parser — cualquier host sin '.' es sospechoso.
+    const bare = host.replace(/\.$/, '').replace(/^\[|\]$/g, '')
+    if (host.startsWith('[') || bare === 'localhost' || bare.endsWith('.local') ||
+        bare.endsWith('.localhost') || !bare.includes('.')) return null
+    if (/^(?:127\.|10\.|0\.|169\.254\.|192\.168\.)/.test(bare)) return null
+    const match = bare.match(/^(172)\.(\d+)\./)
     if (match && Number(match[2]) >= 16 && Number(match[2]) <= 31) return null
     return channel
   } catch {
@@ -588,7 +595,11 @@ function withSeasonsList(meta) {
 function findProviderEpisode(episodes, season, episode, seasonsList) {
   if (!Array.isArray(episodes) || !episodes.length) return null
   let match = episodes.find(item => Number(item.season) === Number(season) && Number(item.episode) === Number(episode))
-  if (!match && seasonsList && Number(season) > 1) {
+  // El mapeo absoluto solo es seguro cuando el provider numera todo
+  // como una sola temporada — si lista SxE reales puede chocar con el
+  // capítulo homónimo de una season anterior.
+  if (!match && seasonsList && Number(season) > 1 &&
+      episodes.every(item => (Number(item.season) || 1) === 1)) {
     let absolute = Number(episode) || 1
     for (const item of seasonsList) {
       if (Number(item.seasonNumber) < Number(season)) absolute += Number(item.episodeCount) || 0
@@ -1240,7 +1251,7 @@ export const plurtaskoFactory = (config) => {
             // Muchos providers de dorama/anime indexan por el título en inglés.
             if ((!items || items.length === 0) && englishName && englishName !== name && englishName !== originalName) {
               console.log(`[Plurtasko] Channel ${ch.id}: no results for "${name}", retrying with english "${englishName}"`)
-              items = await ch.search({ query: englishName, type, originalName: name, signal: chSignal })
+              items = await ch.search({ query: englishName, type: effectiveType, originalName: name, signal: chSignal })
             }
 
             if (!items || items.length === 0) return
@@ -1460,7 +1471,8 @@ export const plurtaskoFactory = (config) => {
                   // como S1E1..S1E366, pero TMDB los divide en múltiples temporadas.
                   // Si no hay match exacto, calcular el episodio absoluto sumando
                   // los episodios de las temporadas anteriores de TMDB.
-                  if (!ep && seasonsList && season > 1) {
+                  if (!ep && seasonsList && season > 1 &&
+                      episodes.every(e => (Number(e.season) || 1) === 1)) {
                     let absEp = episode || 1
                     for (const s of seasonsList) {
                       if (Number(s.seasonNumber) < season) {
@@ -1468,8 +1480,7 @@ export const plurtaskoFactory = (config) => {
                       }
                     }
                     console.log(`[Plurtasko] Channel ${ch.id}: no S${season}E${episode}, trying absolute ep ${absEp}`)
-                    ep = episodes.find(e => Number(e.episode) === absEp) ||
-                         episodes.find(e => Number(e.episode) === absEp - 1) // off-by-one tolerance
+                    ep = episodes.find(e => Number(e.episode) === absEp)
                   }
 
                   // Si todavía no hay match y el provider solo tiene S1,
@@ -1531,13 +1542,13 @@ export const plurtaskoFactory = (config) => {
                       ep = episodes.find(e => Number(e.episode) === episode)
                     }
                   }
-                  if (!ep && seasonsList && season > 1) {
+                  if (!ep && seasonsList && season > 1 &&
+                      episodes.every(e => (Number(e.season) || 1) === 1)) {
                     let absEp = episode || 1
                     for (const s of seasonsList) {
                       if (Number(s.seasonNumber) < season) absEp += (s.episodeCount || 0)
                     }
-                    ep = episodes.find(e => Number(e.episode) === absEp) ||
-                         episodes.find(e => Number(e.episode) === absEp - 1)
+                    ep = episodes.find(e => Number(e.episode) === absEp)
                   }
                   if (!ep && season > 1 && episodes.every(e => Number(e.season) === 1) &&
                       (!seasonsList || seasonsList.length <= 1)) {

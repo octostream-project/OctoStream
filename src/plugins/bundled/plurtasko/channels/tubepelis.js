@@ -33,6 +33,7 @@ function parseCards(html) {
       type: CONTENT_TYPES.MOVIE,
       name: title.trim(),
       title: title.trim(),
+      url: HOST + path,
       poster: img ? (img.startsWith('http') ? img : HOST + img) : `${HOST}/files/uploads/${numId}.webp`,
       pluginId: 'plurtasko',
       _tpPath: path,
@@ -98,14 +99,8 @@ export const tubepelis = {
     if (!/^\d+$/.test(numId)) return []
     // el slug no se conoce — buscar por id en la home de la pelicula:
     // el sitio redirige cualquier slug a la ficha canonica si el id casa
-    const probe = await fetchHtml(`${HOST}/pelicula/${numId}/x.html`, signal)
-    let html = probe
-    if (!html || !html.includes('reproductor.php')) {
-      // fallback: buscar por titulo no es posible sin slug — probar la
-      // ficha canonica desde el propio redirect que nos dio el probe
-      html = probe
-    }
-    if (!html) return []
+    const html = await fetchHtml(`${HOST}/pelicula/${numId}/x.html`, signal)
+    if (!html || !html.includes('reproductor.php')) return []
     const langGlobal = parseLang((html.match(/<span>(Espa[^<]{2,30}|Castellano|VOSE|Subtitulad[^<]{0,20})<\/span>/i) || [])[1] || '')
     const streams = []
     const seen = new Set()

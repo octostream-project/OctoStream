@@ -74,13 +74,15 @@ export const grantorrent = {
 
   async getCatalog({ id, skip = 0, top = 50, signal }) {
     // Paginación WP estándar "base/page/N/" — sin ella, cualquier skip>0
-    // re-rebanaba la primera página (duplicados/scroll infinito vacío).
+    // re-rebanaba la primera página. La página REMOTA tiene tamaño fijo
+    // (~30 cards) — usar `top` del caller saltaba cards intermedios.
+    const SOURCE_PAGE = 30
     const base = id === 'grantorrent-series' ? 'series_p/' : 'peliculas/'
-    const page = Math.floor(skip / top) + 1
+    const page = Math.floor(skip / SOURCE_PAGE) + 1
     const { html, host } = await fetchHost(page > 1 ? `${base}page/${page}/` : base, signal)
     if (!html) return []
     const type = id === 'grantorrent-series' ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE
-    return parseCards(html, host).slice(skip % top, skip % top + top).map(card => ({
+    return parseCards(html, host).slice(skip % SOURCE_PAGE, skip % SOURCE_PAGE + top).map(card => ({
       id: `grantorrent:${card.url}`,
       type,
       name: card.name + (card.quality ? ` [${card.quality}]` : ''),
@@ -113,7 +115,15 @@ export const grantorrent = {
     }
 
     if (isSeries) {
-      meta.episodes = parseEpisodeRows(html, url)
+      // Dedupe SxE para el meta — la tabla lista el mismo episodio en
+      // varias calidades (todas se conservan para getStreams).
+      const seenEps = new Set()
+      meta.episodes = parseEpisodeRows(html, url).filter(r => {
+        const k = `${r.season}x${r.episode}`
+        if (seenEps.has(k)) return false
+        seenEps.add(k)
+        return true
+      })
     }
     return meta
   },
@@ -135,12 +145,18 @@ export const grantorrent = {
     if (isSeries) {
       // Strict: only the requested SxEE row, never another episode.
       const rows = parseEpisodeRows(html, pageUrl)
-      const row = (season != null && episode != null)
-        ? rows.find(r => r.season === season && r.episode === episode)
-        : rows[0]
-      if (!row) return []
-      const torrentUrl = decodeProtectedUrl(row.link)
-      return torrentUrl ? [makeStream(torrentUrl, row.quality || 'HDTV', row.name)] : []
+      const matches = (season != null && episode != null)
+        ? rows.filter(r => r.season === season && r.episode === episode)
+        : rows.slice(0, 1)
+      const out = []
+      const seenT = new Set()
+      for (const row of matches) {
+        const torrentUrl = decodeProtectedUrl(row.link)
+        if (!torrentUrl || seenT.has(torrentUrl)) continue
+        seenT.add(torrentUrl)
+        out.push(makeStream(torrentUrl, row.quality || 'HDTV', row.name))
+      }
+      return out
     }
 
     // Movie page: every <tr> carries a quality cell + a protected download.

@@ -218,7 +218,7 @@ export const poseidonhd2 = {
   // <article> (alt=título, srcSet=póster, span.Year="SxE"). El href ya es
   // la URL del episodio (/temporada/S/episodio/E) — se emite la ficha de
   // serie + season/episode para que Details abra el capítulo correcto.
-  async getLatestEpisodes({ limit = 10, signal } = {}) {
+  async getLatestEpisodes({ top, limit = top ?? 10, signal } = {}) {
     const html = cleanHtml(await fetchHtml(`${HOST}episodios`, signal))
     if (!html) return []
     const bloque = findSingleMatch(html, '<h1[\\s\\S]*?Destacadas</h3>') || html

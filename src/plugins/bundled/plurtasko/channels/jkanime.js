@@ -93,7 +93,9 @@ export const jkanime = {
       || findSingleMatch(html, '<p[^>]*>(.*?)</p>')
       || ''
 
-    const isMovie = url.includes('pelicula')
+    // Mismo criterio que el search: -ova/-film/-final cuentan como movie
+    // (meta los tipaba ANIME e intentaba listar episodios).
+    const isMovie = /\b(pelicula|movie|film|ova|final)\b/i.test(url)
     const meta = {
       id,
       type: isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.ANIME,
@@ -151,7 +153,11 @@ export const jkanime = {
       }
       return eps
     }
-    const fallbackEps = () => htmlEpisodes() || firstEpisode()
+    // firstEpisode fabricado solo si la página sugiere contenido episódico
+    // (un /{slug}/N/ link o el widget de episodios) — antes toda ficha
+    // malformada recibía un S1E1 fantasma que luego daba 404.
+    const fallbackEps = () => htmlEpisodes()
+      || (new RegExp(`/${url.replace(/\/+$/, '').split('/').pop()}/\\d+/`).test(html) ? firstEpisode() : [])
 
     if (!token) return fallbackEps()
 
@@ -387,7 +393,10 @@ export const jkanime = {
       const isMovie = /\b(pelicula|movie|film|ova|final)\b/i.test(fullUrl) || /\b(Película|Movie|OVA|Final)\b/i.test(title)
 
       if (type === CONTENT_TYPES.MOVIE && !isMovie) continue
-      if ((type === CONTENT_TYPES.SERIES || type === CONTENT_TYPES.ANIME) && isMovie) continue
+      if (type === CONTENT_TYPES.ANIME && isMovie) continue
+      // Todo el contenido episódico es ANIME — una búsqueda SERIES se
+      // llevaba items tipados ANIME por la puerta de atrás.
+      if (type === CONTENT_TYPES.SERIES) continue
 
       items.push({
         id: `jkanime:${fullUrl}`,

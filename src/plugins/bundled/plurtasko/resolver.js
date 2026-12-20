@@ -20,27 +20,37 @@ function isFetchableUrl(u) {
   try {
     const p = new URL(u)
     if (p.protocol !== 'http:' && p.protocol !== 'https:') return false
-    let h = p.hostname.toLowerCase()
+    let h = p.hostname.toLowerCase().replace(/\.$/, '') // 'localhost.' FQDN
     if (h.startsWith('[') && h.endsWith(']')) h = h.slice(1, -1)
     if (h === 'localhost' || h === '::1' || h === '::' || h.endsWith('.localhost')
       || h.endsWith('.internal') || h.endsWith('.local') || h.endsWith('.lan') || h.endsWith('.home')) return false
     if (/^fc|^fd/.test(h)) return false // IPv6 ULA
-    if (/^fe[89ab]/.test(h)) return false // IPv6 link-local fe80::/10
-    // IPv4-mapeada embebida en IPv6 (::ffff:7f00:1 o ::ffff:127.0.0.1):
-    // extraer la cola y aplicar los mismos checks v4.
+    if (/^fe[89a-f]/.test(h)) return false // fe80::/10 link-local + fec0::/10 site-local
     if (h.includes(':')) {
-      const tail = h.split(':').pop()
-      if (tail && (tail.includes('.') || /^[0-9a-f]{1,8}$/i.test(tail))) {
-        const v4hex = tail.includes('.') ? null : tail.padStart(8, '0')
-        const dec = tail.includes('.')
-          ? tail.split('.').map(Number)
-          : [0, 2, 4, 6].map(i => parseInt(v4hex.slice(i, i + 2), 16))
-        if (dec.length === 4 && dec.every(n => Number.isInteger(n))) {
-          const [a, b] = dec
-          if (a === 0 || a === 10 || a === 127 || (a === 169 && b === 254)
-            || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31)
-            || (a === 100 && b >= 64 && b <= 127) || a >= 224) return false
+      // 6to4: el v4 va embebido en los hextetos 2-3 (2002:7f00:1:: = 127.0.0.1)
+      // Teredo 2001::/32 codifica el v4 XOReado — se rechaza el prefijo entero.
+      if (/^2001:0{0,3}:/.test(h)) return false
+      const sixToFour = h.match(/^2002:([0-9a-f]{1,4}):([0-9a-f]{1,4})/)
+      const mapped = h.match(/(^|:)ffff:([0-9a-f]{1,4}):?([0-9a-f]{0,4})$/)
+      let dec = null
+      if (sixToFour) {
+        dec = [...sixToFour[1].padStart(4, '0'), ...sixToFour[2].padStart(4, '0')]
+          .join('').match(/.{2}/g).map(x => parseInt(x, 16))
+      } else if (mapped || h.includes('.')) {
+        // ::ffff:x o IPv4 dotted en la cola
+        const tail = h.split(':').pop()
+        if (tail && tail.includes('.')) dec = tail.split('.').map(Number)
+        else if (mapped) {
+          const hex = ((mapped[2] || '0').padStart(4, '0') + (mapped[3] || '0').padStart(4, '0'))
+          dec = [0, 2, 4, 6].map(i => parseInt(hex.slice(i, i + 2), 16))
         }
+      }
+      if (dec?.length === 4 && dec.every(n => Number.isInteger(n) && n >= 0 && n <= 255)) {
+        const [a, b] = dec
+        if (a === 0 || a === 10 || a === 127 || (a === 169 && b === 254)
+          || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31)
+          || (a === 100 && b >= 64 && b <= 127) || (a === 198 && (b === 18 || b === 19))
+          || a >= 224) return false
       }
       return true // IPv6 pública — no v4 checks aplicables
     }
@@ -49,7 +59,8 @@ function isFetchableUrl(u) {
       const [a, b] = v4.map(Number)
       if (a === 0 || a === 10 || a === 127 || a === 169 && b === 254
         || a === 192 && b === 168 || a === 172 && b >= 16 && b <= 31
-        || a === 100 && b >= 64 && b <= 127 || a >= 224) return false
+        || a === 100 && b >= 64 && b <= 127 || a === 198 && (b === 18 || b === 19)
+        || a === 192 && b === 0 || a >= 224) return false
     }
     return true
   } catch { return false }
@@ -399,7 +410,10 @@ export const DEAD_LINK = Symbol('dead-link')
 // True when the page itself says the file is gone (not just unresolvable).
 function isDeadPage(html) {
   if (!html) return false
-  return /<title>\s*404|404 Not Found|video you are looking for is not found|file (?:not found|was deleted|is no longer available|has been deleted)|video not found|>WE ARE SORRY<|domain is for sale|video has been removed/i.test(html)
+  // "404 Not Found" suelto daba falsos positivos (una página que solo
+  // menciona la frase); exigir contexto de título/heading o página mini.
+  return /<title>[^<]*\b404\b|404 Not Found<\/(?:title|h1|h2)|video you are looking for is not found|file (?:not found|was deleted|is no longer available|has been deleted)|video not found<\/|>WE ARE SORRY<|domain is for sale|video has been removed/i.test(html)
+    || (/404 Not Found/i.test(html) && html.length < 20000)
 }
 
 function addResolver(name, domains, resolve) {
@@ -2480,6 +2494,7 @@ addResolver('embed69', ['embed69.org', 'cuevanapro.org'], async (url, signal) =>
   const prefix = '0'.repeat(difficulty)
   let nonce = 0
   let aesKey = null
+  const t0 = Date.now()
 
   for (let n = 0; n < 10000000; n++) {
     const powData = challenge + n
@@ -2499,7 +2514,9 @@ addResolver('embed69', ['embed69.org', 'cuevanapro.org'], async (url, signal) =>
     }
     // Yield to event loop every 1000 iterations
     if (n % 1000 === 0) {
-      if (signal?.aborted) return ''
+      // Wall-clock cap: el Promise.race del caller devuelve '' a los 30s
+      // pero el bucle seguía hasheando minutos en background.
+      if (signal?.aborted || Date.now() - t0 > 30000) return ''
       await new Promise(r => setTimeout(r, 0))
     }
   }
@@ -2783,6 +2800,9 @@ export async function resolveEmbed(url, depth = 0, signal) {
   // Solo http(s)/magnet: un "embed" javascript:/data: colado desde el
   // scrape devolvía la URL tal cual (el match .mp4 la dejaba pasar).
   if (!/^https?:\/\//i.test(url) && !/^magnet:/i.test(url)) return ''
+  // Gate de entrada: un "embed" http://127.0.0.1/… llegaba al player por
+  // los early-returns de abajo sin pasar por isFetchableUrl.
+  if (/^https?:/i.test(url) && !isFetchableUrl(url)) return ''
   // Already direct
   if (/\.(?:m3u8|mp4|mkv)(\?|$)/i.test(url)) return url
   if (/magnet:/.test(url)) return url
@@ -2866,11 +2886,22 @@ export async function resolveEmbed(url, depth = 0, signal) {
 // resolveEmbed + metadatos de la pÃ¡gina del embed: { url, meta:{title,lang,quality} }
 // La pÃ¡gina final de la cadena (tras redirects/gates) es la mÃ¡s fiable.
 export async function resolveEmbedWithMeta(url, signal) {
+  // Señal hija propia: con la señal compartida del canal, las metas de
+  // las N resoluciones paralelas del mismo batch se etiquetaban con la
+  // MISMA raíz y el merge ponía el title/lang de un server hermano.
+  const ctrl = new AbortController()
+  const onAbort = () => ctrl.abort()
+  if (signal?.aborted) ctrl.abort()
+  else signal?.addEventListener('abort', onAbort, { once: true })
   const start = recentPageMetas.length
-  const direct = await resolveEmbed(url, 0, signal)
-  const metas = signal
-    ? recentPageMetas.filter(m => m.sig === signal)
-    : recentPageMetas.slice(start)
+  let direct
+  try {
+    direct = await resolveEmbed(url, 0, ctrl.signal)
+  } finally {
+    signal?.removeEventListener('abort', onAbort)
+  }
+  const metas = recentPageMetas.filter(m => m.sig === ctrl.signal)
+  if (!signal) metas.push(...recentPageMetas.slice(start).filter(m => !m.sig))
   const meta = {}
   // Recorrer de la Ãºltima pÃ¡gina a la primera: la Ãºltima es la pÃ¡gina real
   // del player (los primeros hops suelen ser redirectores o gates).

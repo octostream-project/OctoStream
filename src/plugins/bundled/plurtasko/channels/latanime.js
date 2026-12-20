@@ -54,7 +54,7 @@ export const latanime = {
       }
       if (!title) continue
       seen.add(url)
-      const isMovie = /-la-pelicula|-pelicula|-movie-|-ova\b/i.test(url)
+      const isMovie = /-la-pelicula|-pelicula|-movie(?:-|\b)|-ova\b/i.test(url)
       items.push({
         id: `latanime:${url}`,
         type: isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.ANIME,
@@ -77,7 +77,7 @@ export const latanime = {
   async search({ query, type, signal }) {
     const html = await fetchHtml(`${HOST}buscar?q=${encodeURIComponent(query).replace(/%20/g, '+')}`, signal)
     const items = this._parseItems(html)
-    return type && type !== CONTENT_TYPES.ANIME ? items.filter(i => i.type === type) : items
+    return type ? items.filter(i => i.type === type) : items
   },
 
   async getMeta({ id , signal }) {
@@ -90,7 +90,7 @@ export const latanime = {
       ''
     ).replace(/\s*[-–|].*Lat.?Anime.*$/i, '').trim() || url
     const poster = findSingleMatch(html, '<img[^>]*src="([^"]*thumbs[^"]*)"') || findSingleMatch(html, '<img[^>]*src="([^"]+)"')
-    const isMovie = /-la-pelicula|-pelicula|-movie-/i.test(url)
+    const isMovie = /-la-pelicula|-pelicula|-movie(?:-|\b)|-ova\b/i.test(url)
     const meta = {
       id, type: isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.ANIME,
       name: title, title, url,
@@ -133,7 +133,8 @@ export const latanime = {
     // Las películas enlazan el player desde la ficha; si la página no trae
     // data-player propio, seguir el primer enlace /ver/ del listado.
     if (!/data-player=/.test(html) && /\/anime\//.test(url)) {
-      const ver = findSingleMatch(html, 'href="([^" ]*/ver/[^" ]*)"')
+      const ownSlug = url.split('/').filter(Boolean).pop() || ''
+      const ver = findSingleMatch(html, `href="([^" ]*/ver/${ownSlug}-episodio-[^" ]*)"`)
       if (ver) {
         url = absoluteUrl(ver, HOST)
         html = cleanHtml(await fetchHtml(url, signal))

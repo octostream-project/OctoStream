@@ -56,7 +56,7 @@ export function makeDooplayChannel({ id, name, host, defaultLang = 'ESP', paths 
     // y metacaracteres del host escapados ('.' matcheaba cualquier char).
     const escHost = HOST.replace(/[./]/g, '\\$&')
     const itemUrl = absoluteUrl(
-      findSingleMatch(block, `href=["'](?:${escHost})?\\/?(?:${moviesPath}|${seriesPath})\\/[a-z0-9-]+\\/?["']`),
+      findSingleMatch(block, `href=["']((?:${escHost})?\\/?(?:${moviesPath}|${seriesPath})\\/[a-z0-9-]+\\/?)["']`),
       HOST)
     if (!itemUrl) return null
     const isSeries = itemUrl.includes(`/${seriesPath}/`)

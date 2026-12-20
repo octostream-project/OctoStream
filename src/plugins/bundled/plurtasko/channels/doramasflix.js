@@ -138,6 +138,18 @@ export const doramasflix = {
       }
       return meta
     }
+    // kind 'e' (últimos episodios): meta mínima apuntando a la ficha de
+    // la serie — antes caía al ramal de serie con slug undefined → null.
+    if (kind === 'e') {
+      return {
+        id,
+        type: CONTENT_TYPES.DORAMA,
+        name: slug ? slug.replace(/-/g, ' ').replace(/\b\w/g, c => c.toUpperCase()) : undefined,
+        title: slug ? slug.replace(/-/g, ' ').replace(/\b\w/g, c => c.toUpperCase()) : undefined,
+        url: slug ? `${HOST}tvshows/${slug}/` : undefined,
+        pluginId: 'plurtasko',
+      }
+    }
     // Serie/dorama: seasons + episodes por GraphQL
     const query = `query detailSeasonExtra($slug: String!, $season_number: Int!) {
       listSeasons(sort: NUMBER_ASC, filter: {serie_slug: $slug}) {
@@ -170,7 +182,7 @@ export const doramasflix = {
     for (const sd of seasonData) {
       for (const ep of sd?.data?.listEpisodes || []) {
         episodes.push({
-          id: `doramasflix:e:${ep._id}`,
+          id: `doramasflix:e:${ep._id}:${slug}`,
           name: `${ep.season_number}x${ep.episode_number} ${decodeEntities(ep.name || '').trim()}`,
           season: ep.season_number || 1,
           episode: ep.episode_number || episodes.length + 1,
@@ -234,7 +246,7 @@ export const doramasflix = {
       if (!title || !ep._id) continue
       const img = ep.still_path || ep.still_image || ep.backdrop
       items.push({
-        id: `doramasflix:e:${ep._id}`,
+        id: `doramasflix:e:${ep._id}${ep.slug ? ':' + ep.slug : ''}`,
         type: CONTENT_TYPES.DORAMA,
         name: `${title} E${ep.episode_number || 1}`,
         title,

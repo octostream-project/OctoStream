@@ -170,8 +170,12 @@ export const estrenosanime = {
     if (!html) return []
     const episodes = []
     const seen = new Set()
+    // Solo episodios del propio anime — la página del episodio 1 lleva
+    // un rail "últimos capítulos" con /ver/otro-anime/episodio-N.
+    const slug = (animeUrl.match(/\/anime\/([^/]+)/) || [])[1]
     for (const m of findMultipleMatches(html, 'title="Episodio\\s*([^"]*)"[^>]*href="([^"]+)"')) {
       const epUrl = absoluteUrl(m[2], HOST)
+      if (slug && !epUrl.includes(`/ver/${slug}/`)) continue
       if (seen.has(epUrl)) continue
       seen.add(epUrl)
       const num = parseInt(m[1], 10) || episodes.length + 1

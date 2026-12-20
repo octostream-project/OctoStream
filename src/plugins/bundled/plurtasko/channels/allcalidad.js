@@ -45,6 +45,7 @@ function postToItem(p) {
     type: CONTENT_TYPES.MOVIE,
     name: title,
     title,
+    url: p.slug ? `${HOST}/${p.slug}` : undefined,
     overview: p.overview || '',
     poster: imageUrl(p),
     backdrop: backdropUrl(p),

@@ -91,11 +91,11 @@ export const subtorrents = {
 
     if (isSeries) {
       const rows = parseEpisodeRows(html, liveUrl)
-      const row = (season != null && episode != null)
-        ? rows.find(r => r.season === season && r.episode === episode)
-        : rows[0]
-      if (!row) return []
-      return [makeStream(row.torrent, 'HDTV', row.name)]
+      const matches = (season != null && episode != null)
+        ? rows.filter(r => r.season === season && r.episode === episode)
+        : rows.slice(0, 1)
+      if (!matches.length) return []
+      return matches.map(r => makeStream(r.torrent, 'HDTV', r.name))
     }
 
     // Movie page: prefer direct .torrent hrefs, else data-src b64.
@@ -193,9 +193,11 @@ function parseEpisodeRows(html, pageUrl) {
     if (!torrent) continue
     const season = parseInt(titleM[2], 10)
     const episode = parseInt(titleM[3], 10)
-    const k = `${season}x${episode}`
-    if (seen.has(k)) continue
-    seen.add(k)
+    // Dedupe por URL de torrent, NO por SxE: el sitio publica el mismo
+    // episodio en varias calidades (HDTV + 720p + 1080p) y dedupar por
+    // SxE descartaba silenciosamente los demás streams.
+    if (seen.has(torrent)) continue
+    seen.add(torrent)
     episodes.push({
       id: `subtorrents:${torrent}`,
       name: `${decodeEntities(titleM[1]).trim()}`,

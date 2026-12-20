@@ -238,7 +238,9 @@ export const gnulatv = {
       seen.add(itemUrl)
       const isSeries = /serie/i.test(r.type || '')
       if (type === CONTENT_TYPES.MOVIE && isSeries) continue
-      if (type === CONTENT_TYPES.SERIES && !isSeries) continue
+      if ((type === CONTENT_TYPES.SERIES || type === CONTENT_TYPES.DORAMA) && !isSeries) continue
+      // Tipos que el canal no sirve (ANIME, etc.) — antes pasaban sin filtro.
+      if (type && type !== CONTENT_TYPES.MOVIE && type !== CONTENT_TYPES.SERIES && type !== CONTENT_TYPES.DORAMA) continue
       const title = decodeEntities(r.title || '').trim()
       // La API rellena con populares sin relación cuando hay pocos matches
       // ("retratos" → Identity, The Painted...) — fuera.

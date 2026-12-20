@@ -89,7 +89,7 @@ export const doramasyt = {
     }
 
     if (!isMovie) {
-      meta.episodes = this._parseEpisodes(html)
+      meta.episodes = this._parseEpisodes(html, url)
       // La lista completa de episodios carga por AJAX con CSRF (Laravel) —
       // inalcanzable sin jar de cookies. Pero las URLs son deterministas
       // (/ver/slug-episodio-N, 200 si existe / 404 limpio si no): sondear
@@ -132,14 +132,17 @@ export const doramasyt = {
     return meta
   },
 
-  _parseEpisodes(html) {
+  _parseEpisodes(html, url) {
     const episodes = []
-    // Episode URLs: /ver/slug-episodio-N
-    // Episode URLs /ver/slug-episodio-N — también relativas "/ver/…".
+    // Episode URLs: /ver/slug-episodio-N — también relativas "/ver/…".
+    // Acotar al slug de la ficha: el rail "últimos episodios" mezclaba
+    // capítulos de otros doramas.
+    const slug = url ? (url.match(/\/([^/]+)\/?$/) || [])[1] : ''
     const matches = findMultipleMatches(html, 'href="((?:https:\\/\\/www\\.doramasyt\\.com)?\\/ver\\/[^"]+)"')
     const seen = new Set()
     for (const m of matches) {
       const epUrl = absoluteUrl(m[1], HOST)
+      if (slug && !epUrl.includes(`/ver/${slug}-`)) continue
       if (seen.has(epUrl)) continue
       seen.add(epUrl)
       // Extract episode number from URL

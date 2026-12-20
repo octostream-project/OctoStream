@@ -115,11 +115,12 @@ export const ennovelas = {
   },
 
   async search({ query, type, signal }) {
-    if (type === CONTENT_TYPES.MOVIE) return [] // novelas = series — una query movie no debe recibirlas
+    // Solo novelas (series/doramas) — ANIME/MOVIE no aplica.
+    if (type && type !== CONTENT_TYPES.SERIES && type !== CONTENT_TYPES.DORAMA) return []
     const html = cleanHtml(await fetchHtml(`${HOST}search/${encodeURIComponent(query)}/`, signal, DESKTOP_HEADERS))
-    // En búsqueda se mezclan fichas y episodios sueltos; el tipo episodio se
-    // colapsa a su ficha si existe una entrada /capitulos/ equivalente.
-    return this._parseCards(html, { conEps: true }).filter(it => (matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title)))
+    // En búsqueda se mezclan fichas y episodios sueltos — conEps:true solo
+    // en el rail "últimos capítulos" (forzaba TODA card a episodio aquí).
+    return this._parseCards(html).filter(it => (matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title)))
   },
 
   async getMeta({ id, signal }) {

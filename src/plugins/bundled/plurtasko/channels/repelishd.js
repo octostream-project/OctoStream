@@ -176,8 +176,9 @@ export const repelishd = {
 
   async getStreams({ id, signal }) {
     const full = id.replace(/^repelishd:/, '')
-    const se = parseInt((full.match(/[?&]se=(\d+)/) || [])[1] || '0', 10)
-    const ep = parseInt((full.match(/[?&]ep=(\d+)/) || [])[1] || '0', 10)
+    // Un id serial sin ?se&ep defaulteaba a S0E0 → find() vacío.
+    const se = parseInt((full.match(/[?&]se=(\d+)/) || [])[1] || '1', 10)
+    const ep = parseInt((full.match(/[?&]ep=(\d+)/) || [])[1] || '1', 10)
     const url = full.split('?')[0]
     const html = await fetchHtml(url, signal)
     if (!html) return []

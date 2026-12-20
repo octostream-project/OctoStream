@@ -151,6 +151,9 @@ export const documaniatv = {
   async getCatalog({ id, skip = 0, top = 40, signal }) {
     const page = Math.floor(skip / PAGE_SIZE) + 1
     let url
+    // nuevos/top no paginan — con skip>0 re-servían la misma primera
+    // página (duplicados en scroll infinito).
+    if ((id === 'documaniatv-nuevos' || id === 'documaniatv-top') && skip > 0) return []
     if (id === 'documaniatv-nuevos') url = `${HOST}/documentales-nuevos.html`
     else if (id === 'documaniatv-top') url = `${HOST}/top-documentales.html`
     else if (id === 'documaniatv-series') url = `${HOST}/top-series-documentales-${page}.html`

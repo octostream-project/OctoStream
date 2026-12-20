@@ -30,7 +30,8 @@ export const bloghorror = {
   catalogs: CATALOGS.map(c => ({ id: c.id, name: c.name, type: CONTENT_TYPES.MOVIE })),
 
   async getCatalog({ id, skip = 0, top = 50 , signal }) {
-    const cat = CATALOGS.find(c => c.id === id) || CATALOGS[0]
+    const cat = CATALOGS.find(c => c.id === id)
+    if (!cat) return [] // un id desconocido servía terror bajo otro nombre
     const page = Math.floor(skip / 15) + 1
     const url = `${HOST}${cat.path}${page > 1 ? `/page/${page}` : ''}`
     const html = await fetchHtml(url, signal)

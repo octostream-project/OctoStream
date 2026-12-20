@@ -32,7 +32,7 @@ export const monoschinos = {
       const url = absoluteUrl(href, HOST)
       const isMovie = /-movie-|tipo=pelicula|pelicula/i.test(url) || /pel[ií]cula/i.test(block)
       const poster = findSingleMatch(block, 'data-src="([^"]+)"') || findSingleMatch(block, 'src="([^"]+)"')
-      items.push({ id: `monoschinos:${url}`, type: isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.SERIES, name: title, title, poster: poster ? absoluteUrl(poster, HOST) : null, url, pluginId: 'plurtasko' })
+      items.push({ id: `monoschinos:${url}`, type: isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.ANIME, name: title, title, poster: poster ? absoluteUrl(poster, HOST) : null, url, pluginId: 'plurtasko' })
     }
     return items
   },
@@ -45,7 +45,7 @@ export const monoschinos = {
   async search({ query, type, signal }) {
     const html = await fetchHtml(`${HOST}animes?buscar=${encodeURIComponent(query).replace(/%20/g, '+')}`, signal)
     const items = await this._parseItems(html)
-    return type && type !== CONTENT_TYPES.ANIME ? items.filter(item => item.type === type) : items
+    return type ? items.filter(item => item.type === type) : items
   },
 
   async getMeta({ id , signal }) {
@@ -54,7 +54,7 @@ export const monoschinos = {
     if (!html) return null
     const title = decodeEntities(findSingleMatch(html, '<h1[^>]*>(.*?)</h1>') || findSingleMatch(html, '<title>(.*?)</title>') || url).replace(/^Ver Anime\s+/i, '').trim()
     const isMovie = /-movie-|tipo=pelicula|pelicula/i.test(url)
-    const meta = { id, type: isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.SERIES, name: title, title, url, pluginId: 'plurtasko' }
+    const meta = { id, type: isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.ANIME, name: title, title, url, pluginId: 'plurtasko' }
     if (!isMovie) {
       const episodes = []
       const seen = new Set()
@@ -97,7 +97,8 @@ export const monoschinos = {
     // Las películas de MonosChinos tienen una ficha y el player en /ver/...episodio-1.
     let encrypt = findSingleMatch(html, 'data-encrypt="([^"]+)"')
     if (!encrypt && /\/anime\//.test(url)) {
-      const episodeUrl = findSingleMatch(html, 'href="([^" ]*/ver/[^" ]*-episodio-1[^" ]*)"')
+      const ownSlug = url.split('/').filter(Boolean).pop() || ''
+      const episodeUrl = findSingleMatch(html, `href="([^" ]*/ver/${ownSlug}-episodio-1[^" ]*)"`)
       if (episodeUrl) {
         url = absoluteUrl(episodeUrl, HOST)
         html = cleanHtml(await fetchHtml(url, signal))

@@ -332,8 +332,10 @@ export const doramaexpress = {
       if (type === CONTENT_TYPES.MOVIE && !isMovie) continue
       if (type === CONTENT_TYPES.SERIES && isMovie) continue
 
-      // Buscar título y thumbnail cerca del enlace
-      const idx = html.indexOf(fullUrl)
+      // Buscar título y thumbnail cerca del enlace — indexOf sobre el
+      // href crudo (un href relativo hacía idx=-1 → contexto = cabecera
+      // de la página y el título salía del logo del sitio).
+      const idx = html.indexOf(m[1])
       const context = html.substring(Math.max(0, idx - 500), idx + 500)
       let title = findSingleMatch(context, 'alt="(.*?)"')
                || findSingleMatch(context, '<h[1-6][^>]*>(.*?)</h[1-6]')

@@ -95,8 +95,12 @@ export const entrepeliculasyseries = {
   async _getEpisodes(url, html, signal) {
     const episodes = []
     const seen = new Set()
+    // Solo episodios de ESTA ficha — los cards "relacionados" enlazan
+    // /{otra-serie}/temporada/S/capitulo/E con el mismo patrón.
+    const slug = url ? (url.match(/\/([^/?#]+)\/?(?:[#?]|$)/) || url.match(/\/([^/]+)\/?$/) || [])[1] : ''
     for (const m of findMultipleMatches(html, 'href=["\']([^"\']*/temporada/(\\d+)/capitulo/(\\d+)[^"\']*)["\']')) {
       const epUrl = absoluteUrl(m[1], HOST)
+      if (slug && epUrl && !epUrl.includes(`/${slug}/`)) continue
       // Dedupe por URL Y por SxE — el mismo episodio sale en el HTML y en
       // la respuesta AJAX de temporada con URLs distintas.
       const key = `${m[2]}x${m[3]}`
@@ -331,10 +335,12 @@ export const entrepeliculasyseries = {
       const html = await fetchHtml(searchUrl, signal, desktopHeaders)
       if (html) {
         items = this._parseList(html)
-        // Filter by requested type when one is specified.
+        // Filter by requested type when one is specified — DORAMA también
+        // es episódico (antes caía al ramal MOVIE y devolvía películas).
         if (type && items.length) {
-          const wantSeries = type === CONTENT_TYPES.SERIES
-          items = items.filter(it =>
+          const wantSeries = type === CONTENT_TYPES.SERIES || type === CONTENT_TYPES.DORAMA
+          if (type !== CONTENT_TYPES.MOVIE && !wantSeries) items = []
+          else items = items.filter(it =>
             wantSeries ? it.type === CONTENT_TYPES.SERIES : it.type === CONTENT_TYPES.MOVIE
           )
         }
@@ -357,11 +363,15 @@ export const entrepeliculasyseries = {
       .replace(/^-+|-+$/g, '')
 
     const items = []
-    const typePath = type === CONTENT_TYPES.SERIES ? 'serie' : 'pelicula'
-    const urls = [
-      `${HOST}${typePath}/${slug}`,
-      `${HOST}${typePath}/${query.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')}`,
-    ]
+    // Sin tipo explícito probar AMBAS rutas — una búsqueda de serie sin
+    // `type` solo adivinaba /pelicula/ y el fallback nunca la encontraba.
+    const slug2 = query.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
+    const prefixes = !type ? ['serie', 'pelicula']
+      : (type === CONTENT_TYPES.SERIES || type === CONTENT_TYPES.DORAMA) ? ['serie'] : ['pelicula']
+    const urls = []
+    for (const tp of prefixes) {
+      urls.push(`${HOST}${tp}/${slug}`, `${HOST}${tp}/${slug2}`)
+    }
 
     for (const url of urls) {
       const html = await fetchHtml(url, signal)
@@ -372,7 +382,7 @@ export const entrepeliculasyseries = {
 
       items.push({
         id: `entrepeliculasyseries:${url}`,
-        type: type === CONTENT_TYPES.SERIES ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE,
+        type: url.includes('/serie/') ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE,
         name: decodeEntities(title.replace(/\s*\|.*$/, '').trim()) || query,
         title: decodeEntities(title.replace(/\s*\|.*$/, '').trim()) || query,
         poster: poster || null,

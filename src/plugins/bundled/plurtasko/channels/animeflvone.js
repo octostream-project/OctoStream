@@ -223,6 +223,9 @@ export const animeflvone = {
       const seen = new Set()
       for (const m of matches) {
         const epUrl = m[1].replace(/^\.\//, HOST)
+        // Acotar al slug propio — el rail "últimos episodios" mezclaba
+        // capítulos de otras series cuando var eps no estaba.
+        if (slug && !epUrl.includes(`/ver/${slug}-`)) continue
         if (seen.has(epUrl) || epUrl.includes("${")) continue
         seen.add(epUrl)
         // El número de episodio es el ÚLTIMO tramo -N de la URL: slugs con
@@ -322,7 +325,7 @@ export const animeflvone = {
     return streams
   },
 
-  async search({ query, signal }) {
+  async search({ query, type, signal }) {
     const url = `${HOST}animes?buscar=${encodeURIComponent(query)}`
     const html = cleanHtml(await fetchHtml(url, signal))
     if (!html) return []
@@ -346,9 +349,11 @@ export const animeflvone = {
       if (itemUrl.startsWith('./')) itemUrl = HOST.replace(/\/$/, '') + itemUrl.replace('./', '/')
       else if (!itemUrl.startsWith('http')) itemUrl = HOST.replace(/\/$/, '') + '/' + itemUrl.replace(/^\//, '')
 
+      const itType = /pelicula/i.test(itemUrl) ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.ANIME
+      if (type && itType !== type) continue // search({type}) se ignoraba
       items.push({
         id: `animeflvone:${itemUrl}`,
-        type: /pelicula/i.test(itemUrl) ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.ANIME,
+        type: itType,
         name: decodeEntities(title),
         title: decodeEntities(title),
         poster: thumb || null,

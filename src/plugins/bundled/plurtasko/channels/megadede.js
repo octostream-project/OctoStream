@@ -55,7 +55,7 @@ function articleToItem(html, forceType) {
     name: title,
     title,
     year: yearM[1] ? parseInt(yearM[1], 10) : undefined,
-    poster: findSingleMatch(html, 'src="([^"]+)"') || null,
+    poster: absoluteUrl(findSingleMatch(html, 'src="([^"]+)"'), HOST) || null,
     pluginId: 'plurtasko',
   }
 }
@@ -190,7 +190,7 @@ export const megadede = {
       type: kind === 'movie' ? CONTENT_TYPES.MOVIE : kind === 'anime' ? CONTENT_TYPES.ANIME : CONTENT_TYPES.SERIES,
       name: title || undefined,
       title: title || undefined,
-      poster: findSingleMatch(compact, '<img[^>]+src="([^"]+)"') || null,
+      poster: absoluteUrl(findSingleMatch(compact, '<img[^>]+src="([^"]+)"'), HOST) || null,
       pluginId: 'plurtasko',
     }
     if (kind === 'movie') { meta.episodes = []; return meta }
