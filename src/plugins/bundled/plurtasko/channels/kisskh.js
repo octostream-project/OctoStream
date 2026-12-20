@@ -113,14 +113,24 @@ export const kisskh = {
   },
 
   async getStreams({ id, signal }) {
-    const m = String(id).replace(/^kisskh:/, '').match(/^(\d+):ep(\d+)$/)
-    if (!m) return []
-    const [, dramaId, episodeId] = m
+    const raw = String(id).replace(/^kisskh:/, '')
+    let m = raw.match(/^(\d+):ep(\d+)$/)
+    let dramaId, episodeId, d = null
+    if (m) {
+      [, dramaId, episodeId] = m
+    } else if (/^\d+$/.test(raw)) {
+      // Película (id sin :ep): el primer episodio de la ficha ES la película.
+      dramaId = raw
+      d = await apiJson(`${API}/Drama/${dramaId}`, signal)
+      const ep0 = (d?.episodes || [])[0]
+      if (!ep0?.id) return []
+      episodeId = String(ep0.id)
+    } else return []
     // numero de episodio: la watch page lo lleva en el path — lo sacamos
     // de la ficha (episodes[].number por id). Sin el, el SPA carga el 1.
     let epNum = '1'
     let slug = 'Item'
-    const d = await apiJson(`${API}/Drama/${dramaId}`, signal)
+    if (!d) d = await apiJson(`${API}/Drama/${dramaId}`, signal)
     if (d && d.title) {
       slug = slugify(d.title)
       const ep = (d.episodes || []).find(e => String(e.id) === episodeId)

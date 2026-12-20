@@ -4951,6 +4951,15 @@ public class ExoPlayerPlugin extends Plugin {
     }
 
     private void cleanupResolver() {
+        // El diálogo fullscreen negro vive ligado al resolver: si se limpia el
+        // WebView sin cerrarlo, queda una pantalla negra modal y isActive()
+        // devuelve true para siempre. Null ANTES de dismiss: su
+        // OnDismissListener llama a cleanupResolver() y recursaría.
+        if (embedDialog != null) {
+            Dialog d = embedDialog;
+            embedDialog = null;
+            try { d.dismiss(); } catch (Exception ignored) {}
+        }
         if (resolverWebView != null) {
             try {
                 resolverWebView.stopLoading();

@@ -646,6 +646,10 @@ const UNPLAYABLE_HOSTS = [
 const searchCache = new Map()
 const SEARCH_CACHE_TTL = 5 * 60 * 1000
 
+// Canales centrados en anime/dorama: excluidos de búsquedas movie/series
+// pero no de las genéricas. Ámbito de módulo — la usa search() y getStreams().
+const isAnimeCentric = (ch) => ch.types.every(t => t === CONTENT_TYPES.ANIME || t === CONTENT_TYPES.DORAMA)
+
 function getCachedSearch(key) {
   const entry = searchCache.get(key)
   if (!entry) return null
@@ -801,6 +805,7 @@ async function resolveStreams(streams, onBatch, context = {}) {
   // user action outside this resolver.
   const directStreams = limited.filter(s =>
     s.streamType === 'mp4' || s.streamType === 'hls' || s.streamType === 'dash' ||
+    s.streamType === 'usenet' || // vía directa propia (dedupeTorrentStreams la contempla)
     (s.streamType === 'torrent' && torrentSearchEnabled())
   )
   for (const s of directStreams) {
@@ -855,6 +860,7 @@ async function resolveStreams(streams, onBatch, context = {}) {
 
           const results = []
           for (const srv of resolvedServers) {
+            if (!srv) continue // DEAD_LINK: ese servidor no existe; no tirar el resto
             // Set Referer/Origin to the embed page origin
             const embedHost = (() => { try { return new URL(s.url).origin } catch { return '' } })()
             const headers = embedHost ? { Referer: embedHost + '/', Origin: embedHost } : {}
@@ -1172,7 +1178,6 @@ export const plurtaskoFactory = (config) => {
           // Movie o Series normal: excluir solo canales centrados en anime/dorama.
           // Un canal generalista que también publica anime (lamovie) sí debe
           // participar en búsquedas de películas/series.
-          const isAnimeCentric = (ch) => ch.types.every(t => t === CONTENT_TYPES.ANIME || t === CONTENT_TYPES.DORAMA)
           candidates = activeChannels().filter(ch =>
             ch.types.includes(type) && !isAnimeCentric(ch)
           )
@@ -1187,20 +1192,21 @@ export const plurtaskoFactory = (config) => {
         let allStreams = []
         const runStreamChannel = async (ch, chSignal) => {
           try {
-            // Intentar búsqueda con el nombre localizado
-            let items = await ch.search({ query: name, type, originalName, signal: chSignal })
+            // Intentar búsqueda con el nombre localizado (effectiveType: los
+            // géneros TMDB pueden reclasificar series→anime/dorama).
+            let items = await ch.search({ query: name, type: effectiveType, originalName, signal: chSignal })
 
             // Si no hay resultados y el nombre empieza con artículo,
             // reintentar sin el artículo (ej: "The Matrix" -> "Matrix")
             if ((!items || items.length === 0) && strippedName !== name) {
-              items = await ch.search({ query: strippedName, type, originalName, signal: chSignal })
+              items = await ch.search({ query: strippedName, type: effectiveType, originalName, signal: chSignal })
             }
 
             // Si todavía no hay resultados y tenemos el título original,
             // reintentar con el título original (ej: "Cadena perpetua" -> "The Shawshank Redemption")
             if ((!items || items.length === 0) && originalName && originalName !== name) {
               console.log(`[Plurtasko] Channel ${ch.id}: no results for "${name}", retrying with original "${originalName}"`)
-              items = await ch.search({ query: originalName, type, originalName: name, signal: chSignal })
+              items = await ch.search({ query: originalName, type: effectiveType, originalName: name, signal: chSignal })
             }
 
             // Si todavía no hay resultados y tenemos el título en inglés,
@@ -1400,7 +1406,9 @@ export const plurtaskoFactory = (config) => {
             let rawStreams = null
             if (isEpisodicType(type) && season != null && ch._getEpisodes) {
               try {
-                const episodes = await ch._getEpisodes(match.url)
+                // _getEpisodes(url, html, signal) — html null: cada canal
+                // fetchea si lo necesita; el signal cablea el abort/timeout.
+                const episodes = await ch._getEpisodes(match.url, null, chSignal)
                 if (episodes && episodes.length > 0) {
                   // Buscar el episodio concreto por season/episode
                   let ep = episodes.find(e =>
@@ -1475,7 +1483,7 @@ export const plurtaskoFactory = (config) => {
                 // Si el match declara otra temporada (páginas por temporada,
                 // ej. DonTorrent), no caer al fallback de episodios: cogería
                 // un capítulo de la temporada equivocada.
-                !(isEpisodicType(type) && match.season != null && season != null && match.season !== season)) {
+                !(isEpisodicType(type) && match.season != null && season != null && Number(match.season) !== season)) {
               try {
                 // getMeta loads the series/anime HTML and lets each channel
                 // parse its own episode format. For movies, many anime sites

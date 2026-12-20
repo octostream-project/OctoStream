@@ -196,7 +196,9 @@ export const doramasflix = {
     const streams = []
     const seen = new Set()
     for (const v of videos) {
-      let url = v.embed || decodeLink(v.link || '')
+      // v.embed puede ser un link embedshortener también — sin decodeLink
+      // caía directo en PUSH_SKIP y ese mirror se perdía.
+      let url = decodeLink(v.embed || '') || decodeLink(v.link || '')
       url = absoluteUrl(url, HOST)
       if (!/^https?:/i.test(url) || PUSH_SKIP.test(url) || seen.has(url)) continue
       seen.add(url)

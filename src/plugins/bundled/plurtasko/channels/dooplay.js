@@ -125,7 +125,9 @@ export function makeDooplayChannel({ id, name, host, defaultLang = 'ESP', paths 
     if (playerApi && !streams.length) {
       const postId = findSingleMatch(rawHtml, /data-id=["'](\d+)["']/.source)
       if (postId) {
-        const dtype = /\/(?:episodios?|capitulos?|tvshows|series)\//i.test(url) ? 'tv' : 'movie'
+        // DooPlay estándar usa rutas en inglés /episodes/{slug}-SxE/ —
+        // episodios? no la cubría y se pedía dtype=movie → embed_url:null.
+        const dtype = /\/(?:episodes?|episodios?|capitulos?|tvshows|series)\//i.test(url) ? 'tv' : 'movie'
         const tries = await Promise.all([1, 2, 3, 4].map(async (nume) => {
           try {
             const res = await fetchHtml(`${HOST}wp-json/dooplayer/v2/${postId}/${dtype}/${nume}`, signal, { Referer: url })

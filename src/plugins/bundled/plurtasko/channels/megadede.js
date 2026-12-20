@@ -194,7 +194,7 @@ export const megadede = {
     }
     if (kind === 'movie') { meta.episodes = []; return meta }
     // episodios: <a href="/serie/slug#s1-e2" data-episode-link data-season="1" data-episode="2">
-    const slug = (url.match(/\/(serie|anime)\/([^/?#]+)/) || [])[2]
+    const slug = (url.match(/\/(?:serie|anime)s?\/([^/?#]+)/) || [])[1]
     const episodes = []
     for (const am of findMultipleMatches(compact, 'data-episode-link[^>]*data-season="(\\d+)"[^>]*data-episode="(\\d+)"')) {
       const season = parseInt(am[1], 10) || 1

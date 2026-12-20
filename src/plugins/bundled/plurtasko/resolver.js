@@ -78,6 +78,24 @@ function re1(text, pattern, flags = 'i') {
   }
 }
 
+// AbortSignal combinado: corta por el signal del caller O por timeout.
+// Sustituye a los AbortController locales de los resolvers, que ignoraban
+// la cancelación del padre (un resolve abortado seguía fetcheando).
+function timeoutSignal(parent, ms) {
+  const ctl = new AbortController()
+  const t = setTimeout(() => ctl.abort(new Error(`timeout ${ms}ms`)), ms)
+  const onParent = () => ctl.abort(parent.reason)
+  if (parent) {
+    if (parent.aborted) ctl.abort(parent.reason)
+    else parent.addEventListener('abort', onParent, { once: true })
+  }
+  ctl.signal.addEventListener('abort', () => {
+    clearTimeout(t)
+    parent?.removeEventListener('abort', onParent)
+  }, { once: true })
+  return ctl.signal
+}
+
 // Helper: extract all matches
 function reAll(text, pattern, flags = 'gi') {
   if (!text) return []
@@ -1022,7 +1040,7 @@ addResolver('filemoon', [
     const t = await fetchPage(u, url, headers, signal)
     try { return JSON.parse(t) } catch { return null }
   }
-  const postApi = (u, body, extra) => postJson(u, body, undefined, { ...headers, ...(extra || {}) })
+  const postApi = (u, body, extra) => postJson(u, body, signal, { ...headers, ...(extra || {}) })
 
   // El dominio del enlace puede haber caducado (filemooon.link ya es NXDOMAIN):
   // se prueba el suyo y detrï¿½s los conocidos que sirven la misma API.
@@ -1048,7 +1066,7 @@ addResolver('filemoon', [
     : headers
   const playback = (tok) => postJson(apiBase + '/api/videos/' + code + '/playback',
     { fingerprint: { token: (tok || '').slice(0, 32), viewer_id: 'octostream', device_id: 'app', confidence: 1.0 } },
-    undefined, { ...playbackHeaders, 'X-Captcha-Token': tok || '' })
+    signal, { ...playbackHeaders, 'X-Captcha-Token': tok || '' })
 
   let pb = (await playback(token))?.playback || null
   if (!pb && needsCaptcha) {
@@ -1071,7 +1089,7 @@ addResolver('filemoon', [
 
 async function fmSolveCaptcha(apiBase, code, pageUrl, signal) {
   const headers = { 'Accept': 'application/json, text/plain, */*', 'Referer': pageUrl, 'Origin': apiBase }
-  const chal = await postJson(apiBase + '/api/videos/' + code + '/embed/captcha', {}, undefined, headers)
+  const chal = await postJson(apiBase + '/api/videos/' + code + '/embed/captcha', {}, signal, headers)
   const nonce = chal?.pow_nonce
   if (!nonce) { console.warn('[filemoon] el reto del captcha no llegï¿½'); return '' }
   const difficulty = parseInt(chal.pow_difficulty || 0, 10) || 0
@@ -1081,7 +1099,7 @@ async function fmSolveCaptcha(apiBase, code, pageUrl, signal) {
   if (solution == null) { console.warn('[filemoon] el captcha no saliï¿½ en el tope'); return '' }
   console.log('[filemoon] PoW resuelto en', Date.now() - t0, 'ms (soluciï¿½n', solution + ')')
   const ver = await postJson(apiBase + '/api/videos/' + code + '/embed/captcha/verify',
-    { pow_token: chal.pow_token, solution }, undefined, headers)
+    { pow_token: chal.pow_token, solution }, signal, headers)
   if (ver?.status !== 'ok' || !ver.token) { console.warn('[filemoon] captcha sin resolver'); return '' }
   fmTokenSave(apiBase, ver.token, ver.expires_in || 1800)
   console.log('[filemoon] captcha resuelto; token vï¿½lido', ver.expires_in || 1800, 's')
@@ -1676,10 +1694,7 @@ addResolver('vidmoly', ['vidmoly.me', 'vidmoly.to', 'vidmoly.net', 'vidmoly.biz'
 
   const headers1 = buildHeaders(videoId)
   try {
-    const controller1 = new AbortController()
-    const timeout1 = setTimeout(() => controller1.abort(), 15000)
-    const html1 = await fetchHtml(directUrl, controller1.signal, headers1)
-    clearTimeout(timeout1)
+    const html1 = await fetchHtml(directUrl, timeoutSignal(signal, 15000), headers1)
     const result1 = await extractFromHtml(html1, directUrl)
     if (result1) {
       console.log('[Vidmoly] Resolved via direct page:', directUrl.substring(0, 80))
@@ -1695,10 +1710,7 @@ addResolver('vidmoly', ['vidmoly.me', 'vidmoly.to', 'vidmoly.net', 'vidmoly.biz'
   if (videoId && !/\/w\//i.test(url)) {
     const wUrl = `https://vidmoly.me/w/${videoId}`
     try {
-      const controllerW = new AbortController()
-      const timeoutW = setTimeout(() => controllerW.abort(), 15000)
-      const htmlW = await fetchHtml(wUrl, controllerW.signal, buildHeaders(videoId))
-      clearTimeout(timeoutW)
+      const htmlW = await fetchHtml(wUrl, timeoutSignal(signal, 15000), buildHeaders(videoId))
       const resultW = await extractFromHtml(htmlW, wUrl)
       if (resultW) {
         console.log('[Vidmoly] Resolved via /w/ endpoint:', wUrl.substring(0, 80))
@@ -1712,10 +1724,7 @@ addResolver('vidmoly', ['vidmoly.me', 'vidmoly.to', 'vidmoly.net', 'vidmoly.biz'
   // Strategy 2: Try original embed URL with cookie
   const headers2 = buildHeaders(videoId)
   try {
-    const controller2 = new AbortController()
-    const timeout2 = setTimeout(() => controller2.abort(), 15000)
-    const html2 = await fetchHtml(url, controller2.signal, headers2)
-    clearTimeout(timeout2)
+    const html2 = await fetchHtml(url, timeoutSignal(signal, 15000), headers2)
     const result2 = await extractFromHtml(html2, url)
     if (result2) {
       console.log('[Vidmoly] Resolved via embed URL:', hostOf(url))
@@ -1730,10 +1739,7 @@ addResolver('vidmoly', ['vidmoly.me', 'vidmoly.to', 'vidmoly.net', 'vidmoly.biz'
     const altUrl = `https://vidmoly.biz/embed-${videoId}.html`
     const headers3 = buildHeaders(videoId)
     try {
-      const controller3 = new AbortController()
-      const timeout3 = setTimeout(() => controller3.abort(), 15000)
-      const html3 = await fetchHtml(altUrl, controller3.signal, headers3)
-      clearTimeout(timeout3)
+      const html3 = await fetchHtml(altUrl, timeoutSignal(signal, 15000), headers3)
       const result3 = await extractFromHtml(html3, altUrl)
       if (result3) {
         console.log('[Vidmoly] Resolved via alternate domain vidmoly.biz')
@@ -1935,11 +1941,8 @@ addResolver('fastream', ['fastream.to'], async (url, signal) => {
   if (embMatch) {
     const fileId = embMatch[1]
     try {
-      const controller = new AbortController()
-      const timeout = setTimeout(() => controller.abort(), 15000)
       const body = `op=embed&file_code=${fileId}&auto=1`
-      const dlResult = await postPage(`https://fastream.to/dl`, body, controller.signal)
-      clearTimeout(timeout)
+      const dlResult = await postPage(`https://fastream.to/dl`, body, timeoutSignal(signal, 15000))
       if (dlResult) {
         if (/File is no longer available/i.test(dlResult)) return ''
         const decoded = decodePackedJs(dlResult)
@@ -2234,18 +2237,14 @@ addResolver('vidara', [
   let apiBase
   try { apiBase = new URL(url).origin } catch { return '' }
 
-  const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(), 15000)
   try {
     const headers = { ...HEADERS, 'User-Agent': UA_DESKTOP, 'Referer': url }
-    const data = await postPageJson(`${apiBase}/api/stream`, { filecode, device: 'web' }, controller.signal, headers)
-    clearTimeout(timeout)
+    const data = await postPageJson(`${apiBase}/api/stream`, { filecode, device: 'web' }, timeoutSignal(signal, 15000), headers)
     if (data?.streaming_url) {
       console.log('[Vidara] Resolved:', hostOf(data.streaming_url))
       return data.streaming_url
     }
   } catch (e) {
-    clearTimeout(timeout)
     console.warn('[Vidara] API failed:', e?.message || e)
   }
 

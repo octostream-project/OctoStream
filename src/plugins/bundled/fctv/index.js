@@ -781,7 +781,8 @@ async function fetchLive(cfg, sportType, signal) {
   // Compartir la petición en curso: si el plan de carga o otra vista ya está
   // pidiendo este deporte, esperar su resultado en vez de duplicarla.
   if (listInflight.has(cacheKey)) return listInflight.get(cacheKey)
-  const p = fetchLiveUncached(cfg, sportType, signal)
+  // Compartida → sin signal del caller (su aborto no debe matarla para otros).
+  const p = fetchLiveUncached(cfg, sportType, null)
     .finally(() => listInflight.delete(cacheKey))
   listInflight.set(cacheKey, p)
   return p
@@ -879,6 +880,11 @@ export const fctvFactory = (config) => {
         return null
       }
     },
+
+    // La cadena config(10s) + entries(10s) + resolución directa presupuesta
+    // ~25s — el timeout global de 15s cortaba a mitad y los embeds ya
+    // construidos se perdían con el rechazo.
+    streamsTimeoutMs: 30000,
 
     async getStreams({ id, signal }) {
       const parts = String(id).replace(/^fctv:/, '').split(':')

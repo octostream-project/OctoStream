@@ -112,6 +112,8 @@ function mergeWaves(events, wavesJson) {
   const now = Date.now()
   const waves = []
   for (const cat of wavesJson?.streams || []) {
+    // Los canales 24/7 no casan con ningún evento (sin equipos ni hora) y
+    // quedarían como cobertura fantasma permanente — se descartan aquí.
     if (!/24\/7/i.test(cat.category)) {
       for (const s of cat.streams || []) waves.push(normalizeWave(s))
     }
@@ -150,9 +152,12 @@ async function fetchAllEvents(signal) {
   if (eventsInflight) return eventsInflight
   eventsInflight = (async () => {
     try {
+      // El fetch compartido va solo con su timeout — si se atara al signal
+      // del primer caller, su aborto mataría la petición para TODOS los que
+      // la comparten (y la caché nunca se llenaría).
       const [offJson, wavesJson] = await Promise.all([
-        httpGetJson(`${HOST}/api/v1/events?_t=${now}`, UA, shortSignal(signal, 12000)),
-        httpGetJson(`${WAVES_API}?_t=${now}`, UA, shortSignal(signal, 12000)).catch(() => null),
+        httpGetJson(`${HOST}/api/v1/events?_t=${now}`, UA, shortSignal(null, 12000)),
+        httpGetJson(`${WAVES_API}?_t=${now}`, UA, shortSignal(null, 12000)).catch(() => null),
       ])
       let events = flattenEvents(offJson)
       if (wavesJson) events = mergeWaves(events, wavesJson)

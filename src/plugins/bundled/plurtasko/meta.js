@@ -30,7 +30,9 @@ export function detectLangFromText(text) {
   if (/\b(latino|latam|lat)\b/i.test(t)) return 'Lat'
   if (/\b(english|ingles|ingl[eé]s|eng)\b/i.test(t)) return 'Eng'
   if (/\b(japones|japon[eé]s|jap|jpn)\b/i.test(t)) return 'Jap'
-  if (/\b(catal[aà]n?|cat)\b/i.test(t)) return 'Cat'
+  // Sin el bare \bcat\b: cualquier "Cat" suelta en un título ("The Cat in
+  // the Hat") etiquetaba el stream como catalán.
+  if (/\bcatal[aà]n?\b/i.test(t)) return 'Cat'
   return ''
 }
 
@@ -44,7 +46,7 @@ export function normalizeLang(lang) {
   if (/esp|cast|spain|español|espanol|castellano|^es$/.test(l)) return 'Esp'
   if (/^lat$|latino|latam|sp-lat|^la$/.test(l)) return 'Lat'
   if (/jap|japon|^jp/.test(l)) return 'Jap'
-  if (/^cat|catala|catalán/.test(l)) return 'Cat'
+  if (/^cat$|catala|catalán/.test(l)) return 'Cat'
   // If it's already a short code, keep it
   if (['Esp', 'Lat', 'VOSE', 'Jap', 'Cat', 'Eng', 'Dual'].includes(lang)) return lang
   return lang

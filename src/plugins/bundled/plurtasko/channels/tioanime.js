@@ -146,8 +146,9 @@ export const tioanime = {
       const cleaned = videosMatch.replace(/'/g, '"').replace(/\\/g, '')
       videos = JSON.parse(cleaned)
     } catch {
-      // Fallback: manual regex extraction
-      const serverMatches = findMultipleMatches(videosMatch, '\\["([^"]+)","([^"]+)"\\]')
+      // Fallback: manual regex extraction — el sitio emite las tuplas tanto
+      // en comillas dobles como simples (['server','url']).
+      const serverMatches = findMultipleMatches(videosMatch, '\\[["\']([^"\']+)["\'],\\s*["\']([^"\']+)["\']\\]')
       for (const m of serverMatches) {
         const srv = m[1]
         const link = m[2]

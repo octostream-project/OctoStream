@@ -445,11 +445,16 @@ export async function fetchHtml(url, signal, extraHeaders) {
   if (inflight) {
     // El fetch compartido usa el signal del primer caller: envolver para que
     // cada caller pueda abortar su espera sin tumbar el fetch de los demás.
+    // El listener 'abort' se libera al resolver (antes se acumulaba por cada
+    // fetch coalesced sobre signals de sesión largas).
     if (!signal) return inflight
-    return Promise.race([inflight, new Promise((_, reject) => {
-      if (signal.aborted) reject(new DOMException('Aborted', 'AbortError'))
-      else signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true })
-    })])
+    return new Promise((resolve, reject) => {
+      const onAbort = () => reject(new DOMException('Aborted', 'AbortError'))
+      if (signal.aborted) return onAbort()
+      signal.addEventListener('abort', onAbort, { once: true })
+      const done = (fn, v) => { signal.removeEventListener('abort', onAbort); fn(v) }
+      inflight.then(html => done(resolve, html), err => done(reject, err))
+    })
   }
   const promise = fetchHtmlInner(url, signal, extraHeaders)
     .then(html => {
@@ -706,7 +711,9 @@ export async function postJson(url, body, signal, extraHeaders) {
 
 // Clean HTML for easier regex scraping: remove whitespace, newlines, tabs.
 export function cleanHtml(html) {
-  return html.replace(/&nbsp;/gi, ' ').replace(/\n|\r|\t|\s{2,}/g, '')
+  // Colapsar whitespace a UN espacio (no a ''): antes "Naruto  Shippuden"
+  // quedaba "NarutoShippuden" y </td> <td> se pegaban.
+  return html.replace(/&nbsp;/gi, ' ').replace(/\s+/g, ' ')
 }
 
 // Convert a possibly-relative URL to absolute using a base host.

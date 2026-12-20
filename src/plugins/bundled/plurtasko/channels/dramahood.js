@@ -104,10 +104,21 @@ export const dramahood = {
 
   async getMeta({ id, signal }) {
     const seriesSlug = String(id).replace(/^dramahood:/, '')
-    const { episodes } = await fetchEpisodeLinks(seriesSlug, signal)
+    const { episodes, html } = await fetchEpisodeLinks(seriesSlug, signal)
+    // La ficha necesita título/poster — antes devolvía solo los episodios y
+    // la página quedaba sin nombre ni carátula.
+    const ogTitle = html?.match(/<meta[^>]+property="og:title"[^>]+content="([^"]+)"/i)?.[1]
+      || html?.match(/<h1[^>]*>([^<]+)<\/h1>/i)?.[1]
+      || ''
+    const name = ogTitle.replace(/\s*episode\s*\d+.*$/i, '').replace(/&#038;/g, '&').replace(/&#8217;/g, "'").trim()
+      || seriesSlug.replace(/-/g, ' ')
+    const poster = html?.match(/<meta[^>]+property="og:image"[^>]+content="([^"]+)"/i)?.[1] || null
     return {
       id,
       type: CONTENT_TYPES.DORAMA,
+      name,
+      title: name,
+      poster,
       pluginId: 'plurtasko',
       episodes: episodes.map(n => ({
         id: `dramahood:${seriesSlug}:ep${n}`,
