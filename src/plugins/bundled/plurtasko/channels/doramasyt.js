@@ -100,7 +100,7 @@ export const doramasyt = {
       if (base) {
         const startAt = first ? 2 : 1 // sin seed: sondear también el episodio 1
         const probes = await Promise.all(
-          Array.from({ length: 24 - startAt }, (_, i) => i + startAt).map(async n => {
+          Array.from({ length: 25 - startAt }, (_, i) => i + startAt).map(async n => {
             const h = await fetchHtml(`${base}${n}`, signal).catch(() => '')
             return h ? n : null
           })

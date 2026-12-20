@@ -240,7 +240,9 @@ export const cuevana = {
       // El payload del episodio ha cambiado de nombre entre despliegues —
       // aceptar cualquier campo que traiga .videos.
       const ep = pp?.episode || pp?.thisEpisode
-        || Object.values(pp || {}).find(v => v && Array.isArray(v.videos))
+        // videos es un OBJETO por idioma ({latino:[], spanish:[]}) — el
+        // Array.isArray nunca era true y el fallback estaba muerto.
+        || Object.values(pp || {}).find(v => v?.videos && typeof v.videos === 'object' && !Array.isArray(v.videos))
       if (!ep?.videos) return []
       return videosToStreams(ep.videos, signal)
     }
@@ -249,7 +251,7 @@ export const cuevana = {
     if (movieM) {
       const html = await fetchHtml(`${HOST}/ver-pelicula/${movieM[1]}`, signal)
       const pp = nextDataOf(html)
-      const movie = pp?.thisMovie || Object.values(pp || {}).find(v => v && Array.isArray(v.videos))
+      const movie = pp?.thisMovie || Object.values(pp || {}).find(v => v?.videos && typeof v.videos === 'object' && !Array.isArray(v.videos))
       if (!movie?.videos) return []
       return videosToStreams(movie.videos, signal)
     }

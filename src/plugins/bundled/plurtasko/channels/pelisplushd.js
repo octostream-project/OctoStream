@@ -93,17 +93,25 @@ export const pelisplushd = {
     // Reutiliza el HTML ya descargado por getMeta en vez de refetchear
     html = html || await fetchHtml(url, signal)
     const episodes = []
-    const matches = findMultipleMatches(html, 'href="(https?://[^"]*temporada[^"]*capitulo[^"]*)"')
+    const seen = new Set()
+    // Hrefs relativos también ("/serie/x/temporada/1/capitulo/2") — exigir
+    // https?:// dejaba la serie sin episodios cuando el tema los emite así.
+    const matches = findMultipleMatches(html, 'href="([^"]*temporada[^"]*capitulo[^"]*)"')
     let epNum = 0
     for (const m of matches) {
-      const epUrl = m[1]
+      const epUrl = absoluteUrl(m[1], HOST)
       const seasonMatch = epUrl.match(/temporada\/(\d+)\/capitulo\/(\d+)/i)
       epNum++
+      const season = seasonMatch ? parseInt(seasonMatch[1], 10) : 1
+      const episode = seasonMatch ? parseInt(seasonMatch[2], 10) : epNum
+      // Dedupe por SxE: el mismo enlace puede salir en nav + listado.
+      if (seen.has(`${season}x${episode}`)) continue
+      seen.add(`${season}x${episode}`)
       episodes.push({
         id: `pelisplushd:${epUrl}`,
-        name: `T${seasonMatch ? seasonMatch[1] : 1}E${seasonMatch ? seasonMatch[2] : epNum}`,
-        season: seasonMatch ? parseInt(seasonMatch[1], 10) : 1,
-        episode: seasonMatch ? parseInt(seasonMatch[2], 10) : epNum,
+        name: `T${season}E${episode}`,
+        season,
+        episode,
         url: epUrl,
       })
     }

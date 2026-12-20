@@ -5,7 +5,7 @@
 // then r.jina.ai. Cloudflare challenges skip WARP (its exit IP makes
 // challenges worse) and go straight to proxies.
 
-import { httpGetText, httpPostText, httpPostJson, httpGetWithHeaders, httpPostWithHeaders, shortSignal } from '../../../utils/httpClient.js'
+import { httpGetText, httpPostText, httpGetWithHeaders, httpPostWithHeaders, shortSignal } from '../../../utils/httpClient.js'
 import { isAndroidNative } from '../../../utils/platform.js'
 import { isWarpConnected, refreshWarpStatus, rotateWarpExit } from '../../../utils/warpStatus.js'
 import { getItemSync, setItemSync } from '../../../utils/storage.js'
@@ -37,7 +37,14 @@ function harvestCookies(url, respHeaders) {
   for (const c of list) {
     const pair = String(c).split(';')[0]
     const eq = pair.indexOf('=')
-    if (eq > 0) jar.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim())
+    if (eq <= 0) continue
+    // Sanitizar: un Set-Cookie hostil con CR/LF se reinyectaba verbatim en
+    // el header Cookie (header injection en la pila nativa); un nombre
+    // fuera de la gramática token corrompe el header entero.
+    const name = pair.slice(0, eq).trim().replace(/[\r\n]/g, '')
+    const value = pair.slice(eq + 1).trim().replace(/[\r\n]/g, '')
+    if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name)) continue
+    jar.set(name, value)
   }
 }
 
@@ -130,10 +137,11 @@ async function fetchViaPublicProxies(url, signal) {
     const proxyUrl = prefix + encodeURIComponent(url)
     // Cap por proxy: allorigins median 11s en producción — sin tope individual
     // un proxy lento colgado retrasa la carrera aunque los demás respondan.
+    let timer
     const result = await Promise.race([
       httpGetText(proxyUrl, {}, signal),
-      new Promise((_, rej) => setTimeout(() => rej(new Error('proxy timeout')), 5000)),
-    ])
+      new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('proxy timeout')), 5000); timer.unref?.() }),
+    ]).finally(() => clearTimeout(timer))
     // El proxy puede devolver la página de challenge anti-bot del sitio
     // (Anubis/Cloudflare) — clasificarla como válida impediría rotar de host.
     if (result && result.length > 200 && classifyResponse(result, null) === 'ok') {
@@ -253,10 +261,11 @@ async function connectWarpForBlocked() {
     const { CloudProxy } = await import('../../../utils/cloudProxy.js')
     // The Aether handshake can take many seconds; cap it so a stuck tunnel
     // cannot hang a catalog/search request indefinitely.
+    let timer
     await Promise.race([
       CloudProxy.connect(),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('warp connect timeout')), 12000)),
-    ])
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('warp connect timeout')), 12000); timer.unref?.() }),
+    ]).finally(() => clearTimeout(timer))
     await refreshWarpStatus()
     if (isWarpConnected()) {
       console.log('[Plurtasko] WARP connected — retrying blocked request through tunnel')
@@ -282,7 +291,10 @@ async function retryViaWarp(url, headers, signal) {
       clearDownDomains()
     }
     try {
-      const result = await httpGetText(url, headers, signal)
+      // El retry debe reenviar el jar (sesión XSRF/Cloudflare) — sin
+      // withCookies la petición por el túnel llegaba sin sesión y el
+      // host la rechazaba igual que la salida anterior.
+      const result = await httpGetText(url, withCookies(url, headers), signal)
       if (classifyResponse(result, null) === 'ok') return result
     } catch { /* siguiente salida */ }
   }
@@ -441,22 +453,31 @@ export async function fetchHtml(url, signal, extraHeaders) {
   const cacheKey = extraHeaders ? `${url}\n${JSON.stringify(extraHeaders)}` : url
   const hit = pageCache.get(cacheKey)
   if (hit && Date.now() - hit.ts < PAGE_CACHE_TTL) return hit.html
-  const inflight = inflightFetches.get(cacheKey)
-  if (inflight) {
-    // El fetch compartido usa el signal del primer caller: envolver para que
-    // cada caller pueda abortar su espera sin tumbar el fetch de los demás.
-    // El listener 'abort' se libera al resolver (antes se acumulaba por cada
-    // fetch coalesced sobre signals de sesión largas).
-    if (!signal) return inflight
+  const attach = (entry, sig) => {
+    entry.waiters++
+    const leave = () => {
+      // Cuando el ÚLTIMO waiter aborta, el fetch interno muere con él —
+      // antes usaba el signal del primer caller: su aborto mataba la
+      // página para todos los que la compartían (zap rápido = HTML vacío).
+      if (--entry.waiters === 0) entry.ctrl.abort()
+    }
     return new Promise((resolve, reject) => {
-      const onAbort = () => reject(new DOMException('Aborted', 'AbortError'))
-      if (signal.aborted) return onAbort()
-      signal.addEventListener('abort', onAbort, { once: true })
-      const done = (fn, v) => { signal.removeEventListener('abort', onAbort); fn(v) }
-      inflight.then(html => done(resolve, html), err => done(reject, err))
+      const onAbort = () => { leave(); reject(new DOMException('Aborted', 'AbortError')) }
+      const done = (fn, v) => {
+        sig?.removeEventListener('abort', onAbort)
+        entry.waiters--
+        fn(v)
+      }
+      if (sig?.aborted) return onAbort()
+      sig?.addEventListener('abort', onAbort, { once: true })
+      entry.promise.then(html => done(resolve, html), err => done(reject, err))
     })
   }
-  const promise = fetchHtmlInner(url, signal, extraHeaders)
+  const inflight = inflightFetches.get(cacheKey)
+  if (inflight) return attach(inflight, signal)
+  const ctrl = new AbortController()
+  const entry = { ctrl, waiters: 0, promise: null }
+  entry.promise = fetchHtmlInner(url, ctrl.signal, extraHeaders)
     .then(html => {
       if (html) {
         if (pageCache.size >= PAGE_CACHE_MAX) {
@@ -464,13 +485,15 @@ export async function fetchHtml(url, signal, extraHeaders) {
           const oldest = pageCache.keys().next().value
           pageCache.delete(oldest)
         }
-        pageCache.set(cacheKey, { html, ts: Date.now() })
+        // Cap por bytes: una página hostil de decenas de MB persistía
+        // 60s en la caché (PAGE_CACHE_MAX solo limita por cantidad).
+        if (html.length < 8 * 1024 * 1024) pageCache.set(cacheKey, { html, ts: Date.now() })
       }
       return html
     })
     .finally(() => inflightFetches.delete(cacheKey))
-  inflightFetches.set(cacheKey, promise)
-  return promise
+  inflightFetches.set(cacheKey, entry)
+  return attach(entry, signal)
 }
 
 // Hosts que van WebView-first: su Cloudflare rechaza al cliente nativo de
@@ -683,7 +706,10 @@ export async function postHtml(url, body, signal, extraHeaders) {
     return text
   } catch (e) {
     if (signal?.aborted || e?.name === 'AbortError') return ''
-    if (await connectWarpForBlocked()) {
+    // Solo errores que el túnel puede arreglar (bloqueo/caída/CF): un 404
+    // o un parseo roto disparaba connect+rotación de WARP para nada.
+    const st = classifyResponse(null, e)
+    if (st !== 'notfound' && st !== 'captcha' && await connectWarpForBlocked()) {
       try {
         const r3 = await httpPostWithHeaders(url, body, withCookies(url, headers), signal)
         harvestCookies(url, r3.headers)
@@ -702,7 +728,13 @@ export async function postJson(url, body, signal, extraHeaders) {
     const headers = withCookies(url, extraHeaders
       ? { ...DEFAULT_HEADERS, 'Content-Type': 'application/json', ...extraHeaders }
       : { ...DEFAULT_HEADERS, 'Content-Type': 'application/json' })
-    return await httpPostJson(url, body, headers, false, signal)
+    // httpPostWithHeaders (no httpPostJson): hace falta la respuesta con
+    // headers para harvest — las APIs Laravel/Byse renuevan la sesión con
+    // Set-Cookie en el POST y postJson las tiraba (419/sesión perdida).
+    const { data, headers: respH } = await httpPostWithHeaders(url,
+      typeof body === 'string' ? body : JSON.stringify(body), headers, signal)
+    harvestCookies(url, respH)
+    return typeof data === 'string' ? JSON.parse(data) : data
   } catch (e) {
     console.warn(`[Plurtasko] postJson failed: ${hostOf(url)}`, e?.message || e)
     return null

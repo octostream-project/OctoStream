@@ -37,7 +37,9 @@ export const animegratis = {
     // Tarjetas: <div class="anime-card ..."> <a href="/anime/{slug}-anime" ...> <img src="..." alt="Portada de {Title}"
     // El srcset responsive entre src y alt supera los 600 chars — ventana
     // amplia y póster derivado del slug (patrón fijo del CDN).
-    const cards = findMultipleMatches(html, '<a href="(/anime/([a-z0-9-]+)-anime)"[\\s\\S]{0,1600}?alt="Portada de ([^"]+)"')
+    // Acotar la ventana a '</a>': una tarjeta sin el alt "Portada de"
+    // capturaba el alt de la tarjeta SIGUIENTE (títulos cruzados).
+    const cards = findMultipleMatches(html, '<a href="(/anime/([a-z0-9-]+)-anime)"((?!</a>)[\\s\\S])*?alt="Portada de ([^"]+)"')
     for (const m of cards) {
       const fullUrl = absoluteUrl(m[1], HOST)
       const title = decodeEntities(m[3].trim())

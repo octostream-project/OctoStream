@@ -38,7 +38,8 @@ function parseCards(html) {
   const re = /itemtype="https?:\/\/schema\.org\/Movie"[\s\S]*?<meta itemprop="name" content="([^"]*)"[\s\S]*?<a itemprop="url" href="([^"]*-video_([a-z0-9]+)\.html)"[\s\S]*?<img[^>]+src="([^"]+)"/gi
   let m
   while ((m = re.exec(html)) !== null) {
-    const [, name, url, vid, poster] = m
+    const [, name, rawUrl, vid, poster] = m
+    const url = rawUrl.startsWith('http') ? rawUrl : `${HOST}${rawUrl.startsWith('/') ? '' : '/'}${rawUrl}`
     items.push({
       id: `documaniatv:${vid}`,
       type: CONTENT_TYPES.MOVIE,

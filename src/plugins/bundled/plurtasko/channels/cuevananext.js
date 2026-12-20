@@ -122,7 +122,7 @@ export function makeCuevanaNext({ id, name, displayName, host, playerHost, route
 
   function splitId(raw, kind) {
     // "id~slug" (idslug) o "slug" (resto)
-    const m = String(raw).match(new RegExp(`^${id}:${kind}:([a-z0-9-~]+)$`))
+    const m = String(raw).match(new RegExp(`^${id}:${kind}:([a-z0-9-_~]+)$`))
     if (!m) return null
     const [a, b] = m[1].split('~')
     return routeStyle === 'idslug' ? { numId: a, slug: b } : { slug: a }
@@ -164,7 +164,9 @@ export function makeCuevanaNext({ id, name, displayName, host, playerHost, route
       const pp = nextDataOf(html)
       if (!pp) return []
       const items = []
-      for (const entry of pp.movies || []) {
+      // pp.series existe en el payload de algunos despliegues — mirarlo
+      // también: una búsqueda de serie solo por pp.movies devolvía [].
+      for (const entry of [...(pp.movies || []), ...(pp.series || [])]) {
         const it = entryToItem(entry)
         if (!it) continue
         if (type === CONTENT_TYPES.MOVIE && it.type !== CONTENT_TYPES.MOVIE) continue
@@ -231,7 +233,7 @@ export function makeCuevanaNext({ id, name, displayName, host, playerHost, route
     async getStreams({ id: rawId, signal }) {
       const raw = String(rawId)
       // "ep:{numId}~{slug}:{s}:{e}" (idslug) o "ep:{slug}:{s}:{e}" (resto)
-      const epM = raw.match(new RegExp(`^${id}:ep:([a-z0-9~-]+):(\\d+):(\\d+)$`))
+      const epM = raw.match(new RegExp(`^${id}:ep:([a-z0-9_~-]+):(\\d+):(\\d+)$`))
       if (epM) {
         const e = epM[3]
         const s = epM[2]

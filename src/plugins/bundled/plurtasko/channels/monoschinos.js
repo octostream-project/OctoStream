@@ -43,7 +43,7 @@ export const monoschinos = {
   },
 
   async search({ query, type, signal }) {
-    const html = await fetchHtml(`${HOST}animes?buscar=${encodeURIComponent(query, signal).replace(/%20/g, '+')}`, signal)
+    const html = await fetchHtml(`${HOST}animes?buscar=${encodeURIComponent(query).replace(/%20/g, '+')}`, signal)
     const items = await this._parseItems(html)
     return type && type !== CONTENT_TYPES.ANIME ? items.filter(item => item.type === type) : items
   },

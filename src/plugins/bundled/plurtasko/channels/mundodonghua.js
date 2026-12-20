@@ -117,7 +117,7 @@ export const mundodonghua = {
     const streams = []
     const seen = new Set()
     const push = (embed, lang) => {
-      const u = absoluteUrl(embed.replace(/\\\//g, '/'), HOST)
+      const u = absoluteUrl(embed.replace(/\\\//g, '/').replace(/\\+$/, ''), HOST)
       if (!/^https?:/i.test(u) || seen.has(u)) return
       seen.add(u)
       const server = detectServerFromUrl(u)
@@ -141,7 +141,7 @@ export const mundodonghua = {
     for (const u of unpacked) {
       // iframes literales y sources de jwplayer — el unpacked conserva los
       // backslashes dobles del payload (src=\\"url\\"): \\* cubre 0, 1 o 2.
-      for (const m of u.matchAll(/src=\\*"(https?:\/\/[^"\\]+)/g)) push(m[1], 'VOSE')
+      for (const m of u.matchAll(/src=\\*"([^"]+)/g)) push(m[1], 'VOSE')
       for (const m of u.matchAll(/file:\s*"([^"]+redirector\.php\?slug=[^"]+)"/g)) push(m[1], 'VOSE')
       for (const m of u.matchAll(/"file"\s*:\s*"(https?:[^"]+)"/g)) push(m[1], 'VOSE')
       // slugs tamamo/protea → api_donghua

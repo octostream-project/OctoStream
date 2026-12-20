@@ -1798,6 +1798,64 @@ alfaresolver*.py estan ofuscados en base64, usar los .py individuales).
     `::ffff:` IPv4-mapped exige bytes 0-9 cero (IPv6 pública legítima
     acabada en :ffff:c0a8:1 era falsamente rechazada).
   - Compila `:octostream-cloud-proxy` — BUILD SUCCESSFUL.
+- Auditoría dedicada del plugin plurtasko dic/2026 (6 agentes sobre
+  ~746KB: index.js/resolver.js/http.js/scraper.js + 64 canales;
+  ~45 fixes tras revisión manual caso a caso):
+  - **index.js**: `titleSeasonMarker` trataba 1-2 dígitos finales como
+    marcador de temporada SIEMPRE — películas "Apollo 13"/"District 9"
+    quedaban sin streams. Ahora el ramal de número suelto solo aplica en
+    contexto episódico (param `episodic` en call sites). `pageYearOf` ya
+    no cachea `{year:null}` en abort (envenenamiento 30min);
+    `setCachedSearch` gated en `!signal?.aborted`; `noteChannelError`
+    salta AbortError (timeouts ya no matan canales sanos de sesión);
+    primer `onBatch` normalizado; guard anti-mutación tardía de
+    `allStreams`; timer de `latestEpisodesCatalog` limpiado.
+  - **http.js**: `harvestCookies` sanitiza CR/LF en valores (inyección de
+    header); el fetch inflight compartido usa refcount — el abort de UN
+    waiter ya no devuelve `''` a todos los demás (abort interno solo
+    cuando el último aborta); `postJson` reescrito sobre
+    `httpPostWithHeaders` + cosecha cookies al jar (seriesdonghua CSRF);
+    `retryViaWarp` conserva cookies (`withCookies`); `postHtml` con gate
+    de status; `pageCache` con tope de bytes; timers `unref`/cleared.
+  - **resolver.js**: `isFetchableUrl` (scheme http/https) en
+    fetchPage/postPage/postPageJson y gates de scheme en entrada+salida
+    de `resolveEmbed`; PoW `solveAltchaGate`/`fmSolvePow` con caps de
+    dificultad + abort-check + cota wall-clock (loop infinito en seeds
+    hostiles); `b64uDecode` con filtro de input antes de decodificar
+    `key_parts`; `unpackPackedScripts` radix acotado 2-62; timers de
+    `Promise.race` limpiados (resolveEmbed/probeM3u8Quality/proxies).
+  - **Canales HIGH**: `bloghorror` decodeURIComponent sin guarda sobre
+    magnets hostiles (mataba todos los streams) + `x\.com` comía
+    uptobox/fox; `subtorrents` decodeURIComponent lanzaba y abortaba la
+    extracción; `seriesyonkissx` enrutado por `fetchHtml` (ganó WARP/
+    proxies/jar — iba directo por httpGetJson) + `embed.url` validado;
+    `mundodonghua` embeds `src=\"...\"` escapados ya matchean;
+    `pelisplushd` regex de episodios acepta hrefs relativos + dedupe;
+    `pelisgratishd` fallback de episodios ya no admite anchors NxM de
+    sidebar/relacionados; `pelispedia` año anclado al bloque de ficha (no
+    primer \d{4} del doc); `repelishd` search de películas filtra cards
+    /serie/; `serieskao` año anclado al h1 + filtro de tipo por card +
+    fallback de episodios acotado; `cuevanavip` collapse de whitespace a
+    ' '; `cuevana` fallback muerto `Array.isArray(v.videos)`;
+    `animeflvone` regex de ep toma el ÚLTIMO `-N-`; `jkanime` URLs
+    `//host/embed` protocol-relative ya no se mutilan + no se strippea
+    `&` antes de decode; `doramasmp4` `getLatestEpisodes` absolutiza.
+  - **Canales LOW**: sololatino (hrefs relativos + data-server-url con
+    URL usada directo), srnovelas (collapse ' ' + exclusiones de
+    iframes), tubepelis (getMeta sonda canonical + og), doramasyt
+    (off-by-one), doramaexpress (skip data-locked), doramasflix/
+    flizzmovies (Promise.all), homecine (srcs `//`), dooplay (dots
+    escapados + hrefs relativos), dramahood (slug regex-escape),
+    cuevananext (pp.series en search + `_` en charset de slug),
+    animegratis (bound `</a>`), megadede/mirandogratis (collapse ' '),
+    pelispanda (`'Vose'`), entrepeliculasyseries (sin `(?)` literal),
+    tioanime/repelis28 (items ANIME tipados ANIME), monoschinos/
+    latanime/animeyt/bloghorror/gnulatv (arg `signal` espurio en
+    encodeURIComponent), grantorrent (paginación `page/N/` para skip),
+    documaniatv (url absolutizada), scraper.js (detectType default).
+  - **Descartados tras revisar**: cookie-join `"; "` vs `","` (resolvers
+    no dependen), DNS-rebinding TOCTOU, dead-code nits, `psiphonTunnelUp`
+    en sondas (mata la histéresis). 400/400 tests + build OK.
 
 ## Releases de GitHub
 

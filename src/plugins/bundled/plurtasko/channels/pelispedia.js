@@ -58,7 +58,11 @@ export const pelispedia = {
     title = decodeEntities(title).replace(/\s*\|.*$/, '').trim()
     const poster = findSingleMatch(html, '<img[^>]*src="([^"]*)"[^>]*class="[^"]*poster[^"]*"') || findSingleMatch(html, 'poster[^>]*src="([^"]*)"')
     const description = findSingleMatch(html, '<div[^>]*class="[^"]*description[^"]*"[^>]*>(.*?)</div>') || findSingleMatch(html, '<p>(.*?)</p>')
-    const year = findSingleMatch(title, '(\\d{4})') || findSingleMatch(html, /(\d{4})/)
+    // Año anclado al bloque del h1 — un (\d{4}) sobre todo el documento
+    // captura el primer número de 4 cifras (menús, ids, copyright).
+    const h1m = html.search(/<h1[\s>]/)
+    const yearScope = h1m >= 0 ? html.slice(h1m, h1m + 3000) : ''
+    const year = findSingleMatch(title, '(\\d{4})') || findSingleMatch(yearScope, /(\d{4})/)
 
     const meta = {
       id,
@@ -150,11 +154,12 @@ export const pelispedia = {
       else if (lang.includes('Subtitulado') || lang.includes('VOSE')) lang = 'VOSE'
       else lang = ''
 
-      // Extract iframe src (embed page)
-      const iframeSrc = findSingleMatch(block, 'src="(https?://[^"]*trembed=[^"]*)"')
+      // Extract iframe src (embed page) — relativos también: el tema puede
+      // emitir "/?trembed=N&trid=..." sin esquema y el patrón lo saltaba.
+      const iframeSrc = findSingleMatch(block, 'src="([^"]*trembed=[^"]*)"')
       if (!iframeSrc) continue
 
-      const embedUrl = iframeSrc.replace(/&#038;/g, '&').replace(/&/g, '&')
+      const embedUrl = absoluteUrl(iframeSrc.replace(/&#038;/g, '&').replace(/&/g, '&'), HOST)
       // Fetch the embed page to get the actual video iframe
       try {
         const embedHtml = await fetchHtml(embedUrl, signal)

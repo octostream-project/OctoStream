@@ -34,7 +34,7 @@ const LANG_MAP = {
   'vose': 'Vose',
   'latino/ingles': 'Lat',
   'castellano/ingles': 'Esp',
-  'latino/japones': 'Vos',
+  'latino/japones': 'Vose',
   'version original': 'VO',
 }
 

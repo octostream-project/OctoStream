@@ -202,7 +202,9 @@ export const doramasmp4 = {
     const seen = new Set()
     for (const m of findMultipleMatches(bloque, '<article(.*?)</article>')) {
       const block = m[1]
-      const epUrl = findSingleMatch(block, 'href="(.*?)"')
+      // href crudo → absoluteUrl: el tema "bs" emite rutas relativas y el
+      // rail llegaba con urls relativas que fetchHtml no puede pedir.
+      const epUrl = absoluteUrl(findSingleMatch(block, 'href="(.*?)"'), HOST)
       const title = decodeEntities(findSingleMatch(block, 'title="(.*?)"')).trim()
       if (!epUrl || !title || seen.has(epUrl)) continue
       seen.add(epUrl)
@@ -214,7 +216,7 @@ export const doramasmp4 = {
         name: `${title} E${episode}`,
         title,
         episode,
-        poster: poster || null,
+        poster: poster ? absoluteUrl(poster, HOST) : null,
         url: epUrl,
         pluginId: 'plurtasko',
       })

@@ -12,25 +12,63 @@ import { extractPageMeta } from './meta.js'
 const MAX_PAGE_META = 80
 const recentPageMetas = [] // ring buffer: { url, meta, ts }
 
+// URL apta para fetch interno: solo http(s) a hosts públicos. Las páginas
+// hostiles controlan los redirects JS que seguimos (location.href=...) —
+// sin esto un embed podía redirigir a 127.0.0.1:PORT (el propio proxy
+// Aether), a la LAN (sync :8765) o a link-local → SSRF desde el WebView.
+function isFetchableUrl(u) {
+  try {
+    const p = new URL(u)
+    if (p.protocol !== 'http:' && p.protocol !== 'https:') return false
+    let h = p.hostname.toLowerCase()
+    if (h.startsWith('[') && h.endsWith(']')) h = h.slice(1, -1)
+    if (h === 'localhost' || h === '::1' || h.endsWith('.localhost') || h.endsWith('.internal')) return false
+    if (/^fc|^fd/.test(h)) return false // IPv6 ULA
+    const v4 = h.split('.')
+    if (v4.length === 4 && v4.every(o => /^\d+$/.test(o))) {
+      const [a, b] = v4.map(Number)
+      if (a === 0 || a === 10 || a === 127 || a === 169 && b === 254
+        || a === 192 && b === 168 || a === 172 && b >= 16 && b <= 31
+        || a === 100 && b >= 64 && b <= 127 || a >= 224) return false
+    }
+    return true
+  } catch { return false }
+}
+
+// Signals derivados (timeoutSignal) → signal raíz del caller: las metas se
+// etiquetan con la raíz para que resolveEmbedWithMeta las encuentre con
+// `m.sig === signal` aunque el resolver fetcheara con signals derivados.
+const signalParents = new WeakMap()
+
+function rootSignal(sig) {
+  let s = sig
+  while (s && signalParents.has(s)) s = signalParents.get(s)
+  return s
+}
+
 function capturePageMeta(url, html, signal) {
   if (!url || !html) return
   const text = typeof html === 'string' ? html : (() => { try { return JSON.stringify(html) } catch { return '' } })()
   if (!text) return
   const meta = extractPageMeta(text, url)
   if (!meta) return
-  recentPageMetas.push({ url, meta, ts: Date.now(), sig: signal })
+  // Guardar la RAÍZ: el buffer así no retiene el grafo de listeners de
+  // los signals derivados y el filtro por signal funciona siempre.
+  recentPageMetas.push({ url, meta, ts: Date.now(), sig: rootSignal(signal) })
   if (recentPageMetas.length > MAX_PAGE_META) recentPageMetas.splice(0, recentPageMetas.length - MAX_PAGE_META)
 }
 
 // postHtml/postJson tambiÃ©n devuelven pÃ¡ginas reales (p. ej. la respuesta al
 // POST del gate ALTCHA de VOE es la pÃ¡gina del player, no un GET mÃ¡s).
 async function postPage(url, body, signal, extraHeaders) {
+  if (!isFetchableUrl(url)) return ''
   const html = await postHtml(url, body, signal, extraHeaders)
   capturePageMeta(url, html, signal)
   return html
 }
 
 async function postPageJson(url, body, signal, extraHeaders) {
+  if (!isFetchableUrl(url)) return null
   const data = await postJson(url, body, signal, extraHeaders)
   capturePageMeta(url, data, signal)
   return data
@@ -46,6 +84,7 @@ const HEADERS = {
 }
 
 async function fetchPage(url, referer, extraHeaders = {}, signal) {
+  if (!isFetchableUrl(url)) return ''
   const headers = { ...HEADERS, ...extraHeaders }
   if (referer) headers['Referer'] = referer
   // 15s timeout to prevent hanging on captcha pages. El clearTimeout va en
@@ -84,7 +123,9 @@ function re1(text, pattern, flags = 'i') {
 function timeoutSignal(parent, ms) {
   const ctl = new AbortController()
   const t = setTimeout(() => ctl.abort(new Error(`timeout ${ms}ms`)), ms)
+  t.unref?.() // no retener el proceso de vitest
   const onParent = () => ctl.abort(parent.reason)
+  if (parent) signalParents.set(ctl.signal, parent)
   if (parent) {
     if (parent.aborted) ctl.abort(parent.reason)
     else parent.addEventListener('abort', onParent, { once: true })
@@ -144,7 +185,7 @@ export function unpackPackedScripts(html) {
     // Un '|' final en keys produce un elemento vacÃ­o extra â€” artefacto
     // habitual del packer; tolerarlo.
     while (keys.length > count) keys.pop()
-    if (radix > 62 || count > keys.length) continue
+    if (radix < 2 || radix > 62 || count > keys.length) continue
     const dict = {}
     for (let k = count - 1; k >= 0; k--) {
       if (keys[k]) dict[encodeSym(k, radix)] = keys[k]
@@ -671,6 +712,13 @@ async function solveAltchaGate(pageUrl, gateHtml, headers, signal) {
     const chal = JSON.parse(chalText)
     const p = chal.parameters
     if (!p?.nonce || !p?.salt || !p?.keyPrefix) return null
+    // Parámetros del challenge = entrada hostil: acotarlos. Un coste o
+    // keyPrefix disparatados convertían el PoW en horas de CPU; el nonce/
+    // salt con longitud absurda rompen los buffers.
+    if (String(p.nonce).length > 256 || String(p.salt).length > 256) return null
+    if (String(p.keyPrefix).length > 64) return null // >32 bytes ≈ insoluble
+    const cost = Math.min(Math.max(parseInt(p.cost, 10) || 10000, 1), 100000)
+    const keyLen = Math.min(Math.max(parseInt(p.keyLength, 10) || 32, 8), 64)
 
     const h2b = h => { const a = new Uint8Array(h.length / 2); for (let i = 0; i < a.length; i++) a[i] = parseInt(h.substr(i * 2, 2), 16); return a }
     const b2h = b => Array.from(b, x => x.toString(16).padStart(2, '0')).join('')
@@ -681,13 +729,16 @@ async function solveAltchaGate(pageUrl, gateHtml, headers, signal) {
 
     let counter = 0, derivedHex = ''
     while (counter < 500000) {
+      // Abort + wall-clock: un resolve cancelado seguía quemando CPU en
+      // PBKDF2 (el race de 30s del caller no detiene el bucle).
+      if ((counter & 15) === 0 && (signal?.aborted || Date.now() - t0 > 45000)) return null
       const pw = new Uint8Array(nonce.length + 4)
       pw.set(nonce)
       new DataView(pw.buffer).setUint32(nonce.length, counter, false)
       const key = await crypto.subtle.importKey('raw', pw, { name: 'PBKDF2' }, false, ['deriveBits'])
       const bits = await crypto.subtle.deriveBits(
-        { name: 'PBKDF2', hash: hashName, salt, iterations: p.cost || 10000 },
-        key, (p.keyLength || 32) * 8)
+        { name: 'PBKDF2', hash: hashName, salt, iterations: cost },
+        key, keyLen * 8)
       const dk = new Uint8Array(bits)
       const ok = prefixBytes
         ? prefixBytes.every((b, i) => dk[i] === b)
@@ -1009,7 +1060,11 @@ function fmSolvePow(nonce, difficulty) {
   // Tope: 4x los intentos esperados (2^dif) ï¿½ no hallarlo en 4x la media es ~2%.
   const cap = Math.floor(2 ** difficulty * 4)
   const needWords = Math.min(8, Math.floor(difficulty / 32) + 1)
+  const t0 = Date.now()
   for (let s = 0; s <= cap; s++) {
+    // Wall-clock: el bucle es síncrono (no puede mirar signal) — sin corte
+    // temporal un reto hostil congelaba el hilo del WebView para siempre.
+    if ((s & 0x1fff) === 0x1fff && Date.now() - t0 > 30000) return null
     const words = fmHashPow(enc(prefix + s), needWords)
     let zeros = 0
     for (const w of words) {
@@ -1128,7 +1183,10 @@ async function fmDecryptPlayback(pb) {
   }
   let key = concat(chosen.map(b64uDecode))
   if (![16, 24, 32].includes(key.length)) {
-    const cand = concat(parts.map(b64uDecode).filter(p => p.length === 16))
+    // Filtrar a strings ANTES de decodificar — un key_parts con elementos
+    // no-string hacía throw en b64uDecode fuera del try y abortaba el
+    // descifrado entero.
+    const cand = concat(parts.filter(p => typeof p === 'string' && p).map(b64uDecode).filter(p => p.length === 16))
     if ([16, 24, 32].includes(cand.length)) key = cand
     else { console.warn('[filemoon] clave sin tamaï¿½o AES vï¿½lido:', key.length); return null }
   }
@@ -2696,6 +2754,9 @@ function toCanonicalUrl(url, resolverName) {
 
 export async function resolveEmbed(url, depth = 0, signal) {
   if (!url || signal?.aborted) return ''
+  // Solo http(s)/magnet: un "embed" javascript:/data: colado desde el
+  // scrape devolvía la URL tal cual (el match .mp4 la dejaba pasar).
+  if (!/^https?:\/\//i.test(url) && !/^magnet:/i.test(url)) return ''
   // Already direct
   if (/\.(?:m3u8|mp4|mkv)(\?|$)/i.test(url)) return url
   if (/magnet:/.test(url)) return url
@@ -2708,10 +2769,11 @@ export async function resolveEmbed(url, depth = 0, signal) {
     try {
       // 30s timeout per resolver â€” the VOE ALTCHA gate legitimately needs
       // ~25s when the host has to be fetched through slow proxy fallbacks.
+      let timer
       let result = await Promise.race([
         resolver.resolve(url, signal),
-        new Promise(resolve => setTimeout(() => resolve(''), 30000)),
-      ])
+        new Promise(resolve => { timer = setTimeout(() => resolve(''), 30000); timer.unref?.() }),
+      ]).finally(() => clearTimeout(timer))
       // Host del embed muerto â†’ mismo resolver en el canonical vivo.
       // Solo cuando devolvio '' (fetch fallo): DEAD_LINK es 404 real del
       // servicio y el video esta borrado en todos los mirrors.
@@ -2720,10 +2782,11 @@ export async function resolveEmbed(url, depth = 0, signal) {
         if (canonUrl && !signal?.aborted) {
           console.log(`[Resolver] ${resolver.name}: host caido, reintentando en canonical`)
           try {
+            let timer2
             result = await Promise.race([
               resolver.resolve(canonUrl, signal),
-              new Promise(resolve => setTimeout(() => resolve(''), 30000)),
-            ])
+              new Promise(resolve => { timer2 = setTimeout(() => resolve(''), 30000); timer2.unref?.() }),
+            ]).finally(() => clearTimeout(timer2))
             if (result === DEAD_LINK) return DEAD_LINK
           } catch (e) {
             console.warn(`[Resolver] ${resolver.name} canonical failed:`, e?.message || e)
@@ -2731,6 +2794,10 @@ export async function resolveEmbed(url, depth = 0, signal) {
         }
       }
       if (result === DEAD_LINK) return DEAD_LINK
+      // Esquema del resultado: solo http(s)/magnet llegan a la UI/player —
+      // javascript:/data:/file: extraídos del HTML hostil no salen de aquí.
+      if (result && /^\/\//.test(result)) result = 'https:' + result
+      if (result && !/^https?:\/\//i.test(result) && !/^magnet:/i.test(result)) result = ''
       if (result) {
         // Resolver que se devuelve a sÃ­ mismo (mega, vimeoâ€¦): el embed es la
         // respuesta â€” re-resolverlo quema el depth y devuelve ''.
@@ -2750,7 +2817,9 @@ export async function resolveEmbed(url, depth = 0, signal) {
 
   // Generic fallback
   try {
-    const result = await genericResolve(url, signal)
+    let result = await genericResolve(url, signal)
+    if (result && /^\/\//.test(result)) result = 'https:' + result
+    if (result && !/^https?:\/\//i.test(result) && !/^magnet:/i.test(result)) result = ''
     if (result) {
       if (findResolver(result) && !/\.(?:m3u8|mp4|mkv)(\?|$)/i.test(result) && !/magnet:/.test(result) && !/\/get_video\?/i.test(result)) {
         return await resolveEmbed(result, depth + 1, signal)
@@ -2788,10 +2857,11 @@ export async function resolveEmbedWithMeta(url, signal) {
 // master) en vez de adivinar por la URL. Timeout corto: es solo una etiqueta.
 export async function probeM3u8Quality(m3u8Url, referer, signal) {
   try {
+    let timer
     const body = await Promise.race([
       fetchPage(m3u8Url, referer, {}, signal),
-      new Promise(r => setTimeout(() => r(''), 6000)),
-    ])
+      new Promise(r => { timer = setTimeout(() => r(''), 6000); timer.unref?.() }),
+    ]).finally(() => clearTimeout(timer))
     if (!body || !body.includes('#EXTM3U')) return ''
     let maxH = 0
     for (const m of body.matchAll(/RESOLUTION=\d+x(\d+)/g)) {

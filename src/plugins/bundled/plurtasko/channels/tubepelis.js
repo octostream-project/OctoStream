@@ -72,10 +72,25 @@ export const tubepelis = {
     return parseCards(html)
   },
 
-  async getMeta({ id }) {
+  async getMeta({ id, signal }) {
     const numId = String(id).replace(/^tubepelis:/, '')
     if (!/^\d+$/.test(numId)) return null
-    return { id, type: CONTENT_TYPES.MOVIE, pluginId: 'plurtasko' }
+    // La ficha renderiza desde getMeta: el stub vacío mostraba una página
+    // sin título ni poster. Mismo probe que getStreams (cualquier slug con
+    // el id correcto redirige a la canónica) + og:*.
+    const html = await fetchHtml(`${HOST}/pelicula/${numId}/x.html`, signal)
+    if (!html) return { id, type: CONTENT_TYPES.MOVIE, pluginId: 'plurtasko' }
+    const title = (html.match(/property="og:title"\s+content="([^"]+)"/)
+      || html.match(/<h1[^>]*>([^<]+)<\/h1>/) || [])[1] || ''
+    const poster = (html.match(/property="og:image"\s+content="([^"]+)"/) || [])[1] || null
+    const canonical = (html.match(/rel="canonical"\s+href="([^"]+)"/) || [])[1] || ''
+    return {
+      id, type: CONTENT_TYPES.MOVIE,
+      name: title, title,
+      poster, backdrop: poster,
+      url: canonical || `${HOST}/pelicula/${numId}/x.html`,
+      pluginId: 'plurtasko',
+    }
   },
 
   async getStreams({ id, signal }) {

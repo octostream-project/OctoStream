@@ -308,9 +308,11 @@ export const jkanime = {
       // Rewrite um2.php to um.php
       if (cleanUrl.includes('/um2.php')) cleanUrl = cleanUrl.replace('/um2.php', '/um.php')
 
-      // Resolve relative URLs
+      // Resolve relative URLs — protocol-relative '//host/embed' empieza
+      // por '/' y quedaba 'https://jkanime.net//host/embed' (URL muerta).
       if (!cleanUrl.startsWith('http')) {
-        if (cleanUrl.startsWith('/')) cleanUrl = HOST.slice(0, -1) + cleanUrl
+        if (cleanUrl.startsWith('//')) cleanUrl = 'https:' + cleanUrl
+        else if (cleanUrl.startsWith('/')) cleanUrl = HOST.slice(0, -1) + cleanUrl
         else cleanUrl = 'https:' + cleanUrl
       }
 
@@ -378,7 +380,9 @@ export const jkanime = {
       const thumb = findSingleMatch(block, 'data-setbg="([^"]+)"')
       if (!itemUrl || !title) continue
 
-      title = decodeEntities(title.replace(/"/g, '').replace(/&/g, '').replace(/&#039;/g, "'").trim())
+      // & suelto eliminado ANTES de decodeEntities dejaba '#039;'/'amp;'
+      // sueltos en los títulos — solo quitar comillas y decodificar.
+      title = decodeEntities(title.replace(/"/g, '').trim())
       const fullUrl = absoluteUrl(itemUrl, HOST)
       const isMovie = /\b(pelicula|movie|film|ova|final)\b/i.test(fullUrl) || /\b(Película|Movie|OVA|Final)\b/i.test(title)
 

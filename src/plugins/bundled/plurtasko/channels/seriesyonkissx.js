@@ -2,11 +2,20 @@
 // API: /wp-api/v1/listing, /wp-api/v1/single, /wp-api/v1/player, /wp-api/v1/search
 
 import { CONTENT_TYPES } from '../../../base.js'
-import { httpGetJson } from '../../../../utils/httpClient.js'
+import { fetchHtml } from '../http.js'
 import { normalizeServer } from '../scraper.js'
 
 const HOST = 'https://seriesyonkis.cx/'
 const API = `${HOST}wp-api/v1/`
+
+// JSON por la capa http.js (WARP/proxies/WebView si el ISP lo bloquea, jar
+// de cookies, caché de dominios caídos) — httpGetJson directo se quedaba
+// sin esos fallbacks y el canal devolvía [] en silencio.
+const getJson = async (url, signal) => {
+  const text = await fetchHtml(url, signal)
+  if (!text) return null
+  try { return typeof text === 'string' ? JSON.parse(text) : text } catch { return null }
+}
 
 const TYPE_MAP = {
   movies: CONTENT_TYPES.MOVIE,
@@ -34,7 +43,7 @@ export const seriesyonkissx = {
     const url = `${API}listing/${postType}?postType=${postType}&range=day&orderBy=latest&order=desc&postsPerPage=${top}&page=${page}`
     let data
     try {
-      data = await httpGetJson(url, { 'User-Agent': 'Mozilla/5.0' }, signal)
+      data = await getJson(url, signal)
     } catch { return [] }
     if (!data || data.error || !data.data || !data.data.posts) return []
 
@@ -61,7 +70,7 @@ export const seriesyonkissx = {
     const url = `${API}single/${postType}?slug=${encodeURIComponent(slug)}&postType=${postType}`
     let data
     try {
-      data = await httpGetJson(url, { 'User-Agent': 'Mozilla/5.0' }, signal)
+      data = await getJson(url, signal)
     } catch { return null }
     if (!data || data.error || !data.data) return null
 
@@ -93,7 +102,7 @@ export const seriesyonkissx = {
     const fetchSeason = async (season) => {
       const url = `${API}single/episodes/list?_id=${showId}&season=${season}&page=1&postsPerPage=100`
       try {
-        const data = await httpGetJson(url, { 'User-Agent': 'Mozilla/5.0' }, signal)
+        const data = await getJson(url, signal)
         return data?.data?.posts || []
       } catch { return [] }
     }
@@ -132,7 +141,7 @@ export const seriesyonkissx = {
       const url = `${API}single/${postType}?slug=${encodeURIComponent(slug)}&postType=${postType}`
       let data
       try {
-        data = await httpGetJson(url, { 'User-Agent': 'Mozilla/5.0' }, signal)
+        data = await getJson(url, signal)
       } catch { return [] }
       if (!data || data.error || !data.data) return []
       postId = data.data._id
@@ -144,14 +153,17 @@ export const seriesyonkissx = {
     const playerUrl = `${API}player?postId=${postId}&demo=0`
     let playerData
     try {
-      playerData = await httpGetJson(playerUrl, { 'User-Agent': 'Mozilla/5.0' }, signal)
+      playerData = await getJson(playerUrl, signal)
     } catch { return [] }
     if (!playerData || playerData.error || !playerData.data || !playerData.data.embeds) return []
 
     const streams = []
     for (const embed of playerData.data.embeds) {
-      const url = embed.url
-      if (!url) continue
+      // Validar esquema: una ruta relativa o un esquema raro salía como
+      // stream.url directo a la UI.
+      let url = embed.url
+      if (typeof url === 'string' && url.startsWith('//')) url = 'https:' + url
+      if (!url || !/^https?:\/\//i.test(url)) continue
       const server = this._detectServer(url)
       if (!server) continue
 
@@ -219,7 +231,7 @@ export const seriesyonkissx = {
     const results = await Promise.all(postTypes.map(async (postType) => {
       const url = `${API}search?q=${encodeURIComponent(query)}&postType=${postType}&postsPerPage=50&page=1&orderBy=latest&order=desc`
       try {
-        return { postType, data: await httpGetJson(url, { 'User-Agent': 'Mozilla/5.0' }, signal) }
+        return { postType, data: await getJson(url, signal) }
       } catch { return { postType, data: null } }
     }))
 

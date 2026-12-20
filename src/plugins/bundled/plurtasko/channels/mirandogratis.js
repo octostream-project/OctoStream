@@ -34,7 +34,7 @@ function articleToItem(html) {
 }
 
 function listFromPage(html) {
-  const compact = String(html || '').replace(/[\n\r\t]|\s{2}|&nbsp;/g, '')
+  const compact = String(html || '').replace(/[\n\r\t]|\s{2}|&nbsp;/g, ' ')
   const articles = findMultipleMatches(compact, '<article(.*?)</article>')
   return articles.map(m => articleToItem(m[1])).filter(Boolean)
 }
@@ -90,7 +90,7 @@ export const mirandogratis = {
     if (!url.startsWith('http')) return []
     const html = await fetchHtml(url, signal)
     if (!html) return []
-    const compact = html.replace(/[\n\r\t]|\s{2}|&nbsp;/g, '')
+    const compact = html.replace(/[\n\r\t]|\s{2}|&nbsp;/g, ' ')
     const lang = /<strong>Audio<\/strong>[\s:<>\w/]{0,40}Español Latino/i.test(html) ? 'LAT'
       : /<strong>Audio<\/strong>[\s:<>\w/]{0,40}Castellano/i.test(html) ? 'ESP'
       : /<strong>Audio<\/strong>[\s:<>\w/]{0,40}Subtitulado/i.test(html) ? 'VOSE' : ''
