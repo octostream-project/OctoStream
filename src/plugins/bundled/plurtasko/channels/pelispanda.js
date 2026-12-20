@@ -54,9 +54,10 @@ function itemFromResult(r, typeOverride) {
   const slug = r.slug
   if (!slug) return null
   const type = typeOverride || TYPE_MAP[r.type] || CONTENT_TYPES.MOVIE
-  const id = type === CONTENT_TYPES.MOVIE
-    ? `pelispanda:movie:${slug}`
-    : `pelispanda:${r.type === 'anime' ? 'anime' : 'serie'}:${slug}`
+  // El kind del id se deriva del type RESUELTO (no de r.type): con
+  // typeOverride un item sin r.type quedaba id 'serie' + type ANIME.
+  const kind = type === CONTENT_TYPES.MOVIE ? 'movie' : type === CONTENT_TYPES.ANIME ? 'anime' : 'serie'
+  const id = `pelispanda:${kind}:${slug}`
   const title = String(r.title || '').trim()
   if (!title) return null
   return {
@@ -67,7 +68,7 @@ function itemFromResult(r, typeOverride) {
     poster: r.featured ? r.featured.replace(/\\\//g, '/') : null,
     backdrop: r.background_image ? r.background_image.replace(/\\\//g, '/') : null,
     year: r.year ? parseInt(r.year, 10) : null,
-    url: `${HOST}${r.type === 'serie' || r.type === 'anime' ? 'serie' : 'pelicula'}/${slug}/`,
+    url: `${HOST}${kind === 'movie' ? 'pelicula' : 'serie'}/${slug}/`,
     pluginId: 'plurtasko',
   }
 }
@@ -103,7 +104,7 @@ export const pelispanda = {
     const data = await fetchApi(`${kind}?posts_per_page=${PER_PAGE}&page=${page}`, signal)
     const list = data?.[kind] || data?.results || []
     const type = kind === 'movies' ? CONTENT_TYPES.MOVIE : kind === 'animes' ? CONTENT_TYPES.ANIME : CONTENT_TYPES.SERIES
-    return list.map(r => itemFromResult(r, type)).filter(Boolean).slice(0, top)
+    return list.map(r => itemFromResult(r, type)).filter(Boolean).slice(skip % PER_PAGE, skip % PER_PAGE + top)
   },
 
   async getMeta({ id, signal }) {

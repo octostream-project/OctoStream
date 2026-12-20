@@ -267,7 +267,12 @@ function matchPageUrl(base, m) {
   const league = m.leagueSlug || 'league'
   const team = m.slug || `match-${m.matchId}`
   const d = new Date(m.matchDate || Date.now())
-  const mmyyyy = String(d.getMonth() + 1).padStart(2, '0') + d.getFullYear()
+  // El sitio compone MMYYYY con fecha de España — usar Europe/Madrid
+  // explícito: con la zona del dispositivo un usuario fuera de CET
+  // calculaba otro mes en la frontera (404 en la página del partido).
+  const parts = new Intl.DateTimeFormat('es-ES',
+    { timeZone: 'Europe/Madrid', month: '2-digit', year: 'numeric' }).formatToParts(d)
+  const mmyyyy = parts.find(p => p.type === 'month').value + parts.find(p => p.type === 'year').value
   return `${base}/${sportSlug}/${league}-match-${m.matchId}/${team}-${mmyyyy}.html`
 }
 

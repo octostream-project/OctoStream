@@ -40,7 +40,9 @@ function decodeProtectedUrl(url) {
     if (/^https?:/i.test(s)) break
     if (/^uggcf:/i.test(s)) { s = rot13(s); break }
     try {
-      s = atob(s + '='.repeat((4 - (s.length % 4)) % 4))
+      // alfabeto base64url (-_ → +/) — atob rechaza el url-safe
+      const norm = s.replace(/-/g, '+').replace(/_/g, '/')
+      s = atob(norm + '='.repeat((4 - (norm.length % 4)) % 4))
     } catch { return null }
   }
   if (!/^https?:/i.test(s)) return null
@@ -70,8 +72,8 @@ export const grantorrent = {
     { id: 'grantorrent-series', name: 'GranTorrent: Series', type: CONTENT_TYPES.SERIES },
   ],
 
-  async getCatalog({ id, skip = 0, top = 50 }) {
-    const { html, host } = await fetchHost(id === 'grantorrent-series' ? 'series_p/' : 'peliculas/')
+  async getCatalog({ id, skip = 0, top = 50, signal }) {
+    const { html, host } = await fetchHost(id === 'grantorrent-series' ? 'series_p/' : 'peliculas/', signal)
     if (!html) return []
     const type = id === 'grantorrent-series' ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE
     return parseCards(html, host).slice(skip, skip + top).map(card => ({
@@ -85,9 +87,9 @@ export const grantorrent = {
     }))
   },
 
-  async getMeta({ id }) {
+  async getMeta({ id, signal }) {
     const url = id.replace(/^grantorrent:/, '')
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     if (!html) return null
     const isSeries = isSerieUrl(url)
 
@@ -112,7 +114,7 @@ export const grantorrent = {
     return meta
   },
 
-  async getStreams({ id, season, episode }) {
+  async getStreams({ id, season, episode, signal }) {
     const pageUrl = id.replace(/^grantorrent:/, '')
 
     // Episode ids carry the row's own protected link: "grantorrent:{s.php url}"
@@ -122,7 +124,7 @@ export const grantorrent = {
       return [makeStream(torrentUrl, 'HD')]
     }
 
-    const html = await fetchHtml(pageUrl)
+    const html = await fetchHtml(pageUrl, signal)
     if (!html) return []
     const isSeries = isSerieUrl(pageUrl)
 

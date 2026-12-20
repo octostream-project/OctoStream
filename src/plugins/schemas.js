@@ -1,6 +1,6 @@
 import { z } from 'zod'
 
-const contentTypeSchema = z.enum(['movie', 'series', 'channel', 'live', 'language', 'other'])
+const contentTypeSchema = z.enum(['movie', 'series', 'channel', 'live', 'language', 'anime', 'dorama', 'other'])
 
 const catalogSchema = z.object({
   id: z.string().min(1),
@@ -10,7 +10,8 @@ const catalogSchema = z.object({
 })
 
 const apiSchema = z.object({
-  baseUrl: z.string().url(),
+  // Opcional: manifiestos con endpoints absolutos por ruta no necesitan base.
+  baseUrl: z.string().url().optional(),
   catalog: z.string().optional(),
   meta: z.string().optional(),
   streams: z.string().optional(),

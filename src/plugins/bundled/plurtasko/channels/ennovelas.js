@@ -66,11 +66,11 @@ export const ennovelas = {
     const seen = new Set()
     for (const m of findMultipleMatches(html, '<article(.*?)</article>')) {
       const block = m[1]
-      const url = findSingleMatch(block, '<a href="(.*?)"')
+      const url = absoluteUrl(findSingleMatch(block, '<a href="(.*?)"'), HOST)
       const title = decodeEntities(findSingleMatch(block, 'title="(.*?)"').replace(/&#8211;|–/g, '')).trim()
       if (!url || !title || /\/movies\//.test(url) || seen.has(url)) continue
       seen.add(url)
-      const poster = findSingleMatch(block, 'data-img="(.*?)"')
+      const poster = absoluteUrl(findSingleMatch(block, 'data-img="(.*?)"'), HOST)
       const year = findSingleMatch(block, '(\\d{4})')
       const isEp = conEps || /-capitulo-|capitulos?\b/i.test(url + ' ' + title)
       if (isEp) {
@@ -128,8 +128,8 @@ export const ennovelas = {
     const title = decodeEntities(
       findSingleMatch(html, '<h1[^>]*>([\\s\\S]*?)</h1>') || findSingleMatch(html, '<title>([\\s\\S]*?)</title>')
     ).replace(/<[^>]+>/g, ' ').replace(/\s*[|–-]\s*[^|–-]*$/, '').replace(/\s+/g, ' ').trim()
-    const poster = findSingleMatch(html, 'data-img="([^"]*)"') ||
-      findSingleMatch(html, 'og:image"\\s*content="([^"]*)"')
+    const poster = absoluteUrl(findSingleMatch(html, 'data-img="([^"]*)"') ||
+      findSingleMatch(html, 'og:image"\\s*content="([^"]*)"'), HOST)
     const description = decodeEntities(
       findSingleMatch(html, '<div[^>]*class="(?:wp-content|description|resumen|sinopsis|entry-content)[^"]*"[^>]*>([\\s\\S]*?)</div>') ||
       findSingleMatch(html, 'og:description"\\s*content="([^"]*)"') ||

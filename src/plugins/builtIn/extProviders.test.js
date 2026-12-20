@@ -79,7 +79,9 @@ describe('Trakt plugin', () => {
     // y aparecen como catálogos cuando hay key
     localStorage.setItem('octostream_trakt_key', 'cid')
     const cats = traktPlugin.manifest.catalogs
-    expect(cats.some(c => c.id === 'user-list-trakt-most-anticipated-movies')).toBe(true)
+    // El id conserva el ref user/slug literal — codificar '/' como '-'
+    // hacía ambiguo el round-trip cuando el slug ya traía '-'.
+    expect(cats.some(c => c.id === 'user-list-trakt/most-anticipated-movies')).toBe(true)
   })
 
   it('device code flow: POSTs client_id and returns user code', async () => {

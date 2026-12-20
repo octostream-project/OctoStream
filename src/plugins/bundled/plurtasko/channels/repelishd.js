@@ -66,7 +66,9 @@ async function playerApi(kind, imdb, signal) {
   if (!token) return null
   const data = await postJson(`${PLAYER}/api/embed-links`, { type: kind, id: imdb, token }, signal,
     { Referer: `${PLAYER}/${kind === 'tv' ? 'serial' : 'movie'}/${imdb}` })
-  return data?.ok ? data : null
+  // La API a veces responde sin flag `ok` pero con payload válido — aceptar
+  // cualquier respuesta que traiga sources/tv; solo null si está vacía.
+  return data && (data.sources?.length || data.tv) ? data : null
 }
 
 function sourcesToStreams(sources, lang, pluginName) {
@@ -116,7 +118,7 @@ export const repelishd = {
     const page = Math.floor(skip / 48) + 1
     const html = await fetchHtml(`${HOST}${path}${page > 1 ? `?page=${page}` : ''}`, signal)
     const type = id === 'repelishd-series' ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE
-    return parseCards(html, type).slice(page > 1 ? 0 : skip % 48, (page > 1 ? 0 : skip % 48) + top)
+    return parseCards(html, type).slice(skip % 48, skip % 48 + top)
   },
 
   async getMeta({ id, signal }) {

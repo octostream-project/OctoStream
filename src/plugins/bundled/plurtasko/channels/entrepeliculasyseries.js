@@ -47,21 +47,21 @@ export const entrepeliculasyseries = {
     return items
   },
 
-  async getCatalog({ id, skip = 0, top = 50 }) {
+  async getCatalog({ id, skip = 0, top = 50, signal }) {
     let url
     if (id === 'entrepeliculasyseries-movies') url = `${HOST}peliculas`
     else if (id === 'entrepeliculasyseries-series') url = `${HOST}series`
     else return []
 
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     if (!html) return []
 
     return this._parseList(html, { skip, top })
   },
 
-  async getMeta({ id }) {
+  async getMeta({ id, signal }) {
     const url = id.replace(/^entrepeliculasyseries:/, '')
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     if (!html) return null
 
     const title = findSingleMatch(html, '<h1[^>]*>(.*?)</h1>') || ''
@@ -112,21 +112,26 @@ export const entrepeliculasyseries = {
       if (!epHtml) continue
       const epMatches = findMultipleMatches(epHtml, '<a[^>]*href="([^"]*)"[^>]*>.*?Episodio\\s*(\\d+)')
       for (const em of epMatches) {
+        const epUrl = absoluteUrl(em[1], HOST)
+        const key = `${season}x${em[2]}`
+        if (!epUrl || seen.has(epUrl) || seen.has(key)) continue
+        seen.add(epUrl)
+        seen.add(key)
         episodes.push({
-          id: `entrepeliculasyseries:${em[1]}`,
+          id: `entrepeliculasyseries:${epUrl}`,
           name: `Episodio ${em[2]}`,
           season,
           episode: parseInt(em[2], 10),
-          url: em[1],
+          url: epUrl,
         })
       }
     }
     return episodes
   },
 
-  async getStreams({ id }) {
+  async getStreams({ id, signal }) {
     const url = id.replace(/^entrepeliculasyseries:/, '')
-    const html = await fetchHtml(url)
+    const html = await fetchHtml(url, signal)
     if (!html) return []
 
     const streams = []
@@ -156,13 +161,13 @@ export const entrepeliculasyseries = {
     }
 
     // Fetch the embed page
-    const embedHtml = await fetchHtml(embedUrl)
+    const embedHtml = await fetchHtml(embedUrl, signal)
     if (!embedHtml) return []
 
     // Extract go_to_player links (direct server URLs)
     const goToMatches = findMultipleMatches(embedHtml, 'onclick="go_to_player.*?\'(.*?)\'')
     for (const m of goToMatches) {
-      let link = m
+      let link = m[1]
       if (!link || link === '#') continue
       // Try base64 decode
       try {

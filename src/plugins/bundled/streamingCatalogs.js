@@ -61,6 +61,10 @@ function safeManifestUrl(url) {
 
 export async function getStreamingPlatformCatalogs(manifestUrl = DEFAULT_STREAMING_CATALOG_MANIFEST) {
   const safeUrl = safeManifestUrl(manifestUrl)
+  // El caché del manifest también expira — antes era de por vida y una lista
+  // de catálogos remota quedaba stale hasta reiniciar la app.
+  const prev = manifestCatalogsCache.get(safeUrl)
+  if (prev && Date.now() - prev.ts > CACHE_TTL_MS) manifestCatalogsCache.delete(safeUrl)
   if (!manifestCatalogsCache.has(safeUrl)) {
     const promise = (async () => {
       const manifest = await httpGetJson(safeUrl)
@@ -83,9 +87,9 @@ export async function getStreamingPlatformCatalogs(manifestUrl = DEFAULT_STREAMI
       manifestCatalogsCache.delete(safeUrl)
       throw err
     })
-    manifestCatalogsCache.set(safeUrl, promise)
+    manifestCatalogsCache.set(safeUrl, { promise, ts: Date.now() })
   }
-  return manifestCatalogsCache.get(safeUrl)
+  return manifestCatalogsCache.get(safeUrl).promise
 }
 
 export async function getStreamingPlatformCatalogContent(catalog, { limit = 20, signal } = {}) {

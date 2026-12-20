@@ -32,7 +32,7 @@ async function stremioSearch({ imdbId, season, episode, languages }) {
     throw new Error(`OpenSubtitles addon error: ${e?.httpStatus || e?.message || e}`)
   }
   const preferred = (languages || 'es,en').split(',').map(l => l.trim().toLowerCase())
-  return (data.subtitles || [])
+  return (data?.subtitles || [])
     .map(sub => ({
       id: sub.id,
       language: sub.lang,

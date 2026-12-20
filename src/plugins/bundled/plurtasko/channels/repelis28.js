@@ -57,7 +57,7 @@ const emitFromVidurls = async (vidurls, signal) => {
   const seen = new Set()
   for (const vurl of [...new Set(vidurls)].slice(0, 4)) {
     try {
-      const servers = await resolveEmbed69All(vurl)
+      const servers = await resolveEmbed69All(vurl, signal)
       for (const s of servers || []) {
         if (!s?.url || seen.has(s.url)) continue
         seen.add(s.url)
@@ -68,7 +68,7 @@ const emitFromVidurls = async (vidurls, signal) => {
         streams.push({
           name: `${server} (${lang || 'embed69'})`,
           url: s.url,
-          streamType: normalizeServer('embed'),
+          streamType: normalizeServer(server),
           quality: 'HD',
           server,
           lang,
@@ -92,10 +92,10 @@ export const repelis28 = {
     { id: 'repelis28-series', name: 'Repelis28: Series', type: CONTENT_TYPES.SERIES },
   ],
 
-  async getCatalog({ id, skip = 0, top = 50 }) {
+  async getCatalog({ id, skip = 0, top = 50, signal }) {
     const path = id === 'repelis28-series' ? 'series' : 'peliculas'
     const page = Math.floor(skip / 30) + 1
-    const html = await fetchHtml(`${HOST}${path}${page > 1 ? `?page=${page}` : ''}`)
+    const html = await fetchHtml(`${HOST}${path}${page > 1 ? `?page=${page}` : ''}`, signal)
     const typeFilter = id === 'repelis28-series' ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE
     return parseCards(html, typeFilter).slice(skip % 30, skip % 30 + top)
   },
@@ -107,9 +107,9 @@ export const repelis28 = {
     return parseCards(html, type)
   },
 
-  async getMeta({ id }) {
+  async getMeta({ id, signal }) {
     const url = id.replace(/^repelis28:/, '').split('#')[0]
-    const html = cleanHtml(await fetchHtml(url))
+    const html = cleanHtml(await fetchHtml(url, signal))
     if (!html) return null
     const title = decodeEntities(
       findSingleMatch(html, '<h1[^>]*>([\\s\\S]*?)</h1>') ||

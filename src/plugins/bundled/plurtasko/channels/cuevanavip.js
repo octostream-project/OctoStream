@@ -173,7 +173,7 @@ export const cuevanavip = {
       name: title || undefined,
       title: title || undefined,
       description: decodeEntities(findSingleMatch(compact, 'class="c3-detail__lead">([\\s\\S]*?)</p>') || ''),
-      poster: findSingleMatch(compact, 'image\.tmdb\.org[^\'"]+w185[^\'"]*') || findSingleMatch(compact, '<img[^>]+src="([^"]+)"') || null,
+      poster: findSingleMatch(compact, '(https?:\\/\\/image\\.tmdb\\.org[^\'"]*w185[^\'"]*)') || findSingleMatch(compact, '<img[^>]+src="([^"]+)"') || null,
       pluginId: 'plurtasko',
     }
     if (kind !== 'serie') { meta.episodes = []; return meta }
@@ -181,7 +181,8 @@ export const cuevanavip = {
     const episodes = []
     const seen = new Set()
     for (const am of findMultipleMatches(compact, 'href="([^"]*\\/episode\\/[^"]+-(\\d+)x(\\d+)\\/?)"')) {
-      const epUrl = am[1]
+      let epUrl = am[1]
+      if (!epUrl.startsWith('http')) epUrl = HOST + (epUrl.startsWith('/') ? '' : '/') + epUrl
       if (seen.has(epUrl)) continue
       seen.add(epUrl)
       episodes.push({

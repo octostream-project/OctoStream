@@ -5,10 +5,10 @@
 import { fetchHtml, postHtml, postJson, hostOf } from './http.js'
 import { extractPageMeta } from './meta.js'
 
-// ---- Captura de metadatos de las páginas de embed ----------------------
-// Cada página que se descarga durante una resolución guarda su {title, lang,
-// quality} — la página final del embed suele traer el nombre real del release
-// ("Movie.2024.1080p.LATINO.mkv"), mucho más preciso que adivinar por la URL.
+// ---- Captura de metadatos de las pÃ¡ginas de embed ----------------------
+// Cada pÃ¡gina que se descarga durante una resoluciÃ³n guarda su {title, lang,
+// quality} â€” la pÃ¡gina final del embed suele traer el nombre real del release
+// ("Movie.2024.1080p.LATINO.mkv"), mucho mÃ¡s preciso que adivinar por la URL.
 const MAX_PAGE_META = 80
 const recentPageMetas = [] // ring buffer: { url, meta, ts }
 
@@ -22,8 +22,8 @@ function capturePageMeta(url, html) {
   if (recentPageMetas.length > MAX_PAGE_META) recentPageMetas.splice(0, recentPageMetas.length - MAX_PAGE_META)
 }
 
-// postHtml/postJson también devuelven páginas reales (p. ej. la respuesta al
-// POST del gate ALTCHA de VOE es la página del player, no un GET más).
+// postHtml/postJson tambiÃ©n devuelven pÃ¡ginas reales (p. ej. la respuesta al
+// POST del gate ALTCHA de VOE es la pÃ¡gina del player, no un GET mÃ¡s).
 async function postPage(url, body, signal, extraHeaders) {
   const html = await postHtml(url, body, signal, extraHeaders)
   capturePageMeta(url, html)
@@ -45,13 +45,16 @@ const HEADERS = {
   'Accept-Language': 'es-ES,es;q=0.9,en;q=0.8',
 }
 
-async function fetchPage(url, referer, extraHeaders = {}) {
+async function fetchPage(url, referer, extraHeaders = {}, signal) {
   const headers = { ...HEADERS, ...extraHeaders }
   if (referer) headers['Referer'] = referer
   // 15s timeout to prevent hanging on captcha pages. El clearTimeout va en
   // finally: en error el timer de 15s quedaba vivo hasta disparar.
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), 15000)
+  const onOuterAbort = () => controller.abort()
+  if (signal?.aborted) controller.abort()
+  else signal?.addEventListener('abort', onOuterAbort, { once: true })
   try {
     const result = await fetchHtml(url, controller.signal, headers)
     capturePageMeta(url, result)
@@ -60,6 +63,7 @@ async function fetchPage(url, referer, extraHeaders = {}) {
     return ''
   } finally {
     clearTimeout(timeout)
+    signal?.removeEventListener('abort', onOuterAbort)
   }
 }
 
@@ -94,14 +98,14 @@ function reAll(text, pattern, flags = 'gi') {
 
 // Unpack Dean Edwards p.a.c.k.e.r eval blocks.
 // Los mirrors actuales de VOE/vidhide ya no traen JSON ofuscado en el HTML:
-// entregan la página del player con las fuentes dentro de
+// entregan la pÃ¡gina del player con las fuentes dentro de
 // eval(function(p,a,c,k,e,d)('...',N,M,'k1|k2|...'.split('|'))).
-// Devuelve el código desempaquetado de cada bloque.
+// Devuelve el cÃ³digo desempaquetado de cada bloque.
 export function unpackPackedScripts(html) {
   if (!html || !/eval\s*\(\s*function\s*\(\s*p\s*,\s*a\s*,\s*c\s*,\s*k\s*,\s*e\s*,\s*d/.test(html)) return []
   const outputs = []
   // Un <script> puede encadenar varios evals packer: separamos por cada
-  // posición 'eval(function' y dentro de cada slice buscamos el boundary
+  // posiciÃ³n 'eval(function' y dentro de cada slice buscamos el boundary
   // de args con payload GREEDY (los evals internos del payload quedan
   // dentro del grupo 1 al ser su '.split('|')' anterior al del outer).
   const starts = []
@@ -119,7 +123,10 @@ export function unpackPackedScripts(html) {
     const radix = radixStr === '[]' ? 62 : parseInt(radixStr)
     const count = parseInt(countStr)
     const keys = keysStr.split('|')
-    if (radix > 62 || count !== keys.length) continue
+    // Un '|' final en keys produce un elemento vacÃ­o extra â€” artefacto
+    // habitual del packer; tolerarlo.
+    while (keys.length > count) keys.pop()
+    if (radix > 62 || count > keys.length) continue
     const dict = {}
     for (let k = count - 1; k >= 0; k--) {
       if (keys[k]) dict[encodeSym(k, radix)] = keys[k]
@@ -129,7 +136,7 @@ export function unpackPackedScripts(html) {
   return outputs
 }
 
-// Índice de símbolo en base `radix`: para >36 (p.ej. 62) el alfabeto
+// Ãndice de sÃ­mbolo en base `radix`: para >36 (p.ej. 62) el alfabeto
 // del packer es 0-9a-zA-Z; para <=36 equivale a i.toString(radix).
 function encodeSym(i, radix) {
   const chars = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'
@@ -169,8 +176,8 @@ function b64decode(str) {
 function decodePackedJs(html) {
   if (!html) return ''
 
-  // Delegar en unpackPackedScripts: maneja radix ≤62 (toString solo llega a
-  // 36 y rompía el decode) y varios bloques eval por página.
+  // Delegar en unpackPackedScripts: maneja radix â‰¤62 (toString solo llega a
+  // 36 y rompÃ­a el decode) y varios bloques eval por pÃ¡gina.
   const blocks = unpackPackedScripts(html)
   if (!blocks.length) return ''
 
@@ -375,7 +382,7 @@ addResolver('voe', [
     'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
     'Accept-Language': 'en-US,en;q=0.5',
     // NO Accept-Encoding manual: CapacitorHttp no descomprime gzip cuando el
-    // header se fija a mano — la respuesta llegaba como binario ilegible.
+    // header se fija a mano â€” la respuesta llegaba como binario ilegible.
     'Connection': 'keep-alive',
     'Upgrade-Insecure-Requests': '1',
   }
@@ -383,7 +390,7 @@ addResolver('voe', [
   let html = await fetchPage(webUrl, undefined, VOE_HEADERS)
   console.log('[Voe] HTML length:', html?.length || 0)
 
-  // If page is empty/404, try mirrors — voe.sx ya no sirve /e/ directamente,
+  // If page is empty/404, try mirrors â€” voe.sx ya no sirve /e/ directamente,
   // pero los mirrors (morencius, etc.) aceptan los mismos video IDs.
   if (!html || /<title>404/i.test(html) || /Not Found/i.test(html.slice(0, 500))) {
     const videoIdMatch = url.match(/\/(?:e|embed)\/([^\/?]+)/i)
@@ -419,7 +426,7 @@ addResolver('voe', [
   while (redirectCount < 5) {
     let redirect = re1(html, /(?:window\.)?(?:location(?:\.href)?)\s*=\s*['"]([^'"]+)['"]/)
     if (!redirect) redirect = re1(html, /(?:window\.)?location\.replace\(['"]([^'"]+)['"]\)/)
-    if (redirect && redirect !== webUrl) {
+    if (redirect && absUrl(redirect, webUrl) !== webUrl) {
       console.log('[Voe] Following redirect:', redirect)
       webUrl = absUrl(redirect, webUrl)
       html = await fetchPage(webUrl, undefined, VOE_HEADERS)
@@ -428,7 +435,7 @@ addResolver('voe', [
   }
 
   // ALTCHA gate ("Confirm you're human to start the video"): proof-of-work
-  // PBKDF2 — solvable in JS without user interaction. CapacitorHttp shares the
+  // PBKDF2 â€” solvable in JS without user interaction. CapacitorHttp shares the
   // WebView cookie jar on Android, so the session cookie set by the GET is
   // sent on the POST automatically.
   if (html && /altcha-widget/i.test(html)) {
@@ -482,13 +489,14 @@ addResolver('voe', [
   const directSrcs = reAll(html, /(?:mp4|hls)['"]?\s*:\s*['"]([^'"]+)/)
   if (directSrcs.length) {
     for (const s of directSrcs) {
-      if (s && /^https?:\/\//.test(s)) {
-        return s
+      const v = s[1]
+      if (v && /^https?:\/\//.test(v)) {
+        return v
       }
-      if (s && s.startsWith('aHR0')) {
+      if (v && v.startsWith('aHR0')) {
         // Alfa: base64 decode if starts with aHR0
         try {
-          const decoded = b64decode(s)
+          const decoded = b64decode(v)
           if (decoded && /^https?:\/\//.test(decoded)) return decoded
         } catch { /* ignorado */ }
       }
@@ -501,8 +509,9 @@ addResolver('voe', [
   if (sourcesBlock) {
     const blockSrcs = reAll(sourcesBlock, /:\s*['"]([^'"]+)/)
     for (const s of blockSrcs) {
-      if (s && /^https?:\/\//.test(s) && /\.m3u8|\.mp4/i.test(s)) {
-        return s
+      const v = s[1]
+      if (v && /^https?:\/\//.test(v) && /\.m3u8|\.mp4/i.test(v)) {
+        return v
       }
     }
   }
@@ -520,7 +529,7 @@ addResolver('voe', [
     } catch { /* ignorado */ }
   }
 
-  // Method 3b: packed player JS — los mirrors actuales de VOE/vidhide
+  // Method 3b: packed player JS â€” los mirrors actuales de VOE/vidhide
   // entregan las fuentes dentro de eval(p,a,c,k,e,d) en vez de JSON.
   for (const js of unpackPackedScripts(html)) {
     const hls = js.match(/https?:\/\/[^\s"'\\]+?\.m3u8[^\s"'\\]*/i)
@@ -750,7 +759,7 @@ addResolver('doodstream', [
     if (isDeadPage(html)) return DEAD_LINK
   }
 
-  // Extract pass_md5 URL: $.get('/pass_md5/...', cb) — la página real usa
+  // Extract pass_md5 URL: $.get('/pass_md5/...', cb) â€” la pÃ¡gina real usa
   // path relativo y el callback va tras una coma, no un ')'.
   let passMd5Url = re1(html, /\$\.get\(['"]([^'"]*\/pass_md5\/[^'"]*)['"]/)
     || re1(html, /(https?:\/\/[^'"]*\/pass_md5\/[^'"]+)/)
@@ -765,8 +774,8 @@ addResolver('doodstream', [
     passMd5Url = absUrl(passMd5Url, url)
   }
 
-  // Extract token: la p�gina actual lo lleva en window.dcplaytoken = {"token":"..."};
-  // las viejas lo tra�an como ?token=xxx en el JS.
+  // Extract token: la pï¿½gina actual lo lleva en window.dcplaytoken = {"token":"..."};
+  // las viejas lo traï¿½an como ?token=xxx en el JS.
   const token = re1(html, /token=([a-zA-Z0-9]+)/)
     || re1(html, /["']token["']\s*:\s*["']([a-zA-Z0-9]+)["']/)
   if (!token) {
@@ -806,7 +815,7 @@ addResolver('doodstream', [
   }
 
   // Assemble direct link: {base}{random10}?token={token}&expiry={Date.now()}.
-  // OJO: expiry va en MILISEGUNDOS � lo genera el propio Date.now() del JS de
+  // OJO: expiry va en MILISEGUNDOS ï¿½ lo genera el propio Date.now() del JS de
   // makePlay (Alfa: js() + str(int(time.time()*1000))). En segundos el enlace
   // nace ya caducado y doodstream parece "servidor caido".
   const directLink = `${videoBaseUrl}${randomStr}?token=${token}&expiry=${Date.now()}`
@@ -827,12 +836,12 @@ addResolver('streamtape', [
 
   // Pattern from Alfa: innerHTML = "//streamtape.com/get_vide" + ''+ ('...').substring(3).substring(1)
   // The last innerHTML match has the full URL construction
-  // Streamtape sirve varias líneas innerHTML decoy + la real (la última):
+  // Streamtape sirve varias lÃ­neas innerHTML decoy + la real (la Ãºltima):
   //   innerHTML = '//streamtape.'+ ('xcdcom/get_video?id=...').substring(2).substring(1)
   //   innerHTML = '/streamtape.com/ge'+ ('xcdet_video?id=...').substring(3).substring(1)
-  // El corte puede partir "get_video" a mitad de palabra — el dominio va en
-  // literales FUERA del paréntesis y el resto en el literal ofuscado dentro.
-  // De última a primera, construir dominio+path y validar host+path real.
+  // El corte puede partir "get_video" a mitad de palabra â€” el dominio va en
+  // literales FUERA del parÃ©ntesis y el resto en el literal ofuscado dentro.
+  // De Ãºltima a primera, construir dominio+path y validar host+path real.
   const innerHTMLMatches = html.match(/innerHTML\s*=\s*([^;]+)/g) || []
   for (let i = innerHTMLMatches.length - 1; i >= 0; i--) {
     const block = innerHTMLMatches[i]
@@ -843,7 +852,7 @@ addResolver('streamtape', [
     let path = qm[2]
     if (+qm[3]) path = path.substring(+qm[3])
     if (+qm[4]) path = path.substring(+qm[4])
-    // La ruta ofuscada puede traer dominio completo (xcdcom/... → com/...)
+    // La ruta ofuscada puede traer dominio completo (xcdcom/... â†’ com/...)
     const pathHost = path.match(/^([\w-]+\.[\w-]+\/)/)
     let full
     if (pathHost) {
@@ -857,9 +866,9 @@ addResolver('streamtape', [
     try {
       const u = new URL(full)
       if (!/get_video\?/.test(u.pathname + u.search)) continue
-      // Solo dominios streamtape conocidos — los decoys producen hosts
+      // Solo dominios streamtape conocidos â€” los decoys producen hosts
       // basura (streamtape.cbom, streamtape.tbom) que hay que descartar.
-      if (!/^(?:www\.)?(?:streamtape|streamta|stpserver)\.(?:com|to|net|cc|pe|xyz|io)$/i.test(u.hostname)) continue
+      if (!/^(?:www\.)?(?:streamtape|streamta|stpserver|strtape)\.(?:com|to|net|cc|pe|xyz|io)$/i.test(u.hostname)) continue
       return u.href
     } catch { continue }
   }
@@ -871,8 +880,8 @@ addResolver('streamtape', [
     return fullUrl
   }
 
-  // Fallback: direct link pattern — la URL del propio embed (/e/…/xxx.mp4)
-  // también contiene "streamtape" y ".mp4"; excluir páginas /e//v//embed.
+  // Fallback: direct link pattern â€” la URL del propio embed (/e/â€¦/xxx.mp4)
+  // tambiÃ©n contiene "streamtape" y ".mp4"; excluir pÃ¡ginas /e//v//embed.
   const link = re1(html, /["']([^"']*streamtape[^"']*\.mp4[^"']*)["']/i)
   if (link && !/\/(e|v|embed)\//i.test(link)) return absUrl(link, url)
 
@@ -886,7 +895,7 @@ addResolver('streamtape', [
 // --- FILEMOON / FILELIONS ---
 // --- FILEMOON (plataforma "Byse") ---
 // Port de Alfa filemoon.py (medido dic/2026): la web ya NO es el filemoon de
-// antes � es el panel "Byse" y el video NO sale scrapeando el embed. Es una
+// antes ï¿½ es el panel "Byse" y el video NO sale scrapeando el embed. Es una
 // API REST con captcha proof-of-work y playback cifrado AES-256-GCM:
 //   GET  {base}/api/videos/<id>/settings             -> captcha_required?
 //   POST {base}/api/videos/<id>/embed/captcha        -> {pow_nonce,pow_difficulty,pow_token}
@@ -894,14 +903,14 @@ addResolver('streamtape', [
 //   POST {base}/api/videos/<id>/playback             -> playback cifrado. Exige
 //        cabecera X-Captcha-Token Y body {"fingerprint":{...}} (sin token: 428).
 // El PoW busca s tal que hash(nonce+":"+s) tenga pow_difficulty bits a cero por
-// delante � el hash es PROPIO del reproductor (con SHA-256 responde pow_failed).
+// delante ï¿½ el hash es PROPIO del reproductor (con SHA-256 responde pow_failed).
 // El token resultante sirve para cualquier dominio de Byse ~30 min: se cachea.
 // Dominios que sirven la API (medido Alfa 07/12/2026): filemoon.sx, filemoon.to
 // y bysewihe.com. byse.sx contesta 403 "access blocked on this domain";
 // filemooon.link, filemoon.in, moonembed.sx, abyssplayer.to, x08.online: NXDOMAIN.
 const FM_API_BASES = ['https://filemoon.sx', 'https://filemoon.to', 'https://bysewihe.com']
 
-// Token del captcha: ~30 min y v�lido entre dominios (va por IP, no por host).
+// Token del captcha: ~30 min y vï¿½lido entre dominios (va por IP, no por host).
 const FM_TOKEN_KEY = 'plurtasko:filemoon:token'
 let fmTokenMem = null
 function fmTokenGet() {
@@ -922,9 +931,9 @@ function fmTokenClear() {
   try { localStorage.removeItem(FM_TOKEN_KEY) } catch { /* ignorado */ }
 }
 
-// Hash propio del reproductor Byse � port literal de _hash_pow/_JS_HASH de Alfa.
+// Hash propio del reproductor Byse ï¿½ port literal de _hash_pow/_JS_HASH de Alfa.
 // Devuelve `words` enteros de 32 bits; se calculan en orden y cada palabra
-// solo depende de las anteriores, as� que para 16-17 bits basta la primera.
+// solo depende de las anteriores, asï¿½ que para 16-17 bits basta la primera.
 function fmHashPow(bytes, words = 8) {
   const rotl = (x, k) => (((x << k) | (x >>> (32 - k))) >>> 0)
   let e0 = 1779033703, e1 = 3144134277, e2 = 1013904242, e3 = 2773480762, t
@@ -974,7 +983,7 @@ function fmSolvePow(nonce, difficulty) {
   if (!(difficulty > 0)) return '0'
   const enc = s => { const b = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) b[i] = s.charCodeAt(i); return b }
   const prefix = nonce + ':'
-  // Tope: 4x los intentos esperados (2^dif) � no hallarlo en 4x la media es ~2%.
+  // Tope: 4x los intentos esperados (2^dif) ï¿½ no hallarlo en 4x la media es ~2%.
   const cap = Math.floor(2 ** difficulty * 4)
   const needWords = Math.min(8, Math.floor(difficulty / 32) + 1)
   for (let s = 0; s <= cap; s++) {
@@ -994,7 +1003,7 @@ addResolver('filemoon', [
   'bf0skv.com', 'klcams.com', 'g9r6.com', 'abyssplayer.com', 'abyss.to', 'moonembed.com', 'moonembed.to',
   'moonstream.pro', 'moonplayer.pro', '9n8o.com', 'bysefujedu.com',
   'byseweb.com', 'bysexo.com', 'byses.org', 'kerapoxy.co', 'bysewihe.com',
-  // Prefijo: los mirrors Byse rotan (bysebuho, byseqekaho...) � misma API.
+  // Prefijo: los mirrors Byse rotan (bysebuho, byseqekaho...) ï¿½ misma API.
   'byse',
 ], async (url) => {
   const code = re1(url, /\/(?:e|d)\/([A-Za-z0-9]+)/)
@@ -1011,7 +1020,7 @@ addResolver('filemoon', [
   const postApi = (u, body, extra) => postJson(u, body, undefined, { ...headers, ...(extra || {}) })
 
   // El dominio del enlace puede haber caducado (filemooon.link ya es NXDOMAIN):
-  // se prueba el suyo y detr�s los conocidos que sirven la misma API.
+  // se prueba el suyo y detrï¿½s los conocidos que sirven la misma API.
   let apiBase = '', settings = null
   for (const cand of [linkBase, ...FM_API_BASES]) {
     if (cand === apiBase) continue
@@ -1020,7 +1029,7 @@ addResolver('filemoon', [
       apiBase = cand; settings = s; break
     }
   }
-  if (!apiBase) { console.warn('[filemoon] ning�n dominio Byse contesta:', hostOf(url)); return '' }
+  if (!apiBase) { console.warn('[filemoon] ningï¿½n dominio Byse contesta:', hostOf(url)); return '' }
 
   const needsCaptcha = settings.captcha_required !== false
   let token = needsCaptcha ? fmTokenGet() : ''
@@ -1028,13 +1037,17 @@ addResolver('filemoon', [
     token = await fmSolveCaptcha(apiBase, code, url)
     if (!token) return ''
   }
-  const playback = (tok) => postApi(apiBase + '/api/videos/' + code + '/playback',
+  // Origin/Referer contra apiBase, no linkBase (puede ser un mirror caÃ­do).
+  const playbackHeaders = apiBase !== linkBase
+    ? { ...headers, 'Origin': apiBase, 'Referer': apiBase + '/' }
+    : headers
+  const playback = (tok) => postJson(apiBase + '/api/videos/' + code + '/playback',
     { fingerprint: { token: (tok || '').slice(0, 32), viewer_id: 'octostream', device_id: 'app', confidence: 1.0 } },
-    { 'X-Captcha-Token': tok || '' })
+    undefined, { ...playbackHeaders, 'X-Captcha-Token': tok || '' })
 
   let pb = (await playback(token))?.playback || null
   if (!pb && needsCaptcha) {
-    // 428: el token caduc� o fue rechazado � borrarlo y resolver el captcha otra vez (una sola vez).
+    // 428: el token caducï¿½ o fue rechazado ï¿½ borrarlo y resolver el captcha otra vez (una sola vez).
     fmTokenClear()
     token = await fmSolveCaptcha(apiBase, code, url)
     if (!token) return ''
@@ -1055,29 +1068,29 @@ async function fmSolveCaptcha(apiBase, code, pageUrl) {
   const headers = { 'Accept': 'application/json, text/plain, */*', 'Referer': pageUrl, 'Origin': apiBase }
   const chal = await postJson(apiBase + '/api/videos/' + code + '/embed/captcha', {}, undefined, headers)
   const nonce = chal?.pow_nonce
-  if (!nonce) { console.warn('[filemoon] el reto del captcha no lleg�'); return '' }
+  if (!nonce) { console.warn('[filemoon] el reto del captcha no llegï¿½'); return '' }
   const difficulty = parseInt(chal.pow_difficulty || 0, 10) || 0
   console.log('[filemoon] reto captcha: dificultad=' + difficulty + ' nonce=' + nonce)
   const t0 = Date.now()
   const solution = fmSolvePow(nonce, difficulty)
-  if (solution == null) { console.warn('[filemoon] el captcha no sali� en el tope'); return '' }
-  console.log('[filemoon] PoW resuelto en', Date.now() - t0, 'ms (soluci�n', solution + ')')
+  if (solution == null) { console.warn('[filemoon] el captcha no saliï¿½ en el tope'); return '' }
+  console.log('[filemoon] PoW resuelto en', Date.now() - t0, 'ms (soluciï¿½n', solution + ')')
   const ver = await postJson(apiBase + '/api/videos/' + code + '/embed/captcha/verify',
     { pow_token: chal.pow_token, solution }, undefined, headers)
   if (ver?.status !== 'ok' || !ver.token) { console.warn('[filemoon] captcha sin resolver'); return '' }
   fmTokenSave(apiBase, ver.token, ver.expires_in || 1800)
-  console.log('[filemoon] captcha resuelto; token v�lido', ver.expires_in || 1800, 's')
+  console.log('[filemoon] captcha resuelto; token vï¿½lido', ver.expires_in || 1800, 's')
   return ver.token
 }
 
-// AES-256-GCM: solo DOS de las ~30 key_parts son la clave real � las que indica
-// 'version' ([v, 31-v], �ndices 1-based). Las dem�s son se�uelos.
+// AES-256-GCM: solo DOS de las ~30 key_parts son la clave real ï¿½ las que indica
+// 'version' ([v, 31-v], ï¿½ndices 1-based). Las demï¿½s son seï¿½uelos.
 async function fmDecryptPlayback(pb) {
   if (pb?.algorithm !== 'AES-256-GCM' || !globalThis.crypto?.subtle) return null
   const parts = Array.isArray(pb.key_parts) ? pb.key_parts : []
   const version = parseInt(String(pb.version ?? '').trim(), 10) || 0
   let chosen = []
-  if (version >= 1 && version <= 20) {
+  if (version >= 1 && version <= 30) {
     const a = version, b = 31 - version
     if (a <= parts.length && b <= parts.length)
       chosen = [parts[a - 1], parts[b - 1]].filter(p => typeof p === 'string' && p)
@@ -1094,14 +1107,14 @@ async function fmDecryptPlayback(pb) {
   if (![16, 24, 32].includes(key.length)) {
     const cand = concat(parts.map(b64uDecode).filter(p => p.length === 16))
     if ([16, 24, 32].includes(cand.length)) key = cand
-    else { console.warn('[filemoon] clave sin tama�o AES v�lido:', key.length); return null }
+    else { console.warn('[filemoon] clave sin tamaï¿½o AES vï¿½lido:', key.length); return null }
   }
   try {
     const cryptoKey = await crypto.subtle.importKey('raw', key, { name: 'AES-GCM' }, false, ['decrypt'])
     const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64uDecode(pb.iv) }, cryptoKey, b64uDecode(pb.payload))
     return JSON.parse(new TextDecoder().decode(plain))
   } catch (e) {
-    console.warn('[filemoon] AES-GCM fall�:', e?.message)
+    console.warn('[filemoon] AES-GCM fallï¿½:', e?.message)
     return null
   }
 }
@@ -1139,17 +1152,17 @@ addResolver('filelions', [
 // --- MIXDROP ---
 // Based on Alfa connector + mixdrop-direct-resolver (sharoon7171):
 // the canonical domain is now miixdrop.net; the packed eval exposes
-// MDCore.wurl = "//a-deliveryNN.mxcontent.net/v2/{id}.mp4?s=…" (signed,
+// MDCore.wurl = "//a-deliveryNN.mxcontent.net/v2/{id}.mp4?s=â€¦" (signed,
 // protocol-relative). The CDN 403s without Referer https://miixdrop.net/.
 addResolver('mixdrop', [
   'mixdrop', 'mixdrp', 'miixdrop', 'mxdrop', 'mixdrop.ag', 'mixdrop.co', 'mixdropjmk.com', 'm1xdrop.com', 'miiixdrop.com', 'md3b0j6hj.com', 'mdbekjwqa.com', 'mdbekjwqa.pw',
 ], async (url) => {
-  // Alfa: /f/ → /e/ (embed page has the player)
+  // Alfa: /f/ â†’ /e/ (embed page has the player)
   if (/\/f\//.test(url)) url = url.replace('/f/', '/e/')
 
   let html = await fetchPage(url)
 
-  // Old mirrors redirect to miixdrop.net — follow either HTTP or JS redirect
+  // Old mirrors redirect to miixdrop.net â€” follow either HTTP or JS redirect
   if (!html || html.length < 500) {
     const idMatch = url.match(/\/e\/([^\/?#]+)/i)
     if (idMatch && !/miixdrop\.net/i.test(url)) {
@@ -1171,17 +1184,17 @@ addResolver('mixdrop', [
   // Alfa approach: unpack packed JS and extract MDCore.xxx = "..."
   const decoded = decodePackedJs(html)
   if (decoded) {
-    // Alfa: MDCore.\w+\s*=\s*"([^"]+)" — wurl is the canonical key
+    // Alfa: MDCore.\w+\s*=\s*"([^"]+)" â€” wurl is the canonical key
     const mdcoreMatches = reAll(decoded, /MDCore\.(\w+)\s*=\s*"([^"]+)"/)
     for (const m of mdcoreMatches) {
       const [, key, val] = m
-      // Solo wurl o URLs de vídeo — MDCore.poster guarda el thumbnail en el
-      // mismo CDN (mxcontent .jpg) y lo devolvía como si fuera el stream.
+      // Solo wurl o URLs de vÃ­deo â€” MDCore.poster guarda el thumbnail en el
+      // mismo CDN (mxcontent .jpg) y lo devolvÃ­a como si fuera el stream.
       const isVideo = /\.(mp4|m3u8|mkv|webm)(?:[?#]|$)/i.test(val)
       if (key === 'wurl' || isVideo || (/mxcontent/i.test(val) && !/\.(jpe?g|png|webp|gif)(?:[?#]|$)/i.test(val))) {
         let mediaUrl = val
         if (mediaUrl.startsWith('//')) mediaUrl = 'https:' + mediaUrl
-        else if (!/^https?:/.test(mediaUrl)) mediaUrl = 'https:' + mediaUrl
+        else if (!/^https?:/.test(mediaUrl)) mediaUrl = absUrl(mediaUrl, url)
         console.log('[Mixdrop] Found via MDcore.' + key + ':', mediaUrl.substring(0, 80))
         return mediaUrl
       }
@@ -1285,7 +1298,7 @@ addResolver('mp4upload', ['mp4upload.com'], async (url) => {
 
 // --- YOURUPLOAD ---
 // Ported from Plurtasko/Alfa yourupload.py
-// Extracts og:video meta tag or file: '...' pattern → direct MP4
+// Extracts og:video meta tag or file: '...' pattern â†’ direct MP4
 addResolver('yourupload', ['yourupload.com'], async (url) => {
   const html = await fetchPage(url)
   if (!html) return ''
@@ -1382,7 +1395,7 @@ addResolver('streamwish', [
     return result
   }
 
-  // Pattern 2: links with hls � Alfa evita "hls4" (es otra cosa):
+  // Pattern 2: links with hls ï¿½ Alfa evita "hls4" (es otra cosa):
   // hls2 primero, luego hls3, hls4 como ultimo recurso.
   const hlsMatch = html.match(/links\s*=\s*\{[^}]*?"hls2"\s*:\s*"([^"]+)/)
     || html.match(/links\s*=\s*\{[^}]*?"hls3"\s*:\s*"([^"]+)/)
@@ -1507,7 +1520,7 @@ addResolver('okru', ['ok.ru', 'odnoklassniki.ru', 'okru.link'], async (url) => {
   }
   // Method 3: Standard OK.ru embed parsing
   const html = await fetchPage(url)
-  if (!html || html.length > 500000) return '' // Evita OOM con páginas enormes
+  if (!html || html.length > 500000) return '' // Evita OOM con pÃ¡ginas enormes
   const unescapeHtml = s => s.replace(/&quot;/g, '"').replace(/&amp;/g, '&').replace(/&#39;/g, "'")
   const clean = s => s.replace(/\\u0026/g, '&').replace(/\\\//g, '/')
   // OK.ru stores data in data-options attribute
@@ -1515,7 +1528,7 @@ addResolver('okru', ['ok.ru', 'odnoklassniki.ru', 'okru.link'], async (url) => {
   if (dataOptions && dataOptions.length < 200000) {
     try {
       const decoded = JSON.parse(unescapeHtml(dataOptions))
-      // metadata is a JSON-encoded *string* inside flashvars — parse twice
+      // metadata is a JSON-encoded *string* inside flashvars â€” parse twice
       let meta = decoded?.flashvars?.metadata
       if (typeof meta === 'string') { try { meta = JSON.parse(meta) } catch { meta = null } }
       const videos = meta?.videos || []
@@ -1529,7 +1542,7 @@ addResolver('okru', ['ok.ru', 'odnoklassniki.ru', 'okru.link'], async (url) => {
       if (hls) return clean(hls)
     } catch { /* ignorado */ }
   }
-  // Fallback: direct URL patterns (hls first — ok.ru sirve master.m3u8)
+  // Fallback: direct URL patterns (hls first â€” ok.ru sirve master.m3u8)
   const hls = re1(html, /"(?:hlsManifestUrl|hlsMasterPlaylistUrl|m3u8)":"([^"]+)"/)
   if (hls) return clean(hls)
   const mp4 = re1(html, /"url":"([^"]+\.mp4[^"]*)"/)
@@ -1549,7 +1562,7 @@ addResolver('kwik', ['kwik.cx', 'kwik.si'], async (url) => {
 
 // --- VIDMOLY ---
 // Vidmoly uses Cloudflare Turnstile (captcha). Strategy based on Alfa & Balandro:
-// 1. Normalize URL: /embed-{id}.html → /{id}.html (direct page has fewer restrictions)
+// 1. Normalize URL: /embed-{id}.html â†’ /{id}.html (direct page has fewer restrictions)
 // 2. Send cf_turnstile_demo_pass_{id}=1 cookie to bypass Turnstile
 // 3. If captcha detected (>Security Check<), try alternate domain vidmoly.biz
 // 4. Extract sources with multiple patterns (double/single quotes, packed JS)
@@ -1581,7 +1594,7 @@ addResolver('vidmoly', ['vidmoly.me', 'vidmoly.to', 'vidmoly.net', 'vidmoly.biz'
     }
 
     // Pattern 1: {file:"..."...label:"..."} or {file:'...'...label:"..."} (Alfa style)
-    const directMatch = html.match(/\{\s*file:\s*["']([^"']+)["']\s*\}.*?label:\s*["']([^"']+)["']/)
+    const directMatch = html.match(/\{\s*file:\s*["']([^"']+)["'][\s\S]*?label:\s*["']([^"']+)["']/)
     if (directMatch) {
       let result = absUrl(directMatch[1], pageUrl)
       if (/master\.m3u8/i.test(result)) {
@@ -1601,7 +1614,7 @@ addResolver('vidmoly', ['vidmoly.me', 'vidmoly.to', 'vidmoly.net', 'vidmoly.biz'
     }
 
     // Pattern 2b: sources:.*?file:.*?'...' (Balandro style, single quotes)
-    const singleQuoteSource = re1(html, /sources:.*?file:.*?'([^']+)'/)
+    const singleQuoteSource = re1(html, /sources[\s\S]*?file[\s\S]*?'([^']+)'/)
     if (singleQuoteSource && /m3u8|mp4/i.test(singleQuoteSource)) {
       let result = absUrl(singleQuoteSource, pageUrl)
       if (/master\.m3u8/i.test(result)) {
@@ -1611,7 +1624,7 @@ addResolver('vidmoly', ['vidmoly.me', 'vidmoly.to', 'vidmoly.net', 'vidmoly.biz'
     }
 
     // Pattern 2c: sources:.*?file:.*?"..." (Balandro style, double quotes)
-    const doubleQuoteSource = re1(html, /sources:.*?file:.*?"([^"]+)"/)
+    const doubleQuoteSource = re1(html, /sources[\s\S]*?file[\s\S]*?"([^"]+)"/)
     if (doubleQuoteSource && /m3u8|mp4/i.test(doubleQuoteSource)) {
       let result = absUrl(doubleQuoteSource, pageUrl)
       if (/master\.m3u8/i.test(result)) {
@@ -1649,7 +1662,7 @@ addResolver('vidmoly', ['vidmoly.me', 'vidmoly.to', 'vidmoly.net', 'vidmoly.biz'
   }
 
   // Strategy 1: Try normalized direct page (Balandro approach)
-  // /embed-{id}.html → /{id}.html (direct page has fewer restrictions)
+  // /embed-{id}.html â†’ /{id}.html (direct page has fewer restrictions)
   const directUrl = videoId
     ? url.replace(/\/embed-[^\/?\.]+\.html/i, `/${videoId}.html`)
         .replace(/\/(w|d|v)\//i, `/${videoId}.html`)
@@ -1671,8 +1684,8 @@ addResolver('vidmoly', ['vidmoly.me', 'vidmoly.to', 'vidmoly.net', 'vidmoly.biz'
     console.warn('[Vidmoly] Direct page failed:', e?.message)
   }
 
-  // Strategy 1b: /w/{id} � endpoint documentado por Alfa que NO pide
-  // captcha ("vidmoly.me/embed-XXX.html >>> vidmoly.me/w/XXX"). La p�gina
+  // Strategy 1b: /w/{id} ï¿½ endpoint documentado por Alfa que NO pide
+  // captcha ("vidmoly.me/embed-XXX.html >>> vidmoly.me/w/XXX"). La pï¿½gina
   // /w/ trae las fuentes en {file:"..."...label:"..."} directamente.
   if (videoId && !/\/w\//i.test(url)) {
     const wUrl = `https://vidmoly.me/w/${videoId}`
@@ -1830,7 +1843,7 @@ addResolver('vidoza', ['vidoza.net', 'vidoza.co', 'videoza.net'], async (url) =>
   const sourcesCodeMatch = html.match(/sourcesCode\s*:\s*(\[\{.*?\}\])/)
   if (sourcesCodeMatch) {
     try {
-      // Normalize JS object to JSON (src: → "src":, file: → "file":, etc.)
+      // Normalize JS object to JSON (src: â†’ "src":, file: â†’ "file":, etc.)
       const normalized = sourcesCodeMatch[1]
         .replace(/src:/g, '"src":')
         .replace(/file:/g, '"file":')
@@ -1840,7 +1853,8 @@ addResolver('vidoza', ['vidoza.net', 'vidoza.co', 'videoza.net'], async (url) =>
       const data = JSON.parse(normalized)
       if (data && data.length) {
         // Prefer highest resolution
-        const sorted = data.sort((a, b) => (b.res || b.label || 0) - (a.res || a.label || 0))
+        const num = (x) => parseInt(x?.res ?? x?.label, 10) || 0
+        const sorted = data.sort((a, b) => num(b) - num(a))
         const src = sorted[0].src || sorted[0].file
         if (src) return absUrl(src, url)
       }
@@ -2078,7 +2092,7 @@ addResolver('dailymotion', ['dailymotion.com', 'dai.ly'], async (url) => {
       `https://www.dailymotion.com/player/metadata/video/${videoId}`, url)
     const meta = JSON.parse(metaJson)
     const qualities = meta?.qualities || {}
-    // Preferir HLS (auto) si existe; si no el mp4 de mayor resolución
+    // Preferir HLS (auto) si existe; si no el mp4 de mayor resoluciÃ³n
     const auto = qualities.auto || qualities.hls || []
     for (const q of auto) {
       if (q?.url && /\.m3u8/i.test(q.url)) return q.url
@@ -2207,7 +2221,7 @@ addResolver('gostream', ['gostream.to', 'gostream.site'], async (url) => {
 })
 
 // --- VIDARA ---
-// La página /e/{filecode} monta JWPlayer tras un POST same-origin a
+// La pÃ¡gina /e/{filecode} monta JWPlayer tras un POST same-origin a
 // /api/stream con {filecode, device}; la respuesta JSON trae streaming_url.
 addResolver('vidara', [
   'vidara.to', 'vidara.so', 'vidara.su', 'vidara.io', 'vidara.net',
@@ -2242,14 +2256,14 @@ addResolver('vidara', [
 
 // --- VIDSONIC ---
 // El embed ofusca la URL como hex separado por '|', decodificado por pares
-// y luego invertido (const _0x1 = '34|70|6d|...' → decode → reverse).
+// y luego invertido (const _0x1 = '34|70|6d|...' â†’ decode â†’ reverse).
 addResolver('vidsonic', [
   'vidsonic.net', 'vidsonic.to', 'vidsonic.co', 'vidsonic.cc',
 ], async (url) => {
   const html = await fetchPage(url, undefined, { 'User-Agent': UA_DESKTOP })
   if (!html) return ''
 
-  // Patrón: const _0x1 = 'hex|hex|hex...'; _decode() → pares hex → reverse
+  // PatrÃ³n: const _0x1 = 'hex|hex|hex...'; _decode() â†’ pares hex â†’ reverse
   const hexMatch = re1(html, /(?:const|let|var)\s+\w+\s*=\s*'([0-9a-fA-F]{2}(?:\|[0-9a-fA-F]{2}){10,})'/)
   if (hexMatch) {
     const clean = hexMatch.split('|').join('')
@@ -2272,8 +2286,8 @@ addResolver('vidsonic', [
 })
 
 // --- STREAMPLAY / POWVIDEO / VUDEO / WOLFSTREAM ---
-// Hosts clónicos con el player dentro de eval(function(p,a,c,k,e,d)...)
-// o con sources:[{file:"..."}] plano. Comparten el flujo genérico.
+// Hosts clÃ³nicos con el player dentro de eval(function(p,a,c,k,e,d)...)
+// o con sources:[{file:"..."}] plano. Comparten el flujo genÃ©rico.
 async function resolvePackedJsHost(url) {
   const html = await fetchPage(url, url, { 'User-Agent': UA_DESKTOP })
   if (!html) return ''
@@ -2298,7 +2312,7 @@ async function resolvePackedJsHost(url) {
     if (m) return absUrl(m[1], url)
   }
 
-  // 4. m3u8/mp4 suelto en la página
+  // 4. m3u8/mp4 suelto en la pÃ¡gina
   const direct = re1(html, /(https?:\/\/[^"'\s<>]+\.(?:m3u8|mp4)[^"'\s<>]*)/i)
   if (direct) return direct
   return ''
@@ -2324,8 +2338,8 @@ addResolver('wolfstream', [
 
 // --- VIDGUARD / VGEMBED ---
 // VidGuard sirve un blob hex en una etiqueta SVG/objet o un eval con
-// `window.__` que la página decodifica en JS. Intentamos la ruta estática:
-// decodePackedJs + sources; si no hay nada útil queda como embed.
+// `window.__` que la pÃ¡gina decodifica en JS. Intentamos la ruta estÃ¡tica:
+// decodePackedJs + sources; si no hay nada Ãºtil queda como embed.
 addResolver('vidguard', [
   'vgembed.com', 'vid-guard.com', 'vembed.net', 'vgfplay.com',
   'bembed.net', 'listeamed.net', 'vidguard.to', 'embedv.net', 'v6embed.net', 'bigbuttshub2.com',
@@ -2365,7 +2379,7 @@ addResolver('embed69', ['embed69.org', 'cuevanapro.org'], async (url) => {
   }
 
   // Extract dataLink JSON
-  const dataLinkMatch = re1(html, /let\s+dataLink\s*=\s*(\[.*?\]);/)
+  const dataLinkMatch = re1(html, /let\s+dataLink\s*=\s*(\[[\s\S]*?\]);/)
   if (!dataLinkMatch) return ''
 
   let dataLink
@@ -2374,6 +2388,7 @@ addResolver('embed69', ['embed69.org', 'cuevanapro.org'], async (url) => {
   } catch {
     return ''
   }
+  if (!Array.isArray(dataLink)) return ''
 
   // Solve PoW: find nonce such that SHA-256(challenge + nonce) starts with `difficulty` zeros
   // Then derive AES key from SHA-256(challenge + nonce + salt)
@@ -2446,8 +2461,12 @@ addResolver('embed69', ['embed69.org', 'cuevanapro.org'], async (url) => {
 })
 
 // Export the full list of decrypted embed69 servers
-export async function resolveEmbed69All(url) {
-  const html = await fetchPage(url)
+export async function resolveEmbed69All(url, signal, depth = 0) {
+  if (depth >= 3) {
+    console.log('[embed69] Max redirect depth reached for', url?.substring(0, 80))
+    return []
+  }
+  const html = await fetchPage(url, undefined, {}, signal)
 
   if (!html) {
     console.log('[embed69] Empty page from', url)
@@ -2457,22 +2476,31 @@ export async function resolveEmbed69All(url) {
   // If the page has an iframe to embed69.org, follow it
   const iframeMatch = re1(html, /<iframe[^>]+src=["']([^"']*embed69\.org[^"']+)["']/i)
   if (iframeMatch) {
-    console.log('[embed69] Found iframe to embed69.org, following:', iframeMatch.substring(0, 80))
-    return resolveEmbed69All(absUrl(iframeMatch, url))
+    const next = absUrl(iframeMatch, url)
+    if (next !== url) {
+      console.log('[embed69] Found iframe to embed69.org, following:', iframeMatch.substring(0, 80))
+      return resolveEmbed69All(next, signal, depth + 1)
+    }
   }
 
   // Check for JS redirect to embed69.org
   const jsRedirect = re1(html, /(?:window\.location|location\.href|document\.location)\s*=\s*["']([^"']*embed69\.org[^"']+)["']/i)
   if (jsRedirect) {
-    console.log('[embed69] Found JS redirect to embed69.org, following:', jsRedirect.substring(0, 80))
-    return resolveEmbed69All(absUrl(jsRedirect, url))
+    const next = absUrl(jsRedirect, url)
+    if (next !== url) {
+      console.log('[embed69] Found JS redirect to embed69.org, following:', jsRedirect.substring(0, 80))
+      return resolveEmbed69All(next, signal, depth + 1)
+    }
   }
 
   // Check for meta refresh redirect
   const metaRefresh = re1(html, /<meta[^>]+http-equiv=["']refresh["'][^>]+url=([^"'>]+)/i)
   if (metaRefresh && /embed69\.org/i.test(metaRefresh)) {
-    console.log('[embed69] Found meta refresh to embed69.org, following:', metaRefresh.substring(0, 80))
-    return resolveEmbed69All(absUrl(metaRefresh, url))
+    const next = absUrl(metaRefresh, url)
+    if (next !== url) {
+      console.log('[embed69] Found meta refresh to embed69.org, following:', metaRefresh.substring(0, 80))
+      return resolveEmbed69All(next, signal, depth + 1)
+    }
   }
 
   const challenge = re1(html, /POW_CHALLENGE\s*=\s*'([^']+)'/)
@@ -2480,13 +2508,14 @@ export async function resolveEmbed69All(url) {
   const salt = re1(html, /POW_SALT\s*=\s*'([^']+)'/)
 
   // Esquema sin PoW (repelis28/embed69 nuevo): LINK_CHALLENGE y LINK_SALT
-  // fijos en la página; la clave AES-CBC es SHA-256(challenge + salt).
+  // fijos en la pÃ¡gina; la clave AES-CBC es SHA-256(challenge + salt).
   const linkChallenge = re1(html, /LINK_CHALLENGE\s*=\s*'([^']+)'/)
   const linkSalt = re1(html, /LINK_SALT\s*=\s*'([^']+)'/)
 
   const dataLinkMatch = re1(html, /dataLink\s*=\s*(\[[\s\S]*?\]);/)
   let dataLink = null
   try { dataLink = dataLinkMatch ? JSON.parse(dataLinkMatch) : null } catch { dataLink = null }
+  if (dataLink !== null && !Array.isArray(dataLink)) dataLink = null
 
   let aesKey = null
   if (challenge && salt) {
@@ -2561,14 +2590,14 @@ async function genericResolve(url) {
   // Try m3u8/mp4 anywhere
   const directUrl = re1(html, /(https?:\/\/[^"'\s<>]+\.(?:m3u8|mp4)[^"'\s<>]*)/i)
   if (directUrl) return directUrl
-  // Eval-packed player configs (ghbrisk/premilkyway, vidhide-style hls2/…):
-  // el HTML crudo no expone la URL — desempaquetar cada bloque eval.
+  // Eval-packed player configs (ghbrisk/premilkyway, vidhide-style hls2/â€¦):
+  // el HTML crudo no expone la URL â€” desempaquetar cada bloque eval.
   for (const block of unpackPackedScripts(html)) {
     const m3u8 = block.match(/https?:\/\/[^"'\s<>]+\.m3u8[^"'\s<>]*/i)
     if (m3u8) return m3u8[0]
     const file = block.match(/file\s*:\s*["']([^"']+\.(?:m3u8|mp4)[^"']*)["']/i)
     if (file) return absUrl(file[1], url)
-    // protocol-relative también (//cdn.host/...mp4 — MDCore.wurl style)
+    // protocol-relative tambiÃ©n (//cdn.host/...mp4 â€” MDCore.wurl style)
     const mp4 = block.match(/(?:https?:)?\/\/[^"'\s<>]+\.(?:m3u8|mp4)[^"'\s<>]*/i)
     if (mp4) return mp4[0].startsWith('//') ? 'https:' + mp4[0] : mp4[0]
   }
@@ -2598,7 +2627,7 @@ function findResolver(url) {
 // canonicals que usa Alfa en sus .json). Los hosts de video rotan mirrors
 // sin parar: cuando el dominio del embed esta muerto (NXDOMAIN) los resolvers
 // fallaban sin remedio aunque el video existiera. Los video IDs son
-// compartidos entre mirrors del mismo servicio — reintentar en el canonical
+// compartidos entre mirrors del mismo servicio â€” reintentar en el canonical
 // rescata el stream (Alfa hace lo mismo reescribiendo a su canonical).
 const CANONICAL_HOST = {
   voe: 'voe.sx',
@@ -2668,13 +2697,13 @@ export async function resolveEmbed(url, depth = 0) {
   const resolver = findResolver(url)
   if (resolver) {
     try {
-      // 30s timeout per resolver — the VOE ALTCHA gate legitimately needs
+      // 30s timeout per resolver â€” the VOE ALTCHA gate legitimately needs
       // ~25s when the host has to be fetched through slow proxy fallbacks.
       let result = await Promise.race([
         resolver.resolve(url),
         new Promise(resolve => setTimeout(() => resolve(''), 30000)),
       ])
-      // Host del embed muerto → mismo resolver en el canonical vivo.
+      // Host del embed muerto â†’ mismo resolver en el canonical vivo.
       // Solo cuando devolvio '' (fetch fallo): DEAD_LINK es 404 real del
       // servicio y el video esta borrado en todos los mirrors.
       if (!result) {
@@ -2694,9 +2723,12 @@ export async function resolveEmbed(url, depth = 0) {
       }
       if (result === DEAD_LINK) return DEAD_LINK
       if (result) {
+        // Resolver que se devuelve a sÃ­ mismo (mega, vimeoâ€¦): el embed es la
+        // respuesta â€” re-resolverlo quema el depth y devuelve ''.
+        if (result === url) return result
         // If the result is still an embed URL, resolve recursively.
-        // /get_video? (streamtape) ya es el stream final — sirve el vídeo
-        // con redirect 302; re-resolverlo lo fetchéa como página y muere.
+        // /get_video? (streamtape) ya es el stream final â€” sirve el vÃ­deo
+        // con redirect 302; re-resolverlo lo fetchÃ©a como pÃ¡gina y muere.
         if (findResolver(result) && !/\.(?:m3u8|mp4|mkv)(\?|$)/i.test(result) && !/magnet:/.test(result) && !/\/get_video\?/i.test(result)) {
           return await resolveEmbed(result, depth + 1)
         }
@@ -2723,14 +2755,14 @@ export async function resolveEmbed(url, depth = 0) {
   return ''
 }
 
-// resolveEmbed + metadatos de la página del embed: { url, meta:{title,lang,quality} }
-// La página final de la cadena (tras redirects/gates) es la más fiable.
+// resolveEmbed + metadatos de la pÃ¡gina del embed: { url, meta:{title,lang,quality} }
+// La pÃ¡gina final de la cadena (tras redirects/gates) es la mÃ¡s fiable.
 export async function resolveEmbedWithMeta(url) {
   const start = recentPageMetas.length
   const direct = await resolveEmbed(url)
   const metas = recentPageMetas.slice(start)
   const meta = {}
-  // Recorrer de la última página a la primera: la última es la página real
+  // Recorrer de la Ãºltima pÃ¡gina a la primera: la Ãºltima es la pÃ¡gina real
   // del player (los primeros hops suelen ser redirectores o gates).
   for (let i = metas.length - 1; i >= 0; i--) {
     const m = metas[i].meta
@@ -2741,7 +2773,7 @@ export async function resolveEmbedWithMeta(url) {
   return { url: direct, meta }
 }
 
-// Lee la playlist m3u8 para sacar la calidad real (RESOLUTION máxima del
+// Lee la playlist m3u8 para sacar la calidad real (RESOLUTION mÃ¡xima del
 // master) en vez de adivinar por la URL. Timeout corto: es solo una etiqueta.
 export async function probeM3u8Quality(m3u8Url, referer) {
   try {
@@ -2756,7 +2788,7 @@ export async function probeM3u8Quality(m3u8Url, referer) {
       if (h > maxH) maxH = h
     }
     if (!maxH) {
-      // Playlist sin RESOLUTION: contar variantes → master multi-calidad
+      // Playlist sin RESOLUTION: contar variantes â†’ master multi-calidad
       const variants = body.match(/#EXT-X-STREAM-INF/g)
       if (variants && variants.length > 1) return 'HD'
       return ''
@@ -2783,3 +2815,4 @@ export function isResolvable(url) {
 export function listResolvers() {
   return resolvers.map(r => r.name)
 }
+

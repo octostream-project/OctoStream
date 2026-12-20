@@ -152,7 +152,7 @@ function extractTmdbId(id) {
 // transitorio también expiran en vez de persistir toda la sesión).
 const imdbIdCache = new Map()
 const IMDB_CACHE_TTL = 10 * 60 * 1000
-async function fetchImdbId(tmdbId, isMovie) {
+async function fetchImdbId(tmdbId, isMovie, signal) {
   if (!tmdbId) return null
   const cacheKey = `${tmdbId}:${isMovie ? 'm' : 's'}`
   const cached = imdbIdCache.get(cacheKey)
@@ -163,7 +163,7 @@ async function fetchImdbId(tmdbId, isMovie) {
     const endpoint = isMovie ? `/movie/${tmdbId}/external_ids` : `/tv/${tmdbId}/external_ids`
     const url = `https://api.themoviedb.org/3${endpoint}?api_key=${apiKey}`
     // httpClient: timeout por defecto + gate VPN/WARP en nativo.
-    const data = await safeFetchJson(url)
+    const data = await safeFetchJson(url, undefined, signal)
     if (!data) { imdbIdCache.set(cacheKey, { value: null, ts: Date.now() }); return null }
     const imdbId = data.imdb_id || null
     imdbIdCache.set(cacheKey, { value: imdbId, ts: Date.now() })
@@ -173,7 +173,9 @@ async function fetchImdbId(tmdbId, isMovie) {
       imdbIdCache.delete(first)
     }
     return imdbId
-  } catch {
+  } catch (e) {
+    // Un abort del caller no es un fallo del lookup — no cachear el null.
+    if (signal?.aborted || e?.name === 'AbortError') return null
     imdbIdCache.set(cacheKey, { value: null, ts: Date.now() })
     return null
   }
@@ -242,7 +244,8 @@ function validateById(channel, resultUrl, tmdbId, imdbId) {
   if (channel.extractId && typeof channel.extractId === 'function') {
     const extractedId = channel.extractId(resultUrl)
     if (extractedId && tmdbId) {
-      return extractedId === tmdbId
+      // Comparación numérica: poseidonhd2 devuelve string, tmdbId es number.
+      return Number(extractedId) === Number(tmdbId)
     }
   }
   return null
@@ -285,13 +288,13 @@ const LATEST_SOURCE_MS = 12000
 // vez del merge multi-canal que mezclaba duplicados y sitios lentos.
 const LATEST_ANIME_SOURCES = new Set(['animeflvone'])
 
-async function latestEpisodesCatalog({ top = 20, type } = {}) {
+async function latestEpisodesCatalog({ top = 20, type, signal } = {}) {
   const sources = await Promise.allSettled(
     activeChannels()
       .filter(ch => typeof ch.getLatestEpisodes === 'function' && (!type || ch.types.includes(type)))
       .filter(ch => type !== CONTENT_TYPES.ANIME || LATEST_ANIME_SOURCES.has(ch.id))
       .map(ch => Promise.race([
-        ch.getLatestEpisodes({ top }),
+        ch.getLatestEpisodes({ top, signal }),
         new Promise((_, rej) => setTimeout(() => rej(new Error('latest-src timeout')), LATEST_SOURCE_MS)),
       ]))
   )
@@ -496,13 +499,13 @@ export function extractPageYear(html) {
 // comparten ficha — sin caché se repetiría la descarga por capítulo).
 const pageYearCache = new Map()
 const PAGE_YEAR_TTL = 30 * 60 * 1000
-async function pageYearOf(url) {
+async function pageYearOf(url, signal) {
   if (!url) return null
   const cached = pageYearCache.get(url)
   if (cached && Date.now() - cached.ts < PAGE_YEAR_TTL) return cached.year
   let year = null
   try {
-    year = extractPageYear(await fetchHtml(url))
+    year = extractPageYear(await fetchHtml(url, signal))
   } catch {
     // Página inalcanzable: sin dato de año, se conserva el match.
   }
@@ -655,11 +658,14 @@ function getCachedSearch(key) {
 
 function setCachedSearch(key, streams) {
   searchCache.set(key, { streams, ts: Date.now() })
-  // Prune old entries
+  // Prune: primero expiradas, luego las más viejas hasta el tope.
   if (searchCache.size > 50) {
     const now = Date.now()
     for (const [k, v] of searchCache) {
       if (now - v.ts > SEARCH_CACHE_TTL) searchCache.delete(k)
+    }
+    while (searchCache.size > 50) {
+      searchCache.delete(searchCache.keys().next().value)
     }
   }
 }
@@ -816,7 +822,7 @@ async function resolveStreams(streams, onBatch, context = {}) {
     // Check if this is an embed69 URL (cuevana embed wrapper)
     if (s.url && /embed69\.org|cuevanapro\.org|\/vidurl\//.test(s.url)) {
       try {
-        const servers = await resolveEmbed69All(s.url)
+        const servers = await resolveEmbed69All(s.url, context.signal)
         if (servers && servers.length) {
           // Los servidores expandidos por embed69 llegan DESPUÉS del filtro
           // inicial — hay que aplicar BLOCKED_SERVERS aquí también o un host
@@ -894,7 +900,9 @@ async function resolveStreams(streams, onBatch, context = {}) {
       } catch (e) {
         logWarn(`[Plurtasko] Failed to extract embed69 servers from ${hostOf(s.url)}`, String(e?.message || e))
       }
-      return []
+      // Expansión vacía/fallida: conservar el embed original para el WebView
+      // nativo (comportamiento del resto de embeds) en vez de perder el stream.
+      return [{ ...s, streamType: 'embed', directUrl: null }]
     }
 
     // Other embed types - try JS resolver, keep as embed if it fails
@@ -1041,30 +1049,32 @@ export const plurtaskoFactory = (config) => {
     isBundled: true,
     originalManifest: config.manifest,
 
-    async getCatalog({ id, skip = 0, top = 50 }) {
+    async getCatalog({ id, skip = 0, top = 50, signal }) {
       try {
         if (id === LATEST_EPISODES_CATALOG_ID) {
-          return await latestEpisodesCatalog({ top: Math.max(top, 20), type: CONTENT_TYPES.ANIME })
+          const all = await latestEpisodesCatalog({ top: Math.max(skip + top, 20), type: CONTENT_TYPES.ANIME, signal })
+          return all.slice(skip, skip + top)
         }
         if (id === LATEST_SERIES_CATALOG_ID) {
-          return await latestEpisodesCatalog({ top: Math.max(top, 20), type: CONTENT_TYPES.SERIES })
+          const all = await latestEpisodesCatalog({ top: Math.max(skip + top, 20), type: CONTENT_TYPES.SERIES, signal })
+          return all.slice(skip, skip + top)
         }
         const channel = channelForCatalog(id)
         if (!channel) return []
-        return await channel.getCatalog({ id, skip, top })
+        return await channel.getCatalog({ id, skip, top, signal })
       } catch (e) {
         logWarn(`[Plurtasko] getCatalog failed for ${id}`, String(e?.message || e))
         return []
       }
     },
 
-    async getMeta({ type, id }) {
+    async getMeta({ type, id, signal }) {
       try {
         // Solo resolver meta para IDs propios de canales (ej: "hdfull:https://...")
         // Para IDs externos (TMDB), devolver null y dejar que TMDB maneje los metadatos.
         const channel = channelForId(id)
         if (!channel) return null
-        const meta = await channel.getMeta({ type, id })
+        const meta = await channel.getMeta({ type, id, signal })
         return withSeasonsList(meta && type ? { ...meta, type } : meta)
       } catch (e) {
         logWarn(`[Plurtasko] getMeta failed for ${id}`, String(e?.message || e))
@@ -1081,20 +1091,21 @@ export const plurtaskoFactory = (config) => {
         if (channel) {
           let streamId = id
           if (isEpisodicType(type)) {
-            const providerMeta = withSeasonsList(await channel.getMeta({ type, id }))
+            const providerMeta = withSeasonsList(await channel.getMeta({ type, id, signal }))
             const providerEpisode = findProviderEpisode(providerMeta?.episodes, season, episode, seasonsList || providerMeta?.seasonsList)
             if (!providerEpisode?.id) return []
             streamId = providerEpisode.id
           }
           const rawStreams = await channel.getStreams({ type, id: streamId, season, episode, signal, name })
-          return await resolveStreams(rawStreams, onBatch, { season, episode, defaultLang: channel.defaultLang })
+          return await resolveStreams(rawStreams, onBatch, { season, episode, defaultLang: channel.defaultLang, signal })
         }
 
         // Caso 2: ID externo (ej: TMDB) - buscar por nombre en todos los canales
         if (!name) return []
 
         // Check cache first (avoid re-searching the same title)
-        const cacheKey = `${name.toLowerCase()}|${type}|${season || ''}|${episode || ''}|${year || ''}`
+        // El flag de torrents cambia el resultado — forma parte de la clave.
+        const cacheKey = `${name.toLowerCase()}|${type}|${season || ''}|${episode || ''}|${year || ''}|t${torrentSearchEnabled() ? 1 : 0}`
         const cached = getCachedSearch(cacheKey)
         if (cached) {
           console.log(`[Plurtasko] Cache hit for "${name}" S${season || '?'}E${episode || '?'} (${cached.length} streams)`)
@@ -1106,7 +1117,7 @@ export const plurtaskoFactory = (config) => {
         // para validateById después, así no añade un round-trip extra al arranque.
         const tmdbId = extractTmdbId(id)
         const isMovie = type === CONTENT_TYPES.MOVIE
-        const imdbIdPromise = tmdbId ? fetchImdbId(tmdbId, isMovie) : Promise.resolve(null)
+        const imdbIdPromise = tmdbId ? fetchImdbId(tmdbId, isMovie, signal) : Promise.resolve(null)
         let imdbId = null
 
         // Detectar anime/dorama por géneros de TMDB + país/idioma de origen.
@@ -1170,22 +1181,22 @@ export const plurtaskoFactory = (config) => {
 
         // Buscar en todos los canales en paralelo y emitir streams progresivamente
         let allStreams = []
-        const runStreamChannel = async (ch) => {
+        const runStreamChannel = async (ch, chSignal) => {
           try {
             // Intentar búsqueda con el nombre localizado
-            let items = await ch.search({ query: name, type, originalName, signal })
+            let items = await ch.search({ query: name, type, originalName, signal: chSignal })
 
             // Si no hay resultados y el nombre empieza con artículo,
             // reintentar sin el artículo (ej: "The Matrix" -> "Matrix")
             if ((!items || items.length === 0) && strippedName !== name) {
-              items = await ch.search({ query: strippedName, type, originalName, signal })
+              items = await ch.search({ query: strippedName, type, originalName, signal: chSignal })
             }
 
             // Si todavía no hay resultados y tenemos el título original,
             // reintentar con el título original (ej: "Cadena perpetua" -> "The Shawshank Redemption")
             if ((!items || items.length === 0) && originalName && originalName !== name) {
               console.log(`[Plurtasko] Channel ${ch.id}: no results for "${name}", retrying with original "${originalName}"`)
-              items = await ch.search({ query: originalName, type, originalName: name, signal })
+              items = await ch.search({ query: originalName, type, originalName: name, signal: chSignal })
             }
 
             // Si todavía no hay resultados y tenemos el título en inglés,
@@ -1193,7 +1204,7 @@ export const plurtaskoFactory = (config) => {
             // Muchos providers de dorama/anime indexan por el título en inglés.
             if ((!items || items.length === 0) && englishName && englishName !== name && englishName !== originalName) {
               console.log(`[Plurtasko] Channel ${ch.id}: no results for "${name}", retrying with english "${englishName}"`)
-              items = await ch.search({ query: englishName, type, originalName: name, signal })
+              items = await ch.search({ query: englishName, type, originalName: name, signal: chSignal })
             }
 
             if (!items || items.length === 0) return
@@ -1365,7 +1376,7 @@ export const plurtaskoFactory = (config) => {
               // correcto justo en los episodios nuevos de anime en emisión.
               const seasonPaged = isEpisodicType(type) && Number(season) > 1 &&
                 (titleSeasonMarker(match.name) != null || titleSeasonMarker(match.title) != null)
-              const checked = seasonPaged ? [] : await Promise.all(pool.map(async it => ({ it, y: await pageYearOf(it.url) })))
+              const checked = seasonPaged ? [] : await Promise.all(pool.map(async it => ({ it, y: await pageYearOf(it.url, chSignal) })))
               const verified = checked.filter(c => c.y != null && Math.abs(c.y - wantedYear) <= 1)
               if (verified.length) {
                 if (verified[0].it !== match) {
@@ -1434,7 +1445,7 @@ export const plurtaskoFactory = (config) => {
                   }
 
                   if (ep) {
-                    rawStreams = await ch.getStreams({ type, id: ep.id, signal, name })
+                    rawStreams = await ch.getStreams({ type, id: ep.id, signal: chSignal, name })
                     console.log(`[Plurtasko] Channel ${ch.id}: ${rawStreams?.length || 0} streams for "${name}" S${season}E${episode}`)
                   } else {
                     console.log(`[Plurtasko] Channel ${ch.id}: episode S${season}E${episode} not found (${episodes.length} episodes available), trying direct URL`)
@@ -1453,7 +1464,7 @@ export const plurtaskoFactory = (config) => {
             // página devuelve 0, usar el primer episodio disponible para exponer
             // fuentes desde todas las webs (no solo AnimeFlvOne).
             if (!rawStreams) {
-              rawStreams = await ch.getStreams({ type, id: match.id, season, episode, signal, name })
+              rawStreams = await ch.getStreams({ type, id: match.id, season, episode, signal: chSignal, name })
             }
             if ((!rawStreams || rawStreams.length === 0) &&
                 (isEpisodicType(type) || type === CONTENT_TYPES.MOVIE) &&
@@ -1465,7 +1476,7 @@ export const plurtaskoFactory = (config) => {
                 // getMeta loads the series/anime HTML and lets each channel
                 // parse its own episode format. For movies, many anime sites
                 // store the player on the episode page, not the anime page.
-                const meta = ch.getMeta ? await ch.getMeta({ id: match.id, type, signal }) : null
+                const meta = ch.getMeta ? await ch.getMeta({ id: match.id, type, signal: chSignal }) : null
                 const episodes = meta?.episodes || []
                 // Si se especificó season/episode, buscar el episodio correcto
                 // (con mapeo absoluto para anime). Si no, usar el primero.
@@ -1495,7 +1506,7 @@ export const plurtaskoFactory = (config) => {
                   if (ep) targetEpisode = ep
                 }
                 if (targetEpisode?.id) {
-                  rawStreams = await ch.getStreams({ type, id: targetEpisode.id, signal, name })
+                  rawStreams = await ch.getStreams({ type, id: targetEpisode.id, signal: chSignal, name })
                   console.log(`[Plurtasko] Channel ${ch.id}: ${rawStreams?.length || 0} streams from episode ${targetEpisode.episode}`)
                 }
               } catch (e) {
@@ -1533,7 +1544,7 @@ export const plurtaskoFactory = (config) => {
                   for (const variant of variants) {
                     try {
                       let vStreams = null
-                      const vMeta = ch.getMeta ? await ch.getMeta({ id: variant.id, type, signal }) : null
+                      const vMeta = ch.getMeta ? await ch.getMeta({ id: variant.id, type, signal: chSignal }) : null
                       const vEps = vMeta?.episodes || []
                       let vEp = null
                       if (vEps.length) {
@@ -1549,9 +1560,9 @@ export const plurtaskoFactory = (config) => {
                         if (!vEp) vEp = vEps[0]
                       }
                       if (vEp?.id) {
-                        vStreams = await ch.getStreams({ type, id: vEp.id, signal, name })
+                        vStreams = await ch.getStreams({ type, id: vEp.id, signal: chSignal, name })
                       } else {
-                        vStreams = await ch.getStreams({ type, id: variant.id, season, episode, signal, name })
+                        vStreams = await ch.getStreams({ type, id: variant.id, season, episode, signal: chSignal, name })
                       }
                       if (vStreams?.length) {
                         const vLang = langVariantOf(variant.name)
@@ -1585,7 +1596,7 @@ export const plurtaskoFactory = (config) => {
               allStreams = dedupeTorrentStreams(allStreams)
               onBatch(allStreams)
             } : null
-            const resolved = await resolveStreams(rawStreams, channelOnBatch, { season, episode, defaultLang: ch.defaultLang })
+            const resolved = await resolveStreams(rawStreams, channelOnBatch, { season, episode, defaultLang: ch.defaultLang, signal: chSignal })
             if (resolved && resolved.length > 0) {
               allStreams = allStreams.filter(s => s._channelId !== ch.id)
               allStreams = allStreams.concat(resolved.map(tagStream))
@@ -1605,11 +1616,22 @@ export const plurtaskoFactory = (config) => {
         const CHANNEL_STREAMS_TIMEOUT_MS = 10000
         const channelPromises = candidates.map(ch => {
           let finished = false
+          // AbortController por canal: el timeout no solo deja de esperar —
+          // cancela de verdad búsquedas/fetchs/resolves del canal descartado.
+          const ctrl = new AbortController()
+          const onOuterAbort = () => ctrl.abort()
+          if (signal?.aborted) ctrl.abort()
+          else signal?.addEventListener('abort', onOuterAbort, { once: true })
           return Promise.race([
-            runStreamChannel(ch).finally(() => { finished = true }),
+            runStreamChannel(ch, ctrl.signal)
+              .finally(() => {
+                finished = true
+                signal?.removeEventListener('abort', onOuterAbort)
+              }),
             new Promise(res => setTimeout(() => {
               if (!finished) {
                 console.warn(`[Plurtasko] Channel ${ch.id} timeout (${CHANNEL_STREAMS_TIMEOUT_MS}ms) — canal descartado`)
+                ctrl.abort()
               }
               res()
             }, CHANNEL_STREAMS_TIMEOUT_MS))
@@ -1625,7 +1647,7 @@ export const plurtaskoFactory = (config) => {
           try {
             if (imdbId === null) imdbId = await imdbIdPromise
             if (!imdbId) return
-            const rawStreams = await torrentio.getStreamsByImdb({ imdbId, type, season, episode })
+            const rawStreams = await torrentio.getStreamsByImdb({ imdbId, type, season, episode, signal })
             if (!rawStreams.length) return
             const tagTio = (s) => ({ ...s, _channelId: 'torrentio' })
             const tioOnBatch = onBatch ? (batch) => {
@@ -1634,7 +1656,7 @@ export const plurtaskoFactory = (config) => {
               allStreams = dedupeTorrentStreams(allStreams)
               onBatch(allStreams)
             } : null
-            const resolved = await resolveStreams(rawStreams, tioOnBatch, { season, episode, defaultLang: 'Esp' })
+            const resolved = await resolveStreams(rawStreams, tioOnBatch, { season, episode, defaultLang: 'Esp', signal })
             if (resolved && resolved.length > 0) {
               allStreams = allStreams.filter(s => s._channelId !== 'torrentio')
               allStreams = allStreams.concat(resolved.map(tagTio))
@@ -1682,13 +1704,14 @@ export const plurtaskoFactory = (config) => {
           // Buscar solo en canales de anime
           channelFilter = ch => ch.types.includes(CONTENT_TYPES.ANIME)
         } else if (isDorama) {
-          // Dorama: buscar en series (no anime)
+          // Dorama: buscar en series de canales no anime-céntricos
           channelFilter = ch =>
-            ch.types.includes(CONTENT_TYPES.SERIES) && !ch.types.includes(CONTENT_TYPES.ANIME)
+            ch.types.includes(CONTENT_TYPES.SERIES) && !isAnimeCentric(ch)
         } else if (type) {
-          // Tipo específico: excluir canales que soportan anime
+          // Tipo específico: excluir solo canales anime-céntricos — un canal
+          // mixto (movies+series+anime como lamovie) sí busca películas.
           channelFilter = ch =>
-            ch.types.includes(type) && !ch.types.includes(CONTENT_TYPES.ANIME)
+            ch.types.includes(type) && !isAnimeCentric(ch)
         } else {
           // Sin tipo ni géneros (búsqueda manual): incluir TODOS los canales.
           // Así al buscar "bleach" aparecen jkanime, animeav1, etc.

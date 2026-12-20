@@ -5,18 +5,31 @@ import { fetchGzJson, fetchJson, fetchText } from './http.js'
 import { saveCache } from './cache.js'
 import { logWarn } from '../../../utils/logger.js'
 
-export async function getChannels(cache) {
+export async function getChannels(cache, signal) {
   if (cache.channels && Date.now() - (cache.channelsTs || cache.ts || 0) < 60 * 60 * 1000) return cache
-  const data = await fetchJson(CHANNELS_URL)
-  cache.streamTypes = data.streamstype || {}
-  cache.channels = data.canales || []
-  cache.channelsTs = Date.now()
-  cache.ts = Date.now()
-  saveCache(cache)
-  return cache
+  // Guard in-flight como el del EPG: catálogo + meta concurrentes no
+  // duplican la descarga del JSON de canales.
+  if (cache._channelsPromise) return cache._channelsPromise
+  cache._channelsPromise = (async () => {
+    try {
+      const data = await fetchJson(CHANNELS_URL, {}, signal)
+      cache.streamTypes = data.streamstype || {}
+      cache.channels = data.canales || []
+      cache.channelsTs = Date.now()
+      cache.ts = Date.now()
+      saveCache(cache)
+    } catch (e) {
+      logWarn('TDT Spain channels fetch failed', String(e?.message || e))
+      // Stale beats empty: con canales viejos servir esos en vez de tumbar
+      // el catálogo entero; sin nada, propagar el fallo.
+      if (!cache.channels?.length) throw e
+    }
+    return cache
+  })().finally(() => { cache._channelsPromise = null })
+  return cache._channelsPromise
 }
 
-export function getEpg(cache) {
+export function getEpg(cache, signal) {
   // Solo epgTs cuenta para la frescura del EPG; cache.ts cambia al guardar
   // channels/u7d y marcaría un EPG viejo como fresco.
   if (cache.epg && Object.keys(cache.epg).length > 0 && Date.now() - (cache.epgTs || 0) < 60 * 60 * 1000) {
@@ -24,14 +37,14 @@ export function getEpg(cache) {
   }
   // Guard in-flight: si ya hay un fetch EPG en curso, reutilizarlo.
   if (!cache._epgPromise) {
-    cache._epgPromise = fetchEpg(cache).finally(() => { cache._epgPromise = null })
+    cache._epgPromise = fetchEpg(cache, signal).finally(() => { cache._epgPromise = null })
   }
   return cache._epgPromise
 }
 
-async function fetchEpg(cache) {
+async function fetchEpg(cache, signal) {
   try {
-    const data = await fetchGzJson(EPG_URL)
+    const data = await fetchGzJson(EPG_URL, signal)
     const m = {}
     if (Array.isArray(data)) {
       for (const ch of data) {
@@ -65,19 +78,19 @@ async function fetchEpg(cache) {
 // necesitan el EPG ya disponible para mostrar el programa actual; cargarlo en
 // background dejaba nowPlaying vacío y no había una segunda normalización.
 // getEpg tiene guard in-flight: no duplica fetches si ya hay uno en curso.
-export async function getChannelsAndEpg(cache) {
-  if (!(cache.channels && Date.now() - (cache.channelsTs || cache.ts || 0) < 60 * 60 * 1000)) await getChannels(cache)
-  await getEpg(cache)
+export async function getChannelsAndEpg(cache, signal) {
+  if (!(cache.channels && Date.now() - (cache.channelsTs || cache.ts || 0) < 60 * 60 * 1000)) await getChannels(cache, signal)
+  await getEpg(cache, signal)
   return cache
 }
 
 // Emisoras de radio: catálogo aparte (radio/canalesv1.json) + EPG propio
 // (epg/Radio.json.gz) que se fusiona en cache.epg — los epgid `*.Radio` no
 // colisionan con los de TV, así que currentEvent/nextPlaying funcionan igual.
-export async function getRadioChannels(cache) {
+export async function getRadioChannels(cache, signal) {
   if (cache.radioChannels && Date.now() - (cache.radioChannelsTs || 0) < 60 * 60 * 1000) return cache
   try {
-    const data = await fetchJson(RADIO_CHANNELS_URL)
+    const data = await fetchJson(RADIO_CHANNELS_URL, {}, signal)
     cache.radioChannels = data.canales || []
   } catch (e) {
     logWarn('TDT Spain radio channels fetch failed', String(e?.message || e))
@@ -88,10 +101,10 @@ export async function getRadioChannels(cache) {
   return cache
 }
 
-export async function getRadioEpg(cache) {
+export async function getRadioEpg(cache, signal) {
   if (cache._radioEpgLoaded || (cache.epgRadioTs && Date.now() - cache.epgRadioTs < 60 * 60 * 1000)) return cache
   try {
-    const data = await fetchGzJson(RADIO_EPG_URL)
+    const data = await fetchGzJson(RADIO_EPG_URL, signal)
     cache.epg = cache.epg || {}
     if (Array.isArray(data)) {
       for (const ch of data) {
@@ -119,13 +132,13 @@ export async function getRadioEpg(cache) {
   return cache
 }
 
-export async function getU7d(cache) {
+export async function getU7d(cache, signal) {
   // u7dTs propio: cache.ts cambia en cada saveCache() (incluidos los de
   // EPG/canales), así que usando ts el catálogo U7D quedaba "fresco" para
   // siempre en sesiones largas y nunca se refrescaba.
   if (cache.u7d && Date.now() - (cache.u7dTs || 0) < 60 * 60 * 1000) return cache
   try {
-    cache.u7d = await fetchJson(U7D_URL)
+    cache.u7d = await fetchJson(U7D_URL, {}, signal)
     cache.u7dTs = Date.now()
     saveCache(cache)
   } catch (e) {
@@ -135,7 +148,7 @@ export async function getU7d(cache) {
   return cache
 }
 
-export async function getRtveHls(cache) {
+export async function getRtveHls(cache, signal) {
   // Igual que u7d: rtveHlsTs propio en vez del ts global de último guardado.
   if (cache.rtveHls && Date.now() - (cache.rtveHlsTs || 0) < 60 * 60 * 1000) {
     // La playlist viene del proxy local y sus URLs internas llegan
@@ -155,7 +168,7 @@ export async function getRtveHls(cache) {
   }
 
   try {
-    const body = await fetchText(TDTCHANNELS_M3U, { Referer: 'https://www.tdtchannels.com/' })
+    const body = await fetchText(TDTCHANNELS_M3U, { Referer: 'https://www.tdtchannels.com/' }, signal)
     let curId = null, curName = null
     for (const line of body.split('\n')) {
       const trimmed = line.trim()

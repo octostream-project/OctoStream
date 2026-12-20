@@ -57,8 +57,11 @@ function itemFromGql(match, kind) {
   const img = match.poster_path || match.poster || match.backdrop_path || match.backdrop
   const poster = img && img.startsWith('/') ? `${TMDB_IMG}${img}` : img || null
   const langs = (match.languages || []).map(langName).join('/')
+  // 'd' dorama / 's' serie — antes ambas eran 's' y getMeta devolvía
+  // type DORAMA hasta para el catálogo de series.
+  const k = isMovie ? 'm' : (match.isTVShow === false ? 'd' : 's')
   return {
-    id: `doramasflix:${isMovie ? 'm' : 's'}:${match._id}:${match.slug || ''}`,
+    id: `doramasflix:${k}:${match._id}:${match.slug || ''}`,
     type: isMovie ? CONTENT_TYPES.MOVIE : (match.isTVShow === false ? CONTENT_TYPES.DORAMA : CONTENT_TYPES.SERIES),
     name: langs ? `${title} (${langs})` : title,
     title,
@@ -100,7 +103,7 @@ export const doramasflix = {
       : `query PaginationDorama($limit: Int, $filter: FilterDoramasInput, $page: Int) { paginationDorama(limit: $limit, filter: $filter, page: $page) { pageInfo { hasNextPage } items { ${items} } } }`
     const data = await gql(query, variables, signal)
     const list = data?.data?.[field]?.items || []
-    return list.map(it => itemFromGql(it, isMovie ? 'movie' : 'tvshow')).filter(Boolean).slice(0, top)
+    return list.map(it => itemFromGql(it, isMovie ? 'movie' : 'tvshow')).filter(Boolean).slice(skip % PER_PAGE, skip % PER_PAGE + top)
   },
 
   async search({ query: q, type, signal }) {
@@ -175,7 +178,7 @@ export const doramasflix = {
     }
     episodes.sort((a, b) => a.season - b.season || a.episode - b.episode)
     return {
-      id, type: CONTENT_TYPES.DORAMA, name: title, title,
+      id, type: kind === 's' ? CONTENT_TYPES.SERIES : CONTENT_TYPES.DORAMA, name: title, title,
       poster, backdrop: backdrop || poster, description, episodes,
       url: `${HOST}tvshows/${slug}/`, pluginId: 'plurtasko',
     }
@@ -183,7 +186,7 @@ export const doramasflix = {
 
   async getStreams({ id, signal }) {
     const [, kind, objId] = id.split(':')
-    const isEp = kind === 'e' || kind === 's'
+    const isEp = kind === 'e' || kind === 's' || kind === 'd'
     const query = isEp
       ? `query EpisodeLinksOnline($episode_id: ID!) { getEpisodeLinks(id: $episode_id, app: "${APP_ID}") { links_online { lang link server is_recommended embed } } }`
       : `query MovieLinks($movie_id: ID!) { getMovieLinks(id: $movie_id, app: "${APP_ID}") { links_online { lang link server is_recommended embed } } }`

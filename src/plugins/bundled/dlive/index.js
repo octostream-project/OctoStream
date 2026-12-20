@@ -58,12 +58,19 @@ function withHardTimeout(promise, ms, signal) {
   return Promise.race([
     promise,
     new Promise((_, reject) => {
-      const fail = (err) => { clearTimeout(t); reject(err) }
-      const t = setTimeout(() => reject(new Error(`hard timeout ${ms}ms`)), ms)
-      const cleanup = () => clearTimeout(t)
+      let t, onAbort
+      const cleanup = () => {
+        clearTimeout(t)
+        if (onAbort) signal?.removeEventListener('abort', onAbort)
+      }
+      const fail = (err) => { cleanup(); reject(err) }
+      t = setTimeout(() => reject(new Error(`hard timeout ${ms}ms`)), ms)
       promise.then(cleanup, cleanup)
       if (signal?.aborted) fail(signal.reason || new Error('aborted'))
-      else signal?.addEventListener('abort', () => fail(signal.reason || new Error('aborted')), { once: true })
+      else {
+        onAbort = () => fail(signal.reason || new Error('aborted'))
+        signal?.addEventListener('abort', onAbort, { once: true })
+      }
     }),
   ])
 }

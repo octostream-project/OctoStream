@@ -35,7 +35,7 @@ export const bloghorror = {
     const url = `${HOST}${cat.path}${page > 1 ? `/page/${page}` : ''}`
     const html = await fetchHtml(url)
     if (!html) return []
-    return parseArticleCards(html).slice(0, top)
+    return parseArticleCards(html).slice(skip % 15, skip % 15 + top)
   },
 
   async getMeta({ id }) {

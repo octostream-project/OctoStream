@@ -100,7 +100,7 @@ export const allpeliculas = {
 
   async getMeta({ id, signal }) {
     const numId = String(id).replace(/^allpeliculas:/, '').split(':')[0]
-    if (!/^\d+$/.test(numId)) return null
+    if (!/^[\w-]+$/.test(numId)) return null
     const meta = {
       id,
       type: CONTENT_TYPES.SERIES,
@@ -110,6 +110,7 @@ export const allpeliculas = {
     const seasons = Array.isArray(data?.seasons) ? data.seasons : []
     if (!seasons.length && !Array.isArray(data?.posts)) {
       meta.type = CONTENT_TYPES.MOVIE
+      meta.episodes = []
       return meta
     }
     const episodes = []
@@ -145,7 +146,7 @@ export const allpeliculas = {
 
   async getStreams({ id, signal }) {
     const numId = String(id).replace(/^allpeliculas:/, '').split('#')[0]
-    if (!/^\d+$/.test(numId)) return []
+    if (!/^[\w-]+$/.test(numId)) return []
     const data = await apiGet(`/player?postId=${numId}&demo=0`, signal)
     const embeds = Array.isArray(data?.embeds) ? data.embeds : []
     const streams = []

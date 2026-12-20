@@ -71,7 +71,10 @@ export const cinecalidad = {
     const path = page > 1 ? `${base}/page/${page}/` : `${base}/`
     const html = await fetchHtml(`${HOST}${path}`, signal)
     if (!html) return []
-    return parseItems(html).slice(skip % 20, skip % 20 + top)
+    // La home mezcla películas y series — filtrar por el tipo pedido o el
+    // catálogo de películas deja entrar tarjetas /ver-serie/.
+    const type = catId === 'cinecalidad-series' ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE
+    return parseItems(html).filter(i => i.type === type).slice(skip % 20, skip % 20 + top)
   },
 
   async search({ query, type, signal }) {

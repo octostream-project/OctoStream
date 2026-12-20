@@ -40,11 +40,11 @@ export const tdtSpainFactory = (config) => {
     isBundled: true,
     originalManifest: config.manifest,
 
-    async getCatalog({ id, skip = 0, top = 100 }) {
+    async getCatalog({ id, skip = 0, top = 100, signal }) {
       try {
         let cache = getSharedCache()
         // Carga channels + EPG en paralelo (antes era secuencial → 2x lento)
-        cache = await getChannelsAndEpg(cache)
+        cache = await getChannelsAndEpg(cache, signal)
         const channels = cache.channels || []
         const visible = channels.filter(ch => !isHidden(ch))
 
@@ -81,8 +81,8 @@ export const tdtSpainFactory = (config) => {
         }
 
         if (id === 'tdtspain-radio') {
-          cache = await getRadioChannels(cache)
-          cache = await getRadioEpg(cache)
+          cache = await getRadioChannels(cache, signal)
+          cache = await getRadioEpg(cache, signal)
           return (cache.radioChannels || [])
             .filter(ch => !isHidden(ch))
             .slice(skip, skip + top)
@@ -90,7 +90,7 @@ export const tdtSpainFactory = (config) => {
         }
 
         if (id === 'u7d-tdtspain') {
-          cache = await getU7d(cache)
+          cache = await getU7d(cache, signal)
           const u7d = cache.u7d || {}
           const u7dConf = u7d.U7dConf || {}
           const items = []
@@ -118,7 +118,7 @@ export const tdtSpainFactory = (config) => {
         }
 
         if (id.startsWith('u7d-programs-')) {
-          return getU7dPrograms(id, cache, skip, top)
+          return getU7dPrograms(id, cache, skip, top, signal)
         }
 
         const resolvable = visible.filter(ch => RESOLVABLE_TYPES.has(String(ch.streamtype || '')))
@@ -129,7 +129,7 @@ export const tdtSpainFactory = (config) => {
       }
     },
 
-    async getMeta({ id }) {
+    async getMeta({ id, signal }) {
       try {
         if (id.startsWith('u7d-')) {
           // Parse the ID: u7d-{chKey}-{startTs}-{guid?}
@@ -144,7 +144,7 @@ export const tdtSpainFactory = (config) => {
           let poster = ''
           let channelName = ''
           try {
-            const programs = await getU7dPrograms(`u7d-programs-${chKey}`, getSharedCache(), 0, 200)
+            const programs = await getU7dPrograms(`u7d-programs-${chKey}`, getSharedCache(), 0, 200, signal)
             const found = programs.find(p => p.id === id || (p.startTimestamp && Math.abs(p.startTimestamp - startTs) < 1))
             if (found) {
               programName = found.name || found.title || ''
@@ -169,12 +169,12 @@ export const tdtSpainFactory = (config) => {
         }
 
         let cache = getSharedCache()
-        cache = await getChannels(cache)
-        cache = await getEpg(cache)
+        cache = await getChannels(cache, signal)
+        cache = await getEpg(cache, signal)
 
         const chId = id.replace(/^tdtspain-/, '')
         const ch = cache.channels?.find(c => String(c.id) === chId)
-          || (await getRadioChannels(cache), cache.radioChannels?.find(c => String(c.id) === chId))
+          || (await getRadioChannels(cache, signal), cache.radioChannels?.find(c => String(c.id) === chId))
         if (!ch) return null
         return normalizeChannel(ch, cache.epg)
       } catch (e) {
@@ -183,15 +183,15 @@ export const tdtSpainFactory = (config) => {
       }
     },
 
-    async getStreams({ id }) {
+    async getStreams({ id, signal }) {
       try {
         tlog('[TDT Spain] getStreams called for', id)
         let cache = getSharedCache()
-        cache = await getChannels(cache)
+        cache = await getChannels(cache, signal)
 
         if (id.startsWith('u7d-')) {
           tlog('[TDT Spain] Resolving U7D stream for', id)
-          const stream = await resolveU7dStream(id, cache)
+          const stream = await resolveU7dStream(id, cache, signal)
           tlog('[TDT Spain] U7D stream result:', stream ? stream.url.substring(0, 80) : 'NULL')
           if (stream) {
             return [{ name: stream.name || 'U7D', url: stream.url, streamType: stream.streamType || 'hls', quality: stream.quality || 'VOD', lang: 'Esp', headers: stream.headers, drm: stream.drm }]
@@ -201,9 +201,9 @@ export const tdtSpainFactory = (config) => {
 
         const chId = id.replace(/^tdtspain-/, '')
         const ch = cache.channels?.find(c => String(c.id) === chId)
-          || (await getRadioChannels(cache), cache.radioChannels?.find(c => String(c.id) === chId))
+          || (await getRadioChannels(cache, signal), cache.radioChannels?.find(c => String(c.id) === chId))
         if (!ch) return []
-        const stream = await resolveLiveStream(ch, cache)
+        const stream = await resolveLiveStream(ch, cache, signal)
         if (!stream) return []
         return [{
           name: ch.name || 'TDT Spain',
@@ -221,13 +221,13 @@ export const tdtSpainFactory = (config) => {
       }
     },
 
-    async search({ query }) {
+    async search({ query, signal }) {
       try {
         let cache = getSharedCache()
-        cache = await getChannels(cache)
-        cache = await getEpg(cache)
+        cache = await getChannels(cache, signal)
+        cache = await getEpg(cache, signal)
         const q = (query || '').toLowerCase()
-        cache = await getRadioChannels(cache)
+        cache = await getRadioChannels(cache, signal)
         const channels = cache.channels || []
         const channelResults = [...channels, ...(cache.radioChannels || [])]
           .filter(ch => {
@@ -251,11 +251,11 @@ export const tdtSpainFactory = (config) => {
       }
     },
 
-    async getEpg({ date, channelId } = {}) {
+    async getEpg({ date, channelId, signal } = {}) {
       try {
         let cache = getSharedCache()
-        cache = await getChannels(cache)
-        cache = await getEpg(cache)
+        cache = await getChannels(cache, signal)
+        cache = await getEpg(cache, signal)
         const epg = cache.epg || {}
         const channels = cache.channels || []
         const targetDate = date ? new Date(date) : new Date()
@@ -265,8 +265,8 @@ export const tdtSpainFactory = (config) => {
           searchChannels = channels.filter(ch => String(ch.id) === channelId || String(ch.epgid) === channelId)
           // Canal de radio: cargar su catálogo + EPG bajo demanda.
           if (searchChannels.length === 0) {
-            cache = await getRadioChannels(cache)
-            cache = await getRadioEpg(cache)
+            cache = await getRadioChannels(cache, signal)
+            cache = await getRadioEpg(cache, signal)
             searchChannels = (cache.radioChannels || [])
               .filter(ch => String(ch.id) === channelId || String(ch.epgid) === channelId)
           }
@@ -309,9 +309,9 @@ export const tdtSpainFactory = (config) => {
 }
 
 // U7D programs catalog (kept here because it's tightly coupled to catalog flow).
-async function getU7dPrograms(id, cache, skip, top) {
+async function getU7dPrograms(id, cache, skip, top, signal) {
   const chKey = id.replace('u7d-programs-', '')
-  cache = await getU7d(cache)
+  cache = await getU7d(cache, signal)
   const u7d = cache.u7d || {}
   const u7dConf = u7d.U7dConf || {}
   const chData = u7dConf[chKey]
@@ -338,7 +338,7 @@ async function getU7dPrograms(id, cache, skip, top) {
           const start = end - ONE_DAY
           // byListingTime requiere formato ISO 8601 (no epoch)
           const dayUrl = `https://services-ott-prod-fe.mediaset.net/esp/feed/v3.0/allListingFeedEpg?byCallSign=${callSign}&byListingTime=${new Date(start).toISOString()}~${new Date(end).toISOString()}`
-          dayFetches.push(fetchJson(dayUrl).catch(() => null))
+          dayFetches.push(fetchJson(dayUrl, {}, signal).catch(() => null))
         }
         const dayResults = await Promise.all(dayFetches)
         for (const mediasetData of dayResults) {
@@ -381,7 +381,7 @@ async function getU7dPrograms(id, cache, skip, top) {
         }
       }
     } else {
-      const progData = await fetchJson(u7dUrl)
+      const progData = await fetchJson(u7dUrl, {}, signal)
       if (isAtresplayer) {
         const progs = progData.itemRows || progData.items || []
         for (const prog of progs) {

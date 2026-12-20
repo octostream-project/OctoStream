@@ -1329,7 +1329,75 @@ alfaresolver*.py estan ofuscados en base64, usar los .py individuales).
   progresivos por `setExternalCues`). `src/utils/duckAi.js` implementa el
   challenge VQD (eval del JS anti-bot en el DOM real), dictation y chat con
   reintento ante 418/429. En directo no se ofrece.
-﻿
+
+- Auditoría plugin-a-plugin dic/2026 (7 agentes, ~40 fixes aplicados):
+  - **Crashes reales**: `serieskao`/`entrepeliculasyseries` usaban `m` en
+    vez de `m[1]` (match array → URL `[object Array]`); `voe` en resolver.js
+    trataba `reAll()` (arrays) como string (mataba la ruta principal VOE);
+    `offside` `prev.sources.push` con sources undefined; `openSubtitles`
+    `data.subtitles` sin `?.` cuando el addon devuelve null.
+  - **Paginación intra-página** (mismo bug en ~12 canales + dooplay +
+    tmdb): fetch remoto por página pero `slice(0,top)` perdía `skip % 20`
+    → "cargar más" repetía página. Fix universal: `slice(skip % N, skip % N + top)`.
+  - **Signal plumbing**: `runStreamChannel(ch, chSignal)` con abort real
+    por canal; `resolveEmbed69All(url, signal, depth=0)` con tope de
+    recursión; `pageYearOf(url, signal)`; `resolveStreams` lleva
+    `context.signal`; tdtSpain entero (http/data/index/resolve) acepta
+    signal. `_getEpisodes` tiene firmas MIXTAS por canal `(url, html)` vs
+    `(url, signal)` — NO pasar signal como 2º arg.
+  - **resolver.js**: VOE usaba `reAll()` (arrays) como string — mataba la
+    ruta principal; `resolveEmbed69All` con tope de recursión; vidmoly no
+    devuelve su propio embed como resultado; filemoon respeta `version`
+    de key_parts y manda Origin; streamtape/mixdrop/dataLink hardening.
+  - **manager.js**: streamCache key `${type}:${id}:S${season}E${episode}`
+    explícita (season=0/episodio suelto colisionaban); hits devuelven
+    `.slice()` (el caller no puede mutar la cache); baseUrl Stremio =
+    directorio del manifest via `new URL('.', manifestUrl)` — el
+    `replace(/\/manifest\.json$/)` anterior solo servía para ese path.
+  - **externalAdapter**: paginación Stremio `skip=N` antes de `.json`
+    (getCatalog nunca la enviaba); magnets infoHash → `streamType:'torrent'`
+    (iba 'embed' y el resolver los descartaba); manifest anime/dorama ya
+    validan (contentTypeSchema los incluía como 'other' → rechazo).
+  - **tdtSpain**: getChannels con guard in-flight (`_channelsPromise`) y
+    stale-beats-empty (fallo de fetch con canales viejos sirve la cache,
+    no tumbaba el catálogo).
+  - **fctv**: MMYYYY del matchPageUrl con `Intl.DateTimeFormat` en
+    Europe/Madrid — usaba la zona del dispositivo y en frontera de mes un
+    usuario fuera de CET generaba 404.
+  - **kitsu**: tope 2000 episodios placeholder (meta.count disparatado
+    inflaba `Array.from`); **dlive**: `withHardTimeout` quitaba el listener
+    abort solo en fallo (leak por sonda ×6 candidatos); **streamingCatalogs**:
+    el caché del manifest ahora expira con CACHE_TTL; **trakt**: id
+    `user-list-{user}/{slug}` literal (el round-trip `/`↔`-` rompía refs
+    con guiones — el test viejo assertaba el bug); **utils**: `withTimeout`
+    limpia su setTimeout al resolverse la promesa.
+  - **index.js**: expansión embed69 vacía conserva el stream embed
+    original (antes se perdía); filtro dorama unificado al de anime
+    (solo excluye canales types ⊆ {ANIME,DORAMA}); poseidonhd2 usa TMDB
+    del wrapper; cacheKey de streams incluye el ajuste torrent.
+  - **http.js**: `EMBED_HOSTER_RE` con todos los hosters del resolver
+    (antes caían por WARP→captcha innecesario); el abort del caller ya
+    no dispara `retryViaWarp` (cancelación legítima no es fallo de red).
+  - **scraper.js**: `findMultipleMatches` avanza `lastIndex` aunque el
+    match sea vacío (loop infinito con `.*?`); `decodeEntities` single-
+    pass (el doble-decode rompía `&amp;amp;`); `makeTorrentStream`
+    tolera infoHash inválido (URIError en btih); `normalizeLang('en')`
+    → 'VO' en vez de desconocido.
+  - **Canales** (muestra): pelisgratishd itera TODOS los iframes + año
+    anclado al h1; repelis28/sololatino/poseidonhd2/flizzmovies con
+    streamType real (iban 'embed' hardcodeado); pelispanda/doramasflix
+    con `kind` del id derivado del tipo resuelto; srnovelas prefija
+    `https://` en los mirrors `mycdn.moe→uqload` (caían por el guard de
+    esquema); cuevanavip poster sin esquema + ep ids absolutos; megadede
+    ep ids con URL absoluta (la relativa fetcheaba mal); doramasyt
+    registra `doramasyt-movies` (era código muerto); kissasian `type`
+    ya no hardcodea DORAMA en parseSeriesCards; animeflvone capturaba
+    `title=".*?"` no-capturante; documaniatv pasaba `{headers:UA_HEADERS}`
+    doble-envuelto a `httpGetText(url, headers, signal)`; jkanime y
+    demás con paginación remota usan `skip % 20`.
+  - Tests: 399/400 verdes (`exoPlayer.test.js > playStream` falla desde
+    `4c7bd90`, preexistente — no de la auditoría).
+
 ## Releases de GitHub
 
 - A petición del usuario (dic/2026) se borraron TODAS las releases anteriores a

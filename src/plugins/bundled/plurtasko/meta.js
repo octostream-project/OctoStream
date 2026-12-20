@@ -38,7 +38,8 @@ export function detectLangFromText(text) {
 export function normalizeLang(lang) {
   if (!lang) return ''
   const l = lang.toLowerCase().trim()
-  if (/vose|subtitulado|espsub|^subs?$|^subt|^en$|eng|english|\bv\.?o\.?s\.?e\b/.test(l)) return 'VOSE'
+  if (/^en$|^eng$|^english$|^ingles$|^ingl[eé]s$/.test(l)) return 'Eng'
+  if (/vose|subtitulado|espsub|^subs?$|^subt|\bv\.?o\.?s\.?e\b/.test(l)) return 'VOSE'
   if (/^dual$|^multi/.test(l)) return 'Dual'
   if (/esp|cast|spain|español|espanol|castellano|^es$/.test(l)) return 'Esp'
   if (/^lat$|latino|latam|sp-lat|^la$/.test(l)) return 'Lat'
@@ -80,9 +81,14 @@ export function extractQualityFromText(text) {
 // Minimal HTML entity decoding for <title> texts.
 // Entidades HTML en títulos de página (no se comparte con http.js: esa
 // versión se mockea entera en los tests del resolver).
+// &amp; se decodifica AL FINAL — si se hace primero, "&amp;ntilde;" pasa por
+// "&ntilde;"→"ñ" y corrompe texto intencionadamente escapado (double-decode).
 function decodeEntities(s) {
-  return s.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&#(\d+);/g, (_, n) => String.fromCharCode(+n))
+  return s.replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'")
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, n) => String.fromCharCode(parseInt(n, 16)))
+    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(+n))
+    .replace(/&amp;/g, '&')
 }
 
 // Extract { title, lang, quality } from an embed page's HTML. Provider pages

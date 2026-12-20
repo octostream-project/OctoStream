@@ -102,7 +102,7 @@ export const doramasmp4 = {
     // la sidebar "Más populares"; sin el bloque, toda la página.
     const bloque = findSingleMatch(html, '>(?:Modo Texto|Resultados)[^<]*<([\\s\\S]*?)>M[aá]s populares<') || html
     const items = this._parseCards(bloque, null)
-    return items.slice(page > 1 ? 0 : skip % 24, (page > 1 ? 0 : skip % 24) + top)
+    return items.slice(skip % 24, skip % 24 + top)
   },
 
   async search({ query, type, signal }) {

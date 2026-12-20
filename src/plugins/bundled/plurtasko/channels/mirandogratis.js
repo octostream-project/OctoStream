@@ -91,12 +91,12 @@ export const mirandogratis = {
     const html = await fetchHtml(url, signal)
     if (!html) return []
     const compact = html.replace(/[\n\r\t]|\s{2}|&nbsp;/g, '')
-    const lang = /<strong>Audio<\/strong>:\s*Español Latino/i.test(html) ? 'LAT'
-      : /<strong>Audio<\/strong>:\s*Castellano/i.test(html) ? 'ESP'
-      : /<strong>Audio<\/strong>:\s*Subtitulado/i.test(html) ? 'VOSE' : ''
+    const lang = /<strong>Audio<\/strong>[\s:<>\w/]{0,40}Español Latino/i.test(html) ? 'LAT'
+      : /<strong>Audio<\/strong>[\s:<>\w/]{0,40}Castellano/i.test(html) ? 'ESP'
+      : /<strong>Audio<\/strong>[\s:<>\w/]{0,40}Subtitulado/i.test(html) ? 'VOSE' : ''
     const streams = []
     const seen = new Set()
-    for (const blockM of findMultipleMatches(compact, 'id="op(.*?)</div>')) {
+    for (const blockM of findMultipleMatches(compact, 'id="op([\\s\\S]*?)(?=id="op|$)')) {
       for (const srcM of findMultipleMatches(blockM[1], '<iframe[^>]*src="([^"]+)"')) {
         const src = srcM[1]
         if (!src.includes('http') || seen.has(src)) continue

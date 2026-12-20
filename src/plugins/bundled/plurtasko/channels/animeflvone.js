@@ -39,7 +39,7 @@ export const animeflvone = {
       const block = match[1].replace(/""/g, '"').trim()
       let itemUrl = findSingleMatch(block, ' href="(.*?)"')
       let title = findSingleMatch(block, 'alt="(.*?)"')
-      if (!title) title = findSingleMatch(block, 'title=".*?"')
+      if (!title) title = findSingleMatch(block, 'title="([^"]*)"')
       if (!itemUrl || !title) continue
       // Only return anime pages from this provider, not external news articles.
       try {
