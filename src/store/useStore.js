@@ -84,6 +84,10 @@ export const useStore = create((set, get) => ({
     const current = get().profiles.find(p => p.id === get().activeProfileId)
     if (!(await canLeaveProfile(current, pin))) throw new Error('PIN incorrecto.')
     setActiveProfileId(id)
+    // El throttle de persistencia de progreso es global — sin resetearlo el
+    // primer updateProgress del perfil nuevo podía saltarse por la marca de
+    // tiempo del perfil anterior (hasta 30s sin persistir).
+    lastProgressPersist = 0
     // Guards de forma: una versión antigua pudo persistir otro esquema y
     // getJsonSync no valida — un watchHistory objeto rompería
     // updateProgress (findIndex) en runtime.

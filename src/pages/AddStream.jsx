@@ -117,6 +117,17 @@ export default function AddStream() {
       }
       return
     }
+    // magnet: no es embebible — un iframe src="magnet:…" muere en silencio.
+    // El player nativo/torrent engine lo resuelve por esquema.
+    if (/^magnet:/i.test(streamUrl)) {
+      setPlaying({
+        url: streamUrl,
+        streamType: 'torrent',
+        name: streamName || 'Torrent',
+        quality: 'Auto',
+      })
+      return
+    }
     const resolved = embedStreamPlugin.resolveEmbed(streamUrl)
     setPlaying({
       url: resolved,
@@ -240,7 +251,6 @@ export default function AddStream() {
               </div>
             </div>
           )}
-          {localError && <p className="text-red-400 text-xs mt-3">{localError}</p>}
         </div>
       )}
 
@@ -296,6 +306,10 @@ export default function AddStream() {
               </button>
             )}
           </div>
+          {/* Error junto al formulario — antes solo se pintaba dentro del
+          bloque de archivos locales (Android) y en Electron/web los fallos
+          de validación/resolución eran silenciosos. */}
+          {localError && <p className="text-red-400 text-xs">{localError}</p>}
         </div>
       </div>
 

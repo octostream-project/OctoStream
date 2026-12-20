@@ -171,7 +171,11 @@ export async function resolveYouTubeStream(url, { force = false } = {}) {
   inflight.set(id, work)
   try {
     const stream = await work
-    if (stream) streamCache.set(id, { ts: Date.now(), stream })
+    if (stream) {
+      // Cap FIFO: prefetch por foco de tarjeta llenaba el mapa sin límite.
+      if (streamCache.size >= 60) streamCache.delete(streamCache.keys().next().value)
+      streamCache.set(id, { ts: Date.now(), stream })
+    }
     return stream
   } finally {
     if (inflight.get(id) === work) inflight.delete(id)

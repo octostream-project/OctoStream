@@ -349,24 +349,38 @@ export default function App() {
           CapacitorApp.exitApp()
           return
         }
-        exitBackAtRef.current = now
-        // Timestamp: cada pulsación re-dispara el efecto del toast y reinicia
-        // su temporizador (antes el timer vivía en este efecto y moría al
-        // re-ejecutarse tras navigate(-1) → el aviso no desaparecía jamás).
-        setExitPromptAt(now)
 
         // Las páginas internas (modal de actor, temporada y episodio) reciben
         // primero el Back y lo consumen sin cambiar la ruta.
         document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Back', bubbles: true }))
 
         // El listener de Details marca el evento como consumido cuando hay una
-        // vista interna abierta. Esperamos al siguiente tick para no navegar
-        // fuera de la ficha antes de que pueda cerrarla.
-        setTimeout(() => {
-          const consumedEl = document.querySelector('[data-back-consumed="true"]')
-          consumedEl?.removeAttribute('data-back-consumed')
-          if (consumedEl) return // la página cerró una vista interna
+        // vista interna abierta — el flag ya está puesto (dispatchEvent es
+        // síncrono), se puede leer al momento.
+        const consumedEl = document.querySelector('[data-back-consumed="true"]')
+        consumedEl?.removeAttribute('data-back-consumed')
+        if (consumedEl) {
+          // La pulsación cerró una vista interna: NO cuenta como primera
+          // pulsación de salida. Antes sí contaba, y el siguiente Back
+          // (para navegar atrás) salía de la app sin avisar.
+          exitBackAtRef.current = 0
+          setExitPromptAt(0)
+          return
+        }
 
+        // Pulsación no consumida → sí cuenta para el doble-atrás. Se marca
+        // síncrono: si se aplazara al setTimeout, dos pulsaciones rápidas
+        // (< tick) nunca llegarían a salir.
+        // Timestamp: cada pulsación re-dispara el efecto del toast y
+        // reinicia su temporizador (antes el timer vivía en este efecto y
+        // moría al re-ejecutarse tras navigate(-1) → el aviso no
+        // desaparecía jamás).
+        exitBackAtRef.current = now
+        setExitPromptAt(now)
+
+        // La navegación sí se difiere al siguiente tick: la vista interna
+        // acaba de recibir el Back y no debe quedar bajo una ruta nueva.
+        setTimeout(() => {
           if (locationPathRef.current !== '/') {
             if (locationKeyRef.current !== 'default') {
               navigate(-1)

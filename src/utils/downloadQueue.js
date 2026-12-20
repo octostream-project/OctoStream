@@ -183,6 +183,9 @@ export function createDownloadQueue({
           }, 2000)
           return
         }
+        // El check es async — una cancelación durante el await dejaba el job
+        // en 'cancelled' y aquí se resucitaba asignándole status 'starting'.
+        if (next.status !== 'queued') return
         activeJob = next
         next.status = 'starting'
         notify()
@@ -231,7 +234,10 @@ export function createDownloadQueue({
       start,
       retryStart: start,
     })
-    jobs = jobs.slice(-MAX_JOBS)
+    // El cap no puede expulsar el job en curso: perder la referencia dejaba
+    // su engine descargando sin dueño hasta el siguiente stop().
+    const rest = jobs.filter(j => j !== activeJob)
+    jobs = (activeJob ? [activeJob] : []).concat(rest.slice(-(MAX_JOBS - (activeJob ? 1 : 0))))
     notify()
     pump()
     return id
@@ -265,6 +271,10 @@ export function createDownloadQueue({
     const job = activeJob
     const engine = activeEngine
     if (!job || !engine?.stop) return false
+    // engineDraining ANTES de soltar activeJob/notify: un listener que
+    // encolara durante ese notify veía el flag aún en false y arrancaba un
+    // segundo torrent mientras este engine seguía drenando.
+    engineDraining = true
     activeJob = null
     activeEngine = null
     job.status = 'paused'
@@ -274,7 +284,6 @@ export function createDownloadQueue({
       // activeJob ya es null: engineDraining impide que cualquier pump()
       // concurrente arranque el siguiente trabajo mientras el engine
       // anterior aún se está deteniendo (dos torrents concurrentes).
-      engineDraining = true
       await engine.stop()
       job.status = 'paused'
       notify()
@@ -333,13 +342,14 @@ export function createDownloadQueue({
     const job = activeJob
     if (job?.kind === 'torrent') {
       const engine = activeEngine
+      // Flag antes de notify — mismo hueco de carrera que pauseActive.
+      engineDraining = true
       activeJob = null
       activeEngine = null
       job.status = 'queued'
       jobs = [job, ...jobs.filter(entry => entry !== job)]
       notify()
       readySettled = false
-      engineDraining = true
       ready = Promise.resolve().then(() => engine?.stop?.())
         .finally(() => { engineDraining = false })
         .catch((error) => {

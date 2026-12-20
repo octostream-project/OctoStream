@@ -35,7 +35,10 @@ export function pushSubStyle() {
   // sub-pos (0-100, posición vertical desde arriba; 100 = abajo).
   if (isElectron()) {
     const toAarrggbb = hex => {
-      const h = String(hex || '').replace('#', '')
+      let h = String(hex || '').replace('#', '')
+      // '#FFF'/'#FFFF' cortos: expandir antes del padEnd — 'FFF000' era
+      // amarillo, no blanco.
+      if (h.length === 3 || h.length === 4) h = [...h].map(c => c + c).join('')
       return h.length === 8 ? `#${h}` : `#FF${h.padEnd(6, '0')}`
     }
     window.octostream?.player?.subStyle?.({

@@ -139,9 +139,10 @@ export function httpGetJson(url, headers = {}, signal, bypassVpn = false, strict
 async function _httpGetJson(url, headers = {}, signal, bypassVpn = false, strictNative = false) {
   signal = effectiveSignal(signal)
   if (isAndroidNative()) {
-    // Query/hash tras .gz (EPG ?date=…) rompía el endsWith → el blob se
-    // parseaba como JSON crudo. Comparar solo el path.
-    const isGz = /\.gz([?#]|$)/.test(url)
+    // El .gz solo cuenta en el PATH — un `?file=x.gz` en la query no es un
+    // blob gzip; y la query tras .gz tampoco rompe la detección (EPG
+    // ?date=…).
+    const isGz = (() => { try { return new URL(url).pathname.endsWith('.gz') } catch { return /\.gz([?#]|$)/.test(url) } })()
     let response
     try {
       response = await nativeRequest({

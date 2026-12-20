@@ -75,6 +75,9 @@ export default function SearchPage() {
   const [selectedSuggestion, setSelectedSuggestion] = useState(-1)
   const abortRef = useRef(null)
   const suggestAbortRef = useRef(null)
+  // Query que ya se buscó directamente (Enter/click) — evita la doble
+  // búsqueda cuando setInput re-dispara el debounce.
+  const lastSearchedRef = useRef('')
 
   useEffect(() => {
     if (!isAndroidNative() && !isElectron()) return undefined
@@ -90,7 +93,10 @@ export default function SearchPage() {
   useEffect(() => {
     const timer = setTimeout(() => {
       const q = input.trim()
-      if (q.length >= 3) {
+      // El click en sugerencia/reciente hace setInput(query) tras buscar
+      // directamente — sin este guard el debounce la buscaba OTRA vez.
+      if (q.length >= 3 && q !== lastSearchedRef.current) {
+        lastSearchedRef.current = q
         if (abortRef.current) abortRef.current.abort()
         const controller = new AbortController()
         abortRef.current = controller
@@ -98,9 +104,9 @@ export default function SearchPage() {
         // Cerrar el autocompletado cuando se ejecuta la búsqueda principal.
         // Los resultados ya aparecen debajo; no necesita el dropdown abierto.
         setShowSuggestions(false)
-        // Guardar en búsquedas recientes.
-        saveRecentSearch(q)
-        setRecentSearches(loadRecentSearches())
+        // Los recientes solo se guardan en acciones deliberadas (Enter,
+        // click en sugerencia) — guardar aquí llenaba el historial de
+        // pausas de tecleo ("breaking b", "breaking ba", …).
       }
     }, 400)
     if (input.trim().length < 3) clearSearch()
@@ -217,6 +223,7 @@ export default function SearchPage() {
 
   const handleSuggestionClick = (suggestion) => {
     const query = suggestion.name
+    lastSearchedRef.current = query
     setInput(query)
     setShowSuggestions(false)
     saveRecentSearch(query)
@@ -228,6 +235,7 @@ export default function SearchPage() {
   }
 
   const handleRecentClick = (query) => {
+    lastSearchedRef.current = query
     setInput(query)
     saveRecentSearch(query)
     setRecentSearches(loadRecentSearches())
@@ -251,6 +259,7 @@ export default function SearchPage() {
       if (picked) { handleSuggestionClick(picked); return }
       const q = input.trim()
       if (q.length >= 3) {
+        lastSearchedRef.current = q
         if (abortRef.current) abortRef.current.abort()
         const controller = new AbortController()
         abortRef.current = controller

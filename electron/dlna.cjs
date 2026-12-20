@@ -19,23 +19,38 @@ const M_SEARCH =
   `ST: ${AVTRANSPORT}\r\n` +
   '\r\n'
 
-function httpGet(url, timeoutMs = 4000) {
+// Redirects acotados (un loop nunca terminaba — el timeout era por request
+// individual) y body capado (un description UPnP cabe en 512KB sobrado).
+function httpGet(url, timeoutMs = 4000, depth = 0) {
   return new Promise((resolve, reject) => {
+    if (depth > 5) return reject(new Error('demasiados redirects'))
     const req = http.get(url, { timeout: timeoutMs }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         res.resume()
         const next = /^https?:/i.test(res.headers.location)
           ? res.headers.location : new URL(res.headers.location, url).href
-        httpGet(next, timeoutMs).then(resolve, reject)
+        httpGet(next, timeoutMs, depth + 1).then(resolve, reject)
         return
       }
       const chunks = []
-      res.on('data', (c) => chunks.push(c))
+      let size = 0
+      res.on('data', (c) => {
+        size += c.length
+        if (size > 512 * 1024) { req.destroy(new Error('description demasiado grande')); return }
+        chunks.push(c)
+      })
       res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }))
     })
     req.on('timeout', () => { req.destroy(new Error('timeout')) })
     req.on('error', reject)
   })
+}
+
+// La LOCATION/controlURL de un renderer vive EN el dispositivo que respondió
+// el SSDP — cualquier otro host (router, NAS, 169.254.*) es un respondedor
+// hostil intentando SSRF por la LAN.
+function sameHost(urlStr, address) {
+  try { return new URL(urlStr).hostname === address } catch { return false }
 }
 
 function soapPost(controlUrl, action, body, timeoutMs = 5000) {
@@ -84,6 +99,11 @@ function parseDescription(xml, locationUrl) {
     if (!/^https?:/i.test(ctrl)) {
       try { controlUrl = new URL(ctrl, locationUrl).href } catch { continue }
     }
+    // El control endpoint vive en el mismo dispositivo — un XML que apunte
+    // a otro host de la LAN es un payload SSRF, no una TV.
+    try {
+      if (new URL(controlUrl).hostname !== new URL(locationUrl).hostname) continue
+    } catch { continue }
     return { name, controlUrl, serviceType: type || AVTRANSPORT }
   }
   return null
@@ -112,7 +132,11 @@ function scan(timeoutMs = 3500) {
       const text = msg.toString('utf8')
       if (!/^HTTP\/1\.[01] 200/i.test(text) && !/^NOTIFY/i.test(text)) return
       const loc = (text.match(/^LOCATION:\s*(.+)$/im) || [])[1]
-      if (loc) locations.set(loc.trim(), { location: loc.trim(), address: rinfo.address })
+      // Solo descriptions servidas por el propio respondedor: un datagrama
+      // con LOCATION a otro host LAN es SSRF encubierto vía SSDP spoof.
+      if (loc && sameHost(loc.trim(), rinfo.address)) {
+        locations.set(loc.trim(), { location: loc.trim(), address: rinfo.address })
+      }
     })
     sock.on('error', () => { clearTimeout(timer); resolve([]) })
     try {

@@ -179,8 +179,18 @@ class SyncServer {
   // (cooldown anti-spam por IP como en el plugin Java).
   _notifyPairRequest(ip, endpoint, data, extra) {
     const now = Date.now()
+    // Cooldown por IP SIEMPRE (los /pair llevan extra y saltaban el guard:
+    // un host LAN podía spamear el diálogo de aceptación en bucle → DoS de
+    // UX, y un "Aceptar" para quitárselo de encima emparejaba al atacante).
+    // Además cooldown por deviceId para requests /pair con ids rotativos.
     const last = this.pairCooldown.get(ip)
-    if (last && now - last < 30000 && !extra) return
+    if (last && now - last < 30000) return
+    const devKey = extra?.deviceId ? `d:${extra.deviceId}` : null
+    if (devKey) {
+      const dLast = this.pairCooldown.get(devKey)
+      if (dLast && now - dLast < 120000) return
+      this.pairCooldown.set(devKey, now)
+    }
     this.pairCooldown.set(ip, now)
     this.sendEvent('pairRequest', { ip, endpoint, ...(data != null ? { data } : {}), ...(extra || {}) })
   }
@@ -235,8 +245,16 @@ class SyncServer {
           // Recién aprobado: entregar el token UNA vez. Sin este paso la
           // siguiente /pair recreaba el pending y el diálogo de aceptación
           // reaparecía en bucle en el receptor.
+          // El token aprobado solo se entrega a la MISMA IP que originó la
+          // petición pendiente — deviceId y fingerprint son públicos por
+          // UDP/ping: sin el chequeo cualquier host de la LAN que sondee
+          // /pair en bucle robaba el token recién aprobado.
           const ap = this.approvedPairs.get(devId)
           if (ap) {
+            if (ap.ip && ap.ip !== remoteIp) {
+              this._json(res, 202, { ok: false, pending: true }, origin)
+              return
+            }
             this.approvedPairs.delete(devId)
             this._json(res, 200, { ok: true, token: ap.token, deviceId: devId, alias: this.deviceAlias }, origin)
             return
@@ -261,7 +279,12 @@ class SyncServer {
         this._json(res, 403, { ok: false, needsPair: true }, origin)
         return
       }
-      this._json(res, 200, JSON.parse(this.localData || '{}'), origin)
+      // localData es un string libre del renderer — un JSON inválido aquí
+      // lanzaba dentro del handler HTTP → uncaughtException en el main de
+      // Electron disparado por un GET remoto.
+      let payload
+      try { payload = JSON.parse(this.localData || '{}') } catch { payload = {} }
+      this._json(res, 200, payload, origin)
       return
     }
     if (uri === '/sync' && method === 'POST') {
@@ -288,6 +311,13 @@ class SyncServer {
         }
         try {
           const j = JSON.parse(body)
+          // Solo http(s) — un peer emparejado empujando javascript:/file:
+          // no debe ni llegar al renderer (mpv ya lo rechaza, defensa en
+          // profundidad para embeds/iframes intermedios).
+          if (!/^https?:\/\//i.test(j?.url || '')) {
+            this._json(res, 200, { ok: true }, origin)
+            return
+          }
           this.sendEvent('playReceived', {
             url: j.url || '', title: j.title || '', type: j.type || 'hls',
             mode: j.mode || 'live', imdbId: j.imdbId || '',
@@ -398,6 +428,13 @@ class SyncServer {
       ts: Date.now(),
     }
     const isNew = !this.discovered.has(devId)
+    // Cap: anuncios forjados con deviceIds rotativos inflaban el mapa y el
+    // renderer (flood de deviceFound). Purga por antigüedad al llenarse.
+    if (isNew && this.discovered.size >= 128) {
+      const oldest = [...this.discovered.entries()]
+        .sort((a, b) => (a[1].ts || 0) - (b[1].ts || 0))[0]
+      if (oldest) this.discovered.delete(oldest[0])
+    }
     this.discovered.set(devId, d)
     if (isNew) this.sendEvent('deviceFound', d)
     // Respuesta dirigida una vez por dispositivo (o cada 45s): acelera el
@@ -472,11 +509,20 @@ class SyncServer {
         alias: pp.alias || '', fingerprint: pp.fingerprint || '',
         token, ts: Date.now(),
       })
-      // El emisor sigue sondeando /pair: la próxima recibe el token.
-      this.approvedPairs.set(deviceId, { token, ts: Date.now() })
+      // El emisor sigue sondeando /pair: la próxima recibe el token —
+      // solo desde la IP que pidió el pairing (ver _serve).
+      this.approvedPairs.set(deviceId, { token, ip: pp.ip || null, ts: Date.now() })
       this._saveState()
     } else {
+      // Acotar: un peer rotando deviceIds inflaba el veto persistido.
+      if (this.deniedDevices.size >= 256) {
+        const first = this.deniedDevices.values().next().value
+        this.deniedDevices.delete(first)
+      }
       this.deniedDevices.add(deviceId)
+      // El veto debe sobrevivir reinicios igual que las aprobaciones —
+      // sin saveState el diálogo reaparecía tras cerrar la app.
+      this._saveState()
     }
   }
 

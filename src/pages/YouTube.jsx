@@ -184,6 +184,11 @@ export default function YouTube() {
     if (prefetchTimerRef.current) clearTimeout(prefetchTimerRef.current)
     prefetchTimerRef.current = setTimeout(() => prefetchYouTubeStream(url), 400)
   }, [])
+  // El timer de prefetch sobrevivía al desmontar y disparaba una resolución
+  // NewPipe ya innecesaria.
+  useEffect(() => () => {
+    if (prefetchTimerRef.current) clearTimeout(prefetchTimerRef.current)
+  }, [])
 
   // Ref to handlePlayVideo (defined later) for the "Continuar viendo" effect
   const handlePlayVideoRef = useRef(null)
@@ -260,6 +265,11 @@ export default function YouTube() {
     if (!q) return
 
     loadMoreRef.current = true
+    // Token del fetch en curso: si una búsqueda/canal nuevo arranca mientras
+    // el bucle de continuaciones sigue en vuelo, este load-more es stale —
+    // debe soltar sin tocar state (antes appendaba resultados de la query
+    // vieja a la lista de la nueva).
+    const abort = abortRef.current
     setLoadingMore(true)
     try {
       // YouTube a veces devuelve continuaciones vacías o solo con items
@@ -269,6 +279,7 @@ export default function YouTube() {
       let np = nextPage
       for (let hop = 0; hop < 4 && np; hop++) {
         const res = await searchYouTubeFull(q, np)
+        if (abort?.aborted) return
         if (res === null || res.error) {
           // Fallo del plugin/extractor: conservar nextPage para poder reintentar.
           setError(`No se pudo cargar la página ${page + 1}${res?.error ? `: ${res.error}` : ''}`)

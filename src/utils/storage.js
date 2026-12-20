@@ -20,6 +20,11 @@ const _isShadowKey = (key) =>
 // solo en IndexedDB — hidratadas en memoria por initStorageMirror().
 const _idbOnly = new Map()
 
+// Claves que existen solo en el espejo IDB (overflow de cuota). Sin esto el
+// backup/export de settings las perdía silenciosamente — iterar
+// localStorage no las ve.
+export function shadowKeys() { return [..._idbOnly.keys()] }
+
 // Hidratación al arranque (main.jsx la espera antes de renderizar):
 // - Clave en IDB y en localStorage → localStorage gana (es la viva).
 // - Solo en IDB → se intenta restaurar a localStorage; si no cabe, se

@@ -134,6 +134,8 @@ const [autoBkMsg, setAutoBkMsg] = useState('')
   const [traktPinError, setTraktPinError] = useState('')
   const traktPinTimerRef = useRef(null)
   const traktPinPollingRef = useRef(false)
+  const mountedRef = useRef(true)
+  useEffect(() => () => { mountedRef.current = false }, [])
 
 
 
@@ -255,11 +257,16 @@ const [autoBkMsg, setAutoBkMsg] = useState('')
         // El handshake puede tardar (hasta ~3min en modo doble salto la
         // primera vez): sondea el estado mientras el nativo lo reporta.
         for (let i = 0; i < 60; i++) {
+          if (!mountedRef.current) return
           const st = await CloudProxy.getStatus().catch(() => ({}))
-          if (st?.connected) { setVpnStatus('connected'); return }
+          if (st?.connected) {
+            await refreshWarpStatus().catch(() => false)
+            setVpnStatus('connected'); return
+          }
           if (!st?.connecting && i > 0) break // falló el handshake
           await new Promise(r => setTimeout(r, 1000))
         }
+        if (!mountedRef.current) return
         await refreshWarpStatus().catch(() => false)
         setVpnStatus('disconnected')
         setVpnError('WARP no conectó — comprueba la red e inténtalo de nuevo')
@@ -282,18 +289,24 @@ const [autoBkMsg, setAutoBkMsg] = useState('')
     setItemSync('octostream_warp_exit', id)
     // Con el túnel vivo el cambio solo aplica reconectando — la
     // reconexión pasa por el mismo path que toggleVpn (con el nuevo modo).
-    if (vpnStatus === 'connected' && vpnStatus !== 'connecting') {
+    if (vpnStatus === 'connected') {
       setVpnError('')
       try {
         await CloudProxy.disconnect()
         setVpnStatus('connecting')
         await CloudProxy.connect({ exitLoc: id })
         for (let i = 0; i < 60; i++) {
+          if (!mountedRef.current) return
           const st = await CloudProxy.getStatus().catch(() => ({}))
-          if (st?.connected) { setVpnStatus('connected'); return }
+          if (st?.connected) {
+            await refreshWarpStatus().catch(() => false)
+            setVpnStatus('connected'); return
+          }
           if (!st?.connecting && i > 0) break
           await new Promise(r => setTimeout(r, 1000))
         }
+        if (!mountedRef.current) return
+        await refreshWarpStatus().catch(() => false)
         setVpnStatus('disconnected')
         setVpnError('WARP no conectó con esa salida — prueba otra')
       } catch (e) {

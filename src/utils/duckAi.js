@@ -88,7 +88,15 @@ async function gateWarp() {
 async function duckFetch(url, { method = 'GET', headers = {}, body, signal } = {}) {
   const octo = typeof window !== 'undefined' ? window.octostream : null
   if (!isAndroidNative() && octo?.duckFetch) {
-    return octo.duckFetch({ url, method, headers, body })
+    const req = octo.duckFetch({ url, method, headers, body })
+    // El puente IPC no transporta AbortSignal — al menos cancelar la espera
+    // del caller (la petición nativa concluye en background, inocua).
+    if (!signal) return req
+    return Promise.race([req, new Promise((_, rej) => {
+      const onAbort = () => rej(new DOMException('The operation was aborted', 'AbortError'))
+      if (signal.aborted) onAbort()
+      else signal.addEventListener('abort', onAbort, { once: true })
+    })])
   }
   await gateWarp()
   const res = await fetch(url, { method, headers, body, signal })
@@ -110,7 +118,10 @@ async function runChallenge(js) {
   if (typeof js !== 'string' || !js.length || js.length > 262144) {
     throw new Error('challenge duck.ai con tamaño inesperado')
   }
-  if (!/client_hashes|challenge|vqd/i.test(js)) {
+  // Exigir client_hashes concretamente (no alternativas laxas) y vetar
+  // trampillas de código dinámico — un MITM/proxy podía inyectar un
+  // challenge con import()/eval() anidados para escapar el shape-check.
+  if (!/client_hashes/i.test(js) || /\bimport\s*\(|\beval\s*\(|XMLHttpRequest|document\.write/i.test(js)) {
     throw new Error('challenge duck.ai sin marcador esperado')
   }
   const result = (0, eval)(js)
@@ -237,7 +248,11 @@ export async function duckChat(messages, { model, signal, canUploadFiles } = {})
     if (!line.startsWith('data:')) continue
     try {
       const j = JSON.parse(line.slice(5).trim())
-      if (typeof j.message === 'string') text += j.message
+      if (typeof j.message === 'string') {
+        // Algunas variantes del stream mandan el mensaje ACUMULADO (texto
+        // completo hasta ahora) en vez de delta — += los duplicaba.
+        text = (text && j.message.startsWith(text)) ? j.message : text + j.message
+      }
     } catch { /* líneas non-JSON / [DONE] */ }
   }
   return text.trim()
