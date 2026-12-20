@@ -102,6 +102,7 @@ export const kitsuFactory = (config) => {
         console.warn(`[Anime] getCatalog ${id}: ${media.length} items`)
         return media.map(m => mapKitsuAnime(m, 'anime')).filter(Boolean)
       } catch (e) {
+        if (e?.name === 'AbortError') throw e
         console.warn(`[Anime] getCatalog failed for ${id}:`, e?.message)
         return []
       }
@@ -236,6 +237,7 @@ export const kitsuFactory = (config) => {
 
         return base
       } catch (e) {
+        if (e?.name === 'AbortError') throw e
         console.warn(`[Anime] getMeta failed for ${id}:`, e?.message)
         return null
       }
@@ -252,6 +254,7 @@ export const kitsuFactory = (config) => {
         const media = data?.data || []
         return media.map(m => mapKitsuAnime(m, 'anime')).filter(Boolean)
       } catch (e) {
+        if (e?.name === 'AbortError') throw e
         console.warn('[Anime] search failed:', e?.message)
         return []
       }

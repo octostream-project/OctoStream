@@ -6,6 +6,7 @@ import { logError, logWarn } from '../utils/logger.js'
 import { validateExternalPluginConfig } from './schemas.js'
 import { withCancelTimeout } from './utils.js'
 import { getJsonSync, setJsonSync, removeItemSync, getItemSync, setItemSync } from '../utils/storage.js'
+import { isFetchableUrl } from './netguard.js'
 
 const META_TIMEOUT_MS = 8000
 const SEARCH_TIMEOUT_MS = 15000
@@ -253,6 +254,11 @@ export class PluginManager {
 
   async addExternalPluginByUrl(manifestUrl) {
     await this.ensureReady()
+    // Gate ANTES del GET: una URL arbitraria (http://192.168.x.x, .local, …)
+    // no debe recibir una petición aunque luego se rechace el manifest.
+    if (!isFetchableUrl(manifestUrl)) {
+      throw new Error('URL de plugin externo no permitida')
+    }
     const manifest = await fetchManifest(manifestUrl)
     // baseUrl = directorio del manifest (los endpoints Stremio son relativos
     // a él) — el replace anterior solo servía si el path era /manifest.json.
@@ -266,6 +272,12 @@ export class PluginManager {
   async addExternalPlugin(config) {
     const candidateId = config.manifest?.id || config.id
     if (!INCLUDED_PLUGIN_IDS.has(candidateId)) {
+      throw new Error('Los plugins externos están desactivados en esta versión')
+    }
+    // Un id bundled solo es legítimo si el config declara bundled:true —
+    // un manifest remoto que se haga llamar "plurtasko" sin ese flag se
+    // montaría como adapter Stremio y se persistiría.
+    if (!isBundledPlugin(config)) {
       throw new Error('Los plugins externos están desactivados en esta versión')
     }
     const validation = validateExternalPluginConfig(config.manifest || config)
@@ -453,7 +465,7 @@ export class PluginManager {
       const now = Date.now()
       for (const [k, v] of raw) {
         if (v?.ts && now - v.ts < PluginManager.STREAM_DISK_TTL_MS
-            && !v.streams?.some(s => s._noCache)) {
+            && Array.isArray(v.streams) && !v.streams.some(s => s._noCache)) {
           PluginManager.streamCache.set(k, { streams: v.streams, ts: v.ts, disk: true })
         }
       }

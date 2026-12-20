@@ -62,7 +62,8 @@ export function saveCache(cache) {
         seen.add(events)
         deduped[chKey] = events.filter(ev => {
           const end = ev.endTimestamp || ev.hf || 0
-          return end > cutoff
+          // Sin hora de fin no se puede probar caducidad — conservar.
+          return !end || end > cutoff
         })
       }
       cache.epg = deduped

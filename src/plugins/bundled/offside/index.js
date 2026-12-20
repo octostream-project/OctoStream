@@ -13,6 +13,7 @@ import { createPlugin } from '../../base.js'
 import { logWarn } from '../../../utils/logger.js'
 import { httpGetJson, shortSignal } from '../../../utils/httpClient.js'
 import { normTeam } from '../../../utils/teamMatch.js'
+import { isFetchableUrl } from '../../netguard.js'
 
 const HOST = 'https://offside.st'
 // 1waves.gd es otro frontal de la MISMA red (ppvservices): mismos eventos,
@@ -156,12 +157,14 @@ async function fetchAllEvents(signal) {
       // del primer caller, su aborto mataría la petición para TODOS los que
       // la comparten (y la caché nunca se llenaría).
       const [offJson, wavesJson] = await Promise.all([
-        httpGetJson(`${HOST}/api/v1/events?_t=${now}`, UA, shortSignal(null, 12000)),
+        httpGetJson(`${HOST}/api/v1/events?_t=${now}`, UA, shortSignal(null, 12000)).catch(() => null),
         httpGetJson(`${WAVES_API}?_t=${now}`, UA, shortSignal(null, 12000)).catch(() => null),
       ])
       let events = flattenEvents(offJson)
       if (wavesJson) events = mergeWaves(events, wavesJson)
-      eventsCache = { ts: Date.now(), events }
+      // No cachear cuando la API principal falló (respuesta nula/transitoria):
+      // la caché de 3 min suprimiría todos los eventos hasta expirar.
+      if (offJson) eventsCache = { ts: Date.now(), events }
       return events
     } finally {
       eventsInflight = null
@@ -175,7 +178,7 @@ const parseScore = (score) => {
   return m ? { home: parseInt(m[1], 10), away: parseInt(m[2], 10) } : null
 }
 
-const eventId = (e) => `offside:${e.clean_slug || e.slug}`
+const eventId = (e) => `offside:${e.clean_slug || e.slug || e.id || e.event}`
 
 function toItem(e, catId) {
   // time va en segundos UNIX; display_start_time en ms — fecha autoritativa,
@@ -237,9 +240,11 @@ export function offsideFactory(config = {}) {
       try {
         const events = await fetchAllEvents(signal)
         const items = events
-          // "En directo" debe filtrar de verdad — antes listaba todo.
-          .filter(e => id === 'offside-live' ? e._isLive : catFor(e.category) === id)
+          .filter(e => id !== 'offside-live' ? catFor(e.category) === id : true)
           .map(e => toItem(e, id === 'offside-live' ? catFor(e.category) : id))
+          // "En directo" debe filtrar de verdad — _isLive se calcula en
+          // toItem, sobre el evento raw siempre es undefined.
+          .filter(it => id !== 'offside-live' || it._isLive)
           .sort((a, b) => (b._isLive ? 1 : 0) - (a._isLive ? 1 : 0) || (a._matchDate || 0) - (b._matchDate || 0))
         return items.slice(skip, skip + top)
       } catch (e) {
@@ -263,11 +268,15 @@ export function offsideFactory(config = {}) {
           // Las fuentes son iframes a hosters pirata encadenados — el
           // resolver headless/WebView de la app los abre y extrae el HLS.
           const label = [...new Set([src.name, src.ppvLabel].filter(Boolean))].join(' · ')
+          const url = src.url.startsWith('//') ? 'https:' + src.url
+            : src.url.startsWith('http') ? src.url : `${HOST}${src.url}`
+          // La API es contenido remoto no confiable: sin el gate un embed
+          // podía apuntar a loopback/LAN (SSRF hacia el WebView del player).
+          if (!isFetchableUrl(url)) continue
           streams.push({
             name: `Offside ${label || 'Web'}`,
             title: 'Offside · Web',
-            url: src.url.startsWith('//') ? 'https:' + src.url
-              : src.url.startsWith('http') ? src.url : `${HOST}${src.url}`,
+            url,
             referer: src.referer || `${HOST}/`,
             streamType: 'embed',
             quality: /hd/i.test(src.ppvLabel || '') ? 'HD' : undefined,

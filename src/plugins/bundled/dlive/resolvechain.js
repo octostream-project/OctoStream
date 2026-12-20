@@ -24,6 +24,7 @@
 // cadena hasta 6 niveles como hace el resolver.
 
 import { httpGetText, httpGetBlobWithHeaders, shortSignal } from '../../../utils/httpClient.js'
+import { isFetchableUrl } from '../../netguard.js'
 
 // UA de navegador desktop real — las páginas de player sirven markup distinto
 // (o rechazan) según UA; el resolver usa exactamente este.
@@ -61,11 +62,12 @@ export function extractEmbedUrl(html) {
 
 export function extractInnerFrameUrl(html, baseUrl) {
   const src = html.match(/<iframe[^>]+src="([^"]+)"/i)?.[1]?.trim()
-  if (!src || /\+|'|window\.|javascript:|about:|data:/i.test(src)) return null
+  if (!src || /'|window\.|javascript:|about:|data:/i.test(src)) return null
   try {
-    const url = new URL(src, baseUrl)
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
-    return url.href
+    // La página del player es contenido hostil: el siguiente salto debe ser
+    // una URL pública http(s) — sin el gate un iframe podía apuntar a
+    // loopback/LAN y CapacitorHttp lo fetchearía sin CORS (SSRF).
+    return isFetchableUrl(new URL(src, baseUrl).href) ? new URL(src, baseUrl).href : null
   } catch { return null }
 }
 
@@ -85,7 +87,7 @@ function extractBloggerZdecUrl(html) {
   const inner = script.match(/atob\('([^']+)'\)/)?.[1]
   if (!inner) return null
   const url = b64decode(inner).trim()
-  return url.startsWith('http') ? url : null
+  return isFetchableUrl(url) ? url : null
 }
 
 function nextScriptedUrl(html, pageUrl) {
@@ -170,7 +172,7 @@ function deobfuscateXorScript(html) {
   if (epi) {
     return decodeXorArray(epi[1].split(',').map((n) => Number(n.trim())), Number(epi[2]), Number(epi[3]))
   }
-  const plus = html.match(/var\s+_\w+=\[([^\]]+)\],_\w+=(\d+),_\w+=(\d+)/)
+  const plus = html.match(/var\s+_\w+=\[([0-9,\s]+)\],_\w+=(\d+),_\w+=(\d+)/)
   if (!plus) return null
   return decodeXorArray(plus[1].split(',').map((n) => Number(n.trim())), Number(plus[2]), Number(plus[3]))
 }
@@ -214,7 +216,7 @@ function extractWideiptvM3u8(html) {
   const raw = html.match(/streamUrl:\s*"((?:\\\/|[^"])+)"/)?.[1]
   if (!raw) return null
   const url = raw.replace(/\\\//g, '/')
-  return url.includes('.m3u8') || url.startsWith('http') ? { url, family: 'wideiptv' } : null
+  return url.includes('.m3u8') && isFetchableUrl(url) ? { url, family: 'wideiptv' } : null
 }
 
 function decodeChunkB64Url(value) {
@@ -269,7 +271,7 @@ function extractDembed(html) {
   const url = html.match(/const\s+SRC\s*=\s*"(https?:\/\/[^"\s]+\.m3u8)"/)?.[1]
   const edge = html.match(/const\s+EDGE\s*=\s*"(https?:\/\/[^"\s]+)"/)?.[1]
   const slug = html.match(/const\s+CHANNEL\s*=\s*"([^"\s]+)"/)?.[1]
-  if (!url || !edge || !slug) return null
+  if (!url || !edge || !slug || !isFetchableUrl(url) || !isFetchableUrl(edge)) return null
   try {
     if (new URL(url).hostname !== new URL(edge).hostname) return null
   } catch { return null }
@@ -291,7 +293,7 @@ async function extractMatchoraPlayable(html, embedUrl, signal) {
         shortSignal(signal, 6000),
       )
       const data = JSON.parse(res)
-      if (data?.ready && data?.url) return { url: data.url, family: 'matchora' }
+      if (data?.ready && data?.url && isFetchableUrl(data.url)) return { url: data.url, family: 'matchora' }
     } catch { /* siguiente host */ }
   }
   return null
@@ -316,7 +318,7 @@ async function extractEhgembxePlayable(html, embedUrl, signal) {
   }
   if (!decoded) return null
   const ticketUrl = decoded.match(/"ticketUrl"\s*:\s*"([^"]+)"/)?.[1]
-  if (!ticketUrl) return null
+  if (!ticketUrl || !isFetchableUrl(ticketUrl)) return null
   try {
     const { data } = await httpGetBlobWithHeaders(ticketUrl,
       { 'User-Agent': RESOLVER_UA, Referer: embedUrl || 'https://ehgembxe.cfd/' },
@@ -337,7 +339,7 @@ async function extractEhgembxePlayable(html, embedUrl, signal) {
     for (let i = 1; i < b.length; i++) {
       streamUrl += String.fromCharCode(b[i] ^ tk.charCodeAt((i - 1) % tk.length) ^ ((seed + i - 1) & 255))
     }
-    if (!streamUrl.startsWith('http')) return null
+    if (!isFetchableUrl(streamUrl)) return null
     return { url: streamUrl, family: 'ehgembxe' }
   } catch { return null }
 }
@@ -386,6 +388,8 @@ export async function fetchEmbedHtmlChain(embedUrl, firstHtml, signal) {
     if (htmlMayContainPlayable(html)) return { html, referer }
     const frame = extractInnerFrameUrl(html, referer)
     if (frame) {
+      // Iframe auto-referente: consumiría los 6 niveles re-fetcheando lo mismo.
+      if (frame === referer) break
       html = await fetchWithReferer(frame, referer, signal)
       if (!html) return { html: '', referer }
       referer = frame
@@ -425,7 +429,8 @@ export async function resolveServerRoute(base, server, channelId, signal) {
   const { html, referer: finalReferer } = await fetchEmbedHtmlChain(embedUrl, firstEmbedHtml, signal)
   if (!html) return null
   const playable = await extractPlayableFromHtml(html, finalReferer, signal)
-  if (!playable) return null
+  // Red de seguridad: ningún extractor emite URL sin pasar el gate SSRF.
+  if (!playable || !isFetchableUrl(playable.url)) return null
   return {
     url: playable.url,
     mime: playable.mime || 'application/x-mpegURL',

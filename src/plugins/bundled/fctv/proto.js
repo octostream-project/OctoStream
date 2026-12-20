@@ -51,8 +51,10 @@ function parseMatch(buf) {
       else if (fnum === 30) {
         const t = parseTeamOrTitle(raw)
         if (t.title) m.title = t.title
-        else if (!m.home.name) m.home = t
-        else if (!m.away.name) m.away = t
+        // Un team malformado (name:'') no cuenta como "asignado": sin el
+        // guard el segundo field-30 machacaba home y away quedaba vacío.
+        else if (t.name && !m.home.name) m.home = t
+        else if (t.name && !m.away.name) m.away = t
       } else if (fnum === 100) m.score = parseScore(raw)
       else if (fnum === 150) {
         const meta = parseMatchMeta(raw)
@@ -134,7 +136,7 @@ function parseTeamOrTitle(buf) {
 function deepestString(buf, depth = 0) {
   if (depth > 6) return ''
   const whole = str(buf)
-  if (whole.length > 2 && /^[\x20-\x7e\u00c0-\u017f]+$/.test(whole)) return whole
+  if (whole.length > 2 && /^[^\u0000-\u001f\ufffd]+$/.test(whole)) return whole
   let best = ''
   let pos = 0
   while (pos < buf.length) {
@@ -146,7 +148,7 @@ function deepestString(buf, depth = 0) {
       const raw = buf.slice(pos, pos + ln)
       pos += ln
       const s = str(raw)
-      if (/^[\x20-\x7e\u00c0-\u017f]+$/.test(s) && s.length > best.length) best = s
+      if (/^[^\u0000-\u001f\ufffd]+$/.test(s) && s.length > best.length) best = s
       else {
         const inner = deepestString(raw, depth + 1)
         if (inner.length > best.length) best = inner

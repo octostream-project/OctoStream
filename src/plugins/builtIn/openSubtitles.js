@@ -19,15 +19,18 @@ function langRank(lang, preferred) {
 
 // Búsqueda vía addon Stremio: requiere imdbId (tt…). Para series el id es
 // "ttXXX:temporada:episodio".
-async function stremioSearch({ imdbId, season, episode, languages }) {
+async function stremioSearch({ imdbId, season, episode, languages, signal }) {
   if (!imdbId) throw new Error('Se necesita IMDB id para buscar subtítulos')
   const isSeries = season != null && episode != null
   const id = isSeries ? `${imdbId}:${season}:${episode}` : imdbId
   const type = isSeries ? 'series' : 'movie'
+  // La señal del caller y el timeout propio conviven: sin AbortSignal.any la
+  // búsqueda sobrevivía a cancelaciones de ficha.
+  let sig = AbortSignal.timeout ? AbortSignal.timeout(15000) : undefined
+  if (signal) sig = sig && AbortSignal.any ? AbortSignal.any([signal, sig]) : signal
   let data
   try {
-    data = await httpGetJson(`${OPENSUBS_STREMIO}/subtitles/${type}/${id}.json`, {},
-      AbortSignal.timeout ? AbortSignal.timeout(15000) : undefined)
+    data = await httpGetJson(`${OPENSUBS_STREMIO}/subtitles/${type}/${id}.json`, {}, sig)
   } catch (e) {
     throw new Error(`OpenSubtitles addon error: ${e?.httpStatus || e?.message || e}`)
   }
@@ -58,8 +61,8 @@ export const openSubtitlesPlugin = createPlugin(
     icon: 'captions',
   }),
   {
-    searchSubtitles: async ({ languages = 'es,en', imdbId, season, episode }) => {
-      return stremioSearch({ imdbId, season, episode, languages })
+    searchSubtitles: async ({ languages = 'es,en', imdbId, season, episode, signal }) => {
+      return stremioSearch({ imdbId, season, episode, languages, signal })
     },
 
     downloadSubtitle: async (fileUrl, encoding) => {

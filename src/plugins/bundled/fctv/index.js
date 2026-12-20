@@ -160,14 +160,27 @@ async function resolveConfig(signal) {
       const html = await httpGetText(hopUrl, {}, signal)
       if (!html) break
       const m = html.match(/href="(https:\/\/(?:www\.)?(?:fctv|rbtv|sokapicks|rblive)[^"]*)"/i)
-      if (m) { webDomain = new URL(m[1]).origin; break }
+      // El regex admite prefijos libres (fctv-foo.evil.com) — validar que el
+      // HOST sea de la familia antes de adoptarlo como webDomain.
+      if (m) {
+        try {
+          const u = new URL(m[1])
+          if (/^(?:www\.)?(?:fctv|rbtv|sokapicks|rblive)[a-z0-9-]*\.[a-z]{2,}$/.test(u.hostname)) {
+            webDomain = u.origin; break
+          }
+        } catch { /* url inválida */ }
+      }
       // Siguiente salto interno del biolink (hubu.ru/fclink, /fctv2link…)
       const next = html.match(/href="(https:\/\/hubu\.ru\/[^"]+)"[^>]*data-track-biolink-block-id/i)
         || html.match(/href="(https:\/\/hubu\.ru\/[^"]+)"/i)
       if (!next) break
       hopUrl = next[1]
     }
-  } catch { /* fall through */ }
+  } catch (e) {
+    // AbortError no es "dominio no encontrado": no degrada al fallback ni
+    // deja una config de respaldo cacheada 30 min.
+    if (e?.name === 'AbortError' || signal?.aborted) throw e
+  }
 
   cache = {
     ts: Date.now(),
@@ -186,7 +199,10 @@ function blobToBuffer(data) {
   // except when the server lies about Content-Type (e.g. application/json
   // on a protobuf body), in which case it returns the UTF-8-decoded text.
   if (typeof data === 'string') {
+    // Texto que casualmente parece base64 no debe decodificarse a binario
+    // basura: solo intenta atob si todo el cuerpo es charset base64.
     try {
+      if (!/^[A-Za-z0-9+/=\r\n]+$/.test(data)) throw new Error('not base64')
       const bin = atob(data)
       const bytes = new Uint8Array(bin.length)
       for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
@@ -272,7 +288,8 @@ function matchPageUrl(base, m) {
   // calculaba otro mes en la frontera (404 en la página del partido).
   const parts = new Intl.DateTimeFormat('es-ES',
     { timeZone: 'Europe/Madrid', month: '2-digit', year: 'numeric' }).formatToParts(d)
-  const mmyyyy = parts.find(p => p.type === 'month').value + parts.find(p => p.type === 'year').value
+  // El formato real del sitio es -MM-YYYY.html (SITEMAP_MATCH_RE), no MMYYYY.
+  const mmyyyy = parts.find(p => p.type === 'month').value + '-' + parts.find(p => p.type === 'year').value
   return `${base}/${sportSlug}/${league}-match-${m.matchId}/${team}-${mmyyyy}.html`
 }
 
@@ -384,8 +401,11 @@ async function loadSitemapIndex(signal) {
     const ym = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
     const prev = new Date(now.getFullYear(), now.getMonth() - 1, 1)
     const ymPrev = `${prev.getFullYear()}-${String(prev.getMonth() + 1).padStart(2, '0')}`
-    // Por deporte: últimas páginas del mes en curso (y la última del mes
-    // anterior solo a inicio de mes, cuando el actual aún está vacío).
+    const nextD = new Date(now.getFullYear(), now.getMonth() + 1, 1)
+    const ymNext = `${nextD.getFullYear()}-${String(nextD.getMonth() + 1).padStart(2, '0')}`
+    // Por deporte: últimas páginas del mes en curso; la última del mes
+    // anterior a inicio de mes y las primeras del siguiente a fin de mes
+    // (los directos de los primeros días del mes próximo viven ahí).
     // ~650KB por página → 4 páginas ≈ 2.5MB por deporte.
     const picked = []
     for (const sport of wanted) {
@@ -394,6 +414,10 @@ async function loadSitemapIndex(signal) {
       if (now.getDate() <= 7) {
         picked.push(...files.filter(f => f.sport === sport && f.ym === ymPrev)
           .sort((a, b) => b.page - a.page).slice(0, 1))
+      }
+      if (now.getDate() >= 25) {
+        picked.push(...files.filter(f => f.sport === sport && f.ym === ymNext)
+          .sort((a, b) => a.page - b.page).slice(0, 2))
       }
     }
     // Hasta ~20 ficheros de ~650KB cada uno: descargarlos uno a uno tardaba
@@ -643,7 +667,9 @@ async function getUserInfo(cfg, signal) {
     const ui = parseUserInfo(new Uint8Array(buf))
     userInfoCache = { ts: Date.now(), ...ui }
   } catch {
-    userInfoCache = { ts: Date.now(), country: '', continent: '' }
+    // Fallo transitorio: geo vacío SIN cachear — cachearlo 30 min enviaba
+    // todas las llamadas siguientes sin country/continent.
+    return { country: '', continent: '' }
   }
   return userInfoCache
 }
@@ -657,7 +683,8 @@ async function fetchStreamEntries(cfg, m, signal) {
     detBuf = await apiGet(cfg, '/sfver000000/api/match/detail', {
       matchId: m.matchId, language: 4, sportType: m.sportType, stream: 'true',
     }, signal)
-  } catch {
+  } catch (e) {
+    if (e?.name === 'AbortError' || signal?.aborted) throw e
     detBuf = await apiGet(cfg, '/api/match/detail', {
       matchId: m.matchId, sportType: m.sportType, stream: 'true', usls: 'rbp',
     }, signal)
@@ -718,7 +745,7 @@ async function resolveDirectStreams(cfg, m, entries, signal) {
       // Backup origins (same token works across their CDN hosts)
       for (const b of sd.backups.slice(0, 2)) {
         const bd = decodeStreamUrl(b)
-        if (!bd) continue
+        if (!bd || bd === u.origin || bd === decUrl) continue
         try {
           streams.push({
             name: `${label} (alt)`,
@@ -798,10 +825,15 @@ async function fetchLiveUncached(cfg, sportType, signal) {
   let buf
   try {
     buf = await apiGet(cfg, '/sfver000000/api/match/live', { language: 4, sportType, stream: 'true' }, signal)
-  } catch {
+  } catch (e) {
+    if (e?.name === 'AbortError' || signal?.aborted) throw e
     buf = await apiGet(cfg, '/api/match/live', { sportType }, signal)
   }
-  const parsed = parseLiveResponse(new Uint8Array(buf))
+  // Un cuerpo de error 200 (HTML/JSON) parsea como protobuf vacío y se
+  // cacheaba como "sin partidos" 60s — exigir aspecto de protobuf.
+  const u8 = new Uint8Array(buf)
+  if (!u8.length || u8[0] === 0x3c || u8[0] === 0x7b) throw new Error('non-protobuf live response')
+  const parsed = parseLiveResponse(u8)
   // live list stream markers carry matchId (f50) — a match is streamable
   // when its matchId appears there.
   const streamByMatch = new Map()

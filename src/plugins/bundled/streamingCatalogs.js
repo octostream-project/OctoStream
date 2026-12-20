@@ -95,7 +95,9 @@ export async function getStreamingPlatformCatalogs(manifestUrl = DEFAULT_STREAMI
 export async function getStreamingPlatformCatalogContent(catalog, { limit = 20, signal } = {}) {
   if (!catalog?.baseUrl || !/^[a-z0-9_-]+$/i.test(catalog.id || '')
       || !['movie', 'series'].includes(catalog.type)) return []
-  const cacheKey = catalog.key || `${catalog.type}:${catalog.id}`
+  // baseUrl en la key: dos manifests distintos pueden exponer el mismo
+  // type:id y mezclarían sus entradas de caché.
+  const cacheKey = `${catalog.baseUrl}|${catalog.key || `${catalog.type}:${catalog.id}`}`
   const cached = catalogCache.get(cacheKey)
   if (cached && Date.now() - cached.ts < CACHE_TTL_MS) return cached.items.slice(0, limit)
 

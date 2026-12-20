@@ -1,6 +1,8 @@
 // Parser puro del HTML de schedule de dlive/daddylive — sin dependencias de
 // red para poder testearlo con fixtures.
 
+import { isFetchableUrl } from '../../netguard.js'
+
 export const decodeEntities = (s) => String(s || '')
   .replace(/&#0?39;|&apos;/g, "'")
   .replace(/&quot;/g, '"')
@@ -80,7 +82,10 @@ export function extractLiveLiveUrl(pageHtml) {
   if (!/^https?:\/\//.test(m3u8)) {
     try { m3u8 = atob(m3u8) } catch { return null }
   }
-  if (!/^https?:\/\//.test(m3u8) || !/\.m3u8/.test(m3u8)) return null
+  if (!/\.m3u8/.test(m3u8)) return null
+  // La URL sale de un parámetro de la página del player (contenido hostil):
+  // sin el gate podía apuntar a loopback/LAN (SSRF hacia el player/relay).
+  if (!isFetchableUrl(m3u8)) return null
   let referer = ''
   try { referer = new URL(src).origin + '/' } catch { /* optional */ }
   return { url: m3u8, referer }

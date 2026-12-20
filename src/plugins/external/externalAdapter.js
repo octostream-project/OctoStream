@@ -1,6 +1,6 @@
 import { createPlugin, PluginManifest, CONTENT_TYPES } from '../base.js'
 import { logWarn } from '../../utils/logger.js'
-import { sanitizeUrl } from '../../utils/sanitizeUrl.js'
+import { sanitizeUrl, sanitizeHttpUrl } from '../../utils/sanitizeUrl.js'
 import { validateExternalPluginConfig } from '../schemas.js'
 import { replaceParams, fetchJson } from '../utils.js'
 import { httpGetJson } from '../../utils/httpClient.js'
@@ -73,6 +73,9 @@ function normalizeStremioStream(stream) {
     (stream.ytId ? `https://www.youtube.com/watch?v=${stream.ytId}` : '') ||
     (stream.infoHash ? `magnet:?xt=urn:btih:${stream.infoHash}` : '')
   if (!url) return null
+  // Un addon remoto puede emitir javascript:/file:/data: como stream.url —
+  // solo http(s) o magnet llegan a la capa de reproducción.
+  if (!/^magnet:/i.test(url) && !sanitizeHttpUrl(url)) return null
   // .m3u8/.mpd deben ir como hls/dash — si se etiquetan mp4 el player intenta
   // reproducción progresiva y falla.
   // Magnet (infoHash) → torrent: como 'embed' el resolver lo descartaba.

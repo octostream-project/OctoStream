@@ -26,6 +26,7 @@
 import { createPlugin } from '../../base.js'
 import { logWarn } from '../../../utils/logger.js'
 import { httpGetJson, httpGetText, shortSignal } from '../../../utils/httpClient.js'
+import { isFetchableUrl } from '../../netguard.js'
 
 const API = 'https://matchora.st/api/v1'
 const WEB = 'https://matchora.pro'
@@ -172,7 +173,8 @@ const COUNTRY_LANG = { '🇪🇸': 'Esp', '🇲🇽': 'Lat', '🇦🇷': 'Lat', 
 // Las variantes de calidad son ids de canal distintos del mismo feed.
 function parseMatchPicker(html) {
   const out = []
-  const chanRe = /<div class="chan"[^>]*data-lang="([^"]*)"[^>]*>([\s\S]*?)<\/div>/g
+  // class y data-lang en cualquier orden (lookahead sobre el tag).
+  const chanRe = /<div(?=[^>]*\bclass="[^"]*\bchan\b)[^>]*\bdata-lang="([^"]*)"[^>]*>([\s\S]*?)<\/div>/g
   let m
   while ((m = chanRe.exec(html))) {
     const lang = m[1] || ''
@@ -199,10 +201,13 @@ function parseMatchPicker(html) {
 function channelToStream(ch, eventLabel) {
   const langTag = COUNTRY_LANG[ch.country] || (/spanish/i.test(ch.lang) ? 'Esp' : /english/i.test(ch.lang) ? 'Eng' : '')
   const label = [ch.name, ch.quality].filter(Boolean).join(' ')
+  const url = ch.embed_url || `${WEB}/embed/channel/${ch.id}`
+  // embed_url viene de la API remota: gate SSRF antes de entregar al WebView.
+  if (!isFetchableUrl(url)) return null
   return {
     name: `Matchora ${label || ch.name || 'Web'}`,
     title: `Matchora · ${eventLabel || 'Web'}`,
-    url: ch.embed_url || `${WEB}/embed/channel/${ch.id}`,
+    url,
     referer: `${WEB}/`,
     streamType: 'embed',
     quality: /fhd|1080/i.test(ch.quality || '') ? 'FHD' : /hd/i.test(ch.quality || '') ? 'HD' : undefined,
@@ -276,10 +281,11 @@ export function matchoraFactory(config = {}) {
         const seen = new Set()
         const streams = []
         for (const ch of channels) {
-          const key = String(ch.id)
+          const key = ch.id != null ? String(ch.id) : ch.embed_url
           if (!key || seen.has(key)) continue
           seen.add(key)
-          streams.push(channelToStream(ch, label))
+          const st = channelToStream(ch, label)
+          if (st) streams.push(st)
         }
         // Castellano/latino primero, luego HD antes que SD dentro del idioma.
         const langRank = (s) => s.lang === 'Esp' ? 0 : s.lang === 'Lat' ? 1 : s.lang ? 2 : 3

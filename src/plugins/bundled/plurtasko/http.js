@@ -9,7 +9,7 @@ import { httpGetText, httpPostText, httpGetWithHeaders, httpPostWithHeaders, sho
 import { isAndroidNative } from '../../../utils/platform.js'
 import { isWarpConnected, refreshWarpStatus, rotateWarpExit } from '../../../utils/warpStatus.js'
 import { getItemSync, setItemSync } from '../../../utils/storage.js'
-import { isFetchableUrl } from './netguard.js'
+import { isFetchableUrl } from '../../netguard.js'
 
 // Solo host:puerto para logs — las URLs pueden llevar tokens de sesión.
 export const hostOf = (u) => { try { return new URL(u).host } catch { return 'unknown' } }

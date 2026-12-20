@@ -40,7 +40,9 @@ async function fetchU7dDay(callSign, dayStart) {
       })
     }
   }
-  u7dFeedCache.set(key, { listings, ts: Date.now() })
+  // No cachear en fallo (data=null): un blip transitorio dejaba el día
+  // "vacío" en caché 30 min y la búsqueda U7D devolvía 0 resultados.
+  if (data) u7dFeedCache.set(key, { listings, ts: Date.now() })
   if (u7dFeedCache.size > 120) {
     const oldest = u7dFeedCache.keys().next().value
     u7dFeedCache.delete(oldest)

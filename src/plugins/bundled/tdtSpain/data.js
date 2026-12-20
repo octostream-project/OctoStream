@@ -5,14 +5,25 @@ import { fetchGzJson, fetchJson, fetchText } from './http.js'
 import { saveCache } from './cache.js'
 import { logWarn } from '../../../utils/logger.js'
 
+// El fetch compartido (_channelsPromise/_epgPromise) va sin señal — si se
+// atara al primer caller, su aborto mataría la descarga para todos. El
+// caller cancela solo su ESPERA vía esta carrera.
+const withAbortWait = (p, signal) => signal
+  ? Promise.race([p, new Promise((_, rej) => {
+      if (signal.aborted) return rej(signal.reason || new Error('aborted'))
+      signal.addEventListener('abort',
+        () => rej(signal.reason || new Error('aborted')), { once: true })
+    })])
+  : p
+
 export async function getChannels(cache, signal) {
   if (cache.channels && Date.now() - (cache.channelsTs || cache.ts || 0) < 60 * 60 * 1000) return cache
   // Guard in-flight como el del EPG: catálogo + meta concurrentes no
   // duplican la descarga del JSON de canales.
-  if (cache._channelsPromise) return cache._channelsPromise
+  if (cache._channelsPromise) return withAbortWait(cache._channelsPromise, signal)
   cache._channelsPromise = (async () => {
     try {
-      const data = await fetchJson(CHANNELS_URL, {}, signal)
+      const data = await fetchJson(CHANNELS_URL, {}, null)
       cache.streamTypes = data.streamstype || {}
       cache.channels = data.canales || []
       cache.channelsTs = Date.now()
@@ -26,7 +37,7 @@ export async function getChannels(cache, signal) {
     }
     return cache
   })().finally(() => { cache._channelsPromise = null })
-  return cache._channelsPromise
+  return withAbortWait(cache._channelsPromise, signal)
 }
 
 export function getEpg(cache, signal) {
@@ -37,9 +48,9 @@ export function getEpg(cache, signal) {
   }
   // Guard in-flight: si ya hay un fetch EPG en curso, reutilizarlo.
   if (!cache._epgPromise) {
-    cache._epgPromise = fetchEpg(cache, signal).finally(() => { cache._epgPromise = null })
+    cache._epgPromise = fetchEpg(cache, null).finally(() => { cache._epgPromise = null })
   }
-  return cache._epgPromise
+  return withAbortWait(cache._epgPromise, signal)
 }
 
 async function fetchEpg(cache, signal) {
@@ -170,8 +181,10 @@ export async function getRtveHls(cache, signal) {
     m[normKey(cid)] = url
   }
 
+  let m3uOk = false
   try {
     const body = await fetchText(TDTCHANNELS_M3U, { Referer: 'https://www.tdtchannels.com/' }, signal)
+    m3uOk = !!body
     let curId = null, curName = null
     for (const line of body.split('\n')) {
       const trimmed = line.trim()
@@ -202,7 +215,9 @@ export async function getRtveHls(cache, signal) {
   }
 
   cache.rtveHls = m
-  cache.rtveHlsTs = Date.now()
+  // ts solo si la playlist bajó: con solo fallbacks no hay nada que
+  // "frescar" y el ts bloqueaba el reintento durante 1 hora.
+  cache.rtveHlsTs = m3uOk ? Date.now() : 0
   saveCache(cache)
   return m
 }
