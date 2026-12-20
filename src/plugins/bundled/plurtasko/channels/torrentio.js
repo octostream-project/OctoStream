@@ -31,7 +31,10 @@ export const torrentio = {
   async getStreamsByImdb({ imdbId, type, season, episode, signal }) {
     if (!imdbId) return []
     const isSeries = type !== CONTENT_TYPES.MOVIE
-    const id = isSeries ? `${imdbId}:${season || 1}:${episode || 1}` : imdbId
+    // Serie sin SxE pedido: NO asumir S1E1 — devolvía streams del capítulo
+    // equivocado etiquetados como del pedido.
+    if (isSeries && (!season || !episode)) return []
+    const id = isSeries ? `${imdbId}:${season}:${episode}` : imdbId
     const url = `${BASE}/${CONFIG}/stream/${isSeries ? 'series' : 'movie'}/${id}.json`
     const data = await withTimeout(
       safeFetchJson(url, {}, signal),

@@ -94,12 +94,16 @@ export const tubepelis = {
     const langGlobal = parseLang((html.match(/<span>(Espa[^<]{2,30}|Castellano|VOSE|Subtitulad[^<]{0,20})<\/span>/i) || [])[1] || '')
     const streams = []
     const seen = new Set()
-    const re = /data-src="https?:\/\/www\.tubepelis\.com\/reproductor\.php\?v=([A-Za-z0-9%+/=]+)"/gi
+    const re = /data-src="https?:\/\/www\.tubepelis\.com\/reproductor\.php\?v=([A-Za-z0-9%+/=_-]+)"/gi
     let m
     while ((m = re.exec(html))) {
       let embedUrl = null
       try {
-        embedUrl = atob(decodeURIComponent(m[1])).trim()
+        // base64url + padding: sin normalizar, un v con -/_ o sin = no
+        // decodifica y el stream se descarta en silencio.
+        let b64 = decodeURIComponent(m[1]).replace(/-/g, '+').replace(/_/g, '/')
+        while (b64.length % 4) b64 += '='
+        embedUrl = atob(b64).trim()
       } catch { continue }
       if (!/^https?:\/\//.test(embedUrl) || seen.has(embedUrl)) continue
       seen.add(embedUrl)

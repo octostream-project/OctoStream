@@ -18,7 +18,9 @@ async function fetchU7dDay(callSign, dayStart) {
   if (hit && Date.now() - hit.ts < U7D_FEED_TTL) return hit.listings
 
   const end = dayStart + ONE_DAY
-  const url = `https://services-ott-prod-fe.mediaset.net/esp/feed/v3.0/allListingFeedEpg?byCallSign=${callSign}&byListingTime=${dayStart}~${end}`
+  // byListingTime exige ISO 8601 — con epoch ms el feed devolvía vacío y la
+  // búsqueda U7D siempre daba 0 resultados.
+  const url = `https://services-ott-prod-fe.mediaset.net/esp/feed/v3.0/allListingFeedEpg?byCallSign=${callSign}&byListingTime=${new Date(dayStart).toISOString()}~${new Date(end).toISOString()}`
   const data = await fetchJson(url).catch(() => null)
 
   // Guardar solo los campos necesarios para el filtrado y la tarjeta.

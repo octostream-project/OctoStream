@@ -132,7 +132,8 @@ export const seriesdonghua = {
       const server = detectServerFromUrl(embed) !== 'embed' ? detectServerFromUrl(embed) : (b.srv || 'embed').toLowerCase()
       streams.push({
         name: `${server} (${b.lang})`,
-        lang: /lat|cast/i.test(b.lang) ? 'LAT' : /es|sub/i.test(b.lang) ? 'VOSE' : b.lang,
+        // 'castell' antes que 'lat': "Castellano" casaba con 'cast' → LAT.
+        lang: /castell/i.test(b.lang) ? 'ESP' : /lat/i.test(b.lang) ? 'LAT' : /es|sub/i.test(b.lang) ? 'VOSE' : b.lang,
         url: embed,
         streamType: normalizeServer(server),
         quality: b.quality,

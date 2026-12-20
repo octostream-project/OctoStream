@@ -1446,6 +1446,58 @@ alfaresolver*.py estan ofuscados en base64, usar los .py individuales).
     se remonta; gnulatv.test y exoPlayer.test actualizados.
   - Tests: **400/400 verdes** (el fallo preexistente de exoPlayer era un
     test desactualizado por el campo `bookmarks` — corregido).
+- Auditoría full-codebase 3ª ronda dic/2026 (9 agentes, ~2.8MB auditados):
+  - **plurtasko index.js**: `isAnimeCentric` era `const` dentro de un `else`
+    pero `search()` la referenciaba fuera → ReferenceError en TODA búsqueda
+    tipada (elevada a módulo); expansión embed69 vacía conserva el embed
+    original (antes perdia el stream); timeout por canal cableado a chSignal
+    (rename acotado `signal`→`chSignal` dentro de runStreamChannel — ojo:
+    en object literals la clave sigue siendo `signal:` porque los canales
+    destructuran `{signal}`).
+  - **resolver.js**: `timeoutSignal(parent, ms)` — AbortController combinado
+    caller+timeout (los controllers locales de vidmoly/fastream/vidara/
+    filemoon ignoraban la cancelación del padre); recursión `resolveEmbed69`
+    con tope.
+  - **http.js plurtasko**: `cleanHtml` devuelve `''` en input falsy; leak
+    del listener de inflight-coalescing (los rejects no lo quitaban).
+  - **Canales**: kisskh lookup robusto de episodio por slug; dramahood
+    getMeta fetchea el título real de la serie; doramasyt probe de
+    episodios continúa tras huecos; latanime parse endurecido; allpeliculas
+    fallback seasons/posts; dooplay detecta dtype también en rutas
+    capitulos/tvshows/series; tubepelis base64 `data-src` + lang fallback;
+    torrentio valida el imdb id de entrada; doramasflix usa `v.embed`
+    cuando `decodeLink(v.link)` falla + absoluteUrl ordenado; magistv24
+    episodios agrupados por `eslug` — solo el slug dominante (las anclas
+    de "contenido relacionado" inyectaban episodios de OTRA serie);
+    tioanime fallback regex de servers; seriesdonghua lang mapping;
+    entrepeliculasyseries `&#038;`/`&amp;` entities; megadede slug
+    `/serie|anime/` acepta también `/series|animes/`; repelis28 vidurls
+    absolutas además de relativas.
+  - **Plugins builtIn/infra**: `tmdb.js` — el fallback de scoring puntuaba
+    `original_name` contra SÍ MISMO (~90 gratis → falsos matches TMDB;
+    borrada) e `isMovie` invertido en `production_countries`;
+    `manager.js` — getStreams (batch) ahora acepta `seasonsList` como la
+    progresiva, y `REMOVED_BUNDLED_KEY` tombstone: los bundled
+    desinstalados ya no resucitan en cada arranque por el merge de
+    bundled-nuevos; `tdtSpain` — `byListingTime` en ISO 8601 (con epoch ms
+    la búsqueda U7D devolvía SIEMPRE 0 resultados) y data.js ya no cachea
+    fallos como éxito (radio canales/EPG); `fctv` `streamsTimeoutMs:30000`
+    (su cadena config+entries+directo presupuesta ~25s y el default 15s
+    cortaba a mitad); inflight compartido DESLIGADO del signal del caller
+    en offside/matchora/dlive/fctv (el aborto de un caller mataba la
+    petición para todos los que la compartían).
+  - **Android (Java)**: CloudProxyPlugin `stopAether` — psiphon ahora
+    hace `waitFor(5s)+destroyForcibly` como aether (el destroy() async
+    retenía el puerto en reconexiones rápidas → EADDRINUSE);
+    TorrentEnginePlugin — marcador `.done` escrito por `currentStatus()`
+    cuando progress==1: el early-exit de `download()` lo exige porque
+    `length()==fileSize` es CIERTO en sparse files a medias (marcaba
+    descargas incompletas como completas); `status()`/`pause()`/`resume()`
+    JNI movidos a hilos (bloqueaban el bridge/lifecycle varios segundos);
+    ExoPlayerPlugin `cleanupResolver()` cierra `embedDialog` (null antes
+    de dismiss por el OnDismissListener recursivo) — el diálogo negro
+    fullscreen quedaba vivo e `isActive()` clavado en true.
+  - Tests: **400/400 verdes**, build OK.
 
 ## Releases de GitHub
 

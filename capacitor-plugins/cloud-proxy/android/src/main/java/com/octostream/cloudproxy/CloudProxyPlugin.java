@@ -1515,6 +1515,19 @@ public class CloudProxyPlugin extends Plugin {
                 process.destroyForcibly();
             }
         }
+        // Psiphon merece el mismo waitFor que aether: destroy() es async y en
+        // una reconexión rápida el puerto seguía retenido (EADDRINUSE en el
+        // nuevo proceso) mientras el listener viejo respiraba.
+        if (psiProcess != null) {
+            try {
+                if (!psiProcess.waitFor(5, java.util.concurrent.TimeUnit.SECONDS) && psiProcess.isAlive()) {
+                    psiProcess.destroyForcibly();
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                psiProcess.destroyForcibly();
+            }
+        }
         return true;
     }
 

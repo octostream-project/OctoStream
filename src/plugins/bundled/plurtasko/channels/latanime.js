@@ -99,16 +99,23 @@ export const latanime = {
       pluginId: 'plurtasko',
     }
     if (!isMovie) {
+      // LatAnime publica el mismo capítulo en 3 slugs de idioma
+      // (-castellano/-latino/-subtitulado): dedupear por ep+lang, no por
+      // número — si no, solo sobrevivía la primera variante encontrada.
       const episodes = []
       const seen = new Set()
       for (const m of findMultipleMatches(html, 'href="([^"]*/ver/[^" ]*-episodio-(\\d+)[^" ]*)"')) {
         const epUrl = absoluteUrl(m[1], HOST)
         const episode = parseInt(m[2], 10)
-        if (!episode || seen.has(episode)) continue
-        seen.add(episode)
-        episodes.push({ id: `latanime:${epUrl}`, name: `Episodio ${episode}`, season: 1, episode, url: epUrl })
+        const lang = langFromSlug(epUrl) || 'VOSE'
+        const key = `${episode}|${lang}`
+        if (!episode || seen.has(key)) continue
+        seen.add(key)
+        episodes.push({ id: `latanime:${epUrl}`, name: `Episodio ${episode}${lang !== 'VOSE' ? ` (${lang})` : ''}`, season: 1, episode, url: epUrl })
       }
-      episodes.sort((a, b) => a.episode - b.episode)
+      const langOrder = { LAT: 0, ESP: 1, VOSE: 2 }
+      episodes.sort((a, b) => a.episode - b.episode
+        || (langOrder[langFromSlug(a.url) || 'VOSE'] ?? 2) - (langOrder[langFromSlug(b.url) || 'VOSE'] ?? 2))
       meta.episodes = episodes
     }
     return meta

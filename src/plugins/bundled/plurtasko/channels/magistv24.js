@@ -147,7 +147,9 @@ export const magistv24 = {
       const postId = findSingleMatch(html, 'data-post="(\\d+)"')
       // Temporada visible en el documento + el resto por admin-ajax.
       const episodeHtml = [html]
-      const extraSeasons = findMultipleMatches(html, 'data-season="(\\d+)"').map(x => +x[1]).filter(n => n > 1)
+      const extraSeasons = postId
+        ? findMultipleMatches(html, 'data-season="(\\d+)"').map(x => +x[1]).filter(n => n > 1)
+        : [] // sin postId el POST ajax saldría con post= vacío
       await Promise.all(extraSeasons.map(async (season) => {
         const body = `action=action_select_season&post=${postId}&season=${season}`
         const more = await postHtml(`${HOST}wp-admin/admin-ajax.php`, body, signal, { Referer: url }).catch(() => '')
@@ -155,20 +157,33 @@ export const magistv24 = {
       }))
       const seen = new Set()
       meta.episodes = []
+      const epMatches = []
       for (const block of episodeHtml) {
         for (const e of findMultipleMatches(block, 'href="[^"]*capitulo/([^"/]+)-temporada-(\\d+)-capitulo-(\\d+)/?"')) {
-          const [, eslug, season, episode] = e
-          const key = `${eslug}-${season}x${episode}`
-          if (seen.has(key)) continue
-          seen.add(key)
-          meta.episodes.push({
-            id: `magistv24:capitulo:${eslug}-temporada-${season}-capitulo-${episode}`,
-            name: `${title} ${season}x${String(episode).padStart(2, '0')}`,
-            season: +season,
-            episode: +episode,
-            url: `${HOST}capitulo/${eslug}-temporada-${season}-capitulo-${episode}/`,
-          })
+          epMatches.push(e)
         }
+      }
+      // Solo capítulos de ESTA ficha: los enlaces de series recomendadas
+      // comparten el patrón y se inyectaban como episodios propios. El slug
+      // propio domina por número de enlaces (un caso ajeno trae 1-2).
+      const slugCount = new Map()
+      for (const e of epMatches) slugCount.set(e[1], (slugCount.get(e[1]) || 0) + 1)
+      const ownSlug = slugCount.has(slug)
+        ? slug
+        : [...slugCount.entries()].sort((x, y) => y[1] - x[1])[0]?.[0]
+      for (const e of epMatches) {
+        const [, eslug, season, episode] = e
+        if (eslug !== ownSlug) continue
+        const key = `${season}x${episode}`
+        if (seen.has(key)) continue
+        seen.add(key)
+        meta.episodes.push({
+          id: `magistv24:capitulo:${eslug}-temporada-${season}-capitulo-${episode}`,
+          name: `${title} ${season}x${String(episode).padStart(2, '0')}`,
+          season: +season,
+          episode: +episode,
+          url: `${HOST}capitulo/${eslug}-temporada-${season}-capitulo-${episode}/`,
+        })
       }
     }
     return meta

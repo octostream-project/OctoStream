@@ -108,7 +108,9 @@ export const allpeliculas = {
     }
     const data = await apiGet(`/single/episodes/list?_id=${numId}&season=1&page=1`, signal)
     const seasons = Array.isArray(data?.seasons) ? data.seasons : []
-    if (!seasons.length && !Array.isArray(data?.posts)) {
+    // Solo degradar a MOVIE si la API respondió de verdad: un data null
+    // (timeout/WARP) dejaba las series como película en fallo transitorio.
+    if (data && !seasons.length && !(data.posts || []).length) {
       meta.type = CONTENT_TYPES.MOVIE
       meta.episodes = []
       return meta

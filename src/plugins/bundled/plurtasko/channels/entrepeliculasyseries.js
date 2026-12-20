@@ -145,7 +145,7 @@ export const entrepeliculasyseries = {
     if (!embedUrl) embedUrl = findSingleMatch(html, 'data-src="(.*?)"')
     if (!embedUrl) return []
 
-    embedUrl = embedUrl.replace(/&#038;/g, '&').replace(/&#038;/g, '&').replace(/&/g, '&')
+    embedUrl = embedUrl.replace(/&#0?38;/g, '&').replace(/&amp;/g, '&')
     if (embedUrl.startsWith('//')) embedUrl = 'https:' + embedUrl
     else if (embedUrl.startsWith('/')) embedUrl = HOST.slice(0, -1) + embedUrl
     if (!embedUrl.startsWith('http')) return []

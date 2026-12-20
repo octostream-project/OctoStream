@@ -170,7 +170,9 @@ async function fetchAllEvents(signal) {
   // Si ya hay una descarga en curso (plan de carga en background, otra
   // pestaña de deportes), esperar a su resultado en vez de repetirla.
   if (scheduleInflight) return scheduleInflight
-  scheduleInflight = fetchAllEventsUncached(signal)
+  // La descarga compartida no va atada al signal del primer caller: si éste
+  // aborta (zap rápido), la petición moriría para todos los que la esperan.
+  scheduleInflight = fetchAllEventsUncached(null)
     .finally(() => { scheduleInflight = null })
   return scheduleInflight
 }

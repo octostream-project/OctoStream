@@ -28,6 +28,9 @@ function is4kStream(s) {
 const EPG_TIMEOUT_MS = 12000
 const EXTERNAL_PLUGINS_KEY = 'octostream_external_plugins'
 const INSTALLED_PLUGINS_KEY = 'octostream_installed_plugins'
+// Bundled que el usuario eliminó explícitamente: sin tombstone el merge de
+// "bundled nuevos de esta versión" los resucitaba en cada reinicio.
+const REMOVED_BUNDLED_KEY = 'octostream_removed_bundled'
 const PLUGIN_PERF_KEY = 'octostream_plugin_perf_metrics'
 function recordPluginPerf(operation, pluginId, durationMs, count = 0, error = '') {
   const metric = { operation, pluginId, durationMs, count, error, ts: Date.now() }
@@ -163,11 +166,12 @@ export class PluginManager {
     // Merge stored bundled plugins with defaults (avoid duplicates by id).
     // freshBundledIds = bundled nuevos en esta versión → se auto-instalan
     // para que las migraciones los activen sin pisar las desinstalaciones.
+    const removedBundled = new Set(getJsonSync(REMOVED_BUNDLED_KEY, []) || [])
     const mergedExternal = []
     const freshBundledIds = []
     for (const cfg of DEFAULT_BUNDLED_PLUGINS) {
       const id = cfg.manifest?.id || cfg.id
-      if (id && !storedExternalArr.some(e => (e.manifest?.id || e.id) === id)) {
+      if (id && !removedBundled.has(id) && !storedExternalArr.some(e => (e.manifest?.id || e.id) === id)) {
         mergedExternal.push(cfg)
         freshBundledIds.push(id)
       }
@@ -288,6 +292,13 @@ export class PluginManager {
     await this.ensureReady()
     this.externalPlugins = this.externalPlugins.filter(p => p.id !== pluginId)
     this.externalPluginConfigs = this.externalPluginConfigs.filter(c => (c.manifest?.id || c.id) !== pluginId)
+    // Tombstone: si era bundled, recordar la desinstalación para que el
+    // merge de bundled-nuevos no lo resucite en el próximo arranque.
+    if (DEFAULT_BUNDLED_PLUGINS.some(cfg => (cfg.manifest?.id || cfg.id) === pluginId)) {
+      const removed = new Set(getJsonSync(REMOVED_BUNDLED_KEY, []) || [])
+      removed.add(pluginId)
+      setJsonSync(REMOVED_BUNDLED_KEY, [...removed])
+    }
     this.installedPluginIds.delete(pluginId)
     this.saveExternalPlugins()
     setJsonSync(INSTALLED_PLUGINS_KEY, [...this.installedPluginIds])
@@ -469,7 +480,7 @@ export class PluginManager {
     try { removeItemSync(PluginManager.STREAM_DISK_KEY) } catch { /* sin storage */ }
   }
 
-  async getStreams(type, id, name, signal, genres, season, episode, originalName, originCountry, originalLanguage, englishName, year) {
+  async getStreams(type, id, name, signal, genres, season, episode, originalName, originCountry, originalLanguage, seasonsList, englishName, year) {
     await this.ensureReady()
     // Check cache first - avoids re-fetching when navigating back.
     // S/E siempre explícitos: `season ? …` colisionaba episodios sueltos
@@ -489,7 +500,7 @@ export class PluginManager {
       const t0 = Date.now()
       try {
         const streams = await withCancelTimeout(
-          sig => plugin.getStreams({ type, id, name, signal: sig, genres, season, episode, originalName, originCountry, originalLanguage, englishName, year }),
+          sig => plugin.getStreams({ type, id, name, signal: sig, genres, season, episode, originalName, originCountry, originalLanguage, seasonsList, englishName, year }),
           plugin.streamsTimeoutMs || STREAMS_TIMEOUT_MS, signal, `getStreams timeout in ${plugin.id}`)
         const duration = Date.now() - t0
         recordPluginPerf('getStreams', plugin.id, duration, streams?.length || 0)

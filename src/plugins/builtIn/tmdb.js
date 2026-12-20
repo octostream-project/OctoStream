@@ -333,7 +333,7 @@ export async function getTmdbMeta(kind, tmdbId, signal) {
   if (data.origin_country) base.originCountry = data.origin_country
   if (data.original_language) base.originalLanguage = data.original_language
   // For movies, production_countries is also available
-  if (!isMovie && data.production_countries) {
+  if (isMovie && data.production_countries) {
     base.originCountry = base.originCountry || data.production_countries.map(c => c.iso_3166_1)
   }
 
@@ -458,7 +458,6 @@ export async function findTmdbMatch(query, { prefer = 'tv', year = null, signal 
     // Puntúa contra el título pedido y también contra sus variantes
     // (original/título en otro idioma ya vienen en el propio hit).
     let score = titleScore(r, qt)
-    if (!score && r.original_name) score = titleScore(r, normTitle(r.original_name)) * 0.9
     if (!score) continue
     if (r.media_type === prefer) score += 10
     const hy = hitYear(r)

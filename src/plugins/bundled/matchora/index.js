@@ -63,7 +63,9 @@ async function fetchLive(signal) {
   if (liveInflight) return liveInflight
   liveInflight = (async () => {
     try {
-      const json = await httpGetJson(`${API}/live?_t=${now}`, UA, shortSignal(signal, 12000))
+      // Timeout solo (sin signal del caller): petición compartida — el aborto
+      // de un caller no debe tumbar el fetch para el resto.
+      const json = await httpGetJson(`${API}/live?_t=${now}`, UA, shortSignal(null, 12000))
       const events = json?.events || []
       liveCache = { ts: Date.now(), events }
       return events
@@ -80,7 +82,8 @@ async function fetchSchedule(signal) {
   if (schedInflight) return schedInflight
   schedInflight = (async () => {
     try {
-      const json = await httpGetJson(`${API}/schedule?_t=${now}`, UA, shortSignal(signal, 15000))
+      // Timeout solo (sin signal del caller): petición compartida.
+      const json = await httpGetJson(`${API}/schedule?_t=${now}`, UA, shortSignal(null, 15000))
       const events = json?.events || []
       schedCache = { ts: Date.now(), events }
       return events

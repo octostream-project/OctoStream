@@ -92,12 +92,13 @@ export async function getRadioChannels(cache, signal) {
   try {
     const data = await fetchJson(RADIO_CHANNELS_URL, {}, signal)
     cache.radioChannels = data.canales || []
+    // El timestamp solo se marca en éxito: un fallo transitorio dejaba la
+    // radio vacía cacheada durante 1 hora.
+    cache.radioChannelsTs = Date.now()
+    saveCache(cache)
   } catch (e) {
     logWarn('TDT Spain radio channels fetch failed', String(e?.message || e))
-    cache.radioChannels = []
   }
-  cache.radioChannelsTs = Date.now()
-  saveCache(cache)
   return cache
 }
 
@@ -125,10 +126,12 @@ export async function getRadioEpg(cache, signal) {
     }
     cache.epgRadioTs = Date.now()
     saveCache(cache)
+    cache._radioEpgLoaded = true
   } catch (e) {
     logWarn('TDT Spain radio EPG fetch failed', String(e?.message || e))
+    // Fallo: NO marcar loaded — antes un error dejaba el EPG de radio
+    // "cargado" (vacío) para toda la sesión.
   }
-  cache._radioEpgLoaded = true
   return cache
 }
 

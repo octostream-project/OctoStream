@@ -362,7 +362,10 @@ public class TorrentEnginePlugin extends Plugin {
 
     @PluginMethod
     public void status(PluginCall call) {
-        call.resolve(currentStatus());
+        // handle.status() es JNI síncrono y con swarms grandes tarda varios
+        // segundos — no debe correr en el hilo del bridge (congela TODAS las
+        // llamadas plugin, incluidas las de ExoPlayer).
+        new Thread(() -> call.resolve(currentStatus()), "torrent-status").start();
     }
 
     // ------------------------------------------------------------------
@@ -877,7 +880,11 @@ public class TorrentEnginePlugin extends Plugin {
                 if (!mediaFile.getCanonicalPath().startsWith(canonSave + File.separator)) {
                     throw new Exception("ruta de archivo fuera del directorio de descarga");
                 }
-                if (mediaFile.exists() && mediaFile.length() == fileSize) {
+                // length()==fileSize NO basta: libtorrent preasigna el fichero
+                // (sparse) y una descarga a medias ya informa el tamaño final.
+                // El marcador .done lo escribe currentStatus() al llegar a
+                // progress==1 — solo él certifica que los bytes están todos.
+                if (mediaFile.exists() && mediaFile.length() == fileSize && doneMarker(mediaFile).exists()) {
                     JSObject done = new JSObject();
                     done.put("name", fs.filePath(idx));
                     done.put("path", mediaFile.getAbsolutePath());
@@ -949,6 +956,7 @@ public class TorrentEnginePlugin extends Plugin {
                                 while ((crd = cin.read(cb)) >= 0) cout.write(cb, 0, crd);
                             }
                             src.delete();
+                            doneMarker(src).delete();
                         } catch (Throwable t) {
                             Log.e(TAG, "copia a carpeta SAF fallida (queda en interno)", t);
                         }
@@ -1065,6 +1073,7 @@ public class TorrentEnginePlugin extends Plugin {
                 return;
             }
             boolean deleted = f.exists() && f.delete();
+            try { doneMarker(f).delete(); } catch (Throwable ignored) {}
             // Limpiar carpetas vacías del pack.
             File parent = f.getParentFile();
             while (parent != null && !parent.getCanonicalPath().equals(canonSave)) {
@@ -1105,6 +1114,11 @@ public class TorrentEnginePlugin extends Plugin {
         } catch (Throwable e) {
             return null;
         }
+    }
+
+    /** Marcador "<file>.done": lo crea currentStatus() cuando progress==1. */
+    private static File doneMarker(File mediaFile) {
+        return new File(mediaFile.getPath() + ".done");
     }
 
     private static String extOf(String name) {
@@ -1310,19 +1324,24 @@ public class TorrentEnginePlugin extends Plugin {
     protected void handleOnPause() {
         // App en background: pausar el swarm. ExoPlayer ya pausó el vídeo;
         // seguir descargando/subiendo quemaría datos y batería.
-        try {
-            TorrentHandle handle = th;
-            if (handle != null && handle.isValid()) handle.pause();
-        } catch (Throwable ignored) {}
+        // JNI pause() puede tardar → fuera del hilo de lifecycle.
+        new Thread(() -> {
+            try {
+                TorrentHandle handle = th;
+                if (handle != null && handle.isValid()) handle.pause();
+            } catch (Throwable ignored) {}
+        }, "torrent-pause").start();
         super.handleOnPause();
     }
 
     @Override
     protected void handleOnResume() {
-        try {
-            TorrentHandle handle = th;
-            if (handle != null && handle.isValid()) handle.resume();
-        } catch (Throwable ignored) {}
+        new Thread(() -> {
+            try {
+                TorrentHandle handle = th;
+                if (handle != null && handle.isValid()) handle.resume();
+            } catch (Throwable ignored) {}
+        }, "torrent-resume").start();
         super.handleOnResume();
     }
 
@@ -1734,6 +1753,15 @@ public class TorrentEnginePlugin extends Plugin {
             o.put("totalDone", st.totalDone());
             o.put("totalSize", fileSize);
             o.put("fileName", mediaFile != null ? mediaFile.getName() : "");
+            // Marcador de completitud: download() lo exige para el early-exit
+            // de "ya está en disco" — sin él un sparse file a medias se daba
+            // por terminado.
+            if (st.progress() >= 1.0f && mediaFile != null) {
+                try {
+                    File dm = doneMarker(mediaFile);
+                    if (!dm.exists()) dm.createNewFile();
+                } catch (Throwable ignored) {}
+            }
         } catch (Throwable e) {
             o.put("state", "error");
             o.put("progress", 0);

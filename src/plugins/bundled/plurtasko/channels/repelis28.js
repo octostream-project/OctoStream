@@ -163,14 +163,15 @@ export const repelis28 = {
         const res = await fetchHtml(`${HOST}api/episodio/${type}/${slug}/${hash[1]}/${hash[2]}`, signal)
         const data = JSON.parse(res)
         const epHtml = data?.html || ''
-        for (const m of findMultipleMatches(epHtml, 'data-url="(/vidurl/[^"]+)"')) vidurls.push(absoluteUrl(m[1], HOST))
-        for (const m of findMultipleMatches(epHtml, 'src="(/vidurl/[^"]+)"')) vidurls.push(absoluteUrl(m[1], HOST))
+        // data-url/src admiten ruta relativa (/vidurl/…) y absoluta
+        // (https://host/vidurl/…) — antes solo casaban las relativas.
+        for (const m of findMultipleMatches(epHtml, '(?:data-url|src)="((?:https?:)?\\/\\/?[^"\\s]*\\/vidurl\\/[^"\\s]+)"')) vidurls.push(absoluteUrl(m[1], HOST))
       } catch { /* api caída */ }
     } else {
       // Película: data-src="/vidurl/…" en la propia ficha
       const html = cleanHtml(await fetchHtml(raw, signal))
       if (!html) return []
-      for (const m of findMultipleMatches(html, 'data-src="(/vidurl/[^"]+)"')) vidurls.push(absoluteUrl(m[1], HOST))
+      for (const m of findMultipleMatches(html, 'data-src="((?:https?:)?\\/\\/?[^"\\s]*\\/vidurl\\/[^"\\s]+)"')) vidurls.push(absoluteUrl(m[1], HOST))
     }
     return emitFromVidurls(vidurls, signal)
   },

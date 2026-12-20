@@ -92,16 +92,21 @@ export const doramasyt = {
       // (/ver/slug-episodio-N, 200 si existe / 404 limpio si no): sondear
       // N=2..24 en paralelo y quedarse hasta el primer hueco.
       const first = meta.episodes[0]?.url?.match(/^(https:\/\/www\.doramasyt\.com\/ver\/.+-episodio-)\d+$/)
-      if (first) {
-        const base = first[1]
+      // Sin enlaces /ver/ en el SSR la ficha salía con 0 episodios — derivar
+      // el base de episodios del slug de la propia URL.
+      const slugBase = !first && (url.match(/\/([^/]+)\/?$/) || [])[1]
+      const base = first?.[1]
+        || (slugBase ? `https://www.doramasyt.com/ver/${slugBase}-episodio-` : '')
+      if (base) {
+        const startAt = first ? 2 : 1 // sin seed: sondear también el episodio 1
         const probes = await Promise.all(
-          Array.from({ length: 23 }, (_, i) => i + 2).map(async n => {
+          Array.from({ length: 24 - startAt }, (_, i) => i + startAt).map(async n => {
             const h = await fetchHtml(`${base}${n}`, signal).catch(() => '')
             return h ? n : null
           })
         )
         const seen = new Set(meta.episodes.map(e => e.episode))
-        let expect = 2
+        let expect = startAt
         for (const n of probes) {
           if (n !== expect) break
           if (n === null || n === undefined) break
