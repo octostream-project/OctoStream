@@ -58,6 +58,16 @@ import { subtituladas } from './channels/subtituladas.js'
 import { kisskh } from './channels/kisskh.js'
 import { kissasian } from './channels/kissasian.js'
 import { cuevana } from './channels/cuevana.js'
+import { allpeliculas } from './channels/allpeliculas.js'
+import { allcalidad } from './channels/allcalidad.js'
+import { areshd } from './channels/areshd.js'
+import { cuevanamx } from './channels/cuevanamx.js'
+import { mirandogratis } from './channels/mirandogratis.js'
+import { srnovelas } from './channels/srnovelas.js'
+import { cinelibreonline } from './channels/cinelibreonline.js'
+import { homecine } from './channels/homecine.js'
+import { cuevanavip } from './channels/cuevanavip.js'
+import { megadede } from './channels/megadede.js'
 import { cinecalidad } from './channels/cinecalidad.js'
 import { doramasflix } from './channels/doramasflix.js'
 import { seriesdonghua } from './channels/seriesdonghua.js'
@@ -72,7 +82,7 @@ import { getItemSync } from '../../../utils/storage.js'
 // Registry of all available channels.
 // doramedplay excluido: el sitio pasó a ser 100% VIP (páginas de contenido
 // redirigen a /vip/); catálogo y búsqueda siguen públicos pero no hay streams.
-const CHANNELS = [animegratis, animeflvone, animeyt, monoschinos, pelispedia, pelisplushd, repelishd, animeav1, entrepeliculasyseries, serieskao, flizzmovies, pelisgratishd, gnulatv, seriesyonkissx, doramaexpress, doramasyt, tioanime, jkanime, dontorrent, grantorrent, subtorrents, bloghorror, estrenoscinesaa, cinemitas, pelispanda, magistv24, documaniatv, latanime, repelis28, poseidonhd2, sololatino, doramasmp4, estrenosanime, ennovelas, verpelis, doramasflix, seriesdonghua, mundodonghua, lamovie, tubepelis, dramahood, pelisforte, cinezo, subtituladas, kisskh, kissasian, cuevana, cinecalidad]
+const CHANNELS = [animegratis, animeflvone, animeyt, monoschinos, pelispedia, pelisplushd, repelishd, animeav1, entrepeliculasyseries, serieskao, flizzmovies, pelisgratishd, gnulatv, seriesyonkissx, doramaexpress, doramasyt, tioanime, jkanime, dontorrent, grantorrent, subtorrents, bloghorror, estrenoscinesaa, cinemitas, pelispanda, magistv24, documaniatv, latanime, repelis28, poseidonhd2, sololatino, doramasmp4, estrenosanime, ennovelas, verpelis, doramasflix, seriesdonghua, mundodonghua, lamovie, tubepelis, dramahood, pelisforte, cinezo, subtituladas, kisskh, kissasian, cuevana, cinecalidad, allpeliculas, allcalidad, areshd, cuevanamx, mirandogratis, srnovelas, cinelibreonline, homecine, cuevanavip, megadede]
 
 // Canales caídos (auditoría feb/2026): fuera del registro activo para que no
 // consuman tiempo de búsqueda ni devuelvan errores al usuario. Se conserva el
