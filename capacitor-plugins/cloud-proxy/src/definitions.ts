@@ -69,5 +69,10 @@ export interface CloudProxyPlugin {
     responseType?: string;
     connectTimeout?: number;
     readTimeout?: number;
+    /**
+     * Skip the geo-bypass allowlist: URLs signed against the resolving IP
+     * must egress on the physical network regardless of host.
+     */
+    bypassVpn?: boolean;
   }): Promise<{ status: number; headers: Record<string, string>; data: unknown; url?: string }>;
 }

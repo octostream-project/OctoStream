@@ -62,7 +62,11 @@ public class AetherGuardService extends Service {
         // El usuario quitó la app de recents: cerrar de verdad — matar
         // aether y el guardián. Sin esto el FGS mantendría el proceso vivo
         // (y el túnel) aunque el usuario cerrase la app.
-        CloudProxyPlugin.killAetherProcess();
+        // killAetherProcess hace waitFor(3s) ×2 — ~6s en el hilo principal
+        // justo al hacer swipe de recents: ANR. Va a un hilo propio.
+        new Thread(() -> {
+            try { CloudProxyPlugin.killAetherProcess(); } catch (Throwable ignored) {}
+        }, "aether-task-removed").start();
         running = false;
         stopSelf();
         super.onTaskRemoved(rootIntent);

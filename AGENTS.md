@@ -1498,6 +1498,62 @@ alfaresolver*.py estan ofuscados en base64, usar los .py individuales).
     de dismiss por el OnDismissListener recursivo) — el diálogo negro
     fullscreen quedaba vivo e `isActive()` clavado en true.
   - Tests: **400/400 verdes**, build OK.
+- Auditoría CloudProxyPlugin dic/2026 (5 agentes, ~25 fixes — commit aparte):
+  - **connect()**: `exitAttempt` solo duplica la cadena cuando hay salida
+    FIJADA (con auto corría dos veces → ~300s, el doble del presupuesto y
+    de EXIT_CONNECT_MAX_MS — el waiter rechazaba mientras el worker aún
+    iba bien); `needsStop` incluye `psiphonProcess` (una sesión previa en
+    el plano psiphon no se paraba → EADDRINUSE + `psiphonActive` stale que
+    hacía rechazar un connect aether sano); la sonda e2e del fast-path va
+    DENTRO del worker (en el bridge thread congelaba ~7s); el camino
+    cancelado usa `startedProc` devuelto por start* en vez de releer el
+    campo (TOCTOU: mataba el proceso de la generación NUEVA) y limpia los
+    dos planos; `startAether`/`startPsiphon` devuelven `Process`.
+  - **Presupuestos**: `startPsiphon(generation, deadlineElapsed)` hereda
+    el deadline de la cadena (antes 150s frescos propios → doble budget);
+    `EXIT_CONNECT_MAX_MS` 180→250s para cubrir cadena+cola psiphon.
+  - **setAppProxy**: `onReady` solo corre dentro del callback de
+    `setProxyOverride` (override YA aplicado — resolver antes dejaba un
+    hueco de fuga); en fallo marca `webViewProxyFailed` y onReady rechaza
+    (antes resolvía "connected" con el WebView sin proxy → fuga de IP
+    silenciosa); guard de generación DENTRO del runnable posteado (un
+    post tardío re-activaba el proxy tras disconnect); teardown con
+    `stopAether(generation)` — con `-1` mataba el proceso del connect
+    siguiente.
+  - **getStatus**: sondas (TCP+SOCKS+TLS ~8s) movidas a hilo propio — el
+    indicador UI + waiters congelaban el bridge justo cuando el túnel
+    estaba enfermo; el barrido stale también hace `connectionGeneration++`
+    (sin él el worker "muerto" seguía vivo compartiendo campos);
+    `statusMisses++` dentro del lock.
+  - **kill-switch coherencia**: `proxyHeld` — disconnect(keepProxy)/
+    markDisconnected-strict/catch-strict lo marcan para que
+    `getHttpProxy()` siga devolviendo el proxy muerto (ExoPlayer/OkHttp
+    se iban EN CLARO en la ventana fail-closed); `strictKill` persistido
+    en PREFS_WARP + reconcilia al desactivar (libera el proxy retenido);
+    `markDisconnected` limpia `nonProxyHosts` y retira
+    `antiLeakScriptHandler` (WebRTC quedaba capado con WARP apagado).
+  - **onTunnelDied**: streak/lastFailAt/protocolSwitching dentro del
+    lock; guard de `connecting` si la generación quedó stale a mitad.
+  - **directFetch**: allowlist re-validado EN CADA redirect (open-redirect
+    en host permitido → SSRF a 192.168.x/router por la red física);
+    timeouts clampados 1-60s (0=infinito → hilos colgados acumulándose);
+    headers no-string coercionados; multi-value headers joined (Set-Cookie
+    se perdía); body solo en POST/PUT/PATCH/DELETE; `bypassVpn` declarado
+    en definitions.ts.
+  - **Procesos**: spawn stale → destroy+waitFor+forcibly fuera del lock
+    (el destroy() solo dentro del lock dejaba huérfanos con el pipe
+    lleno); `psiphonActive=true` bajo lock+gen-check (resucitaba tras
+    disconnect); `refreshExitInfo` cierra el InputStream; `psi-servers.txt`
+    copia atómica tmp+rename solo si falta/difiere (truncaba la
+    server_list); regex `"count"\s*:\s*0\b` en notices Tunnels.
+  - **Guard**: `stopAetherGuard` usa `stopService` directo (`startService`
+    desde background lanzaba y el FGS+notificación quedaban vivos con el
+    túnel muerto); `onTaskRemoved` mata aether en hilo propio (~6s de
+    waitFor en main = ANR al hacer swipe de recents).
+  - `learnInnerPeer`: try-with-resources + guard de `=` ausente (grababa
+    la línea entera como inner peer).
+  - Compila `:octostream-cloud-proxy` (+exo-player/torrent-engine de la
+    tanda previa) — BUILD SUCCESSFUL.
 
 ## Releases de GitHub
 
