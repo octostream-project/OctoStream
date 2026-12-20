@@ -1977,6 +1977,44 @@ alfaresolver*.py estan ofuscados en base64, usar los .py individuales).
     + slug en el id, homecine/megadede/mirandogratis posters absolutos,
     jkanime `firstEpisode` guardado.
   - 400/400 tests + build OK.
+- Comprobación EN VIVO canal a canal dic/2026 (5 agentes, sondas .mjs que
+  ejecutan getCatalog/search/getMeta/getStreams contra las webs reales —
+  scripts en `.tmpcache/probe-*.mjs`; los imports directos fallan por los
+  dist de `@octostream/*`/`@optopus/*` con imports ESM sin extensión —
+  sondas usan loader hooks o vitest). ~70 canales sondeados:
+  - **Bugs aplicados**: `allpeliculas`/`lamovie` getStreams sin
+    `.split(':')[0]` → 0 streams en TODAS las películas (ids
+    `{numId}:{slug}`); `gnulatv` clase `gnrd-card gnrd-ta` (catálogo
+    vacío); `pelisforte` slug de ficha con sufijo `-\d{6,}` que los
+    /episodio/ no llevan; `repelis28` regex vidurl que exigía `/` inicial
+    (0 streams en todo); `pelisgratishd`/`serieskao` migrados al engine
+    repelis28 (`#s{S}-e{E}` + `/api/episodio/serie/{slug}/{S}/{E}` →
+    {html} con data-url /vidurl/ — mismo patrón ya portado a
+    entrepeliculasyseries: `data-episode-link` + misma API);
+    `dontorrent` regex de episodios en getMeta (`1x01 -` con título);
+    `documaniatv` iframe de GTM emitido como stream; `cinecalidad`
+    posters ahora TMDB + h1-logo "Cinecalidad" + names con sinopsis;
+    `cinezo` og:image ausente → fallback img TMDB; `dooplay` títulos con
+    HTML crudo + `push` sin validar http(s) (dtshcode de subtituladas
+    emite markup como embed_url → ahora filtrado; el decode de dtshcode
+    queda pendiente); `subtituladas` `paths.series:false` (nueva opción
+    de la factory — /series/ es 404); `tioanime`+`scraper.js`
+    detectServer mega.nz/yourupload (la página declara 3 servers y solo
+    salía 1); `subtorrents` /series/ migrado a `tablaseries2` cards;
+    `allcalidad`/`allpeliculas` títulos API sin decodeEntities.
+  - **httpClient.js**: `httpError` ahora adjunta `error.data` (body
+    string <400KB) — homecine.to sirve HTTP 500 CON la página válida
+    dentro; `plurtasko/http.js` rescata 5xx-con-documento (>=5KB con
+    <html) en lugar de marcar el dominio down.
+  - **Muertas/degradadas site-side (no bug)**: bloghorror.com (dominio
+    muerto, "Index of /"), verpelis 0 streams (fichas sin players —
+    catálogo-only), `?s=` con CF-403 en verpelis/cinemitas, doramaexpress
+    interstitial 503, doramasyt-movies (sección eliminada), latanime/
+    sololatino CF-403 a datacenter, animegratis anti-VPN, documaniatv
+    search.php 403, pelisplushd redirige a .to con CF, homecine 500
+    intermitente, kissasian fichas /movie/ sin player (solo episodios),
+    repelishd API embed-links con sources:[] en algunas series.
+  - 400/400 tests + build OK.
 
 ## Releases de GitHub
 

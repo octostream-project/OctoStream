@@ -70,6 +70,8 @@ export const entrepeliculasyseries = {
 
     const title = findSingleMatch(html, '<h1[^>]*>(.*?)</h1>') || ''
     const poster = findSingleMatch(html, '<img[^>]*class="[^"]*poster[^"]*"[^>]*src="([^"]*)"')
+      || findSingleMatch(html, 'property="og:image"[^>]*content="([^"]+)"')
+      || findSingleMatch(html, '<img[^>]*src="(https://image\\.tmdb\\.org/[^"]+)"')
     const description = findSingleMatch(html, '<p[^>]*itemprop="description"[^>]*>(.*?)</p>') || findSingleMatch(html, '<div[^>]*class="[^"]*sinopsis[^"]*"[^>]*>(.*?)</div>')
     const year = findSingleMatch(html, '/year/(\\d{4})') || findSingleMatch(html, '(\\d{4})')
 
@@ -115,6 +117,35 @@ export const entrepeliculasyseries = {
         url: epUrl,
       })
     }
+    // Tema "torotaku" (rediseño del sitio): episodios como
+    // <a data-episode-link data-season="S" data-episode="E" href="/serie/{slug}#sS-eE">
+    // — las rutas /temporada/S/capitulo/E ya no existen.
+    for (const m of findMultipleMatches(html, 'data-episode-link[^>]*data-season="(\\d+)"[^>]*data-episode="(\\d+)"')) {
+      const key = `${m[1]}x${m[2]}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      episodes.push({
+        id: `entrepeliculasyseries:${url}#s${m[1]}-e${m[2]}`,
+        name: `S${m[1]}E${m[2]}`,
+        season: parseInt(m[1], 10),
+        episode: parseInt(m[2], 10),
+        url,
+      })
+    }
+    for (const m of findMultipleMatches(html, 'data-episode-link[^>]*data-episode="(\\d+)"[^>]*data-season="(\\d+)"')) {
+      const key = `${m[2]}x${m[1]}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      episodes.push({
+        id: `entrepeliculasyseries:${url}#s${m[2]}-e${m[1]}`,
+        name: `S${m[2]}E${m[1]}`,
+        season: parseInt(m[2], 10),
+        episode: parseInt(m[1], 10),
+        url,
+      })
+    }
+    // Orden canónico — los dos bloques anteriores llegan por orden de HTML.
+    episodes.sort((a, b) => a.season - b.season || a.episode - b.episode)
     const seasonMatches = findMultipleMatches(html, 'data-season="(\\d+)"[^>]*data-id="([^"]*)"')
     for (const m of seasonMatches) {
       const season = parseInt(m[1], 10)
@@ -142,7 +173,40 @@ export const entrepeliculasyseries = {
   },
 
   async getStreams({ id, signal }) {
-    const url = id.replace(/^entrepeliculasyseries:/, '')
+    const raw = id.replace(/^entrepeliculasyseries:/, '')
+    // Episodio torotaku: id "…/serie/{slug}#s{S}-e{E}" → la API
+    // /api/episodio/serie/{slug}/{S}/{E} devuelve {html} con los players.
+    const epM = raw.match(/^(.*?)#s(\d+)-e(\d+)$/)
+    if (epM) {
+      const serieUrl = epM[1]
+      const slug = (serieUrl.match(/\/([^/?#]+)\/?$/) || [])[1]
+      if (!slug) return []
+      const streams = []
+      try {
+        const res = await fetchHtml(`${HOST}api/episodio/serie/${slug}/${epM[2]}/${epM[3]}`, signal)
+        const data = JSON.parse(res)
+        const epHtml = data?.html || ''
+        const urls = []
+        for (const m of epHtml.matchAll(/(?:data-url|src)=["']([^"']+)["']/g)) {
+          const u = absoluteUrl(decodeEntities(m[1]), HOST)
+          if (/^https?:\/\//i.test(u) && !urls.includes(u)) urls.push(u)
+        }
+        for (const u of urls) {
+          const server = this._detectServer(u) || (/vidurl|embed69/i.test(u) ? 'embed69' : 'embed')
+          streams.push({
+            name: `${server} [EntrePeliculasYSeries]`,
+            url: u,
+            streamType: 'embed',
+            quality: '',
+            server,
+            pluginName: 'EntrePeliculasYSeries',
+            pluginId: 'plurtasko',
+          })
+        }
+      } catch { /* ignorado */ }
+      return streams
+    }
+    const url = raw
     const html = await fetchHtml(url, signal)
     if (!html) return []
 

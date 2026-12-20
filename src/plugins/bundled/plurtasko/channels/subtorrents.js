@@ -176,6 +176,24 @@ function parseSearchRows(html, host) {
       pluginId: 'plurtasko',
     })
   }
+  // /series/ migró a <table class="tablaseries2">: tarjetas
+  // <td><a href="…" title="X"><img class="imgficha" src=…> — las filas
+  // vertThseccion ya no existen ahí.
+  for (const c of findMultipleMatches(html, /<a href="([^"]+)"[^>]*title="([^"]+)"[^>]*>[\s\S]{0,800}?<img[^>]*class="[^"]*imgficha[^"]*"[^>]*src="([^"]+)"/)) {
+    const url = absoluteUrl(c[1], host)
+    if (!url || seen.has(url)) continue
+    seen.add(url)
+    items.push({
+      id: `subtorrents:${url}`,
+      type: isSerieUrl(url) ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE,
+      url,
+      name: decodeEntities(c[2]).trim(),
+      title: decodeEntities(c[2]).trim(),
+      poster: absoluteUrl(c[3], host) || null,
+      quality: '',
+      pluginId: 'plurtasko',
+    })
+  }
   return items
 }
 

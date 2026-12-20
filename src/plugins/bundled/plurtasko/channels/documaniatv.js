@@ -62,7 +62,10 @@ function parseCards(html) {
 function parseEmbeds(html) {
   const out = []
   const push = (url) => {
+    // GTM/analytics/ads se cuelan como <iframe src> en la ficha — antes se
+    // emitían como "stream" reproducible (muerto).
     if (!/^https?:/i.test(url) || out.includes(url)) return
+    if (/googletagmanager|google-analytics|doubleclick|googlesyndication|adservice|facebook\.com|twitter\.com/i.test(url)) return
     out.push(url)
   }
   for (const m of html.matchAll(/<iframe[^>]+src="([^"]+)"/gi)) push(m[1].replace(/&amp;/g, '&'))

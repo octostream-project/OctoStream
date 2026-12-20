@@ -105,6 +105,16 @@ export const pelisgratishd = {
       seen.add(key)
       episodes.push({ id: `pelisgratishd:${epUrl}`, name: `S${season}E${episode}`, season, episode, url: epUrl })
     }
+    // Engine repelis28/torotaku (migración del sitio): anchors
+    // /serie/{slug}#s{S}-e{E}; los players salen de /api/episodio/…
+    for (const m of findMultipleMatches(html, 'href=["\']([^"\']*#s(\\d+)-e(\\d+))["\']')) {
+      const s = parseInt(m[2], 10)
+      const e = parseInt(m[3], 10)
+      const key = `${s}x${e}`
+      if (!s || !e || seen.has(key)) continue
+      seen.add(key)
+      episodes.push({ id: `pelisgratishd:${url}#s${s}-e${e}`, name: `S${s}E${e}`, season: s, episode: e, url })
+    }
     for (const m of findMultipleMatches(html, 'href=["\']([^"\']*/temporada/(\\d+)/capitulo/(\\d+)[^"\']*)["\']')) {
       addEpisode(m[1], parseInt(m[2], 10), parseInt(m[3], 10))
     }
@@ -121,20 +131,35 @@ export const pelisgratishd = {
   },
 
   async getStreams({ id, signal }) {
-    const url = id.replace(/^pelisgratishd:/, '')
-    const html = await fetchHtml(url, signal)
-    if (!html) return []
-
-    // Iterate ALL iframe/data-src embeds (before: only the first — when the
-    // first iframe was a trailer or dead player the channel returned 0).
+    const raw = id.replace(/^pelisgratishd:/, '')
     const embedUrls = []
     const seenEmbeds = new Set()
-    for (const pat of ['<iframe[^>]*src=["\']([^"\']+)', 'data-src=["\']([^"\']+)']) {
-      for (const m of findMultipleMatches(html, pat)) {
-        const u = absoluteUrl(m[1], HOST)
-        if (!u || seenEmbeds.has(u) || /youtube\.com\/embed|trailer/i.test(u)) continue
-        seenEmbeds.add(u)
-        embedUrls.push(u)
+    // Episodio engine repelis28: id "…/serie/{slug}#s{S}-e{E}" →
+    // /api/episodio/serie/{slug}/{S}/{E} → {html} con data-url /vidurl/.
+    const epM = raw.match(/^(.*?)#s(\d+)-e(\d+)$/)
+    if (epM) {
+      const slug = (epM[1].match(/\/([^/?#]+)\/?$/) || [])[1]
+      if (!slug) return []
+      try {
+        const res = await fetchHtml(`${HOST}api/episodio/serie/${slug}/${epM[2]}/${epM[3]}`, signal)
+        const epHtml = JSON.parse(res)?.html || ''
+        for (const m of findMultipleMatches(epHtml, '(?:data-url|src)=["\']([^"\'\\s]*\\/vidurl\\/[^"\'\\s]+)["\']')) {
+          const u = absoluteUrl(m[1], HOST)
+          if (u && !seenEmbeds.has(u)) { seenEmbeds.add(u); embedUrls.push(u) }
+        }
+      } catch { /* api caída */ }
+    } else {
+      const html = await fetchHtml(raw, signal)
+      if (!html) return []
+      // Iterate ALL iframe/data-src embeds (before: only the first — when the
+      // first iframe was a trailer or dead player the channel returned 0).
+      for (const pat of ['<iframe[^>]*src=["\']([^"\']+)', 'data-src=["\']([^"\']+)']) {
+        for (const m of findMultipleMatches(html, pat)) {
+          const u = absoluteUrl(m[1], HOST)
+          if (!u || seenEmbeds.has(u) || /youtube\.com\/embed|trailer/i.test(u)) continue
+          seenEmbeds.add(u)
+          embedUrls.push(u)
+        }
       }
     }
     if (!embedUrls.length) return []

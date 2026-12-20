@@ -15,7 +15,7 @@
 //              `legacyLanguageLabel`; urls de hosters estándar)
 
 import { CONTENT_TYPES } from '../../../base.js'
-import { fetchHtml } from '../http.js'
+import { fetchHtml, decodeEntities } from '../http.js'
 import { normalizeServer } from '../scraper.js'
 
 const HOST = 'https://allpeliculas.la'
@@ -40,7 +40,7 @@ const imageUrl = (p) => p?.images?.poster
   : null
 
 function postToItem(p) {
-  const title = (p.title || '').replace(/\s*\((\d{4})\)\s*$/, '').trim()
+  const title = decodeEntities(p.title || '').replace(/\s*\((\d{4})\)\s*$/, '').trim()
   const year = (p.title || '').match(/\((\d{4})\)/)?.[1] || p.years?.[0] || ''
   const type = typeOf(p.type)
   return {
@@ -154,7 +154,7 @@ export const allpeliculas = {
   },
 
   async getStreams({ id, signal }) {
-    const numId = String(id).replace(/^allpeliculas:/, '').split('#')[0]
+    const numId = String(id).replace(/^allpeliculas:/, '').split('#')[0].split(':')[0]
     if (!/^[\w-]+$/.test(numId)) return []
     const data = await apiGet(`/player?postId=${numId}&demo=0`, signal)
     const embeds = Array.isArray(data?.embeds) ? data.embeds : []

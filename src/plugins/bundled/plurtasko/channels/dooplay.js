@@ -49,22 +49,25 @@ function extractEmbedUrl(json, referer) {
 export function makeDooplayChannel({ id, name, host, defaultLang = 'ESP', paths = {}, playerApi = false }) {
   const HOST = host.endsWith('/') ? host : host + '/'
   const moviesPath = paths.movies || 'movies'
-  const seriesPath = paths.series || 'tvshows'
+  // paths.series === false → el sitio no tiene sección de series (o está
+  // muerta): no declarar el catálogo ni el type.
+  const seriesPath = paths.series === false ? null : (paths.series || 'tvshows')
 
   async function parseCard(block, typeFilter) {
     // Host entre paréntesis opcional (hrefs relativos "/movies/x" cuentan)
     // y metacaracteres del host escapados ('.' matcheaba cualquier char).
     const escHost = HOST.replace(/[./]/g, '\\$&')
+    const pathsAlt = seriesPath ? `${moviesPath}|${seriesPath}` : moviesPath
     const itemUrl = absoluteUrl(
-      findSingleMatch(block, `href=["']((?:${escHost})?\\/?(?:${moviesPath}|${seriesPath})\\/[a-z0-9-]+\\/?)["']`),
+      findSingleMatch(block, `href=["']((?:${escHost})?\\/?(?:${pathsAlt})\\/[a-z0-9-]+\\/?)["']`),
       HOST)
     if (!itemUrl) return null
-    const isSeries = itemUrl.includes(`/${seriesPath}/`)
+    const isSeries = seriesPath ? itemUrl.includes(`/${seriesPath}/`) : false
     if (typeFilter === CONTENT_TYPES.MOVIE && isSeries) return null
     if (typeFilter === CONTENT_TYPES.SERIES && !isSeries) return null
     const title = decodeEntities(
       findSingleMatch(block, "<h3[^>]*>([\\s\\S]*?)</h3>") || findSingleMatch(block, 'alt="([^"]*)"')
-    ).trim()
+    ).replace(/<[^>]*>/g, '').trim()
     const poster = findSingleMatch(block, '<img[^>]*src="([^"]*)"')
     const year = findSingleMatch(block, '<span[^>]*>(\\d{4})</span>') || (title.match(/\((\d{4})\)/) || [])[1] || ''
     return {
@@ -98,7 +101,10 @@ export function makeDooplayChannel({ id, name, host, defaultLang = 'ESP', paths 
     const streams = []
     const seen = new Set()
     const push = (videoUrl, optTitle) => {
-      if (!videoUrl || seen.has(videoUrl)) return
+      // embed_url puede ser markup del player ofuscado (dtshcode:
+      // "<div id=…><script src=data:…>") — absoluteUrl lo prefija con el
+      // host y emitía una URL-basura. Solo aceptar http(s).
+      if (!videoUrl || !/^https?:\/\//i.test(videoUrl) || seen.has(videoUrl)) return
       seen.add(videoUrl)
       const lang = parseLangFromTitle(optTitle)
       const serverTitle = stripLangFromTitle(optTitle)
@@ -157,16 +163,16 @@ export function makeDooplayChannel({ id, name, host, defaultLang = 'ESP', paths 
     id,
     name,
     defaultLang,
-    types: [CONTENT_TYPES.MOVIE, CONTENT_TYPES.SERIES],
+    types: seriesPath ? [CONTENT_TYPES.MOVIE, CONTENT_TYPES.SERIES] : [CONTENT_TYPES.MOVIE],
     host: HOST,
 
     catalogs: [
       { id: `${id}-movies`, name: `${name}: Películas`, type: CONTENT_TYPES.MOVIE },
-      { id: `${id}-series`, name: `${name}: Series`, type: CONTENT_TYPES.SERIES },
+      ...(seriesPath ? [{ id: `${id}-series`, name: `${name}: Series`, type: CONTENT_TYPES.SERIES }] : []),
     ],
 
     async getCatalog({ id: catId, skip = 0, top = 50, signal }) {
-      const path = catId === `${id}-movies` ? `${moviesPath}/` : catId === `${id}-series` ? `${seriesPath}/` : null
+      const path = catId === `${id}-movies` ? `${moviesPath}/` : catId === `${id}-series` && seriesPath ? `${seriesPath}/` : null
       if (!path) return []
       const page = Math.floor(skip / 24) + 1
       const url = `${HOST}${path}${page > 1 ? `page/${page}/` : ''}`
@@ -185,7 +191,7 @@ export function makeDooplayChannel({ id, name, host, defaultLang = 'ESP', paths 
     async getMeta({ id: metaId, signal }) {
       const url = metaId.replace(`${id}:`, '')
       const html = cleanHtml(await fetchHtml(url, signal))
-      const isSeries = url.includes(`/${seriesPath}/`)
+      const isSeries = seriesPath ? url.includes(`/${seriesPath}/`) : false
       let title = decodeEntities(findSingleMatch(html, '<h1[^>]*>([\\s\\S]*?)</h1>') || findSingleMatch(html, '<title>([\\s\\S]*?)</title>'))
         // Strip solo sufijos de sitio (2+ tokens o vocabulario típico) —
         // sin esa condición "Spider-Man"/"X-Men" quedaban truncados.
@@ -260,7 +266,7 @@ export function makeDooplayChannel({ id, name, host, defaultLang = 'ESP', paths 
         const urls = await googleSiteSearch(host, query, signal)
         for (const itemUrl of urls) {
           if (!itemUrl.startsWith(HOST) && !itemUrl.startsWith(HOST.replace('www.', ''))) continue
-          const isSeries = itemUrl.includes(`/${seriesPath}/`)
+          const isSeries = seriesPath ? itemUrl.includes(`/${seriesPath}/`) : false
           const isMovie = itemUrl.includes(`/${moviesPath}/`)
           if (!isSeries && !isMovie) continue
           if (type === CONTENT_TYPES.MOVIE && !isMovie) continue

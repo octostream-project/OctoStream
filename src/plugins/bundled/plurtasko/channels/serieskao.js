@@ -114,6 +114,16 @@ export const serieskao = {
         url: epUrl,
       })
     }
+    // Engine repelis28/torotaku (migración del sitio): anchors
+    // /serie/{slug}#s{S}-e{E}; players vía /api/episodio/serie/{slug}/{S}/{E}.
+    for (const m of findMultipleMatches(html, 'href=["\']([^"\']*#s(\\d+)-e(\\d+))["\']')) {
+      const s = parseInt(m[2], 10)
+      const e = parseInt(m[3], 10)
+      const key = `${s}x${e}`
+      if (!s || !e || seen.has(key)) continue
+      seen.add(key)
+      episodes.push({ id: `serieskao:${url}#s${s}-e${e}`, name: `S${s}E${e}`, season: s, episode: e, url })
+    }
     for (const m of findMultipleMatches(html, 'href=["\']([^"\']*/temporada/(\\d+)/capitulo/(\\d+)[^"\']*)["\']')) {
       addEpisode(m[1], parseInt(m[2], 10), parseInt(m[3], 10))
     }
@@ -130,7 +140,34 @@ export const serieskao = {
   },
 
   async getStreams({ id , signal }) {
-    const url = id.replace(/^serieskao:/, '')
+    const raw = id.replace(/^serieskao:/, '')
+    // Episodio engine repelis28: id "…/serie/{slug}#s{S}-e{E}" →
+    // /api/episodio/serie/{slug}/{S}/{E} → {html} con data-url /vidurl/.
+    const epM = raw.match(/^(.*?)#s(\d+)-e(\d+)$/)
+    if (epM) {
+      const slug = (epM[1].match(/\/([^/?#]+)\/?$/) || [])[1]
+      if (!slug) return []
+      const streams = []
+      try {
+        const res = await fetchHtml(`${HOST}api/episodio/serie/${slug}/${epM[2]}/${epM[3]}`, signal)
+        const epHtml = JSON.parse(res)?.html || ''
+        for (const m of findMultipleMatches(epHtml, '(?:data-url|src)=["\']([^"\'\\s]*\\/vidurl\\/[^"\'\\s]+)["\']')) {
+          const u = absoluteUrl(m[1], HOST)
+          if (!u || streams.some(s => s.url === u)) continue
+          streams.push({
+            name: 'Embed69 [SeriesKao]',
+            url: u,
+            streamType: 'embed',
+            quality: '',
+            server: 'embed69',
+            pluginName: 'SeriesKao',
+            pluginId: 'plurtasko',
+          })
+        }
+      } catch { /* api caída */ }
+      return streams
+    }
+    const url = raw
     const html = await fetchHtml(url, signal)
     if (!html) return []
 

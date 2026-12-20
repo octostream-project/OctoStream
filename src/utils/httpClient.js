@@ -82,6 +82,11 @@ function httpError(response) {
     : ''
   const error = new Error(`HTTP ${status}${suffix}`)
   error.httpStatus = status
+  // Adjuntar el body (string, capado) — sitios anómalos sirven páginas
+  // válidas con HTTP 5xx (homecine.to) y sin esto el body es irrecuperable.
+  if (typeof response?.data === 'string' && response.data.length < 400000) {
+    error.data = response.data
+  }
   return error
 }
 

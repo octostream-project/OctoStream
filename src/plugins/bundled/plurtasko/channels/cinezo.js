@@ -90,7 +90,8 @@ export const cinezo = {
       if (!html) return meta
       meta.name = meta.title = decodeEntities(findSingleMatch(html, 'property="og:title"[^>]*content="([^"]+)"')
         || findSingleMatch(html, '<h1[^>]*>([\\s\\S]*?)</h1>') || '').replace(/\s*[-–|].*cinezo.*$/i, '').trim()
-      meta.poster = findSingleMatch(html, 'property="og:image"[^>]*content="([^"]+)"') || null
+      meta.poster = findSingleMatch(html, 'property="og:image"[^>]*content="([^"]+)"')
+        || findSingleMatch(html, '<img[^>]*(?:data-src|src)="(https://image\\.tmdb\\.org/[^"]+)"') || null
       return meta
     }
     const html = await czFetch(`${HOST}/tv/${tmdbId}`, signal)
@@ -98,7 +99,8 @@ export const cinezo = {
     if (html) {
       meta.name = meta.title = decodeEntities(findSingleMatch(html, 'property="og:title"[^>]*content="([^"]+)"')
         || findSingleMatch(html, '<h1[^>]*>([\\s\\S]*?)</h1>') || '').replace(/\s*[-–|].*cinezo.*$/i, '').trim()
-      meta.poster = findSingleMatch(html, 'property="og:image"[^>]*content="([^"]+)"') || null
+      meta.poster = findSingleMatch(html, 'property="og:image"[^>]*content="([^"]+)"')
+        || findSingleMatch(html, '<img[^>]*(?:data-src|src)="(https://image\\.tmdb\\.org/[^"]+)"') || null
     }
     if (!html) return meta
     // RSC payload: episode_count\":N ... name\":\"Season M — pares por orden
