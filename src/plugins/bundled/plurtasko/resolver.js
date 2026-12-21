@@ -371,6 +371,13 @@ function addResolver(name, domains, resolve) {
   resolvers.push({ name, domains: domains.map(d => d.toLowerCase()), resolve })
 }
 
+// Página parked (dominio expirado → Bodis/Sedo/parkingcrew, host wwN.) o
+// "file deleted" del hoster — no es un player, no vale ni como mirror ni
+// como página para el WebView (la landing de parking solo sirve ads porno).
+const DEAD_PAGE_RE = /gdprAppliesGlobally|cmp_id|sedoparking|parkingcrew|bodisparking|cashparking|hugedomains|afternic|File is no longer available|expired or has been deleted|Domain (?:for sale|parking)/i
+const isDeadEmbedPage = (html, url) =>
+  (url && /^https?:\/\/ww\d+\./i.test(url)) || (html && DEAD_PAGE_RE.test(html))
+
 // --- VOE ---
 // Ported faithfully from ResolveURL's voesx.py (GPL-3.0)
 // Includes voe_decode for the obfuscated JSON+LUT encoding
@@ -456,7 +463,7 @@ addResolver('voe', [
         console.log('[Voe] Page empty/404, trying mirror:', mirror)
         webUrl = mirror
         html = await fetchPage(webUrl, undefined, VOE_HEADERS, signal)
-        if (html && !/<title>404/i.test(html) && html.length > 1000) {
+        if (html && !/<title>404/i.test(html) && html.length > 1000 && !isDeadEmbedPage(html, webUrl)) {
           console.log('[Voe] Mirror OK, HTML length:', html.length)
           break
         }
@@ -476,6 +483,12 @@ addResolver('voe', [
       html = await fetchPage(webUrl, undefined, VOE_HEADERS, signal)
       redirectCount++
     } else break
+  }
+
+  // Página parked/"file deleted" tras redirects: no hay player que sacar.
+  if (isDeadEmbedPage(html, webUrl)) {
+    console.log('[Voe] Página parked/muerta tras redirects — sin fuente')
+    return null
   }
 
   // ALTCHA gate ("Confirm you're human to start the video"): proof-of-work
