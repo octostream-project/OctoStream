@@ -140,6 +140,17 @@ const DEFAULT_BUNDLED_PLUGINS = [
       types: ['channel'],
     },
   },
+  {
+    bundled: true,
+    manifest: {
+      id: 'streamxhd',
+      name: 'StreamXHD Deportes',
+      version: '1.0.0',
+      description: 'Deportes en directo desde streamxhd.com.',
+      bundled: true,
+      types: ['channel'],
+    },
+  },
 ]
 
 const INCLUDED_PLUGIN_IDS = new Set(DEFAULT_BUNDLED_PLUGINS.map(cfg => cfg.manifest.id))
