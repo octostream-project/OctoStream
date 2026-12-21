@@ -2181,6 +2181,9 @@ public class CloudProxyPlugin extends Plugin {
         try {
             android.content.Context ctx = getContext();
             android.content.Intent i = new android.content.Intent(ctx, AetherGuardService.class);
+            // Un start tras un requestStop consume la parada pendiente —
+            // si no, el servicio recién pedido se auto-pararía al subir.
+            AetherGuardService.clearStopRequest();
             if (android.os.Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i);
             else ctx.startService(i);
         } catch (Exception e) {
@@ -2193,11 +2196,16 @@ public class CloudProxyPlugin extends Plugin {
     private void stopAetherGuard() {
         try {
             android.content.Context ctx = getContext();
-            // stopService directo, no ACTION_STOP vía startService: llamado
-            // desde background (disconnect) startService lanzaba
-            // IllegalStateException y el FGS + la notificación "WARP activo"
-            // quedaban vivos con el túnel muerto.
-            ctx.stopService(new android.content.Intent(ctx, AetherGuardService.class));
+            // Si el servicio aún no llegó a startForeground (start→stop en
+            // <5s, carrera pause/resume), stopService() dispara
+            // ForegroundServiceDidNotStartInTimeException y mata el
+            // proceso. En su lugar se marca requestStop y el servicio se
+            // auto-para tras cumplir el startForeground obligatorio.
+            if (AetherGuardService.isRunning()) {
+                ctx.stopService(new android.content.Intent(ctx, AetherGuardService.class));
+            } else {
+                AetherGuardService.requestStop();
+            }
         } catch (Exception ignored) {}
     }
 

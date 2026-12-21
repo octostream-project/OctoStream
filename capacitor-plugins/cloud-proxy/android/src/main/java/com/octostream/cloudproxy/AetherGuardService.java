@@ -27,6 +27,14 @@ public class AetherGuardService extends Service {
     private static volatile boolean running = false;
     public static boolean isRunning() { return running; }
 
+    // Parada pendiente: el caller la marca cuando el servicio aún no
+    // completó startForeground. stopService() sobre un FGS "en espera"
+    // mata el proceso (ForegroundServiceDidNotStartInTimeException) —
+    // el servicio se auto-para aquí, ya foregrounded, de forma segura.
+    private static volatile boolean stopRequested = false;
+    public static void requestStop() { stopRequested = true; }
+    public static void clearStopRequest() { stopRequested = false; }
+
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         // El stop es stopService() directo desde el plugin — no hay ACTION_STOP.
@@ -56,6 +64,14 @@ public class AetherGuardService extends Service {
             return START_NOT_STICKY;
         }
         running = true;
+        if (stopRequested) {
+            // startForegroundService→stopService en <5s (carrera pause/
+            // resume del activity): la parada ya está servida por el
+            // flag — auto-parar ahora que startForeground se cumplió.
+            stopRequested = false;
+            stopSelf();
+            return START_NOT_STICKY;
+        }
         Log.i(TAG, "aether guard up — proceso de la app marcado foreground");
         // NOT_STICKY: con STICKY, si el sistema mataba el proceso el guard
         // resucitaba solo con la notificación "WARP activo" aunque el túnel
