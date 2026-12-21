@@ -626,6 +626,14 @@ public class ExoPlayerPlugin extends Plugin {
                 // Fall back to WebView — use last working mirror, not dead voe.sx
                 String wvUrl = (lastVoeMirrorUrl != null && !lastVoeMirrorUrl.isEmpty())
                     ? lastVoeMirrorUrl : url;
+                // Dominio definitivamente muerto (voe.sx = parked 404): no hay
+                // nada interactuable — la página de parking solo sirve ads
+                // porno. Mejor rechazar: el JS muestra "enlace caído" y el
+                // usuario prueba otra fuente.
+                if (lastVoeMirrorUrl == null && isDeadEmbedHost(url)) {
+                    call.reject("El enlace está caído (el host ya no existe)");
+                    return;
+                }
                 mainHandler.post(() -> {
                     try {
                         showEmbedWebView(call, wvUrl, embedTitle, embedRefererArg, false, waitUntilMs, false);
@@ -2063,6 +2071,30 @@ public class ExoPlayerPlugin extends Plugin {
 
     private String lastVoeMirrorUrl = null; // last working mirror for WebView fallback
 
+    // Hosts de embed definitivamente muertos (dominio parked/404 siempre).
+    // No merece abrir el WebView: solo hay una landing de parking con ads.
+    private boolean isDeadEmbedHost(String url) {
+        String h = hostOf(url);
+        if (h == null) return false;
+        return hostIsOrSubdomainOf(h, "voe.sx")
+            || hostIsOrSubdomainOf(h, "voe-unblock.net")
+            || hostIsOrSubdomainOf(h, "waaw.to")
+            || h.matches("(?i)ww\\d+\\..+");
+    }
+
+    // Página parked (dominio expirado: Bodis/Sedo/parkingcrew, host wwN.) o
+    // "file deleted" del hoster — no es un player, no hay nada que mostrar.
+    private boolean isDeadEmbedPage(String html, String finalUrl) {
+        if (finalUrl != null && finalUrl.matches("(?i)https?://ww\\d+\\..*")) return true;
+        if (html == null) return false;
+        return html.contains("gdprAppliesGlobally") || html.contains("cmp_id")
+            || html.contains("sedoparking") || html.contains("parkingcrew")
+            || html.contains("bodisparking") || html.contains("cashparking")
+            || html.contains("hugedomains") || html.contains("afternic")
+            || html.contains("File is no longer available")
+            || html.contains("expired or has been deleted");
+    }
+
     private String resolveVoeNative(String embedUrl) {
         Log.d(TAG, "resolveVoeNative start: " + hostOf(embedUrl));
         lastVoeMirrorUrl = null;
@@ -2121,8 +2153,6 @@ public class ExoPlayerPlugin extends Plugin {
                 conn.disconnect();
                 return null;
             }
-            // Remember this URL responded — it's the best WebView fallback candidate
-            lastVoeMirrorUrl = embedUrl;
 
             java.io.InputStream is = conn.getInputStream();
             java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
@@ -2138,6 +2168,16 @@ public class ExoPlayerPlugin extends Plugin {
             String html = new String(bos.toByteArray(), "UTF-8");
             String finalUrl = conn.getURL().toString();
             Log.d(TAG, "Voe native HTML len=" + html.length() + " finalUrl=" + hostOf(finalUrl));
+
+            // Dominio parked / video muerto: no es un player — no vale ni como
+            // último espejo para el WebView (enseñaba la página de parking
+            // llena de ads porno cuando el vídeo ya no existe).
+            if (isDeadEmbedPage(html, finalUrl)) {
+                Log.d(TAG, "Voe native: parked/dead page, no vale como fallback: " + hostOf(finalUrl));
+                return null;
+            }
+            // Remember this URL responded — it's the best WebView fallback candidate
+            lastVoeMirrorUrl = embedUrl;
 
             // Follow JS redirects (voe-dl approach)
             java.util.regex.Pattern[] redirectPatterns = {

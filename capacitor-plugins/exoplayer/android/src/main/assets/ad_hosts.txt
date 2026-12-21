@@ -54,6 +54,7 @@ aaxads.com
 aax-eu-dub.amazon.com
 abacho.net
 abc-ads.com
+ablelaunchshorts.com
 ablink.comms.trainline.com
 ablink.info.wise.com
 ablink.news.emails-puregym.com
@@ -1200,6 +1201,7 @@ cdn.scarabresearch.com
 cdn.segment.com
 cdn.smalk.ai
 cdn4ads.com
+cdn-fileserver.com
 cdnondemand.org
 cedato.com
 celtra.com
@@ -1910,6 +1912,7 @@ image4.pubmatic.com
 image6.pubmatic.com
 imagecash.net
 images-pw.secureserver.net
+imasdk.googleapis.com
 img.prohardver.hu
 imgpromo.easyrencontre.com
 immensehoney.com
@@ -2521,6 +2524,7 @@ perfiliate.com
 performancerevenue.com
 performancerevenues.com
 performancing.com
+periodpennavigation.com
 permutive.com
 personagraph.com
 pgl.example.com
@@ -2855,6 +2859,7 @@ scrubswim.com
 sdk.51.la
 seadform.net
 searchmarketing.com
+search-nowglobal.com
 searchramp.com
 secre.jp
 secretspiders.com
