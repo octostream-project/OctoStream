@@ -41,6 +41,11 @@ function ambitsOf(country) {
     : [{ name: '', channels: country.channels || [] }]
 }
 
+// Canales muertos en la fuente: options:[] y `web` apunta a la web del
+// club/ente, no a un player — el embed cae en una página corporativa.
+// (Barça TV cerró en 2023; Sevilla TV redirige a la home del club.)
+const DEAD_CHANNELS = new Set(['barça tv', 'barca tv', 'sevilla tv'])
+
 function flatten(data) {
   const list = []
   const seen = new Set()
@@ -50,6 +55,7 @@ function flatten(data) {
         // options:[] también vale (p.ej. Antena 3 — el sitio lo resuelve a
         // parte; getStreams cae al embed de `web` como respaldo).
         if (!ch?.name) continue
+        if (DEAD_CHANNELS.has(String(ch.name).toLowerCase().trim())) continue
         // Grupo = ámbito si tiene nombre (Temáticos: Musicales, Deportivos…)
         // o el país en el resto (España, México…).
         const group = String(ambit.name || country.name || 'Otros').trim()

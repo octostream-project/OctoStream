@@ -3268,7 +3268,7 @@ public class ExoPlayerPlugin extends Plugin {
 
     // Patrones de URL típicos de anuncios/popunders independientemente del host.
     private static final java.util.regex.Pattern AD_PATH = java.util.regex.Pattern.compile(
-        "(?:^|[/.-])(popads|popunder|popcash|onclick|adserver|adserver\\.|[/]ads[/]|ad\\.php|banner_ads|advert(?:isement)?[/._-])",
+        "(?:^|[/.-])(popads|popunder|popcash|onclick|adserver|adserver\\.|[/]ads[/]|ad\\.php|banner_ads|advert(?:isement)?[/._-]|vast[/.-]|syndication[/.-])",
         java.util.regex.Pattern.CASE_INSENSITIVE);
 
     // Lista empaquetada (assets/ad_hosts.txt): ~3.5k dominios de ads/trackers
@@ -3338,7 +3338,7 @@ public class ExoPlayerPlugin extends Plugin {
                 + "try{window.open=function(){return null};"
                 + "window.alert=function(){};window.confirm=function(){return true};"
                 + "window.print=function(){};}catch(e){}"
-                + "var AD=/popads|popcash|popunder|doubleclick|googlesyndication|adservice|adnxs|exoclick|juicyads|trafficjunky|tsyndicate|hilltopads|adsterra|admaven|onclick|outbrain|taboola|zedo|magsrv|runad|smartadserver|plugrush|adsco|propeller/i;"
+                + "var AD=/popads|popcash|popunder|doubleclick|googlesyndication|adservice|adnxs|exoclick|juicyads|trafficjunky|tsyndicate|hilltopads|adsterra|admaven|onclick|outbrain|taboola|zedo|magsrv|runad|smartadserver|plugrush|adsco|propeller|exdynsrv|vastserv|vstserv|wpadmngr|mbidadm|servetraff|viewtraff|videosprofitnetwork|xtremeserve|tagbom|yomeno|ufouxbwn|megawebify|profitableexactly/i;"
                 + "var kill=function(n){try{n.remove()}catch(e){}};"
                 + "document.querySelectorAll('iframe').forEach(function(f){if(AD.test(f.src||''))kill(f)});"
                 + "document.querySelectorAll('a[href]').forEach(function(a){var h=a.href||'';if(AD.test(h)&&!a.querySelector('video'))kill(a)});"
