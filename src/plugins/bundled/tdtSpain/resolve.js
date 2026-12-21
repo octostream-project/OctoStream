@@ -301,11 +301,12 @@ export async function resolveLiveStream(ch, cache, signal) {
   }
   if (st === 'youtube') {
     try {
-      // Primero la URL tal cual por el extractor (NewPipe/yt-dlp resuelven
-      // @handle/live y /live/{id} directamente) — evita el scrape a
-      // youtube.com. Solo si rechaza, extraer el videoId de la página.
-      let r = await resolveYouTubeStream(url, { signal })
-      if (!r?.url && !/(?:watch\?v=|youtu\.be\/|embed\/|shorts\/|live\/)[a-zA-Z0-9_-]{6,}/.test(url)) {
+      // URLs sin videoId embebido (@handle/live) no las acepta NewPipe —
+      // rechazo garantizado, se va directo al scrape. Las que sí lo llevan
+      // (/live/{id}, watch?v=…) van primero por el extractor.
+      const hasVideoId = /(?:watch\?v=|youtu\.be\/|embed\/|shorts\/|live\/)[a-zA-Z0-9_-]{6,}/.test(url)
+      let r = hasVideoId ? await resolveYouTubeStream(url, { signal }) : null
+      if (!r?.url && !hasVideoId) {
         // ucbcb=1 salta el intersticial de consentimiento GDPR ("Antes de ir
         // a YouTube") que YouTube sirve a IPs sin cookies — con él la página
         // real trae el videoId del directo actual.
