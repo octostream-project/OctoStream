@@ -20,6 +20,7 @@ const bundledLoaders = {
   offside: () => import('./offside/index.js').then(m => m.offsideFactory),
   matchora: () => import('./matchora/index.js').then(m => m.matchoraFactory),
   teleonline: () => import('./teleonline/index.js').then(m => m.teleonlineFactory),
+  streamxhd: () => import('./streamxhd/index.js').then(m => m.streamxhdFactory),
 }
 
 // Cache de factories ya resueltas para no re-importar
