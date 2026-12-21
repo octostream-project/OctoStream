@@ -6126,12 +6126,16 @@ public class ExoPlayerPlugin extends Plugin {
         // JS receives a spurious "closed" event on every openPlayer() call and
         // may unmount the VideoPlayer (reopening the channel or breaking the
         // Back-button flow).
+        // OJO: closePlayer() ahora nullea `dialog` aunque no esté showing —
+        // el Dialog recién creado arriba se preserva y se repone después.
+        Dialog freshDialog = dialog;
         suppressClosedEvent = true;
         try {
             closePlayer();
         } finally {
             suppressClosedEvent = false;
         }
+        dialog = freshDialog;
         // closePlayer() limpia currentUrl; restaurarla después de la limpieza
         // para que Cast siempre reciba la URL reproducida.
         currentUrl = url != null ? url : "";
