@@ -79,6 +79,7 @@ import androidx.media3.exoplayer.drm.DefaultDrmSessionManager;
 import androidx.media3.exoplayer.drm.DrmSessionManager;
 import androidx.media3.exoplayer.drm.FrameworkMediaDrm;
 import androidx.media3.exoplayer.drm.HttpMediaDrmCallback;
+import androidx.media3.exoplayer.drm.LocalMediaDrmCallback;
 import androidx.media3.exoplayer.hls.HlsMediaSource;
 import androidx.media3.exoplayer.source.MediaSource;
 import androidx.media3.exoplayer.source.MergingMediaSource;
@@ -5074,6 +5075,13 @@ public class ExoPlayerPlugin extends Plugin {
         boolean bypassVpn = call.getBoolean("bypassVpn", false);
         final Boolean requestedWarpBound = call.getBoolean("warpBound");
         String licenseUrl = call.getString("licenseUrl", null);
+        JSONObject clearKeysJson = call.getObject("clearKeys", null);
+        if (clearKeysJson != null && clearKeysJson.length() > 0) {
+            // ClearKey embebido: viaja por licenseUrl con esquema propio para
+            // reutilizar el threading existente (openPlayer/buildMediaSource).
+            licenseUrl = "clearkey:" + clearKeysJson.toString();
+        }
+        final String licenseUrlFinal = licenseUrl;
         JSONObject headersJson = call.getObject("headers", new JSObject());
         JSONObject drmHeadersJson = call.getObject("drmHeaders", new JSObject());
         String title = call.getString("title", "");
@@ -5185,7 +5193,7 @@ public class ExoPlayerPlugin extends Plugin {
                 fastStart = fastStartFlag;
                 streamLoadingText = loadText != null && !loadText.isEmpty() ? loadText : "Cargando enlace…";
                 currentBypassVpn = bypassVpn;
-                openPlayer(url, streamType, direct, licenseUrl, headersJson, drmHeadersJson, title,
+                openPlayer(url, streamType, direct, licenseUrlFinal, headersJson, drmHeadersJson, title,
                            playerModeForCall, channels, chanIndex, epgNowStr, epgNextStr, epgStart, epgEnd,
                            logo, imdbId, mediaSeason, mediaEpisode, episodes, epIndex, seasons);
                 if (startTimeSec > 0 && player != null) {
@@ -6359,7 +6367,16 @@ public class ExoPlayerPlugin extends Plugin {
 
         // Build DRM session manager if license URL is provided
         DrmSessionManager drmSessionManager = null;
-        if (licenseUrl != null && !licenseUrl.isEmpty()) {
+        if (licenseUrl != null && licenseUrl.startsWith("clearkey:")) {
+            // ClearKey embebido: las claves viajan conocidas — sin servidor de
+            // licencias. LocalMediaDrmCallback responde con el JSON
+            // {"keys":[{kty:"oct",kid,k}],"type":"temporary"} directamente.
+            try {
+                drmSessionManager = buildClearKeySessionManager(licenseUrl.substring(9));
+            } catch (Exception e) {
+                Log.e(TAG, "DRM Error: clearkey init", e);
+            }
+        } else if (licenseUrl != null && !licenseUrl.isEmpty()) {
             // La petición de licencia lleva credenciales Widevine: solo http(s).
             String lScheme = null;
             try { lScheme = Uri.parse(licenseUrl).getScheme(); } catch (Exception ignored) {}
@@ -7093,6 +7110,40 @@ public class ExoPlayerPlugin extends Plugin {
         }
     }
 
+    // ClearKey embebido: keysJson = {"<kidHex>": "<keyHex>", …}. Se
+    // convierte a la licencia JSON que exige LocalMediaDrmCallback
+    // (kid/k en base64url) y monta un session manager ClearKey sin red.
+    private DrmSessionManager buildClearKeySessionManager(String keysJson) throws Exception {
+        JSONObject obj = new JSONObject(keysJson);
+        JSONArray keys = new JSONArray();
+        java.util.Iterator<String> it = obj.keys();
+        while (it.hasNext()) {
+            String kid = it.next();
+            keys.put(new JSONObject()
+                    .put("kty", "oct")
+                    .put("kid", hexToBase64Url(kid))
+                    .put("k", hexToBase64Url(obj.getString(kid))));
+        }
+        byte[] license = new JSONObject()
+                .put("keys", keys)
+                .put("type", "temporary")
+                .toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        return new DefaultDrmSessionManager.Builder()
+                .setUuidAndExoMediaDrmProvider(C.CLEARKEY_UUID, FrameworkMediaDrm.DEFAULT_PROVIDER)
+                .setMultiSession(false)
+                .build(new LocalMediaDrmCallback(license));
+    }
+
+    private static String hexToBase64Url(String hex) {
+        int len = hex.length() / 2;
+        byte[] b = new byte[len];
+        for (int i = 0; i < len; i++) {
+            b[i] = (byte) Integer.parseInt(hex.substring(i * 2, i * 2 + 2), 16);
+        }
+        return android.util.Base64.encodeToString(b,
+                android.util.Base64.URL_SAFE | android.util.Base64.NO_PADDING | android.util.Base64.NO_WRAP);
+    }
+
     private MediaSource buildMediaSource(String url, String streamType,
                                          DataSource.Factory dataSourceFactory,
                                          DrmSessionManager drmSessionManager,
@@ -7104,10 +7155,11 @@ public class ExoPlayerPlugin extends Plugin {
 
         // Configure DRM if available
         if (drmSessionManager != null && licenseUrl != null && !licenseUrl.isEmpty()) {
-            MediaItem.DrmConfiguration drmConfig = new MediaItem.DrmConfiguration.Builder(C.WIDEVINE_UUID)
-                    .setLicenseUri(licenseUrl)
-                    .build();
-            mediaItemBuilder.setDrmConfiguration(drmConfig);
+            boolean clearKey = licenseUrl.startsWith("clearkey:");
+            MediaItem.DrmConfiguration.Builder drmBuilder =
+                    new MediaItem.DrmConfiguration.Builder(clearKey ? C.CLEARKEY_UUID : C.WIDEVINE_UUID);
+            if (!clearKey) drmBuilder.setLicenseUri(licenseUrl);
+            mediaItemBuilder.setDrmConfiguration(drmBuilder.build());
         }
 
         // Subtítulo externo (OpenSubtitles/Stremio): en Media3 1.3.1 el player

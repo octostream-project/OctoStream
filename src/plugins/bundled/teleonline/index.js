@@ -16,7 +16,7 @@
 
 import { createPlugin, PluginManifest, CONTENT_TYPES } from '../../base.js'
 import { logWarn } from '../../../utils/logger.js'
-import { httpGetJson } from '../../../utils/httpClient.js'
+import { httpGetJson, httpGetText } from '../../../utils/httpClient.js'
 import { isAndroidNative } from '../../../utils/platform.js'
 import { resolveYouTubeStream } from '../../../utils/youtube.js'
 
@@ -41,11 +41,6 @@ function ambitsOf(country) {
     : [{ name: '', channels: country.channels || [] }]
 }
 
-// Canales muertos en la fuente: options:[] y `web` apunta a la web del
-// club/ente, no a un player — el embed cae en una página corporativa.
-// (Barça TV cerró en 2023; Sevilla TV redirige a la home del club.)
-const DEAD_CHANNELS = new Set(['barça tv', 'barca tv', 'sevilla tv'])
-
 function flatten(data) {
   const list = []
   const seen = new Set()
@@ -55,7 +50,6 @@ function flatten(data) {
         // options:[] también vale (p.ej. Antena 3 — el sitio lo resuelve a
         // parte; getStreams cae al embed de `web` como respaldo).
         if (!ch?.name) continue
-        if (DEAD_CHANNELS.has(String(ch.name).toLowerCase().trim())) continue
         // Grupo = ámbito si tiene nombre (Temáticos: Musicales, Deportivos…)
         // o el país en el resto (España, México…).
         const group = String(ambit.name || country.name || 'Otros').trim()
@@ -238,6 +232,109 @@ async function optionToStream(ch, opt, signal) {
   return null
 }
 
+// Canales con options:[] en tv.json (los privados: Antena 3, Cuatro,
+// Telecinco, Barça TV…): el sitio los resuelve en su propia ficha
+// (/canal/{slug}/) con las URLs de emisión ofuscadas en la página:
+//   var _t = [[int…],…]  — cada subarray = URL, chars XOR (data-ref - 500)
+//   var _d = [int…]      — ClearKeys JSON, XOR igual empezando en data-idx
+//   <iframe id="repro-iframe" data-src="…"> — respaldo (YouTube oficial…)
+const siteStreamsCache = new Map()
+
+function decodeXortArray(arr, key) {
+  return arr.map(n => String.fromCharCode(n ^ key)).join('')
+}
+
+async function resolveSiteEmissions(ch, signal) {
+  const slug = slugify(ch.name)
+  const hit = siteStreamsCache.get(slug)
+  if (hit && Date.now() - hit.ts < CHANNELS_TTL) return hit.out
+  let html
+  try {
+    html = await httpGetText(`${HOST}/canal/${slug}/`, {}, signal, true)
+  } catch { return null }
+  if (!html || signal?.aborted) return null
+
+  let out = null
+  const ref = html.match(/data-ref="(\d+)"/)
+  const tm = html.match(/_t\s*=\s*(\[\[[\d,\s[\]]+\]\])/)
+  if (ref && tm) {
+    try {
+      const key = parseInt(ref[1], 10) - 500
+      const emissions = JSON.parse(tm[1]).map(d => decodeXortArray(d, key))
+      // ClearKeys (Widevine KID→key en hex): _d XOR a partir de data-idx,
+      // concatenando chars hasta que cierra un JSON parseable.
+      let keys = null
+      const idx = html.match(/data-idx="(\d+)"/)
+      const dm = html.match(/_d\s*=\s*(\[[\d,\s]+\])/)
+      if (idx && dm) {
+        try {
+          const decoded = decodeXortArray(JSON.parse(dm[1]).slice(+idx[1]), key)
+          let acc = ''
+          for (const c of decoded) {
+            acc += c
+            if (c === '}') { try { keys = JSON.parse(acc); break } catch { /* sigue */ } }
+          }
+        } catch { /* sin keys */ }
+      }
+      out = { emissions: emissions.filter(u => /^https?:\/\//.test(u)), keys }
+    } catch { /* parse roto → iframe fallback */ }
+  }
+  if (!out?.emissions?.length) {
+    const fr = html.match(/<iframe[^>]+(?:data-src|src)="(https?:[^"]+)"/)
+    if (fr) out = { emissions: [fr[1].replace(/&amp;/g, '&')], keys: null }
+  }
+  siteStreamsCache.set(slug, { out, ts: Date.now() })
+  return out
+}
+
+async function emissionToStream(ch, url, keys, signal) {
+  if (/\.mpd(\?|$)/i.test(url)) {
+    // Los MPD de tvup rechazan referer de teleonline (403) — sin headers.
+    return {
+      name: `${ch.name} (DASH)`,
+      url,
+      streamType: 'dash',
+      quality: 'LIVE',
+      lang: 'Esp',
+      drm: keys ? { type: 'clearkey', keys } : undefined,
+      pluginName: 'Teleonline',
+      pluginId: 'teleonline',
+    }
+  }
+  if (/\.m3u8(\?|$)/i.test(url)) {
+    return {
+      name: `${ch.name} (HLS)`,
+      url,
+      streamType: 'hls',
+      quality: 'LIVE',
+      lang: 'Esp',
+      pluginName: 'Teleonline',
+      pluginId: 'teleonline',
+    }
+  }
+  const ytEmb = url.match(/youtube\.com\/embed\/([\w-]{6,})/)
+  if (ytEmb) {
+    const ytUrl = `https://www.youtube.com/watch?v=${ytEmb[1]}`
+    try {
+      const resolved = await resolveYouTubeStream(ytUrl)
+      if (resolved?.url) {
+        return { ...resolved, name: `${ch.name} (YouTube)`, quality: resolved.quality || 'LIVE', lang: 'Esp', pluginName: 'Teleonline', pluginId: 'teleonline' }
+      }
+    } catch { /* cae al embed */ }
+    return { name: `${ch.name} (YouTube)`, url: ytUrl, streamType: 'embed', referer: HOST, quality: 'LIVE', lang: 'Esp', server: 'youtube', pluginName: 'Teleonline', pluginId: 'teleonline' }
+  }
+  return {
+    name: `${ch.name} (embed)`,
+    url,
+    streamType: 'embed',
+    referer: HOST,
+    quality: 'LIVE',
+    lang: 'Esp',
+    pluginName: 'Teleonline',
+    pluginId: 'teleonline',
+  }
+}
+
 const TEMATICOS = 'Temáticos'
 
 export const teleonlineFactory = (config) => {
@@ -339,7 +436,17 @@ export const teleonlineFactory = (config) => {
           // tener una alternativa directa si la hay.
           if (s && s.streamType === 'hls' && streams.length >= 3) break
         }
-        // Respaldo: sin opciones emitibles pero con web oficial → embed.
+        // Respaldo 1: sin options[] → la ficha del sitio lleva las emisiones
+        // (XOR) o un iframe del player oficial.
+        if (!streams.length) {
+          const site = await resolveSiteEmissions(entry.raw, signal)
+          for (const u of site?.emissions || []) {
+            if (signal?.aborted) break
+            const s = await emissionToStream(entry.raw, u, site.keys, signal)
+            if (s) streams.push(s)
+          }
+        }
+        // Respaldo 2: embed de la web oficial.
         if (!streams.length && /^https?:\/\//.test(entry.raw.web || '')) {
           streams.push({
             name: entry.raw.name,

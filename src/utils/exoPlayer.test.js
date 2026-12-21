@@ -82,6 +82,7 @@ describe('playStream', () => {
       licenseUrl: null,
       headers: {},
       drmHeaders: {},
+      clearKeys: null,
       title: 'Test',
       mode: 'vod',
       startTime: 0,
