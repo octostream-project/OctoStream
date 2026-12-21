@@ -798,7 +798,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
     // Reproductores nativos únicamente: ExoPlayer en Android, mpv por IPC en
     // Linux/Windows (sin player web interno). DRM Widevine solo lo cubre
     // ExoPlayer — en escritorio no hay CDM.
-    const hasDrm = !!stream.drm?.licenseUrl || stream.drm?.type === 'widevine'
+    const hasDrm = !!stream.drm?.licenseUrl || stream.drm?.type === 'widevine' || stream.drm?.type === 'clearkey'
     const android = isExoPlayerAvailable()
     const desktopNative = !android && isElectron() && !hasDrm &&
       await isDesktopPlayerAvailable()
@@ -889,6 +889,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
       const rawLicenseUrl = stream.drm?.type === 'widevine' ? stream.drm.licenseUrl : null
       const licenseUrl = rawLicenseUrl ? sanitizeUrl(rawLicenseUrl) : null
       const drmHeaders = stream.drm?.headers || {}
+      const clearKeys = stream.drm?.type === 'clearkey' ? stream.drm.keys : null
       if (licenseUrl) {
         console.log('[Player] ExoPlayer DASH with Widevine')
         console.log('[Player] ExoPlayer DRM headers:', Object.keys(drmHeaders).join(', '))
@@ -936,6 +937,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
         fastStart: stream.fastStart === true,
         loadingText: isTorrent ? 'Descargando torrent…' : undefined,
         licenseUrl,
+        clearKeys,
         headers: stream.headers || {},
         drmHeaders,
         title: title || '',

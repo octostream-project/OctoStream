@@ -172,6 +172,10 @@ export async function playStream(options, onStateChange) {
     licenseUrl: sanitizeHttpUrl(options.licenseUrl) || null,
     headers: options.headers || {},
     drmHeaders: options.drmHeaders || {},
+    // ClearKey embebido (Widevine con claves conocidas — p.ej. teleonline
+    // tvup): mapa KID→key en hex. El nativo construye la licencia local
+    // (LocalMediaDrmCallback, sin servidor).
+    clearKeys: sanitizeClearKeys(options.clearKeys),
     title: options.title || '',
     mode: options.mode || 'vod',
     startTime: options.startTime || 0,
@@ -464,6 +468,17 @@ export async function isPlayerActive() {
   } catch {
     return false
   }
+}
+
+// ClearKeys: solo mapa KID→key hex de 32 chars (16 bytes) — nada de
+// estructuras arbitrarias hacia la capa nativa.
+function sanitizeClearKeys(keys) {
+  if (!keys || typeof keys !== 'object') return null
+  const out = {}
+  for (const [kid, k] of Object.entries(keys)) {
+    if (/^[0-9a-fA-F]{32}$/.test(kid) && /^[0-9a-fA-F]{32}$/.test(k)) out[kid.toLowerCase()] = k.toLowerCase()
+  }
+  return Object.keys(out).length ? out : null
 }
 
 // Subtítulos externos: solo entradas con URL http(s) — el nativo hace
