@@ -8028,7 +8028,12 @@ public class ExoPlayerPlugin extends Plugin {
             // (reproducción directa desde historial/favoritos), del que vino
             // en la llamada play().
             String logo = channelFieldAt(channelIndex, "logo");
-            if (logo.isEmpty() && channelLogoFallback != null) logo = channelLogoFallback;
+            // El fallback solo vale cuando se reproduce directo (sin lista):
+            // zapeando a un canal de la lista sin logo propio, mostrar el del
+            // canal que abrió el reproductor mostraría un logo equivocado.
+            if (logo.isEmpty() && channelIndex < 0 && channelLogoFallback != null) {
+                logo = channelLogoFallback;
+            }
             if (logo != null && !logo.equals(currentLogoUrl)) {
                 currentLogoUrl = logo;
                 loadChannelLogo(logo);

@@ -182,15 +182,7 @@
             android:orientation="horizontal"
             android:gravity="center">
 
-        <ImageButton
-            android:id="@+id/octo_channels"
-            android:layout_width="44dp"
-            android:layout_height="44dp"
-            android:layout_marginEnd="8dp"
-            android:background="@android:color/transparent"
-            android:contentDescription="Listado de canales"
-            android:src="@drawable/ic_channel_list" />
-
+        <!-- Canales: junto al engranaje de ajustes (al final de la fila). -->
         <ImageButton
             android:id="@+id/octo_episodes"
             android:layout_width="44dp"
@@ -420,6 +412,16 @@
             android:background="@android:color/transparent"
             android:contentDescription="Ajustes de reproducción"
             android:src="@drawable/ic_settings" />
+
+        <!-- Canales en directo: junto al engranaje de ajustes. -->
+        <ImageButton
+            android:id="@+id/octo_channels"
+            android:layout_width="44dp"
+            android:layout_height="44dp"
+            android:layout_marginStart="8dp"
+            android:background="@android:color/transparent"
+            android:contentDescription="Listado de canales"
+            android:src="@drawable/ic_channel_list" />
 
         <!-- Temporizador: solo en el menú de ajustes. -->
         <ImageButton
