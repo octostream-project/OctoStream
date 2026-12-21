@@ -189,19 +189,27 @@ export function streamxhdFactory(config = {}) {
         const seen = new Set()
         const streams = []
         for (const srv of e.servers || []) {
-          if (srv.active === false || !srv.url || seen.has(srv.url)) continue
-          if (!isFetchableUrl(srv.url)) continue
-          seen.add(srv.url)
-          streams.push({
-            name: `StreamXHD ${srv.name || 'Web'}`,
-            title: 'StreamXHD · Web',
-            url: srv.url.startsWith('//') ? 'https:' + srv.url : srv.url,
-            referer: `${HOST}/`,
-            streamType: 'embed',
-            quality: srv.quality || undefined,
-            isLive: true,
-            _noCache: true,
-          })
+          if (srv.active === false || !srv.url) continue
+          const url = srv.url.startsWith('//') ? 'https:' + srv.url : srv.url
+          // live1.php (manual) y live2.php ("automática") sirven el mismo
+          // stream con players distintos — se emiten ambos como mirrors.
+          const variants = [url]
+          if (/live1\.php/.test(url)) variants.push(url.replace('live1.php', 'live2.php'))
+          else if (/live2\.php/.test(url)) variants.push(url.replace('live2.php', 'live1.php'))
+          for (const v of variants) {
+            if (seen.has(v) || !isFetchableUrl(v)) continue
+            seen.add(v)
+            streams.push({
+              name: `StreamXHD ${srv.name || 'Web'}${/live2\.php/.test(v) ? ' (auto)' : ''}`,
+              title: 'StreamXHD · Web',
+              url: v,
+              referer: `${HOST}/`,
+              streamType: 'embed',
+              quality: srv.quality || undefined,
+              isLive: true,
+              _noCache: true,
+            })
+          }
         }
         return streams
       } catch (e) {
