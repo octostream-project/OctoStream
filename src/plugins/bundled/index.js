@@ -19,6 +19,7 @@ const bundledLoaders = {
   dlive: () => import('./dlive/index.js').then(m => m.dliveFactory),
   offside: () => import('./offside/index.js').then(m => m.offsideFactory),
   matchora: () => import('./matchora/index.js').then(m => m.matchoraFactory),
+  teleonline: () => import('./teleonline/index.js').then(m => m.teleonlineFactory),
 }
 
 // Cache de factories ya resueltas para no re-importar

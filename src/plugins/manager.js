@@ -66,6 +66,17 @@ const DEFAULT_BUNDLED_PLUGINS = [
   {
     bundled: true,
     manifest: {
+      id: 'teleonline',
+      name: 'Teleonline',
+      version: '1.0.0',
+      description: 'Teleonline: canales en abierto por país y temática.',
+      bundled: true,
+      types: ['live', 'channel'],
+    },
+  },
+  {
+    bundled: true,
+    manifest: {
       id: 'plurtasko',
       name: 'Plurtasko',
       version: '1.0.0',

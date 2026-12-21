@@ -349,7 +349,7 @@ export default function LiveTV() {
         id: channel.id,
         name: channel.name,
         type: CONTENT_TYPES.LIVE,
-        pluginId: 'tdtspain',
+        pluginId: channel.pluginId || 'tdtspain',
       })
       return
     }
@@ -631,9 +631,14 @@ export default function LiveTV() {
               </button>
             ))}
             {/* Show "Volver a grupos" button when inside a group */}
-            {activeCat?.id?.startsWith('tdtspain-group-') && (
+            {(activeCat?.id?.startsWith('tdtspain-group-') || /-pais-|-tema-/.test(activeCat?.id || '')) && (
               <button
-                onClick={() => setActiveCat(tvCatalogs.find(c => c.id === 'tdtspain-groups'))}
+                onClick={() => {
+                  const parent = activeCat?.id?.startsWith('teleonline-pais-') ? 'teleonline-paises'
+                    : activeCat?.id?.startsWith('teleonline-tema-') ? 'teleonline-tematicos'
+                    : 'tdtspain-groups'
+                  setActiveCat(tvCatalogs.find(c => c.id === parent) || { id: parent, pluginId: activeCat?.pluginId || 'tdtspain', type: CONTENT_TYPES.LIVE })
+                }}
                 data-tv-card
                 className="px-3 py-1.5 rounded-full text-sm whitespace-nowrap bg-primary-600/20 text-primary-400 hover:bg-primary-600/30 transition-colors flex items-center gap-1"
               >
