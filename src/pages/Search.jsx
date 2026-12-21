@@ -61,7 +61,13 @@ async function fetchSuggestions(query, signal) {
 }
 
 export default function SearchPage() {
-  const { searchQuery, searchResults, loading, search, clearSearch } = useStore()
+  // Selector por campo: useStore() entero suscribe la store completa y
+// cualquier set() (historial, favoritos, player) re-renderizaba la búsqueda.
+const searchQuery = useStore(s => s.searchQuery)
+const searchResults = useStore(s => s.searchResults)
+const loading = useStore(s => s.loading)
+const search = useStore(s => s.search)
+const clearSearch = useStore(s => s.clearSearch)
   const favorites = useStore(s => s.favorites)
   const watchlist = useStore(s => s.watchlist)
   const watchHistory = useStore(s => s.watchHistory)
@@ -109,7 +115,10 @@ export default function SearchPage() {
         // pausas de tecleo ("breaking b", "breaking ba", …).
       }
     }, 400)
-    if (input.trim().length < 3) clearSearch()
+    if (input.trim().length < 3) {
+      lastSearchedRef.current = ''
+      clearSearch()
+    }
     return () => clearTimeout(timer)
   }, [input, clearSearch])
 

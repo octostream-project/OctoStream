@@ -127,7 +127,7 @@ export async function googleSiteSearch(siteDomain, query, signal) {
     if (!html) return []
     const urls = []
     const escapedDomain = siteDomain.replace(/\./g, '\\.')
-    const linkRegex = new RegExp(`https?://${escapedDomain}/[^\s\\)\\]]+`, 'gi')
+    const linkRegex = new RegExp(`https?://${escapedDomain}/[^\\s\\)\\]]+`, 'gi')
     const matches = html.match(linkRegex) || []
     const seen = new Set()
     for (const u of matches) {
@@ -900,7 +900,12 @@ export function makeHostRotator(hosts, persistKey = null) {
         // fn(host) lanzando abortaba la rotación entera — un mirror caído
         // con excepción impedía probar los siguientes hosts.
         let res = null
-        try { res = await fn(host) } catch { continue }
+        try { res = await fn(host) } catch {
+          // La excepción también rota al siguiente host — el `continue`
+          // sin avanzar reintentaba el host muerto N veces.
+          host = hosts.find(h => !tried.has(h)) || host
+          continue
+        }
         if (valid(res)) { setWorking(host); return { res, host } }
         host = hosts.find(h => !tried.has(h)) || host
       }

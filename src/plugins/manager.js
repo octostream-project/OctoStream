@@ -208,7 +208,11 @@ export class PluginManager {
   // tocan this.plugins la esperan; es idempotente y comparte la misma promise.
   ensureReady() {
     if (!this._readyPromise) {
+      // Si la carga falla (storage corrupto, import dinámico fallido), la
+      // promise rechazada NO debe quedar fijada: antes todos los métodos
+      // rechazaban para el resto de la sesión. Resetear para reintentar.
       this._readyPromise = this.loadExternalPlugins()
+        .catch(e => { this._readyPromise = null; throw e })
     }
     return this._readyPromise
   }
@@ -288,6 +292,11 @@ export class PluginManager {
     if (this.externalPlugins.some(p => p.id === plugin.id)) {
       throw new Error(`External plugin ${plugin.id} is already installed`)
     }
+    // Reinstalación de un bundled eliminado: levantar el tombstone — si no,
+    // el merge del próximo arranque lo volvía a excluir (plugin "fantasma"
+    // que desaparecía tras reiniciar).
+    const removed = new Set(getJsonSync(REMOVED_BUNDLED_KEY, []) || [])
+    if (removed.delete(plugin.id)) setJsonSync(REMOVED_BUNDLED_KEY, [...removed])
     this.externalPlugins.push(plugin)
     this.externalPluginConfigs.push(config)
     this.saveExternalPlugins()
@@ -378,7 +387,7 @@ export class PluginManager {
     return catalogs
   }
 
-  async getCatalogContent(pluginId, catalogId, type, skip = 0, top = 50) {
+  async getCatalogContent(pluginId, catalogId, type, skip = 0, top = 50, signal) {
     await this.ensureReady()
     const plugin = this.plugins.find(p => p.id === pluginId)
     if (!plugin) {
@@ -388,7 +397,7 @@ export class PluginManager {
     try {
       return await withCancelTimeout(
         sig => plugin.getCatalog({ type, id: catalogId, skip, top, signal: sig }),
-        SEARCH_TIMEOUT_MS, null, `getCatalog timeout in ${plugin.id}`)
+        SEARCH_TIMEOUT_MS, signal || null, `getCatalog timeout in ${plugin.id}`)
     } catch (e) {
       logError(`getCatalog failed in plugin ${plugin.id}`, String(e?.message || e))
       return []
@@ -401,7 +410,9 @@ export class PluginManager {
     )
     const explicitId = typeof id === 'string'
       ? (id.match(/^([a-z0-9-]+):/i)?.[1]
-        || id.match(/^(tdtspain|tmdb|anilist)-/i)?.[1])
+        // Prefijos de items sin ':': sin ellos el id caía a TODOS los
+        // plugins compatibles (un 'fctv-x' lo intentaba resolver tdtspain).
+        || id.match(/^(tdtspain|tmdb|anilist|fctv|dlive|offside|matchora|trakt|plurtasko)-/i)?.[1])
       : null
     if (!explicitId) return compatible
     const owner = compatible.find(plugin => plugin.id === explicitId)
@@ -486,10 +497,12 @@ export class PluginManager {
     return cached && (Date.now() - cached.ts < ttl)
   }
 
-  // Clear stale stream cache (called on app init)
+  // Clear stale stream cache (called on app init). Solo memoria: el disco
+  // no se borra — _loadDiskCache ya filtra por TTL y borrarlo aquí mataba
+  // la persistencia entera (las fichas re-abiertas tras reiniciar sí deben
+  // reutilizar la caché de <60min).
   static clearStreamCache() {
     PluginManager.streamCache.clear()
-    try { removeItemSync(PluginManager.STREAM_DISK_KEY) } catch { /* sin storage */ }
   }
 
   async getStreams(type, id, name, signal, genres, season, episode, originalName, originCountry, originalLanguage, seasonsList, englishName, year) {
@@ -544,8 +557,9 @@ export class PluginManager {
 
     // Only cache non-empty results (don't cache failures). Streams marked
     // _noCache carry short-lived signed URLs (p.ej. DLive, ~4 min) — caching
-    // them would serve dead tokens on retry.
-    if (allStreams.length > 0 && !allStreams.some(s => s._noCache)) {
+    // them would serve dead tokens on retry. Tampoco en abort: los canales
+    // cancelados salen con 0 y el conjunto parcial se serviría como completo.
+    if (allStreams.length > 0 && !signal?.aborted && !allStreams.some(s => s._noCache)) {
       PluginManager.streamCache.set(cacheKey, { streams: allStreams, ts: Date.now() })
       if (PluginManager.streamCache.size > 50) {
         const oldest = PluginManager.streamCache.keys().next().value
@@ -622,8 +636,9 @@ export class PluginManager {
     await Promise.all(promises)
 
     // Mismo criterio que getStreams: los streams _noCache (URLs firmadas de
-    // vida corta, p.ej. DLive ~4 min) no se cachean — servirían tokens muertos.
-    if (allStreams.length > 0 && !allStreams.some(s => s._noCache)) {
+    // vida corta, p.ej. DLive ~4 min) no se cachean — servirían tokens
+    // muertos. En abort el conjunto parcial tampoco se persiste.
+    if (allStreams.length > 0 && !signal?.aborted && !allStreams.some(s => s._noCache)) {
       PluginManager.streamCache.set(cacheKey, { streams: allStreams, ts: Date.now() })
       if (PluginManager.streamCache.size > 50) {
         const oldest = PluginManager.streamCache.keys().next().value
@@ -699,7 +714,7 @@ export class PluginManager {
     return results
   }
 
-  async getEpg(date, channelId) {
+  async getEpg(date, channelId, signal) {
     await this.ensureReady()
     // En paralelo: antes era secuencial y cada plugin lento bloqueaba al siguiente
     const results = await Promise.all(this.plugins.map(async plugin => {
@@ -707,7 +722,7 @@ export class PluginManager {
         if (typeof plugin.getEpg === 'function') {
           const programs = await withCancelTimeout(
             sig => plugin.getEpg({ date, channelId, signal: sig }),
-            EPG_TIMEOUT_MS, null,
+            EPG_TIMEOUT_MS, signal || null,
             `getEpg timeout in ${plugin.id}`)
           if (programs && programs.length > 0) {
             return programs.map(p => ({ ...p, pluginId: plugin.id, pluginName: plugin.name }))

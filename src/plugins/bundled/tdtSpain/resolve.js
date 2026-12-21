@@ -1,6 +1,18 @@
 // Stream resolution for TDT Spain: live channels and U7D programs.
 
-import { UA, normKey, tlog, twarn, unproxied } from './constants.js'
+import { UA, normKey, tlog, twarn, unproxied, safeUrlLog } from './constants.js'
+
+// 'patron' del JSON remoto (canalesv4/u7d) se compila y aplica sobre texto
+// arbitrario — un feed comprometido podía enviar un patrón ReDoS
+// ((a+)+$) y congelar el hilo JS durante la resolución de streams. Cap de
+// longitud + veto a grupos cuantificados que contienen cuantificadores.
+function safeRemoteRegex(patron) {
+  const s = decodeURIComponent(String(patron || ''))
+  if (!s || s.length > 400) return null
+  // Grupo que contiene *|+|{n,} y a su vez cuantificado: (x*)+ (x+)+ (a|aa)*
+  if (/\([^)]*[*+{][^)]*\)\s*[*+{]/.test(s)) return null
+  try { return new RegExp(s) } catch { return null }
+}
 import { fetchJson, fetchText, httpPostJson, httpPostText } from './http.js'
 import { getRtveHls, getU7d } from './data.js'
 import { logWarn } from '../../../utils/logger.js'
@@ -153,8 +165,8 @@ async function resolveGetUrl(ch, signal) {
     // de un .m3u). Viene URL-encoded en el JSON; si casa, gana al genérico.
     if (ch.patron) {
       try {
-        const re = new RegExp(decodeURIComponent(String(ch.patron)))
-        const pm = text.match(re)
+        const re = safeRemoteRegex(ch.patron)
+        const pm = re && text.match(re)
         const pu = pm?.[1] || pm?.[0]
         if (pu && /^https?:\/\//.test(pu)) {
           return { url: pu, streamType: /\.m3u8?\b/i.test(pu) ? 'hls' : 'mp4', quality: 'LIVE', headers: ch.headers }
@@ -226,8 +238,9 @@ async function resolveMediastream(ch, streamTypes, signal) {
     const body = decodeURIComponent(attrs.datosurltoken || '').replace(/\$idcanal/g, idCanal)
     if (!body) return null
     const text = await httpPostText(urltoken, body, hdr, signal)
-    const pat = attrs.patron ? decodeURIComponent(attrs.patron) : '"accessToken"\\s*:\\s*"([^"]+)"'
-    const tok = text.match(new RegExp(pat))?.[1]
+    const pat = attrs.patron ? safeRemoteRegex(attrs.patron)
+      : new RegExp('"accessToken"\\s*:\\s*"([^"]+)"')
+    const tok = pat && text.match(pat)?.[1]
     if (!tok) return null
     const playlist = (attrs.baseurl || 'https://eu.mdstrm.com/live-stream-playlist/$idcanal.m3u8?access_token=$idtoken')
       .replace('$idcanal', idCanal).replace('$idtoken', tok)
@@ -528,7 +541,7 @@ async function resolveU7dMediaset(chKey, startTs, chData, cache, embeddedGuid, s
       smilParams.append(k, v)
     }
     const smilUrl = ms.url + '?' + smilParams.toString()
-    tlog('[TDT Spain] U7D Mediaset: fetching SMIL', smilUrl.substring(0, 80))
+    tlog('[TDT Spain] U7D Mediaset: fetching SMIL', safeUrlLog(smilUrl))
     const smilText = await fetchText(smilUrl, { ...hdr, Authorization: 'Basic ' + authBasic }, signal).catch(e => { twarn('[TDT Spain] U7D Mediaset SMIL fetch failed:', e?.message); return '' })
     if (!smilText) return null
     tlog('[TDT Spain] U7D Mediaset: SMIL length', smilText.length)

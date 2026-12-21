@@ -3,6 +3,7 @@ import { isPlayerActive } from './exoPlayer.js'
 import { getTorrentEngine } from './torrentEngine.js'
 import { getJsonSync, setJsonSync } from './storage.js'
 import { toast } from '../components/ui/Toast.jsx'
+import { withTimeout } from './timeout.js'
 
 const MAX_JOBS = 40
 const PERSIST_KEY = 'octostream_download_queue'
@@ -77,7 +78,10 @@ export function createDownloadQueue({
   const persistPending = () => {
     const pending = jobs
       .filter(job => job.persist && ['queued', 'starting', 'downloading', 'paused'].includes(job.status))
-      .map(job => ({ name: job.name, persist: job.persist, addedAt: job.addedAt || Date.now() }))
+      // Conservar el estado: un trabajo pausado explícitamente renacía
+      // como 'queued' y arrancaba la descarga solo al reabrir la app.
+      .map(job => ({ name: job.name, persist: job.persist, addedAt: job.addedAt || Date.now(),
+        status: job.status === 'paused' ? 'paused' : 'queued' }))
       .slice(-MAX_PERSISTED)
     storeSet(PERSIST_KEY, pending)
   }
@@ -109,7 +113,7 @@ export function createDownloadQueue({
         id: globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`,
         name,
         kind: 'torrent',
-        status: 'queued',
+        status: entry.status === 'paused' ? 'paused' : 'queued',
         progress: 0,
         error: '',
         addedAt: Number(entry.addedAt) || Date.now(),
@@ -284,7 +288,9 @@ export function createDownloadQueue({
       // activeJob ya es null: engineDraining impide que cualquier pump()
       // concurrente arranque el siguiente trabajo mientras el engine
       // anterior aún se está deteniendo (dos torrents concurrentes).
-      await engine.stop()
+      // Timeout: un stop() que no resuelve dejaba engineDraining==true
+      // para siempre y la cola entera se ahogaba sin arrancar nada.
+      await withTimeout(engine.stop(), 15000, 'engine.stop')
       job.status = 'paused'
       notify()
       return true
@@ -350,7 +356,10 @@ export function createDownloadQueue({
       jobs = [job, ...jobs.filter(entry => entry !== job)]
       notify()
       readySettled = false
-      ready = Promise.resolve().then(() => engine?.stop?.())
+      ready = Promise.resolve().then(() => {
+        const stopP = engine?.stop?.()
+        return stopP ? withTimeout(stopP, 15000, 'engine.stop') : undefined
+      })
         .finally(() => { engineDraining = false })
         .catch((error) => {
           job.status = 'failed'

@@ -94,8 +94,10 @@ export const subtorrents = {
 
     if (isSeries) {
       const rows = parseEpisodeRows(html, liveUrl)
+      // El caller puede pasar season/episode como string ("1"): === con
+      // el parseInt de la fila fallaba silenciosamente → 0 streams.
       const matches = (season != null && episode != null)
-        ? rows.filter(r => r.season === season && r.episode === episode)
+        ? rows.filter(r => r.season === Number(season) && r.episode === Number(episode))
         : rows.slice(0, 1)
       if (!matches.length) return []
       return matches.map(r => makeStream(r.torrent, 'HDTV', r.name))

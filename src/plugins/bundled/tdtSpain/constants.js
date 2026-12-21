@@ -1,5 +1,7 @@
 // Shared constants and helpers for the TDT Spain bundled plugin.
 
+import { isFetchableUrl } from '../../netguard.js'
+
 export const CHANNELS_URL = 'https://www.tdtspain.com/canales/canalesv4.json'
 export const EPG_URL = 'https://www.tdtspain.com/epg/TV.json.gz'
 export const U7D_URL = 'https://www.tdtspain.com/u7d/u7dv1.json'
@@ -36,6 +38,16 @@ export function normKey(s) {
   return String(s || '').toLowerCase().replace(/\s+/g, '').replace(/[^\w.-]/g, '')
 }
 
+// URL para logs: origin+path únicamente — las URLs de stream/U7D llevan
+// tokens firmados (sid, auth_token) en la query que no deben caer en el
+// log de logcat.
+export function safeUrlLog(url) {
+  try {
+    const u = new URL(url)
+    return u.origin + u.pathname
+  } catch { return '(url no parseable)' }
+}
+
 export function tlog(...args) {
   const msg = args.map(a => (typeof a === 'object' ? JSON.stringify(a) : String(a))).join(' ')
   console.log(msg)
@@ -53,11 +65,12 @@ export function twarn(...args) {
 }
 
 export function proxied(url) {
+  // Gate netguard: las URLs vienen de JSON remoto — sin él una URL a la
+  // LAN (192.168.x, 10.x, localhost, decimal) saldría por /proxy → SSRF.
   if (
     typeof window !== 'undefined' &&
     window.octostream?.proxyUrl &&
-    /^https?:\/\//.test(url) &&
-    !url.includes('127.0.0.1')
+    isFetchableUrl(url)
   ) {
     if (/mediaset|dai\.google\.com|doubleclick\.net/i.test(url)) return url
     const isHls = /\.m3u8/i.test(url) || /\.ts(\?|$)/i.test(url)

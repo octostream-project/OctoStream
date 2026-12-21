@@ -26,6 +26,9 @@ export async function idbSet(k, v) {
       const t = d.transaction('kv', 'readwrite')
       t.objectStore('kv').put({ k, v })
       t.oncomplete = res
+      // onabort aparte de onerror: una transacción abortada (quota,
+      // constraint) sin handler dejaba la promise colgada para siempre.
+      t.onabort = () => rej(t.error || new Error('idb tx aborted'))
       t.onerror = () => rej(t.error)
     })
   } catch { /* idb no disponible — el caller sigue con localStorage */ }
@@ -38,6 +41,7 @@ export async function idbDel(k) {
       const t = d.transaction('kv', 'readwrite')
       t.objectStore('kv').delete(k)
       t.oncomplete = res
+      t.onabort = () => rej(t.error || new Error('idb tx aborted'))
       t.onerror = () => rej(t.error)
     })
   } catch { /* idb no disponible */ }

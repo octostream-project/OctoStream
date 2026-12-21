@@ -12,7 +12,7 @@ const u7dFeedCache = new Map()
 const U7D_FEED_TTL = 30 * 60 * 1000
 const ONE_DAY = 24 * 60 * 60 * 1000
 
-async function fetchU7dDay(callSign, dayStart) {
+async function fetchU7dDay(callSign, dayStart, signal) {
   const key = `${callSign}|${dayStart}`
   const hit = u7dFeedCache.get(key)
   if (hit && Date.now() - hit.ts < U7D_FEED_TTL) return hit.listings
@@ -21,7 +21,7 @@ async function fetchU7dDay(callSign, dayStart) {
   // byListingTime exige ISO 8601 — con epoch ms el feed devolvía vacío y la
   // búsqueda U7D siempre daba 0 resultados.
   const url = `https://services-ott-prod-fe.mediaset.net/esp/feed/v3.0/allListingFeedEpg?byCallSign=${callSign}&byListingTime=${new Date(dayStart).toISOString()}~${new Date(end).toISOString()}`
-  const data = await fetchJson(url).catch(() => null)
+  const data = await fetchJson(url, {}, signal).catch(() => null)
 
   // Guardar solo los campos necesarios para el filtrado y la tarjeta.
   const listings = []
@@ -50,11 +50,11 @@ async function fetchU7dDay(callSign, dayStart) {
   return listings
 }
 
-export async function searchU7d(query, cache) {
+export async function searchU7d(query, cache, signal) {
   const q = (query || '').toLowerCase()
   if (!q) return []
   try {
-    cache = await getU7d(cache)
+    cache = await getU7d(cache, signal)
     const u7d = cache.u7d || {}
     const u7dConf = u7d.U7dConf || {}
     const results = []
@@ -80,7 +80,7 @@ export async function searchU7d(query, cache) {
     for (const mc of mediasetChannels) {
       for (let d = 0; d < 7; d++) {
         const dayStart = todayStart.getTime() - d * ONE_DAY
-        fetches.push({ mc, promise: fetchU7dDay(mc.callSign, dayStart) })
+        fetches.push({ mc, promise: fetchU7dDay(mc.callSign, dayStart, signal) })
       }
     }
     const responses = await Promise.all(fetches.map(f => f.promise))

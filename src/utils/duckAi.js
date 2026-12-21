@@ -121,7 +121,10 @@ async function runChallenge(js) {
   // Exigir client_hashes concretamente (no alternativas laxas) y vetar
   // trampillas de código dinámico — un MITM/proxy podía inyectar un
   // challenge con import()/eval() anidados para escapar el shape-check.
-  if (!/client_hashes/i.test(js) || /\bimport\s*\(|\beval\s*\(|XMLHttpRequest|document\.write/i.test(js)) {
+  // También sinks de red/navegación: el eval corre en el DOM real con
+  // acceso a localStorage/cookies — un challenge envenenado exfiltraba
+  // sesión con fetch/WebSocket o navegaba la página con location.
+  if (!/client_hashes/i.test(js) || /\bimport\s*\(|\beval\s*\(|XMLHttpRequest|document\.write|\bfetch\s*\(|WebSocket|sendBeacon|\bnew\s+Function|location\s*=|\.location\s*=|\bopen\s*\(|postMessage\s*\(/i.test(js)) {
     throw new Error('challenge duck.ai sin marcador esperado')
   }
   const result = (0, eval)(js)

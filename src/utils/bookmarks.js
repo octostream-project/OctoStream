@@ -35,15 +35,19 @@ const writeAll = (all) => {
   setJsonSync(storeKey(), all)
 }
 
+// Un mediaKey '__proto__' (id hostil del plugin) corrompería el objeto
+// store al asignarse — leer/escribir solo claves propias.
+const safeKey = k => k && k !== '__proto__' && k !== 'constructor' && k !== 'prototype'
+
 export function getBookmarks(mediaKey) {
-  if (!mediaKey) return []
+  if (!safeKey(mediaKey)) return []
   const list = readAll()[mediaKey]
   return Array.isArray(list) ? [...list].sort((a, b) => (a.t || 0) - (b.t || 0)) : []
 }
 
 export function addBookmark(mediaKey, { t, d = 0, title = '' } = {}) {
   const time = Math.floor(Number(t) || 0)
-  if (!mediaKey || time < 5) return null
+  if (!safeKey(mediaKey) || time < 5) return null
   const all = readAll()
   const list = Array.isArray(all[mediaKey]) ? all[mediaKey] : []
   if (list.some(b => Math.abs((b.t || 0) - time) < 4)) return null // duplicado ±4s
@@ -59,6 +63,7 @@ export function addBookmark(mediaKey, { t, d = 0, title = '' } = {}) {
 }
 
 export function removeBookmark(mediaKey, index) {
+  if (!safeKey(mediaKey)) return false
   const all = readAll()
   const list = Array.isArray(all[mediaKey]) ? [...all[mediaKey]] : []
   const sorted = list.sort((a, b) => (a.t || 0) - (b.t || 0))

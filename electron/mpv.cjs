@@ -58,7 +58,10 @@ function findMpv() {
       if (c.includes(path.sep) || c.includes('/')) {
         if (fs.existsSync(c)) { cachedExe = c; return c }
       } else {
-        // Nombre desnudo: verificar que exista en PATH antes de mentir
+        // Nombre desnudo: verificar que exista en PATH antes de mentir.
+        // El candidato pasa por execSync (shell) — OCTOSTREAM_MPV con
+        // metacaracteres ('a&calc') era inyección de comandos.
+        if (!/^[a-zA-Z0-9._-]+$/.test(c)) continue
         const check = process.platform === 'win32' ? `where ${c}` : `command -v ${c}`
         if (execSync(check, { stdio: 'ignore' }) != null) { cachedExe = c; return c }
       }
@@ -68,11 +71,23 @@ function findMpv() {
   return null
 }
 
+// Directorio privado 0700 para el socket IPC: /tmp es compartido y un
+// nombre previsible en él permitía a otro usuario del sistema pre-crear
+// el .sock y secuestrar el canal de control de mpv.
+let sockDirCached = null
+function privateSockDir() {
+  if (!sockDirCached) {
+    try { sockDirCached = fs.mkdtempSync(path.join(os.tmpdir(), 'octo-sock-')) }
+    catch { sockDirCached = os.tmpdir() }
+  }
+  return sockDirCached
+}
+
 function socketPath(tag = 'mpv') {
   const id = `octo-${tag}-${process.pid}-${Math.random().toString(36).slice(2, 8)}`
   return process.platform === 'win32'
     ? `\\\\.\\pipe\\${id}`
-    : path.join(os.tmpdir(), `${id}.sock`)
+    : path.join(privateSockDir(), `${id}.sock`)
 }
 
 // El OSC propio (octo-osc.lua, controles estilo ExoPlayer Android) vive en el

@@ -1384,6 +1384,10 @@ async function getTorrentEngine() {
       socksAddr: () => ({ host: proxyHost(), port: AETHER_SOCKS_PORT }),
       httpAgent: warpHttpAgent,
       httpsAgent: warpHttpsAgent,
+      // Anti-SSRF del motor: downloadHttp/fetchTorrentFile reciben URLs de
+      // plugins (no confiables) — targets LAN/loopback y DNS-rebinding fuera.
+      isSafeTarget: (u) => !!validProxyTarget(u),
+      lookup: safeLookup,
     })
   }
   return torrentEngine
@@ -1694,6 +1698,19 @@ ipcMain.handle('player:add-sub', async (_e, arg = {}) => {
     const ext = /^\s*WEBVTT/i.test(content) ? 'vtt' : 'srt'
     const file = path.join(os.tmpdir(), `octo-sub-${Date.now()}.${ext}`)
     fs.writeFileSync(file, content, 'utf8')
+    // Los temporales de subtítulos se acumulaban para siempre — mpv lee el
+    // fichero en el momento del sub-add, así que barrer los antiguos (no el
+    // recién escrito) en cada llamada.
+    try {
+      const cutoff = Date.now() - 3600000
+      for (const f of fs.readdirSync(os.tmpdir())) {
+        if (!/^octo-sub-\d+\.(srt|vtt)$/.test(f)) continue
+        const ts = Number(f.slice(8, -4))
+        if (ts > 0 && ts < cutoff) {
+          try { fs.unlinkSync(path.join(os.tmpdir(), f)) } catch {}
+        }
+      }
+    } catch {}
     s.addSubtitle(file, arg.label || 'Subtítulo', arg.lang || '')
     return { ok: true }
   } catch { return { ok: false } }
@@ -1784,12 +1801,12 @@ ipcMain.handle('update:open', (_e, arg) => {
 // que el AppImage para permitir rename atómico). Progreso → octo:update:progress.
 ipcMain.handle('update:download', async (e, arg) => {
   const url = typeof arg === 'string' ? arg : arg?.url
-  // Preferir el sha256 capturado por main en update:check para ESTA url —
-  // el del renderer es solo fallback (protege integridad pero no downgrade).
-  const rendererSha = (typeof arg === 'object' && arg?.sha256) ? String(arg.sha256).toLowerCase() : ''
-  const expectedSha = (lastUpdateCheck && lastUpdateCheck.downloadUrl === url && lastUpdateCheck.sha256)
+  // sha256 SOLO del check capturado en main — el del renderer no se acepta:
+  // un renderer comprometido podía descargar una release VIEJA válida
+  // (sha256 correcto que él mismo conoce) e instalarla — downgrade attack.
+  const expectedSha = (lastUpdateCheck && lastUpdateCheck.downloadUrl === url)
     ? lastUpdateCheck.sha256
-    : rendererSha
+    : ''
   // Restringir al repo del proyecto: "https://github.com/" a secas admitía
   // assets de CUALQUIER release público → binario arbitrario descargado.
   if (!url || !/^https:\/\/github\.com\/octostream-project\/OctoStream\//i.test(url)) {
@@ -1952,13 +1969,23 @@ function createWindow() {
   win.on('enter-full-screen', () => win.webContents.send('win:fullscreen-changed', true))
   win.on('leave-full-screen', () => win.webContents.send('win:fullscreen-changed', false))
 
-  win.webContents.setWindowOpenHandler(({ url }) => {
+  win.webContents.setWindowOpenHandler(({ url, referrer }) => {
     const parsed = (() => { try { return new URL(url) } catch { return null } })()
     // Solo http(s): vlc:/mpv:/magnet: dejaban que cualquier contenido lanzara
     // handlers externos del SO con URLs arbitrarias (superficie de ataque
     // histórica de esos protocol handlers).
     const allowed = ['http:', 'https:']
-    if (parsed && allowed.includes(parsed.protocol)) {
+    // window.open desde iframes de embeds de proveedores también llega a
+    // este handler — sin el filtro de referrer un embed hostil abría el
+    // navegador del usuario a dominios arbitrarios (spam/phishing). Solo
+    // las páginas propias del renderer pueden abrir al exterior.
+    const ref = (() => { try { return new URL(referrer || '') } catch { return null } })()
+    const ownApp = ref && (
+      (ref.hostname === '127.0.0.1' && ref.port === String(PROXY_PORT)) ||
+      ref.protocol === 'file:' || ref.protocol === 'capacitor:' ||
+      ref.protocol === 'devtools:'
+    )
+    if (parsed && allowed.includes(parsed.protocol) && ownApp) {
       shell.openExternal(url).catch(() => {})
     }
     return { action: 'deny' }

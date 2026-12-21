@@ -75,6 +75,15 @@ async function fetchEpg(cache, signal) {
         }
       }
     }
+    // Preservar el EPG de radio que getRadioEpg fusionó en cache.epg —
+    // reemplazar el mapa entero lo borraba silenciosamente (los epgid
+    // *.Radio no vuelven a pedirse porque _radioEpgLoaded/epgRadioTs
+    // siguen marcándolo como cargado).
+    if (cache.epg) {
+      for (const [k, v] of Object.entries(cache.epg)) {
+        if (/\.radio$/i.test(k)) m[k] = v
+      }
+    }
     cache.epg = m
     cache.epgTs = Date.now()
     saveCache(cache)

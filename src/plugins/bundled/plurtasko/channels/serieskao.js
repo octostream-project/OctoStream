@@ -172,7 +172,10 @@ export const serieskao = {
     }
     // Ficha de serie sin #s-e: player precargado del show (episodio
     // ambiguo) — fallar para que la ruta por meta resuelva la SxE pedida.
-    if (/\/(serie|anime)\//i.test(raw)) return []
+    // Una URL /temporada/N/capitulo/M SI es pagina de episodio
+    // (inequivoca): se fetcheada — el guard solo rechaza fichas
+    // de serie ambiguas (player precargado sin SxE).
+    if (/\/(serie|anime)\//i.test(raw) && !/\/temporada\//i.test(raw)) return []
     const url = raw
     const html = await fetchHtml(url, signal)
     if (!html) return []

@@ -303,6 +303,10 @@ export default function Details() {
         document.body.dataset.backConsumed = 'true'
       } else if (view === 'episode' && selectedEpisode) {
         event.preventDefault()
+        // Abortar la resolución de streams del episodio: sin esto un Back
+        // durante "resolviendo" dejaba correr el fetch y el capítulo
+        // arrancaba a reproducirse desde la vista temporada.
+        episodeStreamAbortRef.current?.abort()
         setSelectedEpisode(null)
         setView('season')
         document.body.dataset.backConsumed = 'true'

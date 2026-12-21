@@ -77,7 +77,9 @@ export default function DownloadsList() {
     ;(async () => {
       const engine = await getTorrentEngine()
       if (!engine?.addListener || !alive) return
-      listenerRef.current = await engine.addListener('torrentProgress', ev => {
+      // Re-check tras el await: el addListener puede resolver después del
+      // desmontaje y entonces el listener quedaba colgado para siempre.
+      const l = await engine.addListener('torrentProgress', ev => {
         if (ev?.state === 'finished' || ev?.progress >= 1) {
           setActive(null)
           refresh()
@@ -85,6 +87,8 @@ export default function DownloadsList() {
           setActive({ name: ev?.fileName || 'Descargando', progress: ev?.progress || 0 })
         }
       })
+      if (!alive) { l?.remove?.(); return }
+      listenerRef.current = l
     })()
     return () => {
       alive = false
@@ -197,14 +201,19 @@ export default function DownloadsList() {
   useEffect(() => {
     if (!isAndroidNative()) return
     let handle
+    let alive = true
     import('@capacitor/app').then(({ App }) => App.addListener('appStateChange', async ({ isActive }) => {
       if (!isActive || !awaitingGrantRef.current) return
       awaitingGrantRef.current = false
       const ok = await recheckStorageAccess()
       if (ok) toast.success('Acceso al almacenamiento concedido')
       else toast('No se concedió el acceso — puedes usar las carpetas de la app o el selector del sistema', 6000)
-    })).then(h => { handle = h }).catch(() => {})
-    return () => { try { handle?.remove?.() } catch { /* noop */ } }
+    })).then(h => {
+      // El listener puede resolver post-desmontaje — quitarlo de inmediato.
+      if (alive) handle = h
+      else h?.remove?.()
+    }).catch(() => {})
+    return () => { alive = false; try { handle?.remove?.() } catch { /* noop */ } }
   }, [recheckStorageAccess])
 
   const handleGrantStorage = async () => {

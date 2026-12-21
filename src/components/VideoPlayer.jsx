@@ -2114,7 +2114,11 @@ export default function VideoPlayer(props) {
       try {
         if (stream._wvPlayback) {
           const r = await playEmbed(url, title || '', referer, true, waitUntil)
-          if (!cancelled && r?.status === 'closed') { onCloseRef.current?.(); return }
+          if (cancelled) return
+          if (r?.status === 'closed') { onCloseRef.current?.(); return }
+          // playback:true deja el vídeo corriendo DENTRO de la ventana del
+          // embed — caer al paso 4 abría una segunda ventana embed encima.
+          return
         } else {
           const r = await playEmbed(url, title || '', referer, false, waitUntil)
           if (cancelled) return

@@ -154,7 +154,7 @@ export const mundodonghua = {
 
     // api_donghua.php?slug=X → [{url:token}] → iframe dmplayer.php?key=TOKEN
     const apiResults = await Promise.all(slugs.slice(0, 6).map(async (slug) => {
-      const res = await fetchHtml(`${HOST}api_donghua.php?slug=${slug}`, signal, { 'Referer': url })
+      const res = await fetchHtml(`${HOST}api_donghua.php?slug=${encodeURIComponent(slug)}`, signal, { 'Referer': url })
       const token = findSingleMatch(res, '"url":"([^"]+)"')
       return token || ''
     }))

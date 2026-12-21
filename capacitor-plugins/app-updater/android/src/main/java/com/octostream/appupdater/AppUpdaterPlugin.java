@@ -83,6 +83,14 @@ public class AppUpdaterPlugin extends Plugin {
     private void handleInstallStatus(Context ctx, Intent intent) {
         final int status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS,
                 PackageInstaller.STATUS_FAILURE);
+        final int sessionId = intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1);
+        // En API<33 registerReceiver() no admite RECEIVER_NOT_EXPORTED — el
+        // receiver queda exportado y cualquier app puede emitir la acción.
+        // Sin este guard un broadcast falsificado con PENDING_USER_ACTION
+        // lanzaba startActivity() con un Intent del atacante. El sessionId
+        // lo genera el sistema y no es adivinable: solo procesar sesiones
+        // realmente pendientes.
+        if (sessionId < 0 || mPendingInstalls.get(sessionId) == null) return;
         if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
             // El sistema pide confirmación: lanzar el diálogo de instalación.
             final Intent confirm = Build.VERSION.SDK_INT >= 33
@@ -98,15 +106,13 @@ public class AppUpdaterPlugin extends Plugin {
                 }
             }
             // No se pudo mostrar la confirmación: liberar la llamada pendiente.
-            final int pendingSession = intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1);
-            final PluginCall pendingCall = mPendingInstalls.get(pendingSession);
+            final PluginCall pendingCall = mPendingInstalls.get(sessionId);
             if (pendingCall != null) {
-                mPendingInstalls.remove(pendingSession);
+                mPendingInstalls.remove(sessionId);
                 pendingCall.reject("install failed: cannot show confirmation");
             }
             return;
         }
-        final int sessionId = intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1);
         final String message = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
         Log.d(TAG, "install session " + sessionId + " status=" + status + " msg=" + message);
 

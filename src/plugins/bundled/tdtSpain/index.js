@@ -6,7 +6,7 @@
 import { createPlugin, PluginManifest, CONTENT_TYPES } from '../../base.js'
 import { logWarn } from '../../../utils/logger.js'
 import { supportsProductionWidevine } from '../../../utils/platform.js'
-import { RESOLVABLE_TYPES, normKey, tlog, twarn } from './constants.js'
+import { RESOLVABLE_TYPES, normKey, tlog, twarn, safeUrlLog } from './constants.js'
 import { getSharedCache } from './cache.js'
 import { getChannels, getChannelsAndEpg, getEpg, getU7d, getRadioChannels, getRadioEpg } from './data.js'
 import { fetchJson } from './http.js'
@@ -187,7 +187,8 @@ export const tdtSpainFactory = (config) => {
         if (id.startsWith('u7d-')) {
           tlog('[TDT Spain] Resolving U7D stream for', id)
           const stream = await resolveU7dStream(id, cache, signal)
-          tlog('[TDT Spain] U7D stream result:', stream ? stream.url.substring(0, 80) : 'NULL')
+          // Solo origin+path: la URL firmada lleva tokens/sid en query.
+          tlog('[TDT Spain] U7D stream result:', stream ? safeUrlLog(stream.url) : 'NULL')
           if (stream) {
             return [{ name: stream.name || 'U7D', url: stream.url, streamType: stream.streamType || 'hls', quality: stream.quality || 'VOD', lang: 'Esp', headers: stream.headers, drm: stream.drm }]
           }
@@ -236,7 +237,7 @@ export const tdtSpainFactory = (config) => {
 
         let u7dResults = []
         if (supportsProductionWidevine()) {
-          u7dResults = await searchU7d(query, cache)
+          u7dResults = await searchU7d(query, cache, signal)
         }
 
         return [...channelResults, ...u7dResults]
@@ -253,7 +254,10 @@ export const tdtSpainFactory = (config) => {
         cache = await getEpg(cache, signal)
         const epg = cache.epg || {}
         const channels = cache.channels || []
-        const targetDate = date ? new Date(date) : new Date()
+        // 'YYYY-MM-DD' sin hora parsea como UTC medianoche — en zonas con
+        // offset negativo el día natural resultante retrocede 1. Con T00:00
+        // es medianoche LOCAL, que es lo que el día natural pide.
+        const targetDate = date ? new Date(String(date) + 'T00:00:00') : new Date()
         // Día NATURAL local — toISOString es UTC y los eventos post-23:00
         // local caían en el día equivocado.
         const dayStr = `${targetDate.getFullYear()}-${String(targetDate.getMonth() + 1).padStart(2, '0')}-${String(targetDate.getDate()).padStart(2, '0')}`

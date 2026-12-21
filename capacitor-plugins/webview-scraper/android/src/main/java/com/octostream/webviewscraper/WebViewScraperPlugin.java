@@ -43,6 +43,13 @@ public class WebViewScraperPlugin extends Plugin {
             call.reject("url required");
             return;
         }
+        // Solo http(s): la URL viene de páginas scrapeadas (no confiables) —
+        // file:///data/data/… o javascript: cargaban en el WebView con
+        // file access habilitado y outerHTML exfiltraba el contenido.
+        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+            call.reject("url http(s) requerida");
+            return;
+        }
         synchronized (this) {
             if (busy) {
                 call.reject("busy");
@@ -51,7 +58,16 @@ public class WebViewScraperPlugin extends Plugin {
             busy = true;
         }
         final int timeout = timeoutMs;
-        getActivity().runOnUiThread(() -> startScrape(call, url, timeout));
+        try {
+            android.app.Activity act = getActivity();
+            if (act == null) throw new IllegalStateException("no activity");
+            act.runOnUiThread(() -> startScrape(call, url, timeout));
+        } catch (Exception e) {
+            // Sin Activity no hay WebView — liberar busy o queda cuñado
+            // para siempre (todo fetchHtml posterior devolvía "busy").
+            busy = false;
+            call.reject("scrape unavailable: " + e.getMessage());
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -63,6 +79,10 @@ public class WebViewScraperPlugin extends Plugin {
         s.setDomStorageEnabled(true);
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
         s.setMediaPlaybackRequiresUserGesture(false);
+        // El WebView solo carga http(s) (gate en fetchHtml) — cortar acceso
+        // a file:// y content:// por si una página redirige o inyecta.
+        s.setAllowFileAccess(false);
+        s.setAllowContentAccess(false);
         // Adjuntarlo 1x1 INVISIBLE en esquina: verificado en vivo que las
         // páginas cargan y el JS corre (incl. challenges) — en cambio la
         // variante offscreen/alpha-0 hace que Android cule la vista y el

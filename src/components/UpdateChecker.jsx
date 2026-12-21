@@ -20,7 +20,7 @@ export default function UpdateChecker() {
     if (isAndroidNative()) {
       const t = setTimeout(async () => {
         const u = await checkForUpdate()
-        if (u) setUpdate(u)
+        if (u) { setPhase('prompt'); setError(''); setUpdate(u) }
       }, 8000)
       return () => clearTimeout(t)
     }
@@ -30,7 +30,7 @@ export default function UpdateChecker() {
       const t = setTimeout(async () => {
         try {
           const u = await window.octostream.update.check()
-          if (u?.available) setDesktopUpdate(u)
+          if (u?.available) { setPhase('prompt'); setError(''); setDesktopUpdate(u) }
         } catch { /* sin red: silencio */ }
       }, 8000)
       return () => clearTimeout(t)
@@ -45,7 +45,9 @@ export default function UpdateChecker() {
     })
     // "Buscar actualización" desde Ajustes: el descriptor ya verificado llega
     // por evento y este diálogo lo muestra sin re-chequear.
-    const onShow = (e) => { if (e?.detail) setUpdate(e.detail) }
+    // Reset de fase: el diálogo re-abierto desde Ajustes tras un intento
+    // fallido aparecía directamente en 'error' con el mensaje viejo.
+    const onShow = (e) => { if (e?.detail) { setPhase('prompt'); setError(''); setUpdate(e.detail) } }
     window.addEventListener('octostream:show-update', onShow)
     return () => {
       window.removeEventListener('octostream:show-update', onShow)
