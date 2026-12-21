@@ -1501,6 +1501,10 @@ public class ExoPlayerPlugin extends Plugin {
             + "  try{if(window.jwplayer){var jp=jwplayer();if(jp.getState&&jp.getState()!=='playing')jp.play(true);}}catch(e){}"
             + "  var v=document.querySelector('video');"
             + "  if(v&&v.paused){try{v.muted=true;v.play();}catch(e){}}"
+            + "  try{var aw=document.querySelector('altcha-widget');"
+            + "  if(aw&&aw.shadowRoot){var cb=aw.shadowRoot.querySelector('input[type=checkbox]');if(cb&&!cb.checked)cb.click();}"
+            + "  var cb2=document.querySelector('#altcha_checkbox,input[name=altcha]');"
+            + "  if(cb2&&!cb2.checked)cb2.click();}catch(e){}"
             + "  for(var i=0;i<sels.length;i++){"
             + "    var els=document.querySelectorAll(sels[i]);"
             + "    for(var j=0;j<els.length;j++){var b=els[j];var r=b.getBoundingClientRect();"
@@ -1569,6 +1573,10 @@ public class ExoPlayerPlugin extends Plugin {
         + "  try{if(window.jwplayer){var jp=jwplayer();if(jp.getState&&jp.getState()!=='playing')jp.play(true);}}catch(e){}"
         + "  var v=document.querySelector('video');"
         + "  if(v&&v.paused){try{v.muted=true;var pr=v.play();if(pr&&pr.catch)pr.catch(function(){});}catch(e){}}"
+        + "  try{var aw=document.querySelector('altcha-widget');"
+        + "  if(aw&&aw.shadowRoot){var cb=aw.shadowRoot.querySelector('input[type=checkbox]');if(cb&&!cb.checked)cb.click();}"
+        + "  var cb2=document.querySelector('#altcha_checkbox,input[name=altcha]');"
+        + "  if(cb2&&!cb2.checked)cb2.click();}catch(e){}"
         + "  for(var i=0;i<sels.length;i++){"
         + "    var els=document.querySelectorAll(sels[i]);"
         + "    for(var j=0;j<els.length;j++){var b=els[j];var r=b.getBoundingClientRect();"
@@ -2169,6 +2177,14 @@ public class ExoPlayerPlugin extends Plugin {
             String finalUrl = conn.getURL().toString();
             Log.d(TAG, "Voe native HTML len=" + html.length() + " finalUrl=" + hostOf(finalUrl));
 
+            // Gate ALTCHA (proof-of-work PBKDF2): soluble sin JS ni click —
+            // challenge JSON → PoW → POST altcha → página real del player.
+            // Sin esto el mirror caía al WebView visible (con sus ads).
+            if (html.contains("altcha")) {
+                String gated = solveAltchaGateNative(finalUrl, html);
+                if (gated != null) html = gated;
+            }
+
             // Dominio parked / video muerto: no es un player — no vale ni como
             // último espejo para el WebView (enseñaba la página de parking
             // llena de ads porno cuando el vídeo ya no existe).
@@ -2228,6 +2244,123 @@ public class ExoPlayerPlugin extends Plugin {
             Log.e(TAG, "Voe native resolve error: " + e.getMessage());
             return null;
         }
+    }
+
+    // Gate ALTCHA de los mirrors voe (mismo algoritmo que solveAltchaGate
+    // del resolver JS): fetch del challenge JSON → PoW PBKDF2 (nonce +
+    // counter uint32be, keyLength*8 bits, prefijo keyPrefix) → POST
+    // _token+altcha(base64 payload) a la misma URL → HTML del player.
+    private String solveAltchaGateNative(String pageUrl, String gateHtml) {
+        try {
+            java.util.regex.Matcher chalM = java.util.regex.Pattern
+                .compile("challenge=\"([^\"]+)\"").matcher(gateHtml);
+            java.util.regex.Matcher tokM = java.util.regex.Pattern
+                .compile("name=\"_token\"[^>]*value=\"([^\"]+)\"").matcher(gateHtml);
+            if (!chalM.find() || !tokM.find()) return null;
+            String chalUrl = new java.net.URL(new java.net.URL(pageUrl), chalM.group(1)).toString();
+            String token = tokM.group(1);
+
+            String chalJson = httpGetText(chalUrl, pageUrl);
+            if (chalJson == null) return null;
+            JSONObject chal = new JSONObject(chalJson);
+            JSONObject p = chal.optJSONObject("parameters");
+            String signature = chal.optString("signature", null);
+            if (p == null || signature == null) return null;
+            String nonceHex = p.optString("nonce", "");
+            String saltHex = p.optString("salt", "");
+            String keyPrefix = p.optString("keyPrefix", "");
+            if (nonceHex.length() > 256 || saltHex.length() > 256 || keyPrefix.length() > 64) return null;
+            int cost = Math.min(Math.max(p.optInt("cost", 10000), 1), 100000);
+            int keyLen = Math.min(Math.max(p.optInt("keyLength", 32), 8), 64);
+            byte[] nonce = hexToBytes(nonceHex), salt = hexToBytes(saltHex);
+            byte[] prefix = keyPrefix.length() % 2 == 0 ? hexToBytes(keyPrefix) : null;
+            String hashName = p.optString("algorithm", "PBKDF2/SHA-256")
+                .replace("PBKDF2/", "").replace("-", "");
+
+            javax.crypto.SecretKeyFactory skf =
+                javax.crypto.SecretKeyFactory.getInstance("PBKDF2WithHmac" + hashName);
+            String derivedHex = null;
+            long t0 = System.currentTimeMillis();
+            int counter = 0;
+            for (; counter < 500000; counter++) {
+                if (System.currentTimeMillis() - t0 > 30000) return null;
+                byte[] pw = new byte[nonce.length + 4];
+                System.arraycopy(nonce, 0, pw, 0, nonce.length);
+                pw[nonce.length]     = (byte) (counter >>> 24);
+                pw[nonce.length + 1] = (byte) (counter >>> 16);
+                pw[nonce.length + 2] = (byte) (counter >>> 8);
+                pw[nonce.length + 3] = (byte) counter;
+                javax.crypto.spec.PBEKeySpec spec =
+                    new javax.crypto.spec.PBEKeySpec(new String(pw, java.nio.charset.StandardCharsets.ISO_8859_1).toCharArray(), salt, cost, keyLen * 8);
+                byte[] dk = skf.generateSecret(spec).getEncoded();
+                boolean ok = true;
+                if (prefix != null) {
+                    for (int i = 0; i < prefix.length && i < dk.length; i++) {
+                        if (dk[i] != prefix[i]) { ok = false; break; }
+                    }
+                    if (prefix.length > dk.length) ok = false;
+                } else {
+                    String hex = bytesToHex(dk);
+                    ok = hex.startsWith(keyPrefix);
+                }
+                if (ok) { derivedHex = bytesToHex(dk); break; }
+            }
+            if (derivedHex == null) return null;
+            Log.d(TAG, "Voe ALTCHA solved (counter=" + counter + ", " + (System.currentTimeMillis() - t0) + "ms)");
+
+            JSONObject sol = new JSONObject()
+                .put("challenge", new JSONObject()
+                    .put("parameters", p)
+                    .put("signature", signature))
+                .put("solution", new JSONObject()
+                    .put("counter", counter)
+                    .put("derivedKey", derivedHex)
+                    .put("time", System.currentTimeMillis() - t0));
+            String payload = android.util.Base64.encodeToString(
+                sol.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                android.util.Base64.NO_WRAP);
+            String body = "_token=" + java.net.URLEncoder.encode(token, "UTF-8")
+                + "&access=0&altcha=" + java.net.URLEncoder.encode(payload, "UTF-8");
+            String real = httpPostText(pageUrl, body, pageUrl);
+            if (real != null && !real.contains("altcha-widget")) return real;
+        } catch (Throwable e) {
+            Log.e(TAG, "Voe ALTCHA solve error: " + e.getMessage());
+        }
+        return null;
+    }
+
+    private String httpPostText(String urlStr, String body, String referer) throws Exception {
+        java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(urlStr).openConnection();
+        c.setRequestMethod("POST");
+        c.setDoOutput(true);
+        c.setConnectTimeout(12000);
+        c.setReadTimeout(12000);
+        c.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
+        c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
+        if (referer != null) c.setRequestProperty("Referer", referer);
+        byte[] b = body.getBytes("UTF-8");
+        c.getOutputStream().write(b);
+        if (c.getResponseCode() != 200) { c.disconnect(); return null; }
+        java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int n;
+        java.io.InputStream is = c.getInputStream();
+        while ((n = is.read(buf)) > 0) { bos.write(buf, 0, n); if (bos.size() > 2 * 1024 * 1024) break; }
+        is.close(); c.disconnect();
+        return bos.toString("UTF-8");
+    }
+
+    private static byte[] hexToBytes(String hex) {
+        int len = hex.length() / 2;
+        byte[] b = new byte[len];
+        for (int i = 0; i < len; i++) b[i] = (byte) Integer.parseInt(hex.substring(i * 2, i * 2 + 2), 16);
+        return b;
+    }
+
+    private static String bytesToHex(byte[] b) {
+        StringBuilder sb = new StringBuilder(b.length * 2);
+        for (byte x : b) sb.append(Character.forDigit((x >> 4) & 15, 16)).append(Character.forDigit(x & 15, 16));
+        return sb.toString();
     }
 
     private String extractVoeSourceFromHtmlNative(String html, String baseUrl) {
