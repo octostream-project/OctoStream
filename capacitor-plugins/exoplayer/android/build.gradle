@@ -69,4 +69,8 @@ dependencies {
     // APK — sin red, sin API key, sin límite de llamadas (mejor que el
     // modelo vision de duck.ai para esto).
     implementation 'com.google.mlkit:text-recognition:16.0.1'
+    // Logos de canal en SVG (Squirrel, BOM Cine, Nautical, Horse TV…):
+    // BitmapFactory no decodifica SVG — se rasteriza a Bitmap con
+    // androidsvg en loadChannelLogo.
+    implementation 'com.caverock:androidsvg-aar:1.4'
 }

@@ -8076,8 +8076,7 @@ public class ExoPlayerPlugin extends Plugin {
                         (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
                 conn.setConnectTimeout(5000);
                 conn.setReadTimeout(5000);
-                android.graphics.Bitmap bmp =
-                        android.graphics.BitmapFactory.decodeStream(conn.getInputStream());
+                android.graphics.Bitmap bmp = decodeLogo(conn.getInputStream());
                 conn.disconnect();
                 if (bmp != null) {
                     logoCache.put(url, bmp);
@@ -8087,6 +8086,52 @@ public class ExoPlayerPlugin extends Plugin {
                 }
             } catch (Exception ignored) {}
         }).start();
+    }
+
+    // Decodifica un logo de canal: PNG/JPG/WebP por BitmapFactory, SVG por
+    // androidsvg (los logos de Squirrel/BOM Cine/Nautical son .svg y el
+    // decodificador nativo devuelve null). Sniff por contenido, no por
+    // extensión — hay CDNs que sirven SVG en rutas sin .svg.
+    private android.graphics.Bitmap decodeLogo(java.io.InputStream in) {
+        try {
+            byte[] data;
+            {
+                java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) != -1 && bos.size() < 2 * 1024 * 1024) {
+                    bos.write(buf, 0, n);
+                }
+                data = bos.toByteArray();
+            }
+            // Sniff: ¿empieza como XML/SVG tras el whitespace?
+            int i = 0;
+            while (i < data.length && (data[i] == ' ' || data[i] == '\t'
+                    || data[i] == '\n' || data[i] == '\r')) i++;
+            boolean isSvg = i + 3 < data.length && data[i] == '<'
+                    && (data[i + 1] == '?' || data[i + 1] == 's' || data[i + 1] == 'S' || data[i + 1] == '!');
+            if (isSvg) {
+                com.caverock.androidsvg.SVG svg =
+                        com.caverock.androidsvg.SVG.getFromInputStream(
+                                new java.io.ByteArrayInputStream(data));
+                // Sin tamaño intrínseco: documento fijo 96dp para que
+                // renderToPicture no devuelva un Picture de 0×0.
+                if (svg.getDocumentWidth() <= 0 || svg.getDocumentHeight() <= 0) {
+                    svg.setDocumentWidth(192f);
+                    svg.setDocumentHeight(192f);
+                }
+                android.graphics.Picture pic = svg.renderToPicture();
+                int w = Math.max(1, pic.getWidth());
+                int h = Math.max(1, pic.getHeight());
+                android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(
+                        w, h, android.graphics.Bitmap.Config.ARGB_8888);
+                new android.graphics.Canvas(bmp).drawPicture(pic);
+                return bmp;
+            }
+            return android.graphics.BitmapFactory.decodeByteArray(data, 0, data.length);
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     private String formatMs(long ms) {
