@@ -259,6 +259,13 @@ public class SyncServerPlugin extends Plugin {
         synchronized (pairCooldown) {
             Long last = pairCooldown.get(ip);
             if (last != null && now - last < 30000) return;
+            // El mapa crecÃ­a una entrada por IP distinta sin lÃ­mite —
+            // un escaneo de la LAN (o un peer hostil con IPs falsificadas)
+            // lo inflaba para siempre. Podar caducadas y capar.
+            if (pairCooldown.size() >= 256) {
+                pairCooldown.entrySet().removeIf(e -> now - e.getValue() > 120000);
+                if (pairCooldown.size() >= 256) return;
+            }
             pairCooldown.put(ip, now);
         }
         JSObject ev = new JSObject();
@@ -321,7 +328,11 @@ public class SyncServerPlugin extends Plugin {
                         // LAN podría pedirlo. Un cliente legítimo ya guarda
                         // su token y no re-empareja; un re-pair pasa por
                         // aprobación como un dispositivo nuevo.
-                        if (deniedDevices.contains(devId)) {
+                        // El rechazo por IP (deniedIps, legado) tambiÃ©n
+                        // bloquea el re-pair: antes solo se miraba el
+                        // deviceId y una IP rechazada podÃ­a re-notificar.
+                        if (deniedDevices.contains(devId)
+                                || deniedIps.contains(session.getRemoteIpAddress())) {
                             res = newFixedLengthResponse(Response.Status.FORBIDDEN,
                                 "application/json", "{\"ok\":false,\"denied\":true}");
                         } else {
@@ -514,10 +525,15 @@ public class SyncServerPlugin extends Plugin {
             // iniciar el servidor" + descubrimiento nunca arrancado.
             synchronized (SERVER_LOCK) {
                 if (server == null) {
-                    server = new SyncHttpServer(PORT);
+                    // Si start() lanza (puerto ocupado por otro proceso) el
+                    // campo no debe quedar asignado a un server muerto — antes
+                    // los siguientes start() veían server!=null y el servicio
+                    // no se podía levantar hasta reinstalar la app.
+                    SyncHttpServer s = new SyncHttpServer(PORT);
                     // NanoHTTPD 2.3.1 aplica SOCKET_READ_TIMEOUT=5000 en cada
                     // conexión — un cliente colgado no retiene el hilo.
-                    server.start();
+                    s.start();
+                    server = s;
                     Log.i(TAG, "Sync server started on port " + PORT);
                 }
             }
@@ -540,10 +556,14 @@ public class SyncServerPlugin extends Plugin {
     @PluginMethod
     public void stop(PluginCall call) {
         try {
-            if (server != null) {
-                server.stop();
-                server = null;
-                Log.i(TAG, "Sync server stopped");
+            // Mismo lock que start(): un stop() concurrente con un start()
+            // podÃ­a pisar server a null justo despuÃ©s del check.
+            synchronized (SERVER_LOCK) {
+                if (server != null) {
+                    server.stop();
+                    server = null;
+                    Log.i(TAG, "Sync server stopped");
+                }
             }
             stopDiscovery();
             call.resolve();

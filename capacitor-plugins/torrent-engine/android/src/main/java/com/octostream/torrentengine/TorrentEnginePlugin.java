@@ -87,16 +87,18 @@ public class TorrentEnginePlugin extends Plugin {
     private SessionManager session;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
-    // Active torrent state (null when idle)
-    private TorrentHandle th;
-    private TorrentInfo torrentInfo;
-    private File saveDir;
-    private File mediaFile;
-    private long fileOffset;
-    private long fileSize;
-    private int pieceLength;
-    private int lastFilePiece;
-    private int selectedFileIndex = -1;
+    // Active torrent state (null when idle). volatile: los escribe el hilo
+    // torrent-start y los leen los 8 hilos del pool HTTP — una conexión que
+    // sobrevive a un stop()+start() podía mezclar campos de dos torrents.
+    private volatile TorrentHandle th;
+    private volatile TorrentInfo torrentInfo;
+    private volatile File saveDir;
+    private volatile File mediaFile;
+    private volatile long fileOffset;
+    private volatile long fileSize;
+    private volatile int pieceLength;
+    private volatile int lastFilePiece;
+    private volatile int selectedFileIndex = -1;
 
     // HTTP server
     private ServerSocket serverSocket;
@@ -111,6 +113,13 @@ public class TorrentEnginePlugin extends Plugin {
     private volatile long servedPos = 0;
     private volatile boolean running = false;
     private Runnable progressRunnable;
+    // currentStatus() hace handle.status() (JNI síncrono, puede tardar
+    // segundos con swarms grandes) — NUNCA en el main thread.
+    private final ExecutorService progressExec = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "torrent-progress");
+        t.setDaemon(true);
+        return t;
+    });
 
     // Caché de TorrentInfo (listFiles → start comparten el fetch)
     private TorrentInfo cachedTi;
@@ -390,9 +399,11 @@ public class TorrentEnginePlugin extends Plugin {
             File d = new File(custom);
             if (d.isDirectory() && d.canWrite()) return d;
         }
-        File base = getContext().getExternalFilesDir(null);
-        if (base == null) base = getContext().getFilesDir();
-        return new File(base, "downloads");
+        // Interno por defecto: getExternalFilesDir vive en Android/data que
+        // va por FUSE — cuando MediaProvider/SAF abre el archivo que el
+        // torrent escribe, vold mata el proceso (mismo hazard que el caché
+        // de streaming; ver AGENTS.md). El dir custom del usuario se respeta.
+        return new File(getContext().getFilesDir(), "downloads");
     }
 
     private Uri downloadTree() {
@@ -872,10 +883,16 @@ public class TorrentEnginePlugin extends Plugin {
 
                 File dir = downloadsDir();
                 dir.mkdirs();
-                saveDir = dir;
+                // Torrents de un solo archivo caerían PLANOS en downloads/,
+                // indistinguibles de un downloadHttp — se anidan bajo _t/
+                // para que collectVideoFiles les exija el marcador .done
+                // (un parcial abortado a medias no se lista como completo).
+                String fp = fs.filePath(idx);
+                saveDir = (fp.contains("/") || fp.contains("\\")) ? dir : new File(dir, "_t");
+                saveDir.mkdirs();
 
                 // Si ya está completo en disco, no añadir nada a la sesión.
-                mediaFile = new File(dir, fs.filePath(idx));
+                mediaFile = new File(saveDir, fp);
                 String canonSave = dir.getCanonicalPath();
                 if (!mediaFile.getCanonicalPath().startsWith(canonSave + File.separator)) {
                     throw new Exception("ruta de archivo fuera del directorio de descarga");
@@ -899,7 +916,7 @@ public class TorrentEnginePlugin extends Plugin {
                 Priority[] pri = new Priority[fs.numFiles()];
                 Arrays.fill(pri, Priority.IGNORE);
                 pri[idx] = Priority.DEFAULT;
-                sm.download(ti, dir, null, pri, null, new torrent_flags_t());
+                sm.download(ti, saveDir, null, pri, null, new torrent_flags_t());
 
                 th = null;
                 for (int i = 0; i < 100 && th == null; i++) {
@@ -977,6 +994,17 @@ public class TorrentEnginePlugin extends Plugin {
         String error = null;
         try {
             collectVideoFiles(downloadsDir(), downloadsDir(), files);
+            // Compat: descargas previas vivían en getExternalFilesDir —
+            // se siguen listando aunque las nuevas van al interno.
+            try {
+                File legacyBase = getContext().getExternalFilesDir(null);
+                if (legacyBase != null) {
+                    File legacy = new File(legacyBase, "downloads");
+                    if (!legacy.getCanonicalPath().equals(downloadsDir().getCanonicalPath())) {
+                        collectVideoFiles(legacy, legacy, files);
+                    }
+                }
+            } catch (Throwable ignored) {}
             // La query del árbol SAF va al DocumentsProvider: un montaje
             // stale (SD/USB zombi) bloquea cr.query para siempre — hilo con
             // timeout como en downloadVolumes.
@@ -1039,6 +1067,11 @@ public class TorrentEnginePlugin extends Plugin {
             if (f.isDirectory()) { collectVideoFiles(root, f, out); continue; }
             String name = f.getName().toLowerCase(Locale.ROOT);
             if (!isVideoFile(name) || f.length() <= 0) continue;
+            // Los archivos anidados los crea el motor torrent (layout del
+            // torrent = subdir). Un parcial sparse sin .done NO se lista —
+            // una descarga abortada a medias aparecía como completada.
+            // Los archivos planos (downloadHttp, .part→rename) sí valen.
+            if (!dir.equals(root) && !doneMarker(f).exists()) continue;
             JSObject o = new JSObject();
             String rel = root.toURI().relativize(f.toURI()).getPath();
             o.put("name", rel != null ? rel : f.getName());
@@ -1348,9 +1381,16 @@ public class TorrentEnginePlugin extends Plugin {
     @Override
     protected void handleOnDestroy() {
         stopTorrentInternal();
-        try {
-            if (session != null) { session.stop(); session = null; }
-        } catch (Throwable ignored) {}
+        // session.stop() es JNI potencialmente bloqueante — fuera del hilo
+        // de lifecycle (misma precaución que pause() en handleOnPause).
+        final SessionManager sm = session;
+        session = null;
+        if (sm != null) {
+            new Thread(() -> {
+                try { sm.stop(); } catch (Throwable ignored) {}
+            }, "torrent-destroy").start();
+        }
+        progressExec.shutdownNow();
         super.handleOnDestroy();
     }
 
@@ -1613,6 +1653,13 @@ public class TorrentEnginePlugin extends Plugin {
                 writeResponse(socket, 405, null, 0, 0, 0);
                 return;
             }
+            // Solo /stream: el loopback es compartido entre apps — cualquier
+            // GET servía el archivo (y ocupaba el pool) sin ni siquiera un
+            // path correcto (paridad con el servidor desktop, que da 404).
+            if (!"/stream".equals(req[1])) {
+                writeResponse(socket, 404, null, 0, 0, 0);
+                return;
+            }
 
             long rangeStart = 0;
             long rangeEnd = fileSize - 1;
@@ -1622,8 +1669,18 @@ public class TorrentEnginePlugin extends Plugin {
                     if (v.startsWith("bytes=")) {
                         String[] parts = v.substring(6).split("-", 2);
                         try {
-                            if (!parts[0].isEmpty()) rangeStart = Long.parseLong(parts[0].trim());
-                            if (parts.length > 1 && !parts[1].isEmpty()) rangeEnd = Long.parseLong(parts[1].trim());
+                            if (parts[0].isEmpty() && parts.length > 1 && !parts[1].isEmpty()) {
+                                // Suffix range "bytes=-N" (RFC 7233): los
+                                // ÚLTIMOS N bytes — ExoPlayer lo usa para el
+                                // moov/footer del mp4. Antes servía los
+                                // primeros N (rangeStart=0 → datos corruptos).
+                                long n = Long.parseLong(parts[1].trim());
+                                rangeStart = Math.max(0, fileSize - n);
+                                rangeEnd = fileSize - 1;
+                            } else {
+                                if (!parts[0].isEmpty()) rangeStart = Long.parseLong(parts[0].trim());
+                                if (parts.length > 1 && !parts[1].isEmpty()) rangeEnd = Long.parseLong(parts[1].trim());
+                            }
                         } catch (NumberFormatException ignored) {}
                     }
                 }
@@ -1673,6 +1730,10 @@ public class TorrentEnginePlugin extends Plugin {
 
     // Media files only materialize once their first piece lands
     private boolean waitForFile() {
+        // Acelerar la cabecera: sin deadlines, la primera pieza del archivo
+        // dependía del orden arbitrario del swarm y con swarm lento el
+        // servidor devolvía 416 permanente aunque el torrent estuviera sano.
+        try { updateWindow((int) (fileOffset / pieceLength)); } catch (Throwable ignored) {}
         long deadline = System.currentTimeMillis() + PIECE_TIMEOUT_MS;
         while (running && mediaFile != null && !mediaFile.exists()) {
             if (System.currentTimeMillis() > deadline) return false;
@@ -1685,7 +1746,7 @@ public class TorrentEnginePlugin extends Plugin {
                              long rangeStart, long rangeEnd, long total) {
         try {
             java.io.OutputStream o = out != null ? out : socket.getOutputStream();
-            String status = code == 206 ? "206 Partial Content" : code == 200 ? "200 OK" : code == 416 ? "416 Range Not Satisfiable" : "405 Method Not Allowed";
+            String status = code == 206 ? "206 Partial Content" : code == 200 ? "200 OK" : code == 416 ? "416 Range Not Satisfiable" : code == 404 ? "404 Not Found" : "405 Method Not Allowed";
             StringBuilder sb = new StringBuilder();
             sb.append("HTTP/1.1 ").append(status).append("\r\n");
             if (code == 206 || code == 200) {
@@ -1710,11 +1771,22 @@ public class TorrentEnginePlugin extends Plugin {
             @Override
             public void run() {
                 try {
-                    notifyListeners("torrentProgress", currentStatus());
-                } catch (Throwable ignored) {}
-                // 2s bastan: la UI de predescarga no necesita más frecuencia y
-                // el watchdog de 0 peers usa umbral de 75s.
-                mainHandler.postDelayed(this, 2000);
+                    progressExec.execute(() -> {
+                        boolean done = false;
+                        try {
+                            JSObject st = currentStatus();
+                            notifyListeners("torrentProgress", st);
+                            // Descarga terminada y sin streaming activo:
+                            // parar el poll (JNI cada 2s indefinido = drain).
+                            double p = st.has("progress") ? st.getDouble("progress") : 0;
+                            done = !running && p >= 1.0;
+                        } catch (Throwable ignored) {}
+                        if (!done) mainHandler.postDelayed(progressRunnable, 2000);
+                    });
+                } catch (Throwable rejected) {
+                    // executor caído (destroy): reprogramar por el camino viejo
+                    mainHandler.postDelayed(this, 2000);
+                }
             }
         };
         mainHandler.postDelayed(progressRunnable, 2000);

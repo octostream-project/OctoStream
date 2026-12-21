@@ -74,13 +74,27 @@ export default function LiveTV() {
     })
   }, [])
 
-  // Save scroll position before navigating away
+  // Save scroll position — pagehide no dispara en navegación SPA
+  // (ir a una ficha y volver perdía la posición). Scroll throttled.
   useEffect(() => {
     const main = document.querySelector('main')
     if (!main) return
-    const onSave = () => sessionStorage.setItem('livetv_scroll', String(main.scrollTop))
+    let t = 0
+    const onSave = () => {
+      if (t) return
+      t = setTimeout(() => {
+        t = 0
+        sessionStorage.setItem('livetv_scroll', String(main.scrollTop))
+      }, 300)
+    }
+    main.addEventListener('scroll', onSave, { passive: true })
     window.addEventListener('pagehide', onSave)
-    return () => window.removeEventListener('pagehide', onSave)
+    return () => {
+      clearTimeout(t)
+      main.removeEventListener('scroll', onSave)
+      window.removeEventListener('pagehide', onSave)
+      sessionStorage.setItem('livetv_scroll', String(main.scrollTop))
+    }
   }, [])
 
   useEffect(() => {

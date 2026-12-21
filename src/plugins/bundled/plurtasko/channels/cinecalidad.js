@@ -7,6 +7,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml } from '../http.js'
+import { findSingleMatch, findMultipleMatches } from '../scraper.js'
 
 const HOST = 'https://www.cinecalidad.am'
 

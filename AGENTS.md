@@ -54,6 +54,42 @@ OctoStream: media center multiplataforma (web, Electron, Android) con sistema de
 
 ## Mejoras aplicadas recientemente
 
+- Auditoría completa del código (12 dominios, dic/2026) — lo más notable:
+  - `netguard.js`/`isFetchableUrl` es el gate SSRF canónico: úsalo en
+    cualquier fetch cuya URL pueda venir de contenido remoto (auxGet de
+    ennovelas lo bypassaba; `proxied()` de tdtSpain envolvía URLs de la
+    LAN en el proxy).
+  - `withTimeout` de `src/utils/timeout.js` para cualquier await a plugin
+    nativo que pueda no resolver (engine.stop, WebViewScraper, etc.).
+  - Modales (`ui/Modal.jsx`) consumen también la tecla `Back` de
+    mando/Android — sin ello la página de fondo procesaba el Back con el
+    modal abierto.
+  - Subs tmp de Electron (`octo-sub-*` en os.tmpdir) se barren en cada
+    `player:add-sub` (>1h) — mpv lee el fichero al hacer sub-add.
+  - `update:download`/`install` Electron: sha256 SIEMPRE del
+    `lastUpdateCheck` capturado en main (nunca del renderer — downgrade
+    attack); `install` solo acepta paths en `verifiedInstallPaths`.
+  - SyncServer: `server` se asigna solo tras `start()` exitoso
+    (BindException dejaba el campo muerto y el servicio no volvía a
+    levantarse), `stop()` bajo el mismo SERVER_LOCK, `/pair` honra
+    deniedIps, pairCooldown capado a 256.
+  - AppUpdater receiver API<33 queda exportado — `handleInstallStatus`
+    solo procesa sessionIds pendientes reales (un broadcast forjado con
+    PENDING_USER_ACTION lanzaba startActivity con Intent del atacante).
+  - window.open en Electron: solo abre el navegador si el referrer es la
+    propia app (un iframe embed hostil abría dominios arbitrarios).
+  - `mpv` IPC socket bajo directorio privado mkdtemp (0700) — /tmp es
+    compartido; bare-names de `OCTOSTREAM_MPV` sanitizados antes de
+    execSync. `--ytdl=no` en mpv (YouTube siempre por NewPipe/yt-dlp).
+  - `matchingPlugins`: los ids `fctv-*`/`dlive-*`/`offside-*`/`matchora-*`/
+    `trakt-*`/`plurtasko-*` (sin ':') se resuelven al plugin dueño —
+    antes caían a TODOS los plugins compatibles.
+  - `patron` del JSON remoto de tdtspain pasa por `safeRemoteRegex`
+    (cap 400 + veto a grupos cuantificados anidados) — ReDoS del feed.
+  - Descargas persistidas conservan `paused` (antes renacían `queued` y
+    se auto-arrancaban al reabrir).
+  - Scroll de LiveTV se guarda en scroll-throttle (pagehide no dispara
+    en navegación SPA).
 - `CapacitorHttp.enabled` puesto a `true` y `appId` unificado a `com.octostream.app`.
 - Validación de URLs en el plugin nativo (`http`/`https` solamente).
 - Se pasa correctamente `licenseUrl` a la configuración DRM de MediaItem.

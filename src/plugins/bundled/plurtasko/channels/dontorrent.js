@@ -105,12 +105,16 @@ export const dontorrent = {
     const path = id === 'dontorrent-movies4k' ? 'peliculas/4k'
       : id === 'dontorrent-series' ? 'series'
       : 'peliculas'
-    const { html, host } = await fetchHost(path, signal)
+    // Paginación real del tema (/path/page/N) — antes con skip>0 se
+    // re-servía la primera página y "cargar más" moría al llegar al
+    // final de los primeros ~24 ítems.
+    const page = Math.floor(skip / 24) + 1
+    const { html, host } = await fetchHost(page > 1 ? `${path}/page/${page}` : path, signal)
     if (!html) return []
 
     const items = []
     const cards = findMultipleMatches(html, /<a href=["'](\/(?:pelicula|serie)\/[^"']+)["'][^>]*><img[^>]*src=["']([^"']+)["']/)
-    for (const m of cards.slice(skip, skip + top)) {
+    for (const m of cards.slice(0, top)) {
       const itemUrl = absoluteUrl(m[1], host)
       const poster = m[2]
       const slug = m[1].split('/').pop() || ''

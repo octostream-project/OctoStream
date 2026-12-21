@@ -93,7 +93,11 @@ async function fetchViaWebView(url, timeoutMs = 15000) {
       return ''
     }
   }
-  const p = wvChain.then(task, task)
+  // Timeout externo a la cadena: el plugin nativo tiene su timeoutMs pero
+  // si el lado Java se atasca (busy wedged, page-load colgado) la cadena
+  // no resolvía nunca y todos los scrapes siguientes esperaban para
+  // siempre.
+  const p = withHardTimeout(wvChain.then(task, task), timeoutMs + 15000)
   wvChain = p.catch(() => {})
   return p
 }

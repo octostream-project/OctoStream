@@ -23,7 +23,9 @@ const HOSTER_REWRITES = [
   [/api\.mycdn\.moe\/uqlink\.php\?id=/, 'https://uqload.com/embed-'],
   [/api\.mycdn\.moe\/dourl\.php\?id=/, 'https://dood.to/e/'],
   [/api\.mycdn\.moe\/dl\/\?uptobox=/, 'https://uptobox.com/'],
-  [/https?:\/\/vidmoly\/w\//, 'https://vidmoly/embed-'],
+  // vidmoly.to/w/{id} → /embed-{id}: la regla anterior sin TLD
+  // (vidmoly/w/) nunca casaba con las URLs reales vidmoly.to/w/…
+  [/https?:\/\/vidmoly\.to\/w\//, 'https://vidmoly.to/embed-'],
   [/https:\/\/(?:sr\.ennovelas\.net|sr\.ennovelas\.watch|video\.ennovelas\.net|reproductor\.telenovelas-turcas\.com\.es|novelas360\.cyou(?:\/player)?)\//, 'https://waaw.to/'],
 ]
 

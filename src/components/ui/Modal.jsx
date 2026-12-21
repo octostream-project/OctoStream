@@ -33,7 +33,9 @@ export default function Modal({
 
   useEffect(() => {
     const onKey = (e) => {
-      if ((e.key === 'Escape' || e.key === 'Backspace') && modalStack[modalStack.length - 1] === stackRef.current) {
+      // 'Back' (mando/Android): sin él la tecla caía a los listeners de la
+      // página subyacente (Details cerraba la vista con el modal abierto).
+      if ((e.key === 'Escape' || e.key === 'Backspace' || e.key === 'Back') && modalStack[modalStack.length - 1] === stackRef.current) {
         e.stopPropagation()
         onClose?.()
       }

@@ -1,4 +1,4 @@
-// Motor P2P para desktop — equivalente de jlibtorrent en Android
+// Motor P2P para desktop â€” equivalente de jlibtorrent en Android
 // (capacitor-plugins/torrent-engine) usando WebTorrent en el proceso
 // principal: TCP/UDP/DHT/trackers + web seeds, y un servidor HTTP local
 // con Range requests que el <video>/mpv lee como stream progresivo.
@@ -19,13 +19,13 @@ const crypto = require('crypto')
 
 // peerId con formato qBittorrent (-qB4620- + 12 bytes random) en vez del
 // -WWxxxx- de WebTorrent: el peer-id y el user-agent van a trackers y
-// peers — el default identifica el cliente exacto.
+// peers â€” el default identifica el cliente exacto.
 function makePeerId() {
   return Buffer.concat([Buffer.from('-qB4620-'), crypto.randomBytes(12)]).toString('hex')
 }
 const SPOOF_UA = 'qBittorrent/4.6.2'
 
-// ── Port de pickTorrentEntries (src/utils/torrentPick.js) ──────────────────
+// â”€â”€ Port de pickTorrentEntries (src/utils/torrentPick.js) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 const VIDEO_EXT = /\.(?:mkv|mp4|m4v|avi|wmv|mov|ts|webm|mpg|mpeg)$/i
 const SAMPLE_JUNK = /\b(?:sample|trailer|extra|bonus|deleted\.scene|behind\.the\.scenes)\b/i
 
@@ -63,31 +63,54 @@ const MIME = {
   ts: 'video/mp2t', webm: 'video/webm', mpg: 'video/mpeg', mpeg: 'video/mpeg',
 }
 
-// ── Fetch de .torrent (http/https con redirects) ───────────────────────────
-// agents: {httpAgent, httpsAgent} de WARP — sin agente la descarga del
-// .torrent saldría directa con la IP real.
-function fetchTorrentFile(url, depth = 0, agents = null) {
+// â”€â”€ Fetch de .torrent (http/https con redirects) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// Anti-SSRF: targets privados/loopback rechazados en CADA salto de redirect
+// (una URL pÃºblica con 302 a 192.168.x/169.254.x era SSRF a la LAN). Main
+// inyecta su validProxyTarget; este default cubre el uso standalone/bundle.
+function defaultIsSafeTarget(rawUrl) {
+  try {
+    const t = new URL(rawUrl)
+    if (t.protocol !== 'http:' && t.protocol !== 'https:') return false
+    if (t.username || t.password) return false
+    const host = t.hostname.replace(/^\[|\]$/g, '').toLowerCase()
+    return !(host === 'localhost' || host.endsWith('.local') || host === '0.0.0.0' || host === '::1'
+      || host.startsWith('127.') || host.startsWith('10.') || host.startsWith('192.168.')
+      || /^169\.254\./.test(host) || /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+      || /^f[cd]|^fe80:/i.test(host))
+  } catch {
+    return false
+  }
+}
+
+// agents: {httpAgent, httpsAgent} de WARP â€” sin agente la descarga del
+// .torrent saldrÃ­a directa con la IP real.
+function fetchTorrentFile(url, depth = 0, agents = null, isSafeTarget = defaultIsSafeTarget, lookup = undefined) {
   return new Promise((resolve, reject) => {
     if (depth > 5) return reject(new Error('demasiados redirects'))
     let u
-    try { u = new URL(url) } catch { return reject(new Error('URL inválida')) }
+    try { u = new URL(url) } catch { return reject(new Error('URL invÃ¡lida')) }
+    if (!isSafeTarget(u.href)) return reject(new Error('target no permitido'))
     const lib = u.protocol === 'https:' ? https : http
+    const agent = agents ? (u.protocol === 'https:' ? agents.httpsAgent : agents.httpAgent) : undefined
     const req = lib.get({
       hostname: u.hostname, port: u.port || (u.protocol === 'https:' ? 443 : 80),
       path: u.pathname + u.search,
       headers: { 'User-Agent': 'OctoStream/1.0', Accept: 'application/x-bittorrent,application/octet-stream,*/*' },
-      agent: agents ? (u.protocol === 'https:' ? agents.httpsAgent : agents.httpAgent) : undefined,
+      agent,
+      // DNS-rebinding: sin agente (conexiÃ³n directa) la IP resuelta tambiÃ©n
+      // se valida â€” un dominio pÃºblico que apunte a IP interna queda fuera.
+      lookup: agent ? undefined : lookup,
       timeout: 20000,
     }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         res.resume()
         const loc = res.headers.location
-        return resolve(fetchTorrentFile(loc.startsWith('http') ? loc : new URL(loc, url).href, depth + 1, agents))
+        return resolve(fetchTorrentFile(loc.startsWith('http') ? loc : new URL(loc, url).href, depth + 1, agents, isSafeTarget, lookup))
       }
       if (res.statusCode !== 200) { res.resume(); return reject(new Error(`HTTP ${res.statusCode}`)) }
-      // Cap de tamaño: la URL viene de plugins/scrapers — un body gigante
-      // agotaría la memoria del proceso principal. Un .torrent/metainfo
-      // legítimo nunca pasa de unos pocos MB.
+      // Cap de tamaÃ±o: la URL viene de plugins/scrapers â€” un body gigante
+      // agotarÃ­a la memoria del proceso principal. Un .torrent/metainfo
+      // legÃ­timo nunca pasa de unos pocos MB.
       const chunks = []
       let bytes = 0
       res.on('data', (c) => {
@@ -103,16 +126,20 @@ function fetchTorrentFile(url, depth = 0, agents = null) {
 }
 
 class TorrentEngine {
-  constructor({ sendEvent, downloadDir, offlineDir, socksAddr, httpAgent, httpsAgent } = {}) {
+  constructor({ sendEvent, downloadDir, offlineDir, socksAddr, httpAgent, httpsAgent, isSafeTarget, lookup } = {}) {
     this.sendEvent = typeof sendEvent === 'function' ? sendEvent : () => {}
     this.downloadDir = downloadDir || path.join(os.tmpdir(), 'octostream-torrent')
     // Descargas offline: persistente (no temp). Main pasa ~/Downloads/OctoStream.
     this.offlineDir = offlineDir || path.join(os.homedir(), 'Downloads', 'OctoStream')
-    // socksAddr: () => {host, port} del SOCKS5 de aether — peers y trackers
-    // salen por el túnel; con WARP caído el puerto está muerto (fail-closed).
+    // socksAddr: () => {host, port} del SOCKS5 de aether â€” peers y trackers
+    // salen por el tÃºnel; con WARP caÃ­do el puerto estÃ¡ muerto (fail-closed).
     this.socksAddr = typeof socksAddr === 'function' ? socksAddr : () => ({ host: '127.0.0.1', port: 1819 })
     this.httpAgent = httpAgent
     this.httpsAgent = httpsAgent
+    // Anti-SSRF inyectado por main (validProxyTarget/safeLookup) â€” el
+    // default local cubre standalone y el bundle empaquetado.
+    this.isSafeTarget = typeof isSafeTarget === 'function' ? isSafeTarget : defaultIsSafeTarget
+    this.lookup = lookup
     this.client = null
     this.torrent = null
     this.file = null
@@ -132,19 +159,19 @@ class TorrentEngine {
     if (!this.client) {
       const { default: WebTorrent } = await import('webtorrent')
       const socks = this.socksAddr()
-      // El shim de peers (inyectado en el bundle) lee la dirección del
-      // proxy de aquí; en dev sin bundle peers van directos (ver AGENTS.md).
+      // El shim de peers (inyectado en el bundle) lee la direcciÃ³n del
+      // proxy de aquÃ­; en dev sin bundle peers van directos (ver AGENTS.md).
       globalThis.__OCTO_SOCKS__ = socks
       this.client = new WebTorrent({
         maxConns: 80,
         peerId: makePeerId(),
         userAgent: SPOOF_UA,
         // UDP no cabe por el SOCKS TCP de aether: DHT/LSD/uTP off.
-        // webSeeds off: webconn usa fetch directo — filtraría la IP real.
+        // webSeeds off: webconn usa fetch directo â€” filtrarÃ­a la IP real.
         dht: false, lsd: false, utp: false, webSeeds: false,
         tracker: {
           userAgent: SPOOF_UA,
-          // Opción nativa de bittorrent-tracker: trackers HTTP por los
+          // OpciÃ³n nativa de bittorrent-tracker: trackers HTTP por los
           // agentes WARP; trackers UDP por SOCKS5 UDP-associate (si aether
           // no lo soporta fallan a salvo, nunca caen a directo con type 5).
           proxyOpts: {
@@ -177,12 +204,12 @@ class TorrentEngine {
 
   _addTorrent(client, source, { deselect = false, path: addPath } = {}) {
     return new Promise((resolve, reject) => {
-      // Al expirar hay que destruir el torrent — sin deselect en start() el
-      // torrent seguía bajando TODAS las piezas en background para siempre
-      // (this.torrent nunca se asignó → stop() no lo alcanzaba).
+      // Al expirar hay que destruir el torrent â€” sin deselect en start() el
+      // torrent seguÃ­a bajando TODAS las piezas en background para siempre
+      // (this.torrent nunca se asignÃ³ â†’ stop() no lo alcanzaba).
       const to = setTimeout(() => {
         try { t?.destroy() } catch { /* no-op */ }
-        reject(new Error('Timeout buscando metadata del torrent (45s) — puede no tener seeds'))
+        reject(new Error('Timeout buscando metadata del torrent (45s) â€” puede no tener seeds'))
       }, META_TIMEOUT_MS)
       let t
       try {
@@ -191,19 +218,19 @@ class TorrentEngine {
         clearTimeout(to)
         return reject(e)
       }
-      // Si el torrent ya estaba añadido (reuse desde listFiles), 'ready' puede
-      // no volver a disparar — comprobar el flag.
+      // Si el torrent ya estaba aÃ±adido (reuse desde listFiles), 'ready' puede
+      // no volver a disparar â€” comprobar el flag.
       if (t.ready) { clearTimeout(to); return resolve(t) }
       t.once('ready', () => { clearTimeout(to); resolve(t) })
       t.once('error', (e) => { clearTimeout(to); reject(e instanceof Error ? e : new Error(String(e))) })
     })
   }
 
-  // Lista los archivos de vídeo sin descargar (deselect). El torrent queda
-  // vivo en this.metaTorrent para que start() lo reutilice — sin esto el
+  // Lista los archivos de vÃ­deo sin descargar (deselect). El torrent queda
+  // vivo en this.metaTorrent para que start() lo reutilice â€” sin esto el
   // picker de archivos pagaba el fetch de metadata del magnet dos veces.
   async listFiles({ url } = {}) {
-    if (!url || typeof url !== 'string') throw new Error('URL de torrent vacía')
+    if (!url || typeof url !== 'string') throw new Error('URL de torrent vacÃ­a')
     if (!/^magnet:/i.test(url) && !/^https?:\/\//i.test(url)) {
       throw new Error('Solo magnet: o URL http(s) de .torrent')
     }
@@ -213,7 +240,7 @@ class TorrentEngine {
       this.metaTorrent = null
     }
     let source = url
-    if (!/^magnet:/i.test(url)) source = await fetchTorrentFile(url, 0, this._agents())
+    if (!/^magnet:/i.test(url)) source = await fetchTorrentFile(url, 0, this._agents(), this.isSafeTarget, this.lookup)
     const torrent = await this._addTorrent(client, source, { deselect: true })
     this.metaTorrent = torrent
     this.metaUrl = url
@@ -225,13 +252,13 @@ class TorrentEngine {
   }
 
   async start({ url, season, episode, fileIndex } = {}) {
-    // Reutilizar el torrent de listFiles (si el usuario eligió archivo):
-    // stop() lo destruiría — guardarlo antes.
+    // Reutilizar el torrent de listFiles (si el usuario eligiÃ³ archivo):
+    // stop() lo destruirÃ­a â€” guardarlo antes.
     const reuse = (this.metaTorrent && this.metaUrl === url) ? this.metaTorrent : null
     this.metaTorrent = null
     this.metaUrl = null
     await this.stop()
-    if (!url || typeof url !== 'string') throw new Error('URL de torrent vacía')
+    if (!url || typeof url !== 'string') throw new Error('URL de torrent vacÃ­a')
     if (!/^magnet:/i.test(url) && !/^https?:\/\//i.test(url)) {
       throw new Error('Solo magnet: o URL http(s) de .torrent')
     }
@@ -247,7 +274,7 @@ class TorrentEngine {
     } else {
       let source = url
       if (!/^magnet:/i.test(url)) {
-        const buf = await fetchTorrentFile(url, 0, this._agents())
+        const buf = await fetchTorrentFile(url, 0, this._agents(), this.isSafeTarget, this.lookup)
         source = buf
       }
       torrent = await this._addTorrent(client, source)
@@ -261,7 +288,7 @@ class TorrentEngine {
       : pickFile(torrent.files, { season, episode })
     if (!file) throw new Error('El torrent no contiene archivos')
     this.file = file
-    // Prioriza este archivo y sus piezas bajo demanda; los demás no se bajan.
+    // Prioriza este archivo y sus piezas bajo demanda; los demÃ¡s no se bajan.
     torrent.files.forEach(f => { try { f.deselect() } catch { /* no-op */ } })
     file.select()
 
@@ -294,7 +321,7 @@ class TorrentEngine {
         if (range && (range[1] || range[2])) {
           if (range[1]) start = parseInt(range[1], 10)
           if (range[2]) end = Math.min(parseInt(range[2], 10), total - 1)
-          // RFC 7233: "bytes=-N" pide los ÚLTIMOS N bytes, no los primeros.
+          // RFC 7233: "bytes=-N" pide los ÃšLTIMOS N bytes, no los primeros.
           if (!range[1]) { start = Math.max(0, total - parseInt(range[2], 10)); end = total - 1 }
           status = 206
         }
@@ -320,7 +347,7 @@ class TorrentEngine {
         stream.pipe(res)
       })
       srv.once('error', reject)
-      // Solo loopback — el stream va firmado por nada; no se expone a la LAN.
+      // Solo loopback â€” el stream va firmado por nada; no se expone a la LAN.
       srv.listen(0, '127.0.0.1', () => {
         this.server = srv
         resolve()
@@ -328,18 +355,18 @@ class TorrentEngine {
     })
   }
 
-  // Descarga offline: misma superficie que el plugin Android — baja el
+  // Descarga offline: misma superficie que el plugin Android â€” baja el
   // archivo elegido a offlineDir y el progreso sale por 'torrentProgress'.
   // Comparte el slot del motor con start().
   async download({ url, season, episode, fileIndex } = {}) {
     await this.stop()
-    if (!url || typeof url !== 'string') throw new Error('URL de torrent vacía')
+    if (!url || typeof url !== 'string') throw new Error('URL de torrent vacÃ­a')
     if (!/^magnet:/i.test(url) && !/^https?:\/\//i.test(url)) {
       throw new Error('Solo magnet: o URL http(s) de .torrent')
     }
     const client = await this._getClient()
     let source = url
-    if (!/^magnet:/i.test(url)) source = await fetchTorrentFile(url, 0, this._agents())
+    if (!/^magnet:/i.test(url)) source = await fetchTorrentFile(url, 0, this._agents(), this.isSafeTarget, this.lookup)
     const torrent = await this._addTorrent(client, source, { deselect: true, path: this.offlineDir })
     const file = (fileIndex != null && torrent.files[fileIndex])
       ? torrent.files[fileIndex]
@@ -393,7 +420,7 @@ class TorrentEngine {
     return { files }
   }
 
-  // Descarga directa http(s): vídeo progresivo (mp4/mkv). Mismo
+  // Descarga directa http(s): vÃ­deo progresivo (mp4/mkv). Mismo
   // directorio y eventos 'torrentProgress' que la descarga torrent.
   async downloadHttp({ url, name, headers } = {}) {
     if (!url || !/^https?:\/\//i.test(url)) throw new Error('url http(s) requerida')
@@ -424,16 +451,27 @@ class TorrentEngine {
       this.sendEvent('torrentProgress', ev)
     }
 
+    // Headers del renderer (vienen del stream scrapeado): solo los que un
+    // CDN legÃ­timo puede necesitar â€” Host/Authorization inyectables
+    // permitÃ­an forgery contra el target.
+    const HDR_OK = new Set(['user-agent', 'referer', 'cookie', 'accept', 'accept-language', 'range', 'origin'])
+    const safeHeaders = {}
+    for (const [k, v] of Object.entries(headers || {})) {
+      if (HDR_OK.has(String(k).toLowerCase()) && typeof v === 'string' && !/[\r\n]/.test(v)) safeHeaders[k] = v
+    }
+
     const res = await new Promise((resolve, reject) => {
       const hop = (current, depth) => {
         if (depth > 5) return reject(new Error('demasiados redirects'))
         let u
-        try { u = new URL(current) } catch { return reject(new Error('URL inválida')) }
+        try { u = new URL(current) } catch { return reject(new Error('URL invÃ¡lida')) }
+        if (!this.isSafeTarget(u.href)) return reject(new Error('target no permitido'))
         const lib = u.protocol === 'https:' ? https : http
         const req = lib.get({
           hostname: u.hostname, port: u.port || (u.protocol === 'https:' ? 443 : 80),
           path: u.pathname + u.search,
-          headers: { 'User-Agent': 'OctoStream/1.0', ...(headers || {}) },
+          headers: { 'User-Agent': 'OctoStream/1.0', ...safeHeaders },
+          lookup: this.lookup,
           timeout: 30000,
         }, (r) => {
           if (r.statusCode >= 300 && r.statusCode < 400 && r.headers.location) {
@@ -502,7 +540,7 @@ class TorrentEngine {
     if (!target.startsWith(root + path.sep)) throw new Error('ruta fuera del directorio de descargas')
     let deleted = false
     try { deleted = fs.existsSync(target) && (fs.rmSync(target), true) } catch { /* no-op */ }
-    // Limpiar carpetas vacías del pack.
+    // Limpiar carpetas vacÃ­as del pack.
     let parent = path.dirname(target)
     while (parent !== root && parent.startsWith(root)) {
       try { if (fs.readdirSync(parent).length) break; fs.rmdirSync(parent) } catch { break }
@@ -526,14 +564,14 @@ class TorrentEngine {
       this.file = null
       await new Promise(r => t.destroy({ destroyStore: true }, r))
     }
-    // Torrent "sólo metadata" dejado por un listFiles cuyo start nunca llegó.
+    // Torrent "sÃ³lo metadata" dejado por un listFiles cuyo start nunca llegÃ³.
     if (this.metaTorrent) {
       const m = this.metaTorrent
       this.metaTorrent = null
       this.metaUrl = null
       try { await new Promise(r => m.destroy(r)) } catch { /* no-op */ }
     }
-    // Limpia el directorio de descarga si quedó.
+    // Limpia el directorio de descarga si quedÃ³.
     try { fs.rmSync(this.downloadDir, { recursive: true, force: true }) } catch { /* best-effort */ }
     this.state = 'idle'
   }

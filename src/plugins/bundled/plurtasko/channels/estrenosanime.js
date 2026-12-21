@@ -241,7 +241,7 @@ export const estrenosanime = {
     try {
       const raw = await httpGetText(
         `${HOST}ajax/episode/servers?slug=${encodeURIComponent(dSlug)}&num=${encodeURIComponent(dNum)}`,
-        { ...XHR, Referer: url, slug: dSlug, num: dNum }, signal
+        { ...XHR, Referer: url }, signal
       )
       list = JSON.parse(raw)
     } catch { return [] }

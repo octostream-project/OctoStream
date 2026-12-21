@@ -6,6 +6,7 @@
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, postHtml, cleanHtml, decodeEntities, absoluteUrl } from '../http.js'
 import { httpGetText } from '../../../../utils/httpClient.js'
+import { isFetchableUrl } from '../../../netguard.js'
 import { findSingleMatch, findMultipleMatches, detectServerFromUrl, normalizeServer, matchesQueryLoose } from '../scraper.js'
 
 const HOST = 'https://l.ennovelas-tv.com/'
@@ -18,6 +19,9 @@ const SKIP_URL = /\/wp-admin\/|\/lylxan\.|\/live\.demand\.|\/argtesa\./i
 // (iframe.php devuelve '' como señal de "sin más mirrors") — no debe
 // pasar por fetchHtml, que la clasificaría 'down' y marcaría el dominio.
 async function auxGet(url, signal, extraHeaders) {
+  // Mismo gate SSRF que fetchHtml: vo_theme_dir/linkSrv salen del HTML de
+  // la página — un tLink hostil apuntaba a la LAN o a 169.254.x.x.
+  if (!isFetchableUrl(url)) return ''
   try { return await httpGetText(url, { ...DESKTOP_HEADERS, ...(extraHeaders || {}) }, signal) || '' } catch { return '' }
 }
 
