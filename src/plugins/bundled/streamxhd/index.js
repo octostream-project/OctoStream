@@ -38,6 +38,16 @@ const SPORT_LABEL = {
 // cualquier deporte nuevo del JSON— aterriza en sxhd-others.
 const SPORT_CAT = { football: 'sxhd-football', basketball: 'sxhd-basketball', tennis: 'sxhd-tennis', motorsport: 'sxhd-motor', motor: 'sxhd-motor' }
 
+// sport id → slug de Sofascore: sin _sofaSport los items quedaban fuera de
+// enrichLogos (escudos/liga por Sofascore) y sportIconFor caia al Trophy
+// generico — todas las tarjetas y ligas SXHD salian sin icono.
+const SOFA_SLUG = {
+  football: 'football', basketball: 'basketball', tennis: 'tennis',
+  nfl: 'american-football', motorsport: 'motorsport', motor: 'motorsport',
+  mma: 'mma', boxing: 'boxing', baseball: 'baseball', hockey: 'ice-hockey',
+  rugby: 'rugby',
+}
+
 // "2026-12-21 15:00" naive + "America/Lima" → ms UTC. Intl nos dice qué
 // wall-time muestra esa zona para un instante; la diferencia con el guess
 // UTC es el offset que hay que deshacer.
@@ -136,6 +146,7 @@ function toItem(e) {
     _league: { name: e._leagueName, logo: e._leagueLogo },
     _matchDate: kickoff,
     _isLive: !!isLive,
+    _sofaSport: SOFA_SLUG[e._sport] || undefined,
     genre: sportLabel(e._sport),
     poster: e.image || e._leagueLogo || null,
   }
