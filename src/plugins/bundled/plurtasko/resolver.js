@@ -1475,14 +1475,22 @@ addResolver('streamwish', [
         'audinifer.com', 'vibuxer.com', 'hgplaycdn.com', 'embedwish.com',
         'wishonly.site', 'flastwish.com', 'wishembed.com', 'hgbazooka.com']
       const urlObj = (() => { try { return new URL(url) } catch { return null } })()
+      let mirrorFound = false
       for (const host of MIRRORS) {
         if (!urlObj || urlObj.host === host) continue
         urlObj.host = host
         console.log('[streamwish] Shell anti-bot, mirror:', host)
         const h = await fetchPage(urlObj.href, undefined, {}, signal)
+        if (h && isDeadPage(h)) return DEAD_LINK // "file deleted" explícito
         if (h && h.length > 2000 && !/Page is loading/i.test(h)) {
-          html = h; webUrl = urlObj.href; break
+          html = h; webUrl = urlObj.href; mirrorFound = true; break
         }
+      }
+      // Shell en el origen y ningún mirror sirvió el player: el vídeo ya no
+      // existe en el hoster — el embed solo abriría una página colgada.
+      if (!mirrorFound) {
+        console.log('[streamwish] Shell en todos los hosts — dead link')
+        return DEAD_LINK
       }
     }
   }
@@ -2681,6 +2689,9 @@ export async function resolveEmbed69All(url, signal, depth = 0) {
 // --- GENERIC FALLBACK ---
 async function genericResolve(url, signal) {
   const html = await fetchPage(url, undefined, {}, signal)
+  // Página muerta confirmada (404, "file deleted", parking): el embed no
+  // debe llegar a la lista — el WebView solo enseñaría la página muerta.
+  if (isDeadPage(html) || isDeadEmbedPage(html, url)) return DEAD_LINK
   const sources = scrapeSources(html)
   if (sources.length) return pickSource(sources)
   // Try video/source tags
@@ -2860,6 +2871,7 @@ export async function resolveEmbed(url, depth = 0, signal) {
   // Generic fallback
   try {
     let result = await genericResolve(url, signal)
+    if (result === DEAD_LINK) return DEAD_LINK
     if (result && /^\/\//.test(result)) result = 'https:' + result
     if (result && !/^https?:\/\//i.test(result) && !/^magnet:/i.test(result)) result = ''
     if (result && /^https?:/i.test(result) && !isFetchableUrl(result)) result = ''
@@ -2943,6 +2955,13 @@ export function isResolvable(url) {
   if (!url) return false
   if (/\.(?:m3u8|mp4|mkv)(\?|$)/i.test(url)) return true
   if (/^magnet:/i.test(url)) return true
+  return findResolver(url) !== null
+}
+
+// ¿Hay resolver dedicado para este host? Los embeds sin resolver (páginas de
+// canal tipo kisskh/vidnest, pensadas para abrirse en el WebView) no deben
+// descartarse cuando la resolución headless no saca URL — su player vive ahí.
+export function hasResolver(url) {
   return findResolver(url) !== null
 }
 
