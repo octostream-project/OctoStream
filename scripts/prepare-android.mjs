@@ -1,4 +1,4 @@
-import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 
 const root = resolve(process.argv[2] || process.cwd())
@@ -73,6 +73,20 @@ if (/^[ \t]*debuggable[ \t]+/m.test(releaseBody)) {
 }
 if (!releaseBody.endsWith('\n')) releaseBody += '\n'
 gradle = gradle.slice(0, release.start) + releaseBody + gradle.slice(release.end)
+
+// Si hay keystore de release (android/app/keystore.properties), firmar también
+// los builds debug con esa clave: el dispositivo puede llevar una build
+// auto-actualizada firmada con release y un debug APK con la debug key no
+// instala encima (INSTALL_FAILED_UPDATE_INCOMPATIBLE).
+const buildTypes2 = blockRange(gradle, 'buildTypes')
+if (existsSync(join(androidDir, 'keystore.properties'))) {
+  const btBody = gradle.slice(buildTypes2.start, buildTypes2.end)
+  if (!/debug\s*\{[\s\S]*?signingConfig/.test(btBody)) {
+    gradle = gradle.slice(0, buildTypes2.start)
+      + `\n        debug {\n            signingConfig signingConfigs.release\n        }`
+      + btBody + gradle.slice(buildTypes2.end)
+  }
+}
 writeFileSync(gradlePath, gradle)
 
 let manifest = readFileSync(manifestPath, 'utf8')
