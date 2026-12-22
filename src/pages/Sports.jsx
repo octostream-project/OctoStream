@@ -9,6 +9,7 @@ import { useTranslation } from '../i18n/index.js'
 import { Trophy, AlertCircle, ArrowLeft, Play, Goal, Dribbble, CircleDot, Gauge, Shield, Flag, Snowflake, Zap, Swords, Bike, Hand, CalendarDays, ChevronLeft, ChevronRight, Radio } from 'lucide-react'
 import { CAL_LEAGUES, MARCA_TO_SOFA } from '../data/sportsLeagues.js'
 import { fetchMarcaCalendar, MARCA_SLUGS } from '../utils/marcaLive.js'
+import { fetchLigaFCalendar } from '../utils/ligafLive.js'
 import { teamsMatch, teamsMatchFuzzy, leagueKey, normTeam } from '../utils/teamMatch.js'
 import { enrichLogos, fetchLeagueEvents } from '../utils/sofascore.js'
 import { fctvEmbedFallbacks, fctvLookupItem, fctvWarmupSitemap } from '../plugins/bundled/fctv/index.js'
@@ -892,6 +893,15 @@ export default function Sports() {
     // empaquetado se queda congelado en la jornada del build.
     const refreshMarca = () => fetchMarcaCalendar(
       CAL_LEAGUES.filter(lg => MARCA_SLUGS.has(lg.slug)).map(lg => lg.slug), ctl.signal)
+      .then(async m => {
+        // Liga F has no Marca calendar page — its jornadas come from the
+        // public 365scores API and ride the same live map.
+        if (CAL_LEAGUES.some(lg => lg.slug === 'liga-f')) {
+          const lf = await fetchLigaFCalendar(ctl.signal).catch(() => [])
+          if (lf.length) m.set('liga-f', lf)
+        }
+        return m
+      })
       .then(m => {
         if (cancelled || !m.size) return
         // Por slug: una pasada con menos resultados no pisa los anteriores.
