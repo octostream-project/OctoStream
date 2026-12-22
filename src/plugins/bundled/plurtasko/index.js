@@ -14,7 +14,7 @@ import { withCancelTimeout, safeFetchJson } from '../../utils.js'
 const hostOf = (u) => { try { return new URL(u).host } catch { return 'unknown' } }
 
 import { getTmdbApiKey } from '../../builtIn/tmdb.js'
-import { resolveEmbedWithMeta, resolveEmbed69All, probeM3u8Quality, DEAD_LINK, isFetchableUrl, hasResolver } from './resolver.js'
+import { resolveEmbedWithMeta, resolveEmbed69All, probeM3u8Quality, DEAD_LINK, isFetchableUrl } from './resolver.js'
 import { fetchHtml } from './http.js'
 import { detectLangFromText, normalizeLang, extractQualityFromUrl, extractQualityFromText } from './meta.js'
 import { inferStreamType } from '../../../utils/streamType.js'
@@ -1046,14 +1046,9 @@ async function resolveStreams(streams, onBatch, context = {}) {
         console.log(`[Plurtasko] Skipping ${s.server} (premium file host, no playable URL)`)
         return []
       }
-      // Hoster con resolver dedicado que no sacó URL (captcha, página muerta,
-      // shell anti-bot): el embed solo abriría un WebView con una página sin
-      // vídeo — se descarta en vez de mostrarlo. Los embeds SIN resolver
-      // (páginas de canal pensadas para el WebView) sí se conservan.
-      if (hasResolver(s.url)) {
-        console.log(`[Plurtasko] Unresolved hoster dropped: ${s.server} (${hostOf(s.url)})`)
-        return []
-      }
+      // Solo se descartan los muertos confirmados (DEAD_LINK, más arriba):
+      // un '' también sale de captchas (doodstream/turnstile funcionan en el
+      // WebView) o de redes lentas — no es evidencia de vídeo muerto.
       const embedHost = (() => { try { return new URL(s.url).origin } catch { return '' } })()
       const headers = embedHost
         ? { Referer: embedHost + '/', Origin: embedHost, 'User-Agent': 'Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36' }
@@ -1074,13 +1069,6 @@ async function resolveStreams(streams, onBatch, context = {}) {
   const resolveOneWithTimeout = (s) => {
     let t
     const embedFallback = (reason) => {
-      // Hosters con resolver: error/timeout en la resolución = enlace caído —
-      // no se emite (evita el WebView con página muerta). Sin resolver, el
-      // embed es una página de canal pensada para WebView: se conserva.
-      if (hasResolver(s.url)) {
-        logWarn(`[Plurtasko] resolveOne ${reason} (${hostOf(s.url || '')}) — descartado`)
-        return []
-      }
       logWarn(`[Plurtasko] resolveOne ${reason} (${hostOf(s.url || '')}) — emitido como embed sin resolver`)
       const embedHost = (() => { try { return new URL(s.url).origin } catch { return '' } })()
       const headers = {
