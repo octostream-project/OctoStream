@@ -312,6 +312,14 @@ body {
   padding: 4px !important;
 }
 
+/* League cards carry full league names — wider minimum so a landscape
+   phone gets 2 columns instead of 3 and the name isn't clipped. */
+.tv-mode .sports-league-grid {
+  grid-template-columns: repeat(auto-fill, minmax(24rem, 1fr)) !important;
+  gap: 0.75rem !important;
+  padding: 4px !important;
+}
+
 .tv-mode [data-tv-row] {
   gap: 0.75rem;
   scroll-behavior: auto;
