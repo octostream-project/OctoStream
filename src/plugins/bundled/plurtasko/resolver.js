@@ -293,6 +293,34 @@ function pickSource(sources) {
   return sources[0].url
 }
 
+// Extrae la mejor variante de un master playlist ya descargado
+// (#EXT-X-STREAM-INF + RESOLUTION). '' si no hay variantes.
+function bestVariantFromPlaylist(content, m3u8Url) {
+  if (!content || !content.includes('#EXT-X-STREAM-INF')) return ''
+  const lines = content.split('\n')
+  let bestUrl = ''
+  let bestHeight = 0
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    if (line.startsWith('#EXT-X-STREAM-INF')) {
+      const resMatch = line.match(/RESOLUTION=\d+x(\d+)/)
+      const height = resMatch ? parseInt(resMatch[1]) : 0
+      // Next non-empty line is the URL
+      for (let j = i + 1; j < lines.length; j++) {
+        const urlLine = lines[j].trim()
+        if (urlLine && !urlLine.startsWith('#')) {
+          if (height > bestHeight) {
+            bestHeight = height
+            bestUrl = absUrl(urlLine, m3u8Url)
+          }
+          break
+        }
+      }
+    }
+  }
+  return bestUrl
+}
+
 // Helper: fetch a master m3u8 playlist and return the highest-quality variant URL.
 // Parses #EXT-X-STREAM-INF.*?RESOLUTION=WIDTHxHEIGHT to pick the best stream.
 // Falls back to the original URL if parsing fails or it's not a master playlist.
@@ -301,31 +329,41 @@ async function pickBestFromMasterM3u8(m3u8Url, referer, signal) {
   try {
     const content = await fetchPage(m3u8Url, referer, {}, signal)
     if (!content || !content.includes('#EXT-X-STREAM-INF')) return m3u8Url
-    const lines = content.split('\n')
-    let bestUrl = ''
-    let bestHeight = 0
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i]
-      if (line.startsWith('#EXT-X-STREAM-INF')) {
-        const resMatch = line.match(/RESOLUTION=\d+x(\d+)/)
-        const height = resMatch ? parseInt(resMatch[1]) : 0
-        // Next non-empty line is the URL
-        for (let j = i + 1; j < lines.length; j++) {
-          const urlLine = lines[j].trim()
-          if (urlLine && !urlLine.startsWith('#')) {
-            if (height > bestHeight) {
-              bestHeight = height
-              bestUrl = absUrl(urlLine, m3u8Url)
-            }
-            break
-          }
-        }
-      }
-    }
-    return bestUrl || m3u8Url
+    return bestVariantFromPlaylist(content, m3u8Url) || m3u8Url
   } catch {
     return m3u8Url
   }
+}
+
+// Todos los candidatos HLS del decoded packed-JS (hls2→hls3→hls4 + m3u8
+// sueltos), absolutizados y deduplicados. Cada clave apunta a un CDN distinto
+// (premilkyway, brandnarrative, /stream/ del propio host) — cuando el CDN de
+// hls2 está caído hay que probar el siguiente en vez de devolver un 404.
+function extractHlsCandidates(decoded, baseUrl) {
+  const out = []
+  const seen = new Set()
+  const push = (u) => {
+    // hls3 a veces es master.txt (playlist disfrazado de texto anti-leech)
+    if (!u || u.includes("'.split(") || !/\.m3u8|master\.txt/i.test(u)) return
+    const abs = /^https?:\/\//i.test(u) ? u : (baseUrl ? absUrl(u, baseUrl) : '')
+    if (abs && !seen.has(abs)) { seen.add(abs); out.push(abs) }
+  }
+  for (const key of ['hls2', 'hls3', 'hls4']) {
+    for (const m of decoded.matchAll(new RegExp(`"${key}"\\s*:\\s*"([^"]+)"`, 'g'))) push(m[1])
+  }
+  for (const m of decoded.matchAll(/https?:\/\/[^\s"']+\.m3u8[^\s"']*/gi)) push(m[0])
+  return out
+}
+
+// Devuelve la URL reproducible si el candidato responde con un playlist
+// válido (#EXTM3U); si es master elige la mejor variante. '' si el CDN está
+// caído o no sirve playlist — el caller prueba el siguiente candidato.
+async function liveM3u8(url, referer, signal) {
+  let content = ''
+  try { content = await fetchPage(url, referer, {}, signal) } catch { return '' }
+  if (!content || !content.includes('#EXTM3U')) return ''
+  if (!content.includes('#EXT-X-STREAM-INF')) return url
+  return bestVariantFromPlaylist(content, url) || url
 }
 
 // Helper: scrape sources from common patterns
@@ -1522,28 +1560,20 @@ addResolver('streamwish', [
     return result
   }
 
-  // Pattern 3: decode packed JS and extract links.hls2
+  // Pattern 3: decode packed JS and extract links.hlsN — cada clave apunta a
+  // un CDN distinto y mueren por separado: devolver el primero VIVO (sonda
+  // #EXTM3U). hls4 (el /stream/ del propio host) es la única vía cuando los
+  // CDN externos (premilkyway, brandnarrative) están caídos.
   const decoded = decodePackedJs(html)
   if (decoded) {
     console.log('[streamwish] Decoded packed JS, len=' + decoded.length)
-    const hls = extractHlsFromLinks(decoded, webUrl)
-    if (hls) {
-      console.log('[streamwish] Found HLS from packed JS:', hls.substring(0, 80))
-      let result = hls
-      if (/master\.m3u8/i.test(result)) {
-        result = await pickBestFromMasterM3u8(result, webUrl, signal)
+    for (const cand of extractHlsCandidates(decoded, webUrl)) {
+      const live = await liveM3u8(cand, webUrl, signal)
+      if (live) {
+        console.log('[streamwish] Found HLS from packed JS:', live.substring(0, 80))
+        return live
       }
-      return result
-    }
-    // Fallback: find m3u8 directly
-    const m3u8 = decoded.match(/https?:\/\/[^\s"']+\.m3u8[^\s"']*/i)
-    if (m3u8) {
-      console.log('[streamwish] Found m3u8 in decoded JS:', m3u8[0].substring(0, 80))
-      let result = m3u8[0]
-      if (/master\.m3u8/i.test(result)) {
-        result = await pickBestFromMasterM3u8(result, webUrl, signal)
-      }
-      return result
+      console.log('[streamwish] CDN candidato caído:', hostOf(cand))
     }
   } else {
     console.log('[streamwish] No packed JS found')
@@ -1583,11 +1613,15 @@ addResolver('vidhide', [
     return absUrl(sourceMatch[1], url)
   }
 
-  // Pattern 2: decode packed JS and extract links.hls2
+  // Pattern 2: decode packed JS and extract links.hlsN — mismo patrón que
+  // streamwish: cada clave es un CDN distinto, devolver el primero vivo.
   const decoded = decodePackedJs(html)
   if (decoded) {
-    const hls = extractHlsFromLinks(decoded, url)
-    if (hls) return hls
+    for (const cand of extractHlsCandidates(decoded, url)) {
+      const live = await liveM3u8(cand, url, signal)
+      if (live) return live
+      console.log('[vidhide] CDN candidato caído:', hostOf(cand))
+    }
     // Fallback: find m3u8 directly
     const m3u8 = decoded.match(/https?:\/\/[^\s"']+\.m3u8[^\s"']*/i)
     if (m3u8) return m3u8[0]
