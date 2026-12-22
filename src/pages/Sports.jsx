@@ -19,6 +19,7 @@ const SPORTS_PLUGIN = 'fctv'
 const DLIVE_PLUGIN = 'dlive'
 const OFFSIDE_PLUGIN = 'offside'
 const MATCHORA_PLUGIN = 'matchora'
+const SXHD_PLUGIN = 'streamxhd'
 
 // Un partido finalizado permanece 5 min marcado FINALIZADO en su liga y
 // luego se retira de la lista. Se detecta por transición: era live en la
@@ -699,10 +700,12 @@ export default function Sports() {
         const dliveCat = activeCat.id.replace('fctv-', 'dlive-')
         const offsideCat = activeCat.id.replace('fctv-', 'offside-')
         const matchoraCat = activeCat.id.replace('fctv-', 'matchora-')
+        const sxhdCat = activeCat.id.replace('fctv-', 'sxhd-')
         let fctvItems = null
         let dliveItems = []
         let offsideItems = []
         let matchoraItems = []
+        let sxhdItems = []
         const mergeAll = () => {
           const merged = (fctvItems || []).map(i => ({ ...i, pluginId: activeCat.pluginId }))
           for (const d of dliveItems) {
@@ -749,6 +752,20 @@ export default function Sports() {
               merged.push({ ...mo, pluginId: MATCHORA_PLUGIN })
             }
           }
+          // StreamXHD se funde igual: sus servidores (live1/live2) son
+          // fuentes embed extra; lo que no casa aporta cobertura propia.
+          for (const sx of sxhdItems) {
+            const f = merged.find(i => sameMatch(i, sx))
+            if (f) {
+              f._sxhdItem = sx
+              for (const side of ['_home', '_away']) {
+                if (f[side] && !f[side].logo && sx[side]?.logo) f[side].logo = sx[side].logo
+              }
+              if (f._league && !f._league.logo && sx._league?.logo) f._league.logo = sx._league.logo
+            } else {
+              merged.push({ ...sx, pluginId: SXHD_PLUGIN })
+            }
+          }
           // DLive primero en las listas: sus canales son la fuente principal.
           // El sort es estable y va DESPUÉS de dedupeMatches — el item
           // primario del merge sigue siendo FCTV (metadatos/fecha correctos).
@@ -777,6 +794,9 @@ export default function Sports() {
           pluginManager.getCatalogContent(MATCHORA_PLUGIN, matchoraCat, 'channel', 0, 500)
             .then(r => { matchoraItems = r; paint() })
             .catch(() => { matchoraItems = []; paint() }),
+          pluginManager.getCatalogContent(SXHD_PLUGIN, sxhdCat, 'channel', 0, 500)
+            .then(r => { sxhdItems = r; paint() })
+            .catch(() => { sxhdItems = []; paint() }),
           // Índice sitemap de FCTV: /api/match/live va tras un challenge de
           // Cloudflare que no se puede resolver — los sitemaps del dominio
           // web publican los matchIds del mes. Al cargar, el re-render
@@ -947,6 +967,9 @@ export default function Sports() {
       const mItem0 = item._matchoraItem || items.find(i =>
         i !== item && i.pluginId === MATCHORA_PLUGIN && sameMatch(i, item))
       if (mItem0 && !srcs.includes(mItem0)) srcs.push(mItem0)
+      const sxItem0 = item._sxhdItem || items.find(i =>
+        i !== item && i.pluginId === SXHD_PLUGIN && sameMatch(i, item))
+      if (sxItem0 && !srcs.includes(sxItem0)) srcs.push(sxItem0)
     } else {
       srcs.push(item)
       // Si la tarjeta no heredó _dliveItem en la fusión (catálogo DLive
@@ -963,6 +986,10 @@ export default function Sports() {
       const mItem = item._matchoraItem || (item.pluginId !== MATCHORA_PLUGIN &&
         items.find(i => i !== item && i.pluginId === MATCHORA_PLUGIN && sameMatch(i, item)))
       if (mItem && !srcs.includes(mItem)) srcs.push(mItem)
+      // StreamXHD: idem — sus mirrors live1/live2 son respaldo extra.
+      const sxItem = item._sxhdItem || (item.pluginId !== SXHD_PLUGIN &&
+        items.find(i => i !== item && i.pluginId === SXHD_PLUGIN && sameMatch(i, item)))
+      if (sxItem && !srcs.includes(sxItem)) srcs.push(sxItem)
       // Tarjeta solo-DLive: el equivalente FCTV puede venir adjunto de la
       // fusión (_fctvItem) — antes se ignoraba y solo se buscaba cuando
       // faltaba. Sin él el partido solo ofrecía fuentes DLive.
@@ -980,6 +1007,11 @@ export default function Sports() {
   // Dentro de cada proveedor, castellano/latino primero — el autoplay
   // arranca en el idioma del usuario cuando el canal lo declara.
   const isDliveSrc = (s) => s._fctvItem?.pluginId === DLIVE_PLUGIN
+  // Proveedor real del stream para etiquetarlo en el picker/zapping: el
+  // item origen viaja en _fctvItem (nombre histórico del campo — lo
+  // rellenan todas las fuentes, no solo FCTV).
+  const PROV_LABEL = { dlive: 'DLive', offside: 'Offside', matchora: 'Matchora', streamxhd: 'SXHD' }
+  const provOf = (s) => PROV_LABEL[s._fctvItem?.pluginId] || 'FCTV'
   const langRank = (s) => s.lang === 'Esp' ? 0 : s.lang === 'Lat' ? 1 : !s.lang ? 2 : 3
   const esFirst = (list) => [...list].sort((a, b) => langRank(a) - langRank(b))
   // Los hls `_viaRelay` (familia dembed) compiten como hls normales: cuando
@@ -1021,7 +1053,7 @@ export default function Sports() {
     const seen = new Set()
     const rows = []
     for (const s of streams || []) {
-      const key = `${channelBaseName(s.name)}|${isDliveSrc(s) ? 'dlive' : 'fctv'}`
+      const key = `${channelBaseName(s.name)}|${provOf(s)}`
       if (seen.has(key)) continue
       seen.add(key)
       rows.push(s)
@@ -1031,7 +1063,7 @@ export default function Sports() {
   // Nombre de fila en el panel de zapping nativo: el OSD solo recibe texto
   // plano — sin etiqueta de proveedor no se distingue DLive de FCTV.
   const zapName = (r) =>
-    `${channelBaseName(r.name) || r.name} · ${isDliveSrc(r) ? 'DLive' : 'FCTV'}`
+    `${channelBaseName(r.name) || r.name} · ${provOf(r)}`
 
   // Zapping nativo: el OSD del player muestra el panel "Canales" y emite el
   // zap con índice/nombre. Los streams deportivos son embeds/relay — un zap
@@ -1062,10 +1094,9 @@ export default function Sports() {
     const cl = channelListRef.current
     if (!cl?.streams?.length) return false
     const base = channelBaseName(stream?.name)
-    const prov = isDliveSrc(stream) ? 'dlive' : 'fctv'
+    const prov = provOf(stream)
     const variants = orderStreams(cl.streams.filter(s =>
-      channelBaseName(s.name) === base &&
-      (isDliveSrc(s) ? 'dlive' : 'fctv') === prov))
+      channelBaseName(s.name) === base && provOf(s) === prov))
     if (!variants.length) return false
     const id = cl.item.id
     if (!triedStreamsRef.current.has(id)) triedStreamsRef.current.set(id, new Set())

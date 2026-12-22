@@ -29,9 +29,14 @@ const UA = { 'User-Agent': 'Mozilla/5.0 (Linux; Android 10) OctoStream/1.0', 'Ac
 
 const SPORT_LABEL = {
   football: 'Fútbol', basketball: 'Baloncesto', nfl: 'Fútbol americano',
-  tennis: 'Tenis', motorsport: 'Motor', mma: 'MMA', boxing: 'Boxeo',
-  baseball: 'Béisbol', hockey: 'Hockey', rugby: 'Rugby',
+  tennis: 'Tenis', motorsport: 'Motor', motor: 'Motor', mma: 'MMA',
+  boxing: 'Boxeo', baseball: 'Béisbol', hockey: 'Hockey', rugby: 'Rugby',
 }
+
+// sport id → catalogo. Solo futbol/basketball/tennis/motor tienen pestaña
+// propia en Deportes (casadas con los catalogos fctv-*); el resto — NFL y
+// cualquier deporte nuevo del JSON— aterriza en sxhd-others.
+const SPORT_CAT = { football: 'sxhd-football', basketball: 'sxhd-basketball', tennis: 'sxhd-tennis', motorsport: 'sxhd-motor', motor: 'sxhd-motor' }
 
 // "2026-12-21 15:00" naive + "America/Lima" → ms UTC. Intl nos dice qué
 // wall-time muestra esa zona para un instante; la diferencia con el guess
@@ -107,7 +112,7 @@ async function fetchAllEvents(signal) {
 }
 
 const sportLabel = (id) => SPORT_LABEL[id] || 'Otros'
-const catalogFor = (sportId) => SPORT_LABEL[sportId] ? `sxhd-${sportId}` : 'sxhd-others'
+const catalogFor = (sportId) => SPORT_CAT[sportId] || 'sxhd-others'
 
 function toItem(e) {
   const kickoff = eventKickoff(e)
@@ -142,7 +147,8 @@ function buildCatalogs() {
     { id: 'sxhd-all', name: 'StreamXHD: Agenda', type: 'channel' },
     { id: 'sxhd-football', name: 'StreamXHD: Fútbol', type: 'channel' },
     { id: 'sxhd-basketball', name: 'StreamXHD: Baloncesto', type: 'channel' },
-    { id: 'sxhd-nfl', name: 'StreamXHD: Fútbol americano', type: 'channel' },
+    { id: 'sxhd-tennis', name: 'StreamXHD: Tenis', type: 'channel' },
+    { id: 'sxhd-motor', name: 'StreamXHD: Motor', type: 'channel' },
     { id: 'sxhd-others', name: 'StreamXHD: Otros', type: 'channel' },
   ]
 }
