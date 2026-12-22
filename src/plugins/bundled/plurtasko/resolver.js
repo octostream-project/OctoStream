@@ -1459,21 +1459,43 @@ addResolver('streamwish', [
     return ''
   }
 
-  const html = await fetchPage(url, undefined, {}, signal)
+  let html = await fetchPage(url, undefined, {}, signal)
   if (!html) {
     console.log('[streamwish] Empty page from', url)
     return ''
   }
-  console.log('[streamwish] Page from', url, 'len=' + html.length)
+  // Shell anti-bot ("Page is loading…" + /main.js, ~450 bytes): el player
+  // real vive en los mirrors del mismo /e/{id} — streamwish.to lo sirve así
+  // desde algunas IPs mientras swdyu/swhoi/… devuelven la página packed.
+  let webUrl = url
+  if (html.length < 2000 && !/eval\(function\(p,a,c|sources:\s*\[|"hls[234]"/i.test(html)) {
+    const vid = url.match(/\/(?:e|embed)\/([^\/?#]+)/i)?.[1]
+    if (vid) {
+      const MIRRORS = ['swdyu.com', 'swhoi.com', 'jodwish.com', 'hanerix.com',
+        'audinifer.com', 'vibuxer.com', 'hgplaycdn.com', 'embedwish.com',
+        'wishonly.site', 'flastwish.com', 'wishembed.com', 'hgbazooka.com']
+      const urlObj = (() => { try { return new URL(url) } catch { return null } })()
+      for (const host of MIRRORS) {
+        if (!urlObj || urlObj.host === host) continue
+        urlObj.host = host
+        console.log('[streamwish] Shell anti-bot, mirror:', host)
+        const h = await fetchPage(urlObj.href, undefined, {}, signal)
+        if (h && h.length > 2000 && !/Page is loading/i.test(h)) {
+          html = h; webUrl = urlObj.href; break
+        }
+      }
+    }
+  }
+  console.log('[streamwish] Page from', webUrl, 'len=' + html.length)
 
   // Pattern 1: sources: [{file: "..."}]
   const sourceMatch = html.match(/sources:\s*\[{file:\s*["']([^"']+)/)
   if (sourceMatch) {
     console.log('[streamwish] Found sources pattern:', sourceMatch[1].substring(0, 80))
-    let result = absUrl(sourceMatch[1], url)
+    let result = absUrl(sourceMatch[1], webUrl)
     // If it's a master m3u8, pick the best quality variant
     if (/master\.m3u8/i.test(result)) {
-      result = await pickBestFromMasterM3u8(result, url, signal)
+      result = await pickBestFromMasterM3u8(result, webUrl, signal)
     }
     return result
   }
@@ -1485,9 +1507,9 @@ addResolver('streamwish', [
     || html.match(/links\s*=.+?hls[24]":\s*"([^"]+)/)
   if (hlsMatch) {
     console.log('[streamwish] Found hls links pattern:', hlsMatch[1].substring(0, 80))
-    let result = absUrl(hlsMatch[1], url)
+    let result = absUrl(hlsMatch[1], webUrl)
     if (/master\.m3u8/i.test(result)) {
-      result = await pickBestFromMasterM3u8(result, url, signal)
+      result = await pickBestFromMasterM3u8(result, webUrl, signal)
     }
     return result
   }
@@ -1496,12 +1518,12 @@ addResolver('streamwish', [
   const decoded = decodePackedJs(html)
   if (decoded) {
     console.log('[streamwish] Decoded packed JS, len=' + decoded.length)
-    const hls = extractHlsFromLinks(decoded, url)
+    const hls = extractHlsFromLinks(decoded, webUrl)
     if (hls) {
       console.log('[streamwish] Found HLS from packed JS:', hls.substring(0, 80))
       let result = hls
       if (/master\.m3u8/i.test(result)) {
-        result = await pickBestFromMasterM3u8(result, url, signal)
+        result = await pickBestFromMasterM3u8(result, webUrl, signal)
       }
       return result
     }
@@ -1511,7 +1533,7 @@ addResolver('streamwish', [
       console.log('[streamwish] Found m3u8 in decoded JS:', m3u8[0].substring(0, 80))
       let result = m3u8[0]
       if (/master\.m3u8/i.test(result)) {
-        result = await pickBestFromMasterM3u8(result, url, signal)
+        result = await pickBestFromMasterM3u8(result, webUrl, signal)
       }
       return result
     }
