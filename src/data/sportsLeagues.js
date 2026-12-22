@@ -27,4 +27,17 @@ const EXTRA_SOFA_LEAGUES = [
   { slug: 'supercopa', name: 'Supercopa de España', utId: 213 },
 ].map(l => ({ ...l, jornadas: [], logo: tournamentImg(l.utId) }))
 
-export const CAL_LEAGUES = [...MARCA_LEAGUES, ...EXTRA_SOFA_LEAGUES]
+// Liga F va justo después de Champions League en la parrilla de tarjetas —
+// no al final con el resto de extras. Se inserta por slug para sobrevivir a
+// las regeneraciones de marcaCalendar.js del workflow.
+const _championsIdx = MARCA_LEAGUES.findIndex(l => l.slug === 'champions-league')
+const _ligaF = EXTRA_SOFA_LEAGUES.find(l => l.slug === 'liga-f')
+const _extras = EXTRA_SOFA_LEAGUES.filter(l => l.slug !== 'liga-f')
+export const CAL_LEAGUES = _championsIdx < 0
+  ? [...MARCA_LEAGUES, ...EXTRA_SOFA_LEAGUES]
+  : [
+      ...MARCA_LEAGUES.slice(0, _championsIdx + 1),
+      _ligaF,
+      ...MARCA_LEAGUES.slice(_championsIdx + 1),
+      ..._extras,
+    ]
