@@ -231,6 +231,13 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
   // true mientras el player nativo espera datos (carga inicial o stall de
   // buffering) — el watchdog de 0-peers solo actúa con playback necesitado.
   const playerStalledRef = useRef(true)
+  // Watchdog de carga inicial: un playlist muerto en DIRECTO se reintenta
+  // para siempre por diseño (Media3 no emite error para eventos live — el
+  // proveedor "podría volver"). Resultado: spinner eterno ante un proveedor
+  // caído (edge dembed 403). Sin 'ready' en STALL_WATCHDOG_MS se trata como
+  // error fatal → tryAlternativeOrFail salta a la siguiente fuente.
+  const stallWatchdogRef = useRef(null)
+  const STALL_WATCHDOG_MS = 30000
   const nativeKindRef = useRef(null)
   // meta bloqueado al stream que suena (onPlayNext cambia meta antes de que
   // termine el episodio — sin esto el progreso/tick se guarda al siguiente).
@@ -434,6 +441,16 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
       closedRef.current = false
       endedRef.current = false
       openedAtRef.current = Date.now()
+      if (stallWatchdogRef.current) clearTimeout(stallWatchdogRef.current)
+      stallWatchdogRef.current = setTimeout(() => {
+        stallWatchdogRef.current = null
+        if (cancelled || closedRef.current || !playerStalledRef.current) return
+        console.warn('[Player] stall watchdog: el enlace no respondió en ' + STALL_WATCHDOG_MS / 1000 + 's')
+        restoreAppDom()
+        setPlayerOpen(false)
+        tryAlternativeOrFail('El enlace no responde — prueba con otro servidor')
+        stopPlayback().catch(() => {})
+      }, STALL_WATCHDOG_MS)
       // currentMetaRef solo se actualiza con stream nuevo (no cuando
       // onPlayNext adelanta meta del siguiente episodio).
       lastStreamForMetaRef.current = stream
@@ -1064,7 +1081,10 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
         // El watchdog de 0-peers solo actúa cuando el player espera datos.
         // 'position' llega cada 5s incluso durante un stall — no tocarlo.
         if (state.state === 'buffering' || state.state === 'idle') playerStalledRef.current = true
-        else if (state.state === 'ready' || state.state === 'ended' || state.state === 'error') playerStalledRef.current = false
+        else if (state.state === 'ready' || state.state === 'ended' || state.state === 'error' || state.state === 'playing') {
+          playerStalledRef.current = false
+          if (stallWatchdogRef.current) { clearTimeout(stallWatchdogRef.current); stallWatchdogRef.current = null }
+        }
         if (state.state === 'playing') setPlaying(true)
         else if (state.state === 'paused' || state.state === 'ended') setPlaying(false)
         if (state.state === 'ready') recordOutcomeOnce(true)
@@ -1354,6 +1374,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
       cancelled = true
       console.log('[Player] useEffect cleanup running, closedRef=', closedRef.current, 'hasExoCleanup=', !!exoCleanupRef.current)
       if (watchdogRef.current) { clearInterval(watchdogRef.current); watchdogRef.current = null }
+      if (stallWatchdogRef.current) { clearTimeout(stallWatchdogRef.current); stallWatchdogRef.current = null }
       // Stop the P2P engine if a torrent was playing (fire and forget).
       stopTorrentEngine()
       if (typeof exoCleanupRef.current === 'function') {
