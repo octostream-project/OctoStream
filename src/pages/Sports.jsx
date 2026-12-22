@@ -1777,7 +1777,7 @@ export default function Sports() {
           {/* Nivel 1: "EN DIRECTO" fijo arriba (si hay emisiones), luego las
               ligas — en fútbol, las de calendario (Marca) fusionadas con sus
               directos FCTV/DLive más las ligas sin calendario. */}
-          <div data-tv-grid className="sports-card-grid grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+          <div data-tv-grid className="sports-league-grid grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
             {allGroups.map((group, i) => (
               <LeagueCard
                 key={group.name}
