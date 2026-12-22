@@ -788,12 +788,12 @@ export default function Sports() {
               merged.push({ ...sx, pluginId: SXHD_PLUGIN })
             }
           }
-          // DLive primero en las listas: sus canales son la fuente principal.
+          // Matchora primero en las listas: es la fuente principal.
           // El sort es estable y va DESPUÉS de dedupeMatches — el item
           // primario del merge sigue siendo FCTV (metadatos/fecha correctos).
-          const hasDlive = (i) => i.pluginId === DLIVE_PLUGIN || !!i._dliveItem
+          const hasMo = (i) => i.pluginId === MATCHORA_PLUGIN || !!i._matchoraItem
           return applyStickyScores(dedupeMatches(merged))
-            .sort((a, b) => (hasDlive(b) ? 1 : 0) - (hasDlive(a) ? 1 : 0))
+            .sort((a, b) => (hasMo(b) ? 1 : 0) - (hasMo(a) ? 1 : 0))
         }
         const paint = () => {
           if (cancelled || fctvItems === null) return
@@ -1029,6 +1029,9 @@ export default function Sports() {
   // Dentro de cada proveedor, castellano/latino primero — el autoplay
   // arranca en el idioma del usuario cuando el canal lo declara.
   const isDliveSrc = (s) => s._fctvItem?.pluginId === DLIVE_PLUGIN
+  // Matchora es la fuente principal: sus embeds (player propio, pocos
+  // intermediarios) van primero en el autoplay y el picker.
+  const isMatchoraSrc = (s) => s._fctvItem?.pluginId === MATCHORA_PLUGIN
   // Proveedor real del stream para etiquetarlo en el picker/zapping: el
   // item origen viaja en _fctvItem (nombre histórico del campo — lo
   // rellenan todas las fuentes, no solo FCTV).
@@ -1042,14 +1045,14 @@ export default function Sports() {
   // player falla igual), el reintento pesca la variante embed del mismo
   // canal vía triedStreams.
   const embTier = (s) => s.streamType === 'embed'
-  // FCTV sin m3u8 → no cargar su embed: DLive pasa delante también en el
-  // tier embed (sus enlaces WebView-playable suelen ser el proveedor real;
-  // el player.html de FCTV en partidos sin HLS es un placeholder vacío).
+  // Matchora primero (fuente principal), luego los hls nativos de FCTV,
+  // DLive y por último el resto de embeds WebView.
   const orderStreams = (list) => [
-    ...esFirst(list.filter(s => !isDliveSrc(s) && !embTier(s))),
+    ...esFirst(list.filter(s => isMatchoraSrc(s))),
+    ...esFirst(list.filter(s => !isMatchoraSrc(s) && !isDliveSrc(s) && !embTier(s))),
     ...esFirst(list.filter(s => isDliveSrc(s) && !embTier(s))),
     ...esFirst(list.filter(s => isDliveSrc(s) && embTier(s))),
-    ...esFirst(list.filter(s => !isDliveSrc(s) && embTier(s))),
+    ...esFirst(list.filter(s => !isMatchoraSrc(s) && !isDliveSrc(s) && embTier(s))),
   ]
 
   // Streams ya probados por partido: al volver a pulsar tras un fallo, el
@@ -1153,7 +1156,7 @@ export default function Sports() {
     const requestId = ++playRequestRef.current
 
     const srcs = sourcesOf(item)
-    const expectDlive = srcs.some(s => s.pluginId === DLIVE_PLUGIN)
+    const expectPrimary = srcs.some(s => s.pluginId === MATCHORA_PLUGIN)
     const acc = []
     let started = false
     const startPlayback = (stream) => {
@@ -1172,7 +1175,7 @@ export default function Sports() {
       if (started || requestId !== playRequestRef.current || ctrl.signal.aborted) return
       const ordered = orderStreams(acc)
       if (!ordered.length) return
-      if (!allDone && expectDlive && !ordered.some(isDliveSrc)) return
+      if (!allDone && expectPrimary && !ordered.some(isMatchoraSrc)) return
       const tried = triedStreamsRef.current.get(item.id)
       const pick = (tried && ordered.find(s => !tried.has(s.url))) || ordered[0]
       startPlayback(pick)
