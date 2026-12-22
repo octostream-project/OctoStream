@@ -378,6 +378,9 @@ const MatchCard = memo(function MatchCard({ item, resolving, onPlay, liveLabel, 
     || (item._matchDate && item._matchDate - Date.now() <= LIVE_EARLY_MS
         && item._matchDate - Date.now() > -LIVE_EARLY_MS)
   const SportIcon = sportIconFor(item)
+  // Eventos sin equipos (sorteos, ceremonias — StreamXHD los trae con solo
+  // title): la tarjeta vs los renderizaba "— vs —" con solo la hora.
+  const noTeams = !home?.name && !away?.name
   // Un finalizado con kickoff en el futuro es un falso positivo (el proveedor
   // lo marcó live antes del saque): mostrar la hora, no FINALIZADO.
   // Con marcador ya es un resultado: FINALIZADO aunque la fecha sea la
@@ -385,6 +388,43 @@ const MatchCard = memo(function MatchCard({ item, resolving, onPlay, liveLabel, 
   // Excepción: un live con marcador en juego (1-0) sigue siendo EN DIRECTO.
   const finished = (item._justFinished || (hasScore && !live))
     && (!item._matchDate || item._matchDate <= Date.now())
+
+  const statusBlock = (
+    <div className="flex flex-col items-center gap-1 flex-shrink-0 px-1">
+      {hasScore ? (
+        <span className="text-2xl font-bold text-white tabular-nums">
+          {score.home} - {score.away}
+        </span>
+      ) : !noTeams ? (
+        <span className="text-lg font-semibold text-dark-300">vs</span>
+      ) : null}
+      {live ? (
+        <span className="flex items-center gap-1.5">
+          <span className="text-xs font-bold text-red-400 bg-red-500/10 border border-red-500/30 px-2 py-0.5 rounded-full">
+            {liveLabel}
+          </span>
+          {kickoff && (
+            <span className="text-xs text-dark-300 bg-dark-700/60 px-2 py-0.5 rounded-full tabular-nums">
+              {kickoff}
+            </span>
+          )}
+        </span>
+      ) : finished ? (
+        <span className="text-xs font-bold text-dark-300 bg-dark-700/80 border border-dark-600 px-2 py-0.5 rounded-full">
+          {finishedLabel}
+        </span>
+      ) : kickoff ? (
+        <span className="text-xs text-dark-300 bg-dark-700/60 px-2 py-0.5 rounded-full tabular-nums">
+          {kickoff}
+        </span>
+      ) : null}
+      <span className="flex items-center gap-1.5">
+        {!finished && (item._fctvItem || item._dliveItem || item._sxhdItem || item.type !== 'marca') && (
+          <Play size={14} className="text-primary-400" aria-label="Streams disponibles" />
+        )}
+      </span>
+    </div>
+  )
 
   return (
     <button
@@ -397,6 +437,20 @@ const MatchCard = memo(function MatchCard({ item, resolving, onPlay, liveLabel, 
       disabled={resolving}
       className="card group p-4 flex flex-col items-center gap-3 text-center w-full disabled:opacity-60"
     >
+      {noTeams ? (
+        <div className="flex flex-col items-center gap-2 w-full">
+          <div className="w-16 h-16 sm:w-20 sm:h-20 flex items-center justify-center">
+            <TeamLogo logo={item.poster || item._league?.logo} Icon={SportIcon} />
+          </div>
+          <span className="text-sm font-medium text-white leading-tight line-clamp-2 break-words w-full">
+            {item.title || item.name}
+          </span>
+          {item._league?.name && (
+            <span className="text-xs text-dark-400 line-clamp-1">{item._league.name}</span>
+          )}
+          {statusBlock}
+        </div>
+      ) : (
       <div className="flex items-center justify-center gap-4 w-full">
         <div className="flex-1 flex flex-col items-center gap-2 min-w-0">
           <div className="w-16 h-16 sm:w-20 sm:h-20 flex items-center justify-center">
@@ -407,40 +461,7 @@ const MatchCard = memo(function MatchCard({ item, resolving, onPlay, liveLabel, 
           </span>
         </div>
 
-        <div className="flex flex-col items-center gap-1 flex-shrink-0 px-1">
-          {hasScore ? (
-            <span className="text-2xl font-bold text-white tabular-nums">
-              {score.home} - {score.away}
-            </span>
-          ) : (
-            <span className="text-lg font-semibold text-dark-300">vs</span>
-          )}
-          {live ? (
-            <span className="flex items-center gap-1.5">
-              <span className="text-xs font-bold text-red-400 bg-red-500/10 border border-red-500/30 px-2 py-0.5 rounded-full">
-                {liveLabel}
-              </span>
-              {kickoff && (
-                <span className="text-xs text-dark-300 bg-dark-700/60 px-2 py-0.5 rounded-full tabular-nums">
-                  {kickoff}
-                </span>
-              )}
-            </span>
-          ) : finished ? (
-            <span className="text-xs font-bold text-dark-300 bg-dark-700/80 border border-dark-600 px-2 py-0.5 rounded-full">
-              {finishedLabel}
-            </span>
-          ) : kickoff ? (
-            <span className="text-xs text-dark-300 bg-dark-700/60 px-2 py-0.5 rounded-full tabular-nums">
-              {kickoff}
-            </span>
-          ) : null}
-          <span className="flex items-center gap-1.5">
-            {!finished && (item._fctvItem || item._dliveItem || item.type !== 'marca') && (
-              <Play size={14} className="text-primary-400" aria-label="Streams disponibles" />
-            )}
-          </span>
-        </div>
+        {statusBlock}
 
         <div className="flex-1 flex flex-col items-center gap-2 min-w-0">
           <div className="w-16 h-16 sm:w-20 sm:h-20 flex items-center justify-center">
@@ -451,6 +472,7 @@ const MatchCard = memo(function MatchCard({ item, resolving, onPlay, liveLabel, 
           </span>
         </div>
       </div>
+      )}
 
       {resolving && (
         <span className="text-xs text-primary-400">{loadingLabel}</span>
