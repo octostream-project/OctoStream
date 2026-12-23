@@ -3,8 +3,10 @@ package com.octostream.webviewscraper;
 import android.annotation.SuppressLint;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Base64;
 import android.util.Log;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
@@ -89,16 +91,16 @@ public class WebViewScraperPlugin extends Plugin {
         // NO auto-resolver el challenge gestionado. Conservar la versión de
         // Chromium real del motor para que la cadena sea consistente.
         s.setUserAgentString(chromeLikeUserAgent(s.getUserAgentString()));
-        // Adjuntarlo 1x1 VISIBLE en esquina: dibuja de verdad (rAF/paint
-        // corren) — Turnstile mide cadencia de rendering y un WebView
-        // INVISIBLE la estrangula (challenge que nunca auto-resuelve).
-        // offscreen/alpha-0 tampoco vale: Android cule la vista y suspende
-        // el rendering. 1px en la esquina es imperceptible.
+        // Adjuntarlo 1x1 VISIBLE en esquina y EN Z-ORDER BAJO (índice 0):
+        // dibuja de verdad (rAF/paint corren — Turnstile mide cadencia) pero
+        // queda detrás del contenido de la app → invisible para el usuario.
+        // Si aparece un Turnstile interactivo se agranda a MATCH_PARENT para
+        // poder despachar un MotionEvent real sobre el checkbox.
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(1, 1);
         lp.leftMargin = 0;
         lp.topMargin = 0;
         ViewGroup root = (ViewGroup) getActivity().findViewById(android.R.id.content);
-        root.addView(scraperView, lp);
+        root.addView(scraperView, 0, lp);
         scraperView.setWebViewClient(new WebViewClient());
         // Anti-leak compartido: el proxy de WebView es global de la app pero
         // WebRTC (STUN/TURN UDP) lo ignora — una página scrapeada con
@@ -122,6 +124,8 @@ public class WebViewScraperPlugin extends Plugin {
             scraperView.stopLoading();
             Handler h = new Handler(Looper.getMainLooper());
             long deadline = System.currentTimeMillis() + timeoutMs;
+            tapCount = 0;
+            lastTapAt = 0;
             Log.i(TAG, "scrape start: " + url);
             // Marcar el documento actual con un token: el WebView conserva la
             // página anterior visible hasta que la nueva navegación hace
@@ -156,6 +160,15 @@ public class WebViewScraperPlugin extends Plugin {
                 boolean challenge = looksLikeChallenge(html);
                 boolean enough = html.length() > 1000 && !challenge && !stale;
                 boolean timeUp = System.currentTimeMillis() >= deadline;
+                if (challenge && !timeUp && !stale) {
+                    // Challenge gestionado que no auto-resuelve: el widget
+                    // Turnstile espera un click real. En Android un
+                    // MotionEvent sintetizado via dispatchTouchEvent ES input
+                    // genuino para el SO — la técnica que usan los solvers
+                    // que funcionan (click real en el checkbox, no JS).
+                    ensureChallengeSize();
+                    tryTurnstileTap();
+                }
                 if (enough || timeUp) {
                     if (stale) { html = ""; challenge = false; }
                     if (!enough && timeUp && attempts < 2 && html.length() == 0) {
@@ -172,6 +185,64 @@ public class WebViewScraperPlugin extends Plugin {
         } catch (Exception e) {
             finishError(call, "poll failed: " + e.getMessage());
         }
+    }
+
+    private int tapCount = 0;
+    private long lastTapAt = 0;
+
+    // Agrandar el scraper a pantalla completa (sigue detrás del contenido:
+    // renderiza y se puede tocar por MotionEvent, pero no se ve). Necesario
+    // para que el iframe de Turnstile tenga un rect real donde apuntar.
+    private void ensureChallengeSize() {
+        ViewGroup.LayoutParams lp = scraperView.getLayoutParams();
+        if (lp != null && lp.width == ViewGroup.LayoutParams.MATCH_PARENT) return;
+        FrameLayout.LayoutParams nlp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        scraperView.setLayoutParams(nlp);
+        scraperView.post(() -> Log.i(TAG, "challenge size: view="
+            + scraperView.getWidth() + "x" + scraperView.getHeight()
+            + " left=" + scraperView.getLeft() + " top=" + scraperView.getTop()));
+    }
+
+    // Localizar el iframe del widget Turnstile y despachar un tap real en el
+    // checkbox (~28px del borde izquierdo, vertical centrado). Espaciado y
+    // con cap: ráfagas de clicks son señal de bot.
+    private void tryTurnstileTap() {
+        if (tapCount >= 8) return;
+        long now = SystemClock.uptimeMillis();
+        if (now - lastTapAt < 1600) return;
+        lastTapAt = now;
+        String rectJs = "(function(){var f=document.querySelector("
+            + "'iframe[src*=\"challenges.cloudflare.com\"],iframe[src*=\"turnstile\"],div.cf-turnstile iframe');"
+            + "if(!f)return 'NOIFRAME:'+innerWidth+'x'+innerHeight;"
+            + "var r=f.getBoundingClientRect();"
+            + "return r.left+','+r.top+','+r.width+','+r.height})()";
+        scraperView.evaluateJavascript(rectJs, value -> {
+            // Resultado string JSON-quoted ("12,34,300,65") — solo quitar comillas.
+            String csv = value == null || value.length() < 2 || "null".equals(value)
+                ? "" : value.substring(1, value.length() - 1);
+            if (csv.isEmpty() || csv.startsWith("NOIFRAME")) return;
+            try {
+                String[] p = csv.split(",");
+                if (p.length < 4) return;
+                float left = Float.parseFloat(p[0].trim());
+                float top = Float.parseFloat(p[1].trim());
+                float height = Float.parseFloat(p[3].trim());
+                // CSS px → px de vista con la escala actual del WebView.
+                float scale = scraperView.getScale();
+                float x = (left + 28) * scale + scraperView.getLeft();
+                float y = (top + height / 2) * scale + scraperView.getTop();
+                tapCount++;
+                Log.i(TAG, "turnstile tap #" + tapCount + " at " + x + "," + y);
+                long t = SystemClock.uptimeMillis();
+                MotionEvent down = MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, x, y, 0);
+                MotionEvent up = MotionEvent.obtain(t, t + 70, MotionEvent.ACTION_UP, x, y, 0);
+                scraperView.dispatchTouchEvent(down);
+                scraperView.dispatchTouchEvent(up);
+                down.recycle();
+                up.recycle();
+            } catch (Exception ignored) { }
+        });
     }
 
     private String decodeResult(String value) {
