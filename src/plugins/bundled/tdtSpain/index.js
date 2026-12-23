@@ -257,7 +257,11 @@ export const tdtSpainFactory = (config) => {
         // 'YYYY-MM-DD' sin hora parsea como UTC medianoche — en zonas con
         // offset negativo el día natural resultante retrocede 1. Con T00:00
         // es medianoche LOCAL, que es lo que el día natural pide.
-        const targetDate = date ? new Date(String(date) + 'T00:00:00') : new Date()
+        // OJO: LiveTV pasa un objeto Date — String(DateObj)+'T00:00:00' da
+        // Invalid Date y la guía quedaba vacía para siempre.
+        const targetDate = date instanceof Date
+          ? new Date(date.getFullYear(), date.getMonth(), date.getDate())
+          : date ? new Date(String(date) + 'T00:00:00') : new Date()
         // Día NATURAL local — toISOString es UTC y los eventos post-23:00
         // local caían en el día equivocado.
         const dayStr = `${targetDate.getFullYear()}-${String(targetDate.getMonth() + 1).padStart(2, '0')}-${String(targetDate.getDate()).padStart(2, '0')}`

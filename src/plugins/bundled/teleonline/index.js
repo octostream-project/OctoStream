@@ -486,7 +486,11 @@ export const teleonlineFactory = (config) => {
       try {
         const epgMap = await getEpgMap(signal)
         const list = await getChannelList(signal)
-        const targetDate = date ? new Date(String(date) + 'T00:00:00') : new Date()
+        // date puede llegar como objeto Date (LiveTV) — String(DateObj)+
+        // 'T00:00:00' produce Invalid Date y la guía quedaba vacía.
+        const targetDate = date instanceof Date
+          ? new Date(date.getFullYear(), date.getMonth(), date.getDate())
+          : date ? new Date(String(date) + 'T00:00:00') : new Date()
         const localDay = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
         const dayStr = localDay(targetDate)
         let entries = list
