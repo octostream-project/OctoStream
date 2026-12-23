@@ -620,6 +620,18 @@ OctoStream: media center multiplataforma (web, Electron, Android) con sistema de
   quedan inalcanzables por todas las vías hasta que cesa el bloqueo.
   `cinemitas.org` se unió a `DIRECT_FIRST_HOSTS` (CF challenge al egress
   WARP, dic/2026).
+- Stealth del WebViewScraper (dic/2026): `WebSettingsCompat.
+  setUserAgentMetadata` (brands "Google Chrome" en Sec-CH-UA — el WebView
+  delataba "Android WebView" aunque el UA dijera Chrome) +
+  `WebViewCompat.addDocumentStartJavaScript` con shim de `window.chrome`,
+  `navigator.userAgentData` y `permissions.query(notifications)='denied'`
+  (señales headless). Verificado on-device: userAgentData ya reporta
+  Chrome. Límite medido: hosts con Turnstile interactivo (seireshd,
+  relampagomovies) siguen sin montar el iframe del widget — el challenge
+  loop non-interactive (`cf_chl_rc_ni`) no los satisface; el cf_clearance
+  que emiten no sirve para fetch directo (403). El tap MotionEvent queda
+  armado para widgets que sí monten. OJO: `UserAgentMetadata.BrandVersion`
+  exige los TRES setters (brand/major/full) o build() lanza.
 - Rail "Últimos episodios" de anime (dic/2026): solo `animeflvone`
   (`LATEST_ANIME_SOURCES` en plurtasko index.js) — petición del usuario,
   una fuente fiable en vez del merge multi-canal. `getLatestEpisodes` se
