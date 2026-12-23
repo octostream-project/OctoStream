@@ -91,6 +91,7 @@ public class WebViewScraperPlugin extends Plugin {
         // NO auto-resolver el challenge gestionado. Conservar la versión de
         // Chromium real del motor para que la cadena sea consistente.
         s.setUserAgentString(chromeLikeUserAgent(s.getUserAgentString()));
+        applyChromeFingerprint(s);
         // Adjuntarlo 1x1 VISIBLE en esquina y EN Z-ORDER BAJO (índice 0):
         // dibuja de verdad (rAF/paint corren — Turnstile mide cadencia) pero
         // queda detrás del contenido de la app → invisible para el usuario.
@@ -107,6 +108,93 @@ public class WebViewScraperPlugin extends Plugin {
         // RTCPeerConnection filtraría la IP real al host objetivo.
         com.octostream.cloudproxy.CloudProxyPlugin.applyAntiLeak(scraperView, true);
     }
+
+    // Señales de "Android WebView" que Turnstile detecta ANTES de montar el
+    // widget (el iframe ni aparecía): Sec-CH-UA dice "Android WebView" y
+    // window.chrome no existe. Se corrigen con AndroidX WebKit:
+    //  - setUserAgentMetadata → brands "Google Chrome" en las cabeceras.
+    //  - addDocumentStartJavaScript → shim JS antes de cualquier script de
+    //    la página (como un userscript de document-start).
+    private void applyChromeFingerprint(WebSettings s) {
+        try {
+            if (androidx.webkit.WebViewFeature.isFeatureSupported(
+                    androidx.webkit.WebViewFeature.USER_AGENT_METADATA)) {
+                String ver = chromiumVersion(s.getUserAgentString());
+                androidx.webkit.UserAgentMetadata metadata =
+                    new androidx.webkit.UserAgentMetadata.Builder()
+                        .setBrandVersionList(java.util.Arrays.asList(
+                            new androidx.webkit.UserAgentMetadata.BrandVersion.Builder()
+                                .setBrand("Not/A)Brand").setMajorVersion("8")
+                                .setFullVersion("8.0.0.0").build(),
+                            new androidx.webkit.UserAgentMetadata.BrandVersion.Builder()
+                                .setBrand("Chromium").setMajorVersion(ver)
+                                .setFullVersion(ver + ".0.0.0").build(),
+                            new androidx.webkit.UserAgentMetadata.BrandVersion.Builder()
+                                .setBrand("Google Chrome").setMajorVersion(ver)
+                                .setFullVersion(ver + ".0.0.0").build()))
+                        .setPlatform("Android")
+                        .setPlatformVersion("15.0.0")
+                        .setFullVersion(ver + ".0.0.0")
+                        .setMobile(true)
+                        .build();
+                androidx.webkit.WebSettingsCompat.setUserAgentMetadata(s, metadata);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "userAgentMetadata failed: " + e.getMessage());
+        }
+        try {
+            if (androidx.webkit.WebViewFeature.isFeatureSupported(
+                    androidx.webkit.WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                androidx.webkit.WebViewCompat.addDocumentStartJavaScript(
+                    scraperView, STEALTH_JS,
+                    new java.util.HashSet<>(java.util.Collections.singletonList("*")));
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "documentStartScript failed: " + e.getMessage());
+        }
+    }
+
+    private static String chromiumVersion(String ua) {
+        if (ua == null) return "120";
+        java.util.regex.Matcher m = java.util.regex.Pattern
+            .compile("Chrome/(\\d+)").matcher(ua);
+        return m.find() ? m.group(1) : "120";
+    }
+
+    // Shim de entorno Chrome inyectado en document-start: window.chrome,
+    // navigator.userAgentData coherente con los client hints, y el parche
+    // clásico de permissions.query (WebView devuelve 'prompt' donde Chrome
+    // real devuelve 'denied' — detección conocida de headless/automation).
+    private static final String STEALTH_JS =
+        "try{"
+        + "var ver=(navigator.userAgent.match(/Chrome\\/(\\d+)/)||[])[1]||'120';"
+        + "if(!window.chrome){window.chrome={app:{isInstalled:false},"
+        + "webstore:{},runtime:{OnInstalledReason:{CHROME_UPDATE:'chrome_update'},"
+        + "OnRestartRequiredReason:{APP_UPDATE:'app_update'},"
+        + "PlatformArch:{ARM:'arm'},PlatformOs:{ANDROID:'android'},"
+        + "RequestUpdateCheckStatus:{NO_UPDATE:'no_update'},"
+        + "connect:function(){},sendMessage:function(){}}};}"
+        + "var uad={brands:[{brand:'Not/A)Brand',version:'8'},"
+        + "{brand:'Chromium',version:ver},{brand:'Google Chrome',version:ver}],"
+        + "mobile:true,platform:'Android',"
+        + "getHighEntropyValues:function(h){return Promise.resolve({"
+        + "architecture:'arm',bitness:'64',model:'',platform:'Android',"
+        + "platformVersion:'15.0.0',uaFullVersion:ver+'.0.0.0',"
+        + "fullVersionList:[{brand:'Not/A)Brand',version:'8.0.0.0'},"
+        + "{brand:'Chromium',version:ver+'.0.0.0'},"
+        + "{brand:'Google Chrome',version:ver+'.0.0.0'}]})},"
+        + "toJSON:function(){return{brands:this.brands,mobile:true,"
+        + "platform:'Android'}}};"
+        + "Object.defineProperty(Navigator.prototype,'userAgentData',"
+        + "{get:function(){return uad}});"
+        + "Object.defineProperty(navigator,'webdriver',"
+        + "{get:function(){return undefined}});"
+        + "if(navigator.permissions&&navigator.permissions.query){"
+        + "var pq=navigator.permissions.query.bind(navigator.permissions);"
+        + "navigator.permissions.query=function(p){"
+        + "return p&&p.name==='notifications'"
+        + "?Promise.resolve({state:'denied',onchange:null}):pq(p)};}"
+        + "}catch(e){}";
 
     private static String chromeLikeUserAgent(String wvUa) {
         if (wvUa == null) return null;
@@ -149,7 +237,9 @@ public class WebViewScraperPlugin extends Plugin {
             + "stale:!!window." + token + ",html:h}))))"
             + "}catch(e){return ''}})()";
         try {
-            scraperView.evaluateJavascript(js, value -> {
+            WebView v = scraperView;
+            if (v == null) { finishError(call, "webview gone"); return; }
+            v.evaluateJavascript(js, value -> {
                 String html = "";
                 boolean stale = false;
                 try {
