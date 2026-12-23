@@ -1347,6 +1347,31 @@ alfaresolver*.py estan ofuscados en base64, usar los .py individuales).
 - Sonda de dominios: .tmpcache/srvprobe.mjs; test vivo:
   LIVE=1 npx vitest run src/plugins/bundled/plurtasko/_probeSrv.test.js
 
+## WebViewScraper y Cloudflare (dic/2026)
+
+- `fetchHtml` del plugin `webview-scraper` devuelve ahora `cookies` +
+  `userAgent` junto al HTML: tras un challenge gestionado resuelto, http.js
+  siembra `cf_clearance` en el jar (`seedJarFromCookieHeader`) y el UA en
+  `hostUserAgents` — `withCookies` lo sobreescribe en cada request (la
+  clearance va ligada a UA+IP). Sin esto CADA página de un host CF
+  serializaba el WebView 10-25s (modelo FlareSolverr on-device).
+- Anti-stale: antes de `loadUrl` se marca `window.__wvStale{ns}` en el
+  documento actual; el poll lo exige ausente — el WebView conserva la
+  página anterior visible hasta el commit de la nueva navegación y sin el
+  token devolvía el HTML viejo como éxito (seireshd → parked de zonaleros).
+- El scraper WebView es VISIBLE 1x1 (rAF corre — Turnstile mide cadencia
+  de paint) y UA tipo Chrome Mobile (sin "Version/4.0"/"; wv").
+- **Turnstile interactivo (checkbox) NO se auto-resuelve en WebView** —
+  probado en vivo (seireshd, relampagomovies: "Un momento…" estable 30s
+  con UA Chrome + rendering visible). Ni las tools de 36k★ del topic
+  cloudflare-bypass lo garantizan gratis. Usuario decidió NO implementar
+  overlay de captcha manual — esos hosts quedan descartados.
+- Sonda on-device sin rebuild: `adb forward` al socket
+  `webview_devtools_remote_<pid>` (app debuggable) + CDP
+  `Runtime.evaluate` de `Capacitor.Plugins.WebViewScraper.fetchHtml` —
+  `.tmpcache/cdp-wv.mjs`. OJO: el app debe estar en foreground (WebView
+  estrangulado en background) y target = page `https://localhost`.
+
 ## Posibles próximos pasos
 
 - CI compila Android en un proyecto Capacitor generado; `scripts/prepare-android.mjs`

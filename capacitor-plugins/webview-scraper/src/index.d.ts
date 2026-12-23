@@ -5,5 +5,5 @@ export interface WebViewScraperPlugin {
    * se resuelva solo si aparece. Rechaza con 'busy' si hay otro scrape
    * en curso — el llamante debe serializar o reintentar.
    */
-  fetchHtml(options: { url: string; timeoutMs?: number }): Promise<{ html: string; finalUrl: string; challenged: boolean }>
+  fetchHtml(options: { url: string; timeoutMs?: number }): Promise<{ html: string; finalUrl: string; challenged: boolean; cookies?: string; userAgent?: string }>
 }

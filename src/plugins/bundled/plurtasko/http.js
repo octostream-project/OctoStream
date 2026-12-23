@@ -73,12 +73,46 @@ function harvestCookies(url, respHeaders) {
   }
 }
 
+// UA por host aprendido del WebView scraper: cf_clearance va ligada al UA
+// (y a la IP) que resolvió el challenge — reenviarlo es obligatorio o la
+// clearance se rechaza y el fetch directo vuelve al challenge.
+const hostUserAgents = new Map() // scheme|host → UA
+
+// Siembra el jar con las cookies que el WebView acumuló tras pasar el
+// challenge (formato header "k=v; k2=v2" — distinto del Set-Cookie de
+// harvestCookies, que lleva atributos).
+function seedJarFromCookieHeader(url, cookieHeader) {
+  const key = cookieJarKey(url)
+  if (!key || !cookieHeader) return
+  let jar = hostCookies.get(key)
+  for (const seg of String(cookieHeader).split(';')) {
+    const eq = seg.indexOf('=')
+    if (eq <= 0) continue
+    const name = seg.slice(0, eq).trim().replace(/[\x00-\x1f\x7f]/g, '')
+    const value = seg.slice(eq + 1).trim().replace(/[\x00-\x1f\x7f]/g, '')
+    if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name)) continue
+    if (!jar) {
+      if (hostCookies.size >= 200) hostCookies.delete(hostCookies.keys().next().value)
+      jar = new Map()
+      hostCookies.set(key, jar)
+    }
+    if (!jar.has(name) && jar.size >= 50) jar.delete(jar.keys().next().value)
+    jar.set(name, value)
+  }
+}
+
 function withCookies(url, headers) {
-  if (headers.Cookie || headers.cookie) return headers
-  const jar = hostCookies.get(cookieJarKey(url))
-  if (!jar || !jar.size) return headers
-  const c = [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ')
-  return { ...headers, Cookie: c }
+  const key = cookieJarKey(url)
+  const ua = hostUserAgents.get(key)
+  const jar = hostCookies.get(key)
+  const c = jar && jar.size ? [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ') : ''
+  if (!ua && !c) return headers
+  const out = { ...headers }
+  // Siempre sobreescribir: cf_clearance exige el UA exacto que la resolvió
+  // (DEFAULT_HEADERS trae UA propio, no un caso de "ausente").
+  if (ua) out['User-Agent'] = ua
+  if (c && !headers.Cookie && !headers.cookie) out.Cookie = c
+  return out
 }
 
 const DEFAULT_HEADERS = {
@@ -251,6 +285,15 @@ async function fetchViaWebView(url, timeoutMs = 12000, state = null, signal = nu
     // descarta páginas REALES ya pasadas porque CF inyecta scripts con
     // strings tipo cf-chl en el HTML final (latanime 83KB daba falso thin).
     if (html.length > 2000 && !res?.challenged) {
+      // Scrape pasado: sembrar cookies (cf_clearance) + UA en el jar para
+      // que los fetches directos siguientes al host vayan con la sesión
+      // validada — sin esto CADA página del host serializaba el WebView.
+      const jarKey = cookieJarKey(res.finalUrl || url)
+      if (res?.cookies) seedJarFromCookieHeader(res.finalUrl || url, res.cookies)
+      if (res?.userAgent && jarKey) {
+        if (hostUserAgents.size >= 200) hostUserAgents.delete(hostUserAgents.keys().next().value)
+        hostUserAgents.set(jarKey, res.userAgent)
+      }
       console.warn(`[Plurtasko] WebView scrape OK: ${hostOf(url)} len=${html.length}`)
       return html
     }
