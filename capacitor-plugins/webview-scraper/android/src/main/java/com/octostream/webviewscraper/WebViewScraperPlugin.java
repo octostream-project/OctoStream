@@ -7,6 +7,7 @@ import android.util.Base64;
 import android.util.Log;
 import android.view.View;
 import android.view.ViewGroup;
+import android.webkit.CookieManager;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -83,21 +84,36 @@ public class WebViewScraperPlugin extends Plugin {
         // a file:// y content:// por si una página redirige o inyecta.
         s.setAllowFileAccess(false);
         s.setAllowContentAccess(false);
-        // Adjuntarlo 1x1 INVISIBLE en esquina: verificado en vivo que las
-        // páginas cargan y el JS corre (incl. challenges) — en cambio la
-        // variante offscreen/alpha-0 hace que Android cule la vista y el
-        // WebView suspenda rendering (las extracciones nunca completan).
+        // UA de Chrome Mobile normal: el UA de WebView ("Version/4.0 … ; wv")
+        // es una señal de fingerprinting que Cloudflare/Turnstile usa para
+        // NO auto-resolver el challenge gestionado. Conservar la versión de
+        // Chromium real del motor para que la cadena sea consistente.
+        s.setUserAgentString(chromeLikeUserAgent(s.getUserAgentString()));
+        // Adjuntarlo 1x1 VISIBLE en esquina: dibuja de verdad (rAF/paint
+        // corren) — Turnstile mide cadencia de rendering y un WebView
+        // INVISIBLE la estrangula (challenge que nunca auto-resuelve).
+        // offscreen/alpha-0 tampoco vale: Android cule la vista y suspende
+        // el rendering. 1px en la esquina es imperceptible.
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(1, 1);
         lp.leftMargin = 0;
         lp.topMargin = 0;
         ViewGroup root = (ViewGroup) getActivity().findViewById(android.R.id.content);
-        scraperView.setVisibility(View.INVISIBLE);
         root.addView(scraperView, lp);
         scraperView.setWebViewClient(new WebViewClient());
         // Anti-leak compartido: el proxy de WebView es global de la app pero
         // WebRTC (STUN/TURN UDP) lo ignora — una página scrapeada con
         // RTCPeerConnection filtraría la IP real al host objetivo.
         com.octostream.cloudproxy.CloudProxyPlugin.applyAntiLeak(scraperView, true);
+    }
+
+    private static String chromeLikeUserAgent(String wvUa) {
+        if (wvUa == null) return null;
+        String ua = wvUa;
+        // "Mozilla/5.0 (…) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0
+        //  Chrome/120.0.0.0 Mobile Safari/537.36 […; wv]" → quitar Version/4.0
+        // y el marcador "; wv" del tail.
+        ua = ua.replace(" Version/4.0", "").replace("; wv", "");
+        return ua;
     }
 
     private void startScrape(PluginCall call, String url, int timeoutMs) {
@@ -107,33 +123,50 @@ public class WebViewScraperPlugin extends Plugin {
             Handler h = new Handler(Looper.getMainLooper());
             long deadline = System.currentTimeMillis() + timeoutMs;
             Log.i(TAG, "scrape start: " + url);
+            // Marcar el documento actual con un token: el WebView conserva la
+            // página anterior visible hasta que la nueva navegación hace
+            // commit, y un poll temprano leía el outerHTML VIEJO y lo devolvía
+            // como éxito (seireshd devolvió el parked de zonaleros).
+            String token = "__wvStale" + System.nanoTime();
+            scraperView.evaluateJavascript("try{window." + token + "=1}catch(e){}", null);
             scraperView.loadUrl(url);
-            poll(call, url, deadline, h, 0);
+            poll(call, url, deadline, h, 0, token);
         } catch (Exception e) {
             finishError(call, "start failed: " + e.getMessage());
         }
     }
 
-    private void poll(PluginCall call, String url, long deadline, Handler h, int attempts) {
-        // Extraer el HTML en base64 para esquivar el escaping de evaluateJavascript.
-        String js = "(function(){try{return btoa(unescape(encodeURIComponent("
-            + "document.documentElement.outerHTML)))}catch(e){return ''}})()";
+    private void poll(PluginCall call, String url, long deadline, Handler h, int attempts, String token) {
+        // JSON base64: {stale, html} — 'stale' indica que seguimos leyendo el
+        // documento ANTERIOR a la navegación (token presente en window).
+        String js = "(function(){try{"
+            + "var h=document.documentElement?document.documentElement.outerHTML:'';"
+            + "return btoa(unescape(encodeURIComponent(JSON.stringify({"
+            + "stale:!!window." + token + ",html:h}))))"
+            + "}catch(e){return ''}})()";
         try {
             scraperView.evaluateJavascript(js, value -> {
-                String html = decodeResult(value);
+                String html = "";
+                boolean stale = false;
+                try {
+                    org.json.JSONObject o = new org.json.JSONObject(decodeResult(value));
+                    stale = o.optBoolean("stale", false);
+                    html = o.optString("html", "");
+                } catch (Exception ignored) { }
                 boolean challenge = looksLikeChallenge(html);
-                boolean enough = html.length() > 1000 && !challenge;
+                boolean enough = html.length() > 1000 && !challenge && !stale;
                 boolean timeUp = System.currentTimeMillis() >= deadline;
                 if (enough || timeUp) {
+                    if (stale) { html = ""; challenge = false; }
                     if (!enough && timeUp && attempts < 2 && html.length() == 0) {
                         // La página puede no haber terminado de cargar aún:
                         // un par de gracias extra antes de rendirse.
-                        h.postDelayed(() -> poll(call, url, deadline + 2000, h, attempts + 1), POLL_MS);
+                        h.postDelayed(() -> poll(call, url, deadline + 2000, h, attempts + 1, token), POLL_MS);
                         return;
                     }
                     finishOk(call, html, challenge, url);
                 } else {
-                    h.postDelayed(() -> poll(call, url, deadline, h, attempts + 1), POLL_MS);
+                    h.postDelayed(() -> poll(call, url, deadline, h, attempts + 1, token), POLL_MS);
                 }
             });
         } catch (Exception e) {
@@ -173,8 +206,20 @@ public class WebViewScraperPlugin extends Plugin {
         Log.i(TAG, "scrape done: len=" + (html == null ? 0 : html.length()) + " challenged=" + challenged);
         JSObject ret = new JSObject();
         ret.put("html", html == null ? "" : html);
-        ret.put("finalUrl", url);
+        // URL final real tras redirects (scraperView.getUrl()), no la pedida.
+        String finalUrl = scraperView.getUrl() != null ? scraperView.getUrl() : url;
+        ret.put("finalUrl", finalUrl);
         ret.put("challenged", challenged);
+        // Cookies de sesión (incl. cf_clearance) + UA del WebView: el llamante
+        // las reutiliza en fetches directos posteriores — cf_clearance va
+        // ligada a UA+IP, así que hay que reenviar las dos cosas (modelo
+        // FlareSolverr). Sin esto cada página del host CF ocupaba el WebView
+        // serializado ~10-25s.
+        try {
+            ret.put("userAgent", scraperView.getSettings().getUserAgentString());
+            String cookies = CookieManager.getInstance().getCookie(finalUrl);
+            ret.put("cookies", cookies == null ? "" : cookies);
+        } catch (Exception ignored) { }
         call.resolve(ret);
     }
 
