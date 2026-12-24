@@ -83,12 +83,16 @@ import { animed23 } from './channels/animed23.js'
 import { lacartoons } from './channels/lacartoons.js'
 import { rarovhs } from './channels/rarovhs.js'
 import { hacktorrent } from './channels/hacktorrent.js'
+import { pelispediamov } from './channels/pelispediamov.js'
+import { elitetorrent } from './channels/elitetorrent.js'
+import { pasateatorrent } from './channels/pasateatorrent.js'
+import { detodopeliculas } from './channels/detodopeliculas.js'
 import { getItemSync } from '../../../utils/storage.js'
 
 // Registry of all available channels.
 // doramedplay excluido: el sitio pasó a ser 100% VIP (páginas de contenido
 // redirigen a /vip/); catálogo y búsqueda siguen públicos pero no hay streams.
-const CHANNELS = [animegratis, animeflvone, animeyt, monoschinos, pelispedia, pelisplushd, repelishd, animeav1, entrepeliculasyseries, serieskao, flizzmovies, pelisgratishd, gnulatv, seriesyonkissx, doramaexpress, doramasyt, tioanime, jkanime, dontorrent, grantorrent, subtorrents, estrenoscinesaa, cinemitas, pelispanda, magistv24, documaniatv, latanime, repelis28, poseidonhd2, sololatino, doramasmp4, estrenosanime, ennovelas, verpelis, doramasflix, seriesdonghua, mundodonghua, lamovie, tubepelis, dramahood, pelisforte, cinezo, subtituladas, kisskh, kissasian, cuevana, cinecalidad, allpeliculas, allcalidad, areshd, cuevanamx, mirandogratis, srnovelas, cinelibreonline, homecine, cuevanavip, megadede, veranimes, animed23, lacartoons, rarovhs, hacktorrent]
+const CHANNELS = [animegratis, animeflvone, animeyt, monoschinos, pelispedia, pelisplushd, repelishd, animeav1, entrepeliculasyseries, serieskao, flizzmovies, pelisgratishd, gnulatv, seriesyonkissx, doramaexpress, doramasyt, tioanime, jkanime, dontorrent, grantorrent, subtorrents, estrenoscinesaa, cinemitas, pelispanda, magistv24, documaniatv, latanime, repelis28, poseidonhd2, sololatino, doramasmp4, estrenosanime, ennovelas, verpelis, doramasflix, seriesdonghua, mundodonghua, lamovie, tubepelis, dramahood, pelisforte, cinezo, subtituladas, kisskh, kissasian, cuevana, cinecalidad, allpeliculas, allcalidad, areshd, cuevanamx, mirandogratis, srnovelas, cinelibreonline, homecine, cuevanavip, megadede, veranimes, animed23, lacartoons, rarovhs, hacktorrent, pelispediamov, elitetorrent, pasateatorrent, detodopeliculas]
 
 // Canales caídos (auditoría feb/2026): fuera del registro activo para que no
 // consuman tiempo de búsqueda ni devuelvan errores al usuario. Se conserva el
@@ -134,7 +138,7 @@ const DEAD_CHANNEL_IDS = new Set(['doramaexpress',
 // Canales torrent: se desactivan con el ajuste "Búsquedas torrent" de
 // Settings (octostream_torrent_search). Apagado = no se consultan los sitios
 // de torrents ni se emiten streams .torrent/magnet.
-const TORRENT_CHANNEL_IDS = new Set(['dontorrent', 'grantorrent', 'subtorrents', 'pelispanda', 'hacktorrent'])
+const TORRENT_CHANNEL_IDS = new Set(['dontorrent', 'grantorrent', 'subtorrents', 'pelispanda', 'hacktorrent', 'elitetorrent', 'pasateatorrent'])
 const torrentSearchEnabled = () => getItemSync('octostream_torrent_search') !== 'false'
 // Canales que fallan repetidamente en esta sesión (sitio caído en caliente):
 // se excluyen de activeChannels() sin reiniciar la app. Umbral alto para no
