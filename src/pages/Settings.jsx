@@ -180,6 +180,7 @@ const [autoBkMsg, setAutoBkMsg] = useState('')
   // FlareSolverr self-hosted (opcional): solver Cloudflare/Turnstile con
   // Chrome real — desbloquea webs con challenge interactivo.
   const [flareUrl, setFlareUrl] = useState(getItemSync('octostream_flaresolverr_url') || '')
+  const [flareKey, setFlareKey] = useState(getItemSync('octostream_flaresolverr_key') || '')
 
   const handleScreensaverSave = () => {
     setItemSync('octostream_screensaver_enabled', ssEnabled ? 'true' : 'false')
@@ -1385,8 +1386,27 @@ const [autoBkMsg, setAutoBkMsg] = useState('')
                 spellCheck="false"
               />
               <p className="text-dark-500 text-xs mt-1">
-                FlareSolverr corriendo en tu PC/NAS/Raspberry o en un VPS. Solo se usa cuando una web responde con challenge Cloudflare.
+                FlareSolverr corriendo en tu PC/NAS/Raspberry, un VPS o un Hugging Face Space. Solo se usa cuando una web responde con challenge Cloudflare.
               </p>
+            </div>
+            <div className="mt-3">
+              <label className="flex items-center gap-2 text-sm text-dark-300 mb-2">
+                <Key size={14} />
+                Token (solo si tu solver lo pide)
+              </label>
+              <input
+                type="password"
+                value={flareKey}
+                onChange={e => {
+                  setFlareKey(e.target.value)
+                  setItemSync('octostream_flaresolverr_key', e.target.value.trim())
+                }}
+                placeholder="Opcional — se envía como cabecera x-token"
+                className="input w-full"
+                autoCapitalize="off"
+                autoCorrect="off"
+                spellCheck="false"
+              />
             </div>
           </div>
         </div>
