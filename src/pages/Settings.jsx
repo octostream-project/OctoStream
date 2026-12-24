@@ -1,6 +1,6 @@
 import { useState, useRef, useCallback, useEffect } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
-import { Palette, Settings as SettingsIcon, Key, Check, ExternalLink, AlertCircle, Captions, Monitor, Play, ArrowUp, ArrowDown, Languages, Download, Globe, Image, RefreshCw, Puzzle, ChevronRight, Magnet, List, TrendingUp, Users, Search } from 'lucide-react'
+import { Palette, Settings as SettingsIcon, Key, Check, ExternalLink, AlertCircle, Captions, Monitor, Play, ArrowUp, ArrowDown, Languages, Download, Globe, Image, RefreshCw, Puzzle, ChevronRight, Magnet, List, TrendingUp, Users, Search, Cloud } from 'lucide-react'
 import { invalidateImageQuality } from '../plugins/builtIn/tmdb.js'
 import { traktDeviceCode, traktDeviceToken, traktMe, clearTraktTokens, getTraktToken } from '../plugins/builtIn/extProviders.js'
 import OctoLoader from '../components/OctoLoader.jsx'
@@ -177,6 +177,9 @@ const [autoBkMsg, setAutoBkMsg] = useState('')
   // Búsquedas torrent (DonTorrent, GranTorrent, SubTorrents). Apagado = los
   // sitios torrent no se consultan ni emiten streams.
   const [torrentSearch, setTorrentSearch] = useState(getItemSync('octostream_torrent_search') !== 'false')
+  // FlareSolverr self-hosted (opcional): solver Cloudflare/Turnstile con
+  // Chrome real — desbloquea webs con challenge interactivo.
+  const [flareUrl, setFlareUrl] = useState(getItemSync('octostream_flaresolverr_url') || '')
 
   const handleScreensaverSave = () => {
     setItemSync('octostream_screensaver_enabled', ssEnabled ? 'true' : 'false')
@@ -1347,6 +1350,43 @@ const [autoBkMsg, setAutoBkMsg] = useState('')
               />
             </label>
 
+            </div>
+          </div>
+
+          <div className="bg-dark-800 rounded-xl p-5 border border-dark-700">
+            <div className="flex items-center gap-3 mb-4">
+              <div className="w-10 h-10 bg-primary-600/20 rounded-lg flex items-center justify-center">
+                <Cloud className="text-primary-400" size={22} />
+              </div>
+              <div>
+                <h3 className="text-white font-bold">FlareSolverr</h3>
+                <p className="text-dark-400 text-sm">
+                  Solver anti-Cloudflare propio — desbloquea webs con Turnstile que el móvil no puede pasar
+                </p>
+              </div>
+            </div>
+
+            <div>
+              <label className="flex items-center gap-2 text-sm text-dark-300 mb-2">
+                <Globe size={14} />
+                URL del servidor (opcional)
+              </label>
+              <input
+                type="text"
+                value={flareUrl}
+                onChange={e => {
+                  setFlareUrl(e.target.value)
+                  setItemSync('octostream_flaresolverr_url', e.target.value.trim())
+                }}
+                placeholder="http://192.168.1.10:8191"
+                className="input w-full"
+                autoCapitalize="off"
+                autoCorrect="off"
+                spellCheck="false"
+              />
+              <p className="text-dark-500 text-xs mt-1">
+                FlareSolverr corriendo en tu PC/NAS/Raspberry o en un VPS. Solo se usa cuando una web responde con challenge Cloudflare.
+              </p>
             </div>
           </div>
         </div>
