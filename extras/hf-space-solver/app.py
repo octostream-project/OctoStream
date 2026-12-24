@@ -87,8 +87,11 @@ def get_driver():
 def try_turnstile_click(driver):
     """Click best-effort en el checkbox del widget Turnstile: el iframe es
     cross-origin pero Selenium puede entrar con switch_to.frame. Un click
-    de ActionChains es un evento trusted, a diferencia de el.click() JS."""
+    de ActionChains es un evento trusted, a diferencia de el.click() JS.
+    Primero click a ~30px del borde izquierdo del iframe (donde vive el
+    checkbox visual del widget), después búsqueda del input dentro."""
     from selenium.webdriver.common.by import By
+    from selenium.webdriver.common.action_chains import ActionChains
     try:
         iframes = driver.find_elements(
             By.CSS_SELECTOR,
@@ -96,11 +99,16 @@ def try_turnstile_click(driver):
         )
         for fr in iframes:
             try:
+                h = fr.size.get('height', 65) or 65
+                ActionChains(driver).move_to_element_with_offset(
+                    fr, 30, h / 2).click().perform()
+            except Exception:
+                pass
+            try:
                 driver.switch_to.frame(fr)
                 for sel in ('input[type="checkbox"]', '.cb-lb', 'label', 'input'):
                     try:
-                        el = driver.find_element(By.CSS_SELECTOR, sel)
-                        el.click()
+                        driver.find_element(By.CSS_SELECTOR, sel).click()
                         break
                     except Exception:
                         continue
@@ -142,6 +150,16 @@ async def v1(req: Request):
             ok = len(src) > 2000 and not looks_challenge(src)
             cookies = [{'name': c['name'], 'value': c['value']} for c in d.get_cookies()]
             ua = d.execute_script('return navigator.userAgent')
+            # Diagnóstico cuando no pasa: si el iframe del widget montó y
+            # trozo del HTML del challenge (monta vs ni siquiera pinta).
+            debug = {}
+            if not ok:
+                try:
+                    ifrs = d.execute_script(
+                        'return [...document.querySelectorAll("iframe")].map(f=>f.src.slice(0,90))')
+                    debug = {'iframes': ifrs, 'snippet': src[:400]}
+                except Exception:
+                    debug = {}
             return {
                 'status': 'ok',
                 'message': 'Challenge solved' if ok else 'Challenge still active',
@@ -155,6 +173,7 @@ async def v1(req: Request):
                     'cookies': cookies,
                     'userAgent': ua,
                 },
+                'debug': debug,
             }
         except Exception as e:
             global _driver
