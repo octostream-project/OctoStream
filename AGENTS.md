@@ -194,6 +194,19 @@ OctoStream: media center multiplataforma (web, Electron, Android) con sistema de
   que no va en la APK. Enlaces cifrados que se abren via dixmax.cc/rl/?c=.
   Conclusion: integracion inviable sin cuenta registrada + reverse
   de la version nueva + extractor externo — descartada definitivamente.
+- Canal `detodopeliculas.js` (dic/2026, NO usa la factory dooplay — markup propio):
+  - Cards: `<a class="hv2-card">` (no `<article>`); series: `<a class="fv2-epcard">`
+    con data-ep (post id ajax) + data-servers JSON inline.
+  - Players: `window.FV2_PL={post,servers[]}` es objeto JS con claves SIN
+    comillas — post por regex, servers sí es JSON. POST
+    `admin-ajax.php doo_player_ajax&post&nume&type=movie|tv` (episodios=tv).
+  - GETs de página: challenge CF gestionado (403+jsd) — WebView/solver.
+    POST al ajax pasa directo PERO sin sesión validada devuelve señuelo
+    `wp-content/uploads/epix/aviso.mp4` — filtrarlo siempre; fallback
+    `postViaFlareSolverr` (request.post) en http.js cubre fuera de Android.
+  - `classifyResponse`: la heurística CF-localizada (location.reload +
+    "Un momento") exige ahora `length < 50000` — páginas reales grandes
+    con overlays "un momento por favor" daban falso 'cloudflare'.
 - Tanda FMHY 2ª parte dic/2026 — canales `subtituladas.js` y `kisskh.js`:
   - `subtituladas` (subtituladas.com): DooPlay puro via factory
     (paths movies=`pelicula`), contenido VOSE subtitulado castellano.

@@ -366,6 +366,40 @@ async function fetchViaFlareSolverr(url, signal) {
   return ''
 }
 
+// POST de formulario a través del solver (cmd request.post). Para hosts
+// donde el POST directo llega pero el endpoint exige la sesión validada
+// por el challenge (detodopeliculas devuelve un aviso.mp4 señuelo sin
+// cookies del navegador). Devuelve el response tal cual — para endpoints
+// JSON FlareSolverr envuelve el body en <pre>{…}</pre>: extraer el JSON.
+export async function postViaFlareSolverr(url, postData, signal) {
+  const { url: base, key } = getFlareSolverrConfig()
+  if (!base) return ''
+  let bypass = false
+  try {
+    const u = new URL(base)
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return ''
+    if (u.username || u.password) return ''
+    bypass = isPrivateSolverHost(u.hostname)
+  } catch { return '' }
+  try {
+    console.warn(`[Plurtasko] FlareSolverr POST: ${hostOf(url)}`)
+    const headers = { 'Content-Type': 'application/json' }
+    if (key) {
+      headers['x-token'] = key
+      headers['Authorization'] = `Bearer ${key}`
+    }
+    const res = await httpPostJson(`${base}/v1`, {
+      cmd: 'request.post', url, postData, maxTimeout: 60000,
+    }, headers, false, shortSignal(signal, 65000), bypass)
+    const html = res?.solution?.response || ''
+    if (html) console.warn(`[Plurtasko] FlareSolverr POST OK: ${hostOf(url)} len=${html.length}`)
+    return html
+  } catch (e) {
+    if (!signal?.aborted) console.warn(`[Plurtasko] FlareSolverr POST fail: ${hostOf(url)} — ${e?.message || e}`)
+  }
+  return ''
+}
+
 // WebView, FlareSolverr y jina+proxies en carrera: el primero con HTML
 // válido gana. El state compartido desactiva la tarea encolada si los
 // proxies ganan antes de que el WebView (serializado) llegue a ejecutarla.
@@ -552,7 +586,7 @@ function classifyResponse(result, error) {
   // moment' ni cf-chl — lo sirve CF a egress de datacenter (verificado con
   // mundodonghua vía WARP). class="throbber" es el markup propio de esa
   // página. Sin esto pasaba por 'ok' (12KB) y el parser devolvía 0 items.
-  if (result.includes('location.reload') && (result.includes('class="throbber"') || /Un momento|Moment bitte|Un instant|Attendere/i.test(result))) return 'cloudflare'
+  if (result.includes('location.reload') && result.length < 50000 && (result.includes('class="throbber"') || /Un momento|Moment bitte|Un instant|Attendere/i.test(result))) return 'cloudflare'
   // Muro anti-VPN propio del sitio (animegratis "VPN no permitida" — página
   // de ~1.7KB que sirve a IPs de datacenter/egress CF). No es 'ok': el
   // parser extraería 0 items sin que nadie reintentara por otra vía.
