@@ -8,7 +8,7 @@ config() // carga .env
 import { animeflvone } from './animeflvone.js'
 import { animeyt } from './animeyt.js'
 import { monoschinos } from './monoschinos.js'
-import { pelispedia } from './pelispedia.js'
+import { pelispediais as pelispedia } from './pelispediais.js'
 import { pelisplushd } from './pelisplushd.js'
 import { repelishd } from './repelishd.js'
 import { animeav1 } from './animeav1.js'

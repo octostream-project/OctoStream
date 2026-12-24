@@ -1,6 +1,6 @@
 // Verificacion live de los canales preexistentes pelispedia/doramasyt — red real (LIVE=1)
 import { describe, it, expect } from 'vitest'
-import { pelispedia } from './pelispedia.js'
+import { pelispediais as pelispedia } from './pelispediais.js'
 import { doramasyt } from './doramasyt.js'
 
 describe.skipIf(!process.env.LIVE)('pelispedia (original) live', () => {

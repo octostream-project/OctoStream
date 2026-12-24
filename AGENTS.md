@@ -333,6 +333,76 @@ OctoStream: media center multiplataforma (web, Electron, Android) con sistema de
   - Descartados: `pelisplus` (ya cubierto por pelisplushd.js),
     `cinematteflix/cinematte.com.es` (blog de critica de cine — cero
     enlaces de streaming).
+- Tanda FMHY solver Byparr (dic/2026) — sonda multi-agente de la lista
+  espanola por el VPS del usuario (Byparr en `62.83.18.120:8192`, mismo
+  API `/v1` que FlareSolverr). Canales nuevos:
+  - `detodopeliculas.js` (detodopeliculas.nu): dooplay-child con markup
+    propio — cards `a.hv2-card`, `window.FV2_PL` con claves SIN comillas
+    (regex, no JSON.parse), episodios `a.fv2-epcard[data-ep,data-s,data-e,
+    data-servers]` → POST `doo_player_ajax&type=tv`. POST directo llega
+    pero sin sesion validada devuelve señuelo `/epix/aviso.mp4` (filtrar);
+    fallback ficha-embed si nada resuelve.
+  - `fuegocine.js` (fuegocine.com): cards `.single-video` →
+    `/movies|shows/details/{slug}/{id}`; catalogo `/movies|shows?page=N`;
+    busqueda `GET /search_elastic?s=` (fragmento); player
+    `/movies/watch/…` o propia pagina de episodio `/shows/{slug}/{NNxNN}-{t}/{id}`
+    → divs `container-serverN` con iframes de hosters directos (duplicados
+    por breakpoint — dedup). Temporadas `/shows/{slug}/seasons/temporada-N/{id}`.
+    `og:image` llega buggeado (`host/https://tmdb…`) — strip prefijo.
+  - `verpeliculasonline.js` (verpeliculasonline.net): DooPlay factory
+    (movies=`pelicula`, sin series) + fallback ficha-embed: CF da 403 a
+    los POST de admin-ajax y Byparr no soporta POST.
+  - `pelispediais.js` (pelispedia.is): REEMPLAZA al viejo `pelispedia.js`
+    (mismo host, implementacion torofilm nueva — 5/5 live). Catalogos
+    `/cartelera-peliculas|series/`; temps extra por ajax
+    `action_select_season`; `#options-N` iframe `?trembed=N&trid=&trtype=`
+    resolvible server-side → fastream.to.
+  - `verpeliculasultra.js`: DLE, SOLO peliculas. Fichas `/{genero}/{id}-{slug}.html`;
+    busqueda SOLO POST `/index.php?do=search` (`do=search&subaction=search&story=`);
+    streams `.tabs-sidebar-block#tsN .play-btn-cont[data-src]` → hglink.to/
+    vpge.link; idioma por `a[href="#tsN"]` (ids NO correlativos).
+  - `areadocumental.js` (area-documental.com): documentales, catalogo
+    `/index.php?page=N` 0-based (6/pag) y `/resultados.php?genero=X`;
+    buscar=`?buscar=`; ficha `/player.php?titulo=` → JSON-LD contentUrl
+    = MP4 directo auto-hospedado + tracks .srt (emitidos como subtitles).
+    Acotar cards a `wthree-top-news-left` (sidebar cuela otros generos).
+  - `elvideoclubargento.js`: SPA 1-pagina, `const MOVIES=[…]` (3.5MB,
+    ~3.265 cine argentino) — parsear el array (walk de []), no el DOM;
+    `l`=ok.ru/video→videoembed / drive; catalogos = `SECCIONES` curadas.
+  - `zoowomaniacos.js`: API `POST /alternativo3/server.php` campo
+    `metodo` (`ObtenerListaTotalAlternativo` catalogo con limit/limitant/
+    order, `ObtenerDataPeli` ficha → `idioma` JSON con embeds ok.ru
+    directos). testplayer.php lleva reCAPTCHA → fetchHtml la desecha.
+  - `cinehdplus.js` (cinehdplus.org — revomovies, NO confundir con
+    repelishd/cinehdplus.surf): CF gestionado → solver. Cards
+    `a.group…` con cola `<p class="text-xs…">TITULO</p>`; paginas
+    `/peliculas|series/page/N/`; eps `/episodio-{id}/{slug}-SxE/`; player
+    `button.player-tab[data-url="//api.cinehdplus.org/ir/player.php?h=…",
+    data-domain,data-lang]` — emitir URL completa como embed
+    (data-type="trailer" = YouTube, descartar).
+  - `streamxhd.js` → canal id `sxhdtv` (NO `streamxhd`: colisiona con el
+    plugin bundled `streamxhd` — matchingPlugins rutea por prefijo).
+    Home es shell JS → consumir `/eventos.json` (sports→leagues→events
+    →servers[].url). Streams `streamxhd1.com/liveN.php?stream={id}` con
+    `referer: https://streamxhd.com/` (sin el, Clappr no inicia).
+  - `angulismotv.js` (angulismotv.pages.dev): TV argentina live. Fuente
+    real = `raw.githubusercontent.com/tadeoallende/repos-web/…/datos.json`
+    (events[]+channels[].options[].iframe ya resueltas — bestleague, etc.);
+    `show:false` = canales ocultos; fechas naive AR -03:00, ventana live 2h.
+  - Manifest plurtasko: `types` ahora incluye CHANNEL+LIVE (sin ello
+    matchingPlugins ignoraba los items de canales live).
+  - FIX transversal: `classifyResponse` marcaba 'cloudflare' cualquier
+    pagina con `location.reload`+"un momento" — ahora exige <50KB.
+    `postViaFlareSolverr` (http.js) para POST por solver.
+  - **Byparr NO soporta request.post** (cmd ignorado, siempre GET —
+    mantenedor lo declara out-of-scope; PRs #314/#457). Canales que
+    dependen de POST tras CF no resuelven streams en desktop+Byparr —
+    por eso el fallback ficha-embed. Con FlareSolverr real si funciona.
+  - Descartados de la sonda: zinfinal, pelisenhd.org, pelisgo.online,
+    zona-leros.com (CF duro incluso para Byparr), asialiveaction,
+    infinityanime (522), sinsitio.site (DDL torrent), aether.ist (SPA
+    providers), 7movies.ac (SPA ingles), gatonplayseries/compucalitv
+    (DDL), tele-libre.live (streams solo via JS pesado).
 - Plano fallback psiphon (dic/2026) — cuando TODA la cadena WARP
   (masque/h2/mim/gool) falla, CloudProxyPlugin levanta psiphon-tunnel-core
   como ultimo egress. Mismo modelo userspace y MISMOS puertos 1819/1820,
