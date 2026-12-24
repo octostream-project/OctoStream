@@ -1,5 +1,6 @@
 // LIVE=1 — sondea detodopeliculas (DooPlay, bloqueo 403 bot).
 import { describe, it, expect } from 'vitest'
+import { setItemSync } from '../../../../utils/storage.js'
 import { detodopeliculas } from './detodopeliculas.js'
 
 const LIVE = !!process.env.LIVE
@@ -7,8 +8,9 @@ const d = LIVE ? describe : describe.skip
 
 // El sitio da 403 plano a bots: para la sonda en PC se usa el solver
 // externo (WebView solo existe en Android). Pasar FLARESOLVERR_URL.
-if (process.env.FLARESOLVERR_URL && typeof localStorage !== 'undefined') {
-  localStorage.setItem('octostream_flaresolverr_url', process.env.FLARESOLVERR_URL)
+// localStorage no existe en node — setItemSync cae al espejo en memoria.
+if (process.env.FLARESOLVERR_URL) {
+  setItemSync('octostream_flaresolverr_url', process.env.FLARESOLVERR_URL)
 }
 
 d('detodopeliculas live', () => {

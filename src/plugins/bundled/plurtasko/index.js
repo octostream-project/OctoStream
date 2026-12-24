@@ -21,7 +21,8 @@ import { inferStreamType } from '../../../utils/streamType.js'
 import { animeflvone } from './channels/animeflvone.js'
 import { animeyt } from './channels/animeyt.js'
 import { monoschinos } from './channels/monoschinos.js'
-import { pelispedia } from './channels/pelispedia.js'
+import { pelispediais } from './channels/pelispediais.js'
+import { verpeliculasultra } from './channels/verpeliculasultra.js'
 import { pelisplushd } from './channels/pelisplushd.js'
 import { repelishd } from './channels/repelishd.js'
 import { repelis28 } from './channels/repelis28.js'
@@ -87,12 +88,20 @@ import { pelispediamov } from './channels/pelispediamov.js'
 import { elitetorrent } from './channels/elitetorrent.js'
 import { pasateatorrent } from './channels/pasateatorrent.js'
 import { detodopeliculas } from './channels/detodopeliculas.js'
+import { fuegocine } from './channels/fuegocine.js'
+import { verpeliculasonline } from './channels/verpeliculasonline.js'
+import { areadocumental } from './channels/areadocumental.js'
+import { elvideoclubargento } from './channels/elvideoclubargento.js'
+import { sxhdtv } from './channels/streamxhd.js'
+import { angulismotv } from './channels/angulismotv.js'
+import { zoowomaniacos } from './channels/zoowomaniacos.js'
+import { cinehdplus } from './channels/cinehdplus.js'
 import { getItemSync } from '../../../utils/storage.js'
 
 // Registry of all available channels.
 // doramedplay excluido: el sitio pasó a ser 100% VIP (páginas de contenido
 // redirigen a /vip/); catálogo y búsqueda siguen públicos pero no hay streams.
-const CHANNELS = [animegratis, animeflvone, animeyt, monoschinos, pelispedia, pelisplushd, repelishd, animeav1, entrepeliculasyseries, serieskao, flizzmovies, pelisgratishd, gnulatv, seriesyonkissx, doramaexpress, doramasyt, tioanime, jkanime, dontorrent, grantorrent, subtorrents, estrenoscinesaa, cinemitas, pelispanda, magistv24, documaniatv, latanime, repelis28, poseidonhd2, sololatino, doramasmp4, estrenosanime, ennovelas, verpelis, doramasflix, seriesdonghua, mundodonghua, lamovie, tubepelis, dramahood, pelisforte, cinezo, subtituladas, kisskh, kissasian, cuevana, cinecalidad, allpeliculas, allcalidad, areshd, cuevanamx, mirandogratis, srnovelas, cinelibreonline, homecine, cuevanavip, megadede, veranimes, animed23, lacartoons, rarovhs, hacktorrent, pelispediamov, elitetorrent, pasateatorrent, detodopeliculas]
+const CHANNELS = [animegratis, animeflvone, animeyt, monoschinos, pelispediais, verpeliculasultra, pelisplushd, repelishd, animeav1, entrepeliculasyseries, serieskao, flizzmovies, pelisgratishd, gnulatv, seriesyonkissx, doramaexpress, doramasyt, tioanime, jkanime, dontorrent, grantorrent, subtorrents, estrenoscinesaa, cinemitas, pelispanda, magistv24, documaniatv, latanime, repelis28, poseidonhd2, sololatino, doramasmp4, estrenosanime, ennovelas, verpelis, doramasflix, seriesdonghua, mundodonghua, lamovie, tubepelis, dramahood, pelisforte, cinezo, subtituladas, kisskh, kissasian, cuevana, cinecalidad, allpeliculas, allcalidad, areshd, cuevanamx, mirandogratis, srnovelas, cinelibreonline, homecine, cuevanavip, megadede, veranimes, animed23, lacartoons, rarovhs, hacktorrent, pelispediamov, elitetorrent, pasateatorrent, detodopeliculas, fuegocine, verpeliculasonline, areadocumental, elvideoclubargento, sxhdtv, angulismotv, zoowomaniacos, cinehdplus]
 
 // Canales caídos (auditoría feb/2026): fuera del registro activo para que no
 // consuman tiempo de búsqueda ni devuelvan errores al usuario. Se conserva el
@@ -1120,7 +1129,7 @@ export const plurtaskoFactory = (config) => {
     name: config.manifest?.name || 'Plurtasko',
     version: config.manifest?.version || '1.0.0',
     description: config.manifest?.description || 'Canales de películas, series y anime.',
-    types: [CONTENT_TYPES.MOVIE, CONTENT_TYPES.SERIES, CONTENT_TYPES.ANIME, CONTENT_TYPES.DORAMA],
+    types: [CONTENT_TYPES.MOVIE, CONTENT_TYPES.SERIES, CONTENT_TYPES.ANIME, CONTENT_TYPES.DORAMA, CONTENT_TYPES.CHANNEL, CONTENT_TYPES.LIVE],
     catalogs: buildCatalogs(),
     icon: 'film',
   })

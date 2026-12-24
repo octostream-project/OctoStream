@@ -235,6 +235,21 @@ export const detodopeliculas = {
         pluginId: 'plurtasko',
       })
     })
+    // Fuera de Android sin jar de sesión el POST devuelve el señuelo y el
+    // solver Byparr no soporta request.post (cmd ignorado → GET) — la ficha
+    // como embed WebView al menos abre el player real del sitio.
+    if (!streams.length && /^https?:\/\//.test(url)) {
+      streams.push({
+        name: 'DeTodoPelículas',
+        lang: '',
+        url,
+        streamType: 'embed',
+        quality: '',
+        server: 'detodopeliculas',
+        pluginName: 'DeTodoPelículas',
+        pluginId: 'plurtasko',
+      })
+    }
     return streams
   },
 
