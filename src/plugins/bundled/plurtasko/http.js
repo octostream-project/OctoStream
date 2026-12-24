@@ -312,14 +312,15 @@ async function fetchViaWebView(url, timeoutMs = 12000, state = null, signal = nu
 // interactivo. La cf_clearance queda ligada a la IP del solver, así que no
 // se puede reusar en fetches directos: usamos `solution.response` (el HTML
 // ya resuelto), que es lo que el solver devuelve tras pasar el challenge.
-let flareSolverrBase = { url: '', ts: 0 }
-function getFlareSolverrUrl() {
+let flareSolverrBase = { url: '', key: '', ts: 0 }
+function getFlareSolverrConfig() {
   const now = Date.now()
   if (now - flareSolverrBase.ts > 30000) {
     const u = (getItemSync('octostream_flaresolverr_url') || '').trim().replace(/\/+$/, '')
-    flareSolverrBase = { url: u, ts: now }
+    const k = (getItemSync('octostream_flaresolverr_key') || '').trim()
+    flareSolverrBase = { url: u, key: k, ts: now }
   }
-  return flareSolverrBase.url
+  return flareSolverrBase
 }
 
 // IP privada / tailnet: el POST al solver debe saltarse el proxy WARP (una
@@ -330,7 +331,7 @@ function isPrivateSolverHost(host) {
 }
 
 async function fetchViaFlareSolverr(url, signal) {
-  const base = getFlareSolverrUrl()
+  const { url: base, key } = getFlareSolverrConfig()
   if (!base) return ''
   let bypass = false
   try {
@@ -341,9 +342,13 @@ async function fetchViaFlareSolverr(url, signal) {
   } catch { return '' }
   try {
     console.warn(`[Plurtasko] FlareSolverr: ${hostOf(url)}`)
+    const headers = { 'Content-Type': 'application/json' }
+    // Token opcional: nuestro solver en HF Spaces / proxy con auth lo exige
+    // (un endpoint FlareSolverr público sin auth lo abusaría cualquiera).
+    if (key) headers['x-token'] = key
     const res = await httpPostJson(`${base}/v1`, {
       cmd: 'request.get', url, maxTimeout: 60000,
-    }, { 'Content-Type': 'application/json' }, false, shortSignal(signal, 65000), bypass)
+    }, headers, false, shortSignal(signal, 65000), bypass)
     const html = res?.solution?.response || ''
     if (html.length > 2000 && classifyResponse(html, null) === 'ok') {
       console.warn(`[Plurtasko] FlareSolverr OK: ${hostOf(url)} len=${html.length}`)
