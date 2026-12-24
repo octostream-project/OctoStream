@@ -2,3 +2,5 @@ fastapi
 uvicorn
 selenium
 undetected-chromedriver
+spaces
+gradio
