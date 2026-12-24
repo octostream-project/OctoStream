@@ -345,7 +345,12 @@ async function fetchViaFlareSolverr(url, signal) {
     const headers = { 'Content-Type': 'application/json' }
     // Token opcional: nuestro solver en HF Spaces / proxy con auth lo exige
     // (un endpoint FlareSolverr público sin auth lo abusaría cualquiera).
-    if (key) headers['x-token'] = key
+    // Authorization: Bearer además cubre Spaces HF PRIVADOS, donde el
+    // gateway de HF pide auth antes de llegar al solver.
+    if (key) {
+      headers['x-token'] = key
+      headers['Authorization'] = `Bearer ${key}`
+    }
     const res = await httpPostJson(`${base}/v1`, {
       cmd: 'request.get', url, maxTimeout: 60000,
     }, headers, false, shortSignal(signal, 65000), bypass)
