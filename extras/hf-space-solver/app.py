@@ -174,20 +174,13 @@ _demo = gr.Interface(fn=_gpu_probe, inputs='text', outputs='text',
                      title='OctoSolver', description='Solver CF — API en /v1')
 
 # El detector ZeroGPU solo se dispara en demo.launch() — lanzamiento
-# "throwaway" solo para registrar la función. OJO: GRADIO_SERVER_PORT=7860
-# está exportada en el runtime y PISA el server_port del launch — sin
-# sobreescribirla el throwaway también roba el 7860 (Errno 98).
-_prev_port_env = os.environ.get('GRADIO_SERVER_PORT')
-os.environ['GRADIO_SERVER_PORT'] = '7861'
+# "throwaway" en un puerto interno solo para registrar la función.
+# server_port explícito: si queda None, el launch cae al default 7860 y
+# roba el puerto público antes que uvicorn (Errno 98).
 try:
-    _demo.launch(prevent_thread_lock=True, ssr_mode=False)
+    _demo.launch(prevent_thread_lock=True, ssr_mode=False, server_port=7861)
 except Exception as e:
     print('[solver] throwaway launch falló:', e, flush=True)
-finally:
-    if _prev_port_env is None:
-        os.environ.pop('GRADIO_SERVER_PORT', None)
-    else:
-        os.environ['GRADIO_SERVER_PORT'] = _prev_port_env
 
 app = gr.mount_gradio_app(app, _demo, path='/ui')
 
