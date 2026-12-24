@@ -18,6 +18,10 @@ from fastapi.responses import JSONResponse
 # función @spaces.GPU ("No @spaces.GPU function detected"). La dummy
 # registrada vía la UI Gradio montada en /ui satisface el detector —
 # el solver en sí no usa GPU.
+# GRADIO_SSR_MODE ANTES del import: Gradio 6 arranca por defecto un proxy
+# Node SSR que ocupa el puerto público 7860 durante mount_gradio_app —
+# nuestro uvicorn moría con "address already in use".
+os.environ['GRADIO_SSR_MODE'] = 'false'
 import spaces
 import gradio as gr
 
@@ -168,6 +172,23 @@ def _gpu_probe(texto=''):
 
 _demo = gr.Interface(fn=_gpu_probe, inputs='text', outputs='text',
                      title='OctoSolver', description='Solver CF — API en /v1')
+
+# El detector ZeroGPU solo se dispara en demo.launch() — lanzamiento
+# "throwaway" solo para registrar la función. OJO: GRADIO_SERVER_PORT=7860
+# está exportada en el runtime y PISA el server_port del launch — sin
+# sobreescribirla el throwaway también roba el 7860 (Errno 98).
+_prev_port_env = os.environ.get('GRADIO_SERVER_PORT')
+os.environ['GRADIO_SERVER_PORT'] = '7861'
+try:
+    _demo.launch(prevent_thread_lock=True, ssr_mode=False)
+except Exception as e:
+    print('[solver] throwaway launch falló:', e, flush=True)
+finally:
+    if _prev_port_env is None:
+        os.environ.pop('GRADIO_SERVER_PORT', None)
+    else:
+        os.environ['GRADIO_SERVER_PORT'] = _prev_port_env
+
 app = gr.mount_gradio_app(app, _demo, path='/ui')
 
 
