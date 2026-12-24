@@ -5,7 +5,7 @@
 // then r.jina.ai. Cloudflare challenges skip WARP (its exit IP makes
 // challenges worse) and go straight to proxies.
 
-import { httpGetText, httpPostText, httpGetWithHeaders, httpPostWithHeaders, shortSignal } from '../../../utils/httpClient.js'
+import { httpGetText, httpPostText, httpPostJson, httpGetWithHeaders, httpPostWithHeaders, shortSignal } from '../../../utils/httpClient.js'
 import { isAndroidNative } from '../../../utils/platform.js'
 import { isWarpConnected, refreshWarpStatus, rotateWarpExit } from '../../../utils/warpStatus.js'
 import { getItemSync, setItemSync } from '../../../utils/storage.js'
@@ -306,9 +306,59 @@ async function fetchViaWebView(url, timeoutMs = 12000, state = null, signal = nu
   return ''
 }
 
-// WebView y jina+proxies en carrera: el primero con HTML válido gana. El
-// state compartido desactiva la tarea encolada si los proxies ganan antes
-// de que el WebView (serializado) llegue a ejecutarla.
+// FlareSolverr externo (opcional — URL del solver del usuario en Ajustes,
+// 'octostream_flaresolverr_url'). A diferencia del WebView del móvil, corre
+// un Chrome de escritorio parcheado → resuelve hasta el Turnstile
+// interactivo. La cf_clearance queda ligada a la IP del solver, así que no
+// se puede reusar en fetches directos: usamos `solution.response` (el HTML
+// ya resuelto), que es lo que el solver devuelve tras pasar el challenge.
+let flareSolverrBase = { url: '', ts: 0 }
+function getFlareSolverrUrl() {
+  const now = Date.now()
+  if (now - flareSolverrBase.ts > 30000) {
+    const u = (getItemSync('octostream_flaresolverr_url') || '').trim().replace(/\/+$/, '')
+    flareSolverrBase = { url: u, ts: now }
+  }
+  return flareSolverrBase.url
+}
+
+// IP privada / tailnet: el POST al solver debe saltarse el proxy WARP (una
+// LAN es inalcanzable por el túnel). Solo host de la URL configurada.
+function isPrivateSolverHost(host) {
+  return /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.)/.test(host)
+    || /\.(local|lan|internal|home|ts\.net)$/.test(host)
+}
+
+async function fetchViaFlareSolverr(url, signal) {
+  const base = getFlareSolverrUrl()
+  if (!base) return ''
+  let bypass = false
+  try {
+    const u = new URL(base)
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return ''
+    if (u.username || u.password) return ''
+    bypass = isPrivateSolverHost(u.hostname)
+  } catch { return '' }
+  try {
+    console.warn(`[Plurtasko] FlareSolverr: ${hostOf(url)}`)
+    const res = await httpPostJson(`${base}/v1`, {
+      cmd: 'request.get', url, maxTimeout: 60000,
+    }, { 'Content-Type': 'application/json' }, false, shortSignal(signal, 65000), bypass)
+    const html = res?.solution?.response || ''
+    if (html.length > 2000 && classifyResponse(html, null) === 'ok') {
+      console.warn(`[Plurtasko] FlareSolverr OK: ${hostOf(url)} len=${html.length}`)
+      return html
+    }
+    console.warn(`[Plurtasko] FlareSolverr thin: ${hostOf(url)} len=${html.length} status=${res?.status || '?'}`)
+  } catch (e) {
+    if (!signal?.aborted) console.warn(`[Plurtasko] FlareSolverr fail: ${hostOf(url)} — ${e?.message || e}`)
+  }
+  return ''
+}
+
+// WebView, FlareSolverr y jina+proxies en carrera: el primero con HTML
+// válido gana. El state compartido desactiva la tarea encolada si los
+// proxies ganan antes de que el WebView (serializado) llegue a ejecutarla.
 async function raceWebViewAndProxies(url, signal) {
   const need = async (p) => { const r = await p; if (!r) throw new Error('empty'); return r }
   const state = { active: true }
@@ -319,6 +369,7 @@ async function raceWebViewAndProxies(url, signal) {
   try {
     return await Promise.any([
       need(wvPromise),
+      need(fetchViaFlareSolverr(url, signal)),
       need(raceJinaAndProxies(url, signal)),
     ])
   } catch {
