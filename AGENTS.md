@@ -380,17 +380,15 @@ OctoStream: media center multiplataforma (web, Electron, Android) con sistema de
     `button.player-tab[data-url="//api.cinehdplus.org/ir/player.php?h=…",
     data-domain,data-lang]` — emitir URL completa como embed
     (data-type="trailer" = YouTube, descartar).
-  - `streamxhd.js` → canal id `sxhdtv` (NO `streamxhd`: colisiona con el
-    plugin bundled `streamxhd` — matchingPlugins rutea por prefijo).
-    Home es shell JS → consumir `/eventos.json` (sports→leagues→events
-    →servers[].url). Streams `streamxhd1.com/liveN.php?stream={id}` con
-    `referer: https://streamxhd.com/` (sin el, Clappr no inicia).
-  - `angulismotv.js` (angulismotv.pages.dev): TV argentina live. Fuente
-    real = `raw.githubusercontent.com/tadeoallende/repos-web/…/datos.json`
-    (events[]+channels[].options[].iframe ya resueltas — bestleague, etc.);
-    `show:false` = canales ocultos; fechas naive AR -03:00, ventana live 2h.
-  - Manifest plurtasko: `types` ahora incluye CHANNEL+LIVE (sin ello
-    matchingPlugins ignoraba los items de canales live).
+  - `streamxhd.js`+`angulismotv.js` (deportes/TV live): implementados y
+    verificados pero RETIRADOS a peticion del usuario (commit posterior).
+    Notas utiles si se reactivan: streamxhd consume `/eventos.json` y
+    emite `streamxhd1.com/liveN.php?stream={id}` con referer obligatorio;
+    el id era `sxhdtv` porque `streamxhd` colisiona con el plugin bundled
+    (matchingPlugins rutea por prefijo). angulismotv lee
+    `raw.githubusercontent.com/tadeoallende/repos-web/…/datos.json`
+    (events[]+channels[].options[].iframe). Con CHANNEL en types hace
+    falta ademas declararlo en el manifest de plurtasko.
   - FIX transversal: `classifyResponse` marcaba 'cloudflare' cualquier
     pagina con `location.reload`+"un momento" — ahora exige <50KB.
     `postViaFlareSolverr` (http.js) para POST por solver.
