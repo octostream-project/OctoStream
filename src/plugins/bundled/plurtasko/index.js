@@ -92,8 +92,6 @@ import { fuegocine } from './channels/fuegocine.js'
 import { verpeliculasonline } from './channels/verpeliculasonline.js'
 import { areadocumental } from './channels/areadocumental.js'
 import { elvideoclubargento } from './channels/elvideoclubargento.js'
-import { sxhdtv } from './channels/streamxhd.js'
-import { angulismotv } from './channels/angulismotv.js'
 import { zoowomaniacos } from './channels/zoowomaniacos.js'
 import { cinehdplus } from './channels/cinehdplus.js'
 import { getItemSync } from '../../../utils/storage.js'
@@ -101,7 +99,7 @@ import { getItemSync } from '../../../utils/storage.js'
 // Registry of all available channels.
 // doramedplay excluido: el sitio pasó a ser 100% VIP (páginas de contenido
 // redirigen a /vip/); catálogo y búsqueda siguen públicos pero no hay streams.
-const CHANNELS = [animegratis, animeflvone, animeyt, monoschinos, pelispediais, verpeliculasultra, pelisplushd, repelishd, animeav1, entrepeliculasyseries, serieskao, flizzmovies, pelisgratishd, gnulatv, seriesyonkissx, doramaexpress, doramasyt, tioanime, jkanime, dontorrent, grantorrent, subtorrents, estrenoscinesaa, cinemitas, pelispanda, magistv24, documaniatv, latanime, repelis28, poseidonhd2, sololatino, doramasmp4, estrenosanime, ennovelas, verpelis, doramasflix, seriesdonghua, mundodonghua, lamovie, tubepelis, dramahood, pelisforte, cinezo, subtituladas, kisskh, kissasian, cuevana, cinecalidad, allpeliculas, allcalidad, areshd, cuevanamx, mirandogratis, srnovelas, cinelibreonline, homecine, cuevanavip, megadede, veranimes, animed23, lacartoons, rarovhs, hacktorrent, pelispediamov, elitetorrent, pasateatorrent, detodopeliculas, fuegocine, verpeliculasonline, areadocumental, elvideoclubargento, sxhdtv, angulismotv, zoowomaniacos, cinehdplus]
+const CHANNELS = [animegratis, animeflvone, animeyt, monoschinos, pelispediais, verpeliculasultra, pelisplushd, repelishd, animeav1, entrepeliculasyseries, serieskao, flizzmovies, pelisgratishd, gnulatv, seriesyonkissx, doramaexpress, doramasyt, tioanime, jkanime, dontorrent, grantorrent, subtorrents, estrenoscinesaa, cinemitas, pelispanda, magistv24, documaniatv, latanime, repelis28, poseidonhd2, sololatino, doramasmp4, estrenosanime, ennovelas, verpelis, doramasflix, seriesdonghua, mundodonghua, lamovie, tubepelis, dramahood, pelisforte, cinezo, subtituladas, kisskh, kissasian, cuevana, cinecalidad, allpeliculas, allcalidad, areshd, cuevanamx, mirandogratis, srnovelas, cinelibreonline, homecine, cuevanavip, megadede, veranimes, animed23, lacartoons, rarovhs, hacktorrent, pelispediamov, elitetorrent, pasateatorrent, detodopeliculas, fuegocine, verpeliculasonline, areadocumental, elvideoclubargento, zoowomaniacos, cinehdplus]
 
 // Canales caídos (auditoría feb/2026): fuera del registro activo para que no
 // consuman tiempo de búsqueda ni devuelvan errores al usuario. Se conserva el
@@ -1129,7 +1127,7 @@ export const plurtaskoFactory = (config) => {
     name: config.manifest?.name || 'Plurtasko',
     version: config.manifest?.version || '1.0.0',
     description: config.manifest?.description || 'Canales de películas, series y anime.',
-    types: [CONTENT_TYPES.MOVIE, CONTENT_TYPES.SERIES, CONTENT_TYPES.ANIME, CONTENT_TYPES.DORAMA, CONTENT_TYPES.CHANNEL, CONTENT_TYPES.LIVE],
+    types: [CONTENT_TYPES.MOVIE, CONTENT_TYPES.SERIES, CONTENT_TYPES.ANIME, CONTENT_TYPES.DORAMA],
     catalogs: buildCatalogs(),
     icon: 'film',
   })
