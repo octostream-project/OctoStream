@@ -8,8 +8,10 @@ import { isAndroidNative, isElectron } from '../utils/platform.js'
 import { Bookmark, CheckCircle2, Clock, Heart, Download, Search, X } from 'lucide-react'
 
 // Mi lista solo recoge contenido con principio y fin — la TV en directo y
-// canales no se pueden "terminar" y ensucian Pendientes sin sentido.
-const LIST_TYPES = new Set(['movie', 'series', 'anime', 'dorama'])
+// canales no se pueden "terminar" y ensucian Pendientes sin sentido. Los
+// vídeos de YouTube sí son finitos: los empezados entran en Pendientes y
+// los terminados en Finalizadas.
+const LIST_TYPES = new Set(['movie', 'series', 'anime', 'dorama', 'youtube'])
 const isListable = (item) => LIST_TYPES.has(item?.type)
 
 function isComplete(item, watchedEpisodes) {

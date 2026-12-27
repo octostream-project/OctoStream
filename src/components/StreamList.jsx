@@ -1,12 +1,46 @@
 import { useEffect, useState } from 'react'
 import { getItemSync, setItemSync } from '../utils/storage.js'
 import { Server, Play, Download, Zap, Users } from 'lucide-react'
-import { parseStreamLang, parseStreamQuality, qualityColorClass, langColorClass, langFlag, getLangPrioritySaved, isDownloadableDirect } from '../utils/streamMeta.js'
+import { parseStreamLang, parseStreamQuality, qualityColorClass, langColorClass, langFlag, getLangPrioritySaved, isDownloadableDirect, streamDisplayName } from '../utils/streamMeta.js'
 import { compareStreamsByReliability, subscribeStreamReliability } from '../utils/streamReliability.js'
+import { getTorrentEngine } from '../utils/torrentEngine.js'
 
 function useStreamReliabilityTick() {
   const [, setTick] = useState(0)
   useEffect(() => subscribeStreamReliability(() => setTick(t => t + 1)), [])
+}
+
+// Scrape lazy de trackers para seeds reales: el sitio no suele publicar el
+// swarm (wolfmax4k ni siquiera expone stats) — el engine anuncia el torrent
+// con todas las piezas en IGNORE y devuelve complete/incomplete. Caché por
+// URL de sesión: los counts caducan con el tiempo igualmente.
+const seedScrapeCache = new Map()
+function useTorrentSeeds(streams) {
+  const [seedMap, setSeedMap] = useState({})
+  useEffect(() => {
+    const targets = (streams || []).filter(s =>
+      s?.streamType === 'torrent' && (s.seeds ?? 0) <= 0 && s.url && !seedScrapeCache.has(s.url))
+    if (!targets.length) return
+    let cancelled = false
+    ;(async () => {
+      let te = null
+      try { te = await getTorrentEngine() } catch { /* engine ausente (web) */ }
+      if (!te?.scrape) return
+      for (const s of targets.slice(0, 15)) {
+        if (cancelled) return
+        try {
+          const r = await te.scrape({ url: s.url })
+          const n = r && r.seeds >= 0 ? r.seeds : -1
+          seedScrapeCache.set(s.url, n)
+          if (!cancelled && n >= 0) setSeedMap(m => ({ ...m, [s.url]: n }))
+        } catch {
+          seedScrapeCache.set(s.url, -1)
+        }
+      }
+    })()
+    return () => { cancelled = true }
+  }, [streams])
+  return seedMap
 }
 
 // Lista de fuentes de un contenido/episodio. Estaba duplicada dos veces en
@@ -14,6 +48,7 @@ function useStreamReliabilityTick() {
 // más de 6 enlaces, lista completa si no.
 export default function StreamList({ streams, onPlay, onDownload, disabled = false }) {
   useStreamReliabilityTick()
+  const seedMap = useTorrentSeeds(streams)
   // Filtros de la lista (persisten entre fichas): idioma preferido,
   // solo cacheadas (si la fuente lo informa) y solo fuentes con seeders.
   const FILTERS_KEY = 'octostream_stream_filters'
@@ -21,6 +56,10 @@ export default function StreamList({ streams, onPlay, onDownload, disabled = fal
     try { return JSON.parse(getItemSync(FILTERS_KEY) || '{}') || {} } catch { return {} }
   })
   if (!streams?.length) return null
+  // Mezcla los seeds scrapeados en vivo con los que ya traía el stream.
+  const enriched = Object.keys(seedMap).length
+    ? streams.map(s => (s.seeds ?? 0) <= 0 && seedMap[s.url] > 0 ? { ...s, seeds: seedMap[s.url] } : s)
+    : streams
   // Orden: idioma preferido primero (la prioridad de Ajustes) y a igual
   // idioma, más seeders. Los sin idioma quedan al final.
   const langRank = (s) => {
@@ -57,9 +96,9 @@ export default function StreamList({ streams, onPlay, onDownload, disabled = fal
     return true
   })
   // 'cached' solo se ofrece si alguna fuente informa de ello.
-  const hasCachedInfo = streams.some(s => s.cached === true)
+  const hasCachedInfo = enriched.some(s => s.cached === true)
   const effectiveSort = sortMode === 'cached' && !hasCachedInfo ? 'language' : sortMode
-  const playable = applyFilters([...streams].sort(comparators[effectiveSort]))
+  const playable = applyFilters([...enriched].sort(comparators[effectiveSort]))
 
   const chip = (k, label) => (
     <button
@@ -139,7 +178,7 @@ export default function StreamList({ streams, onPlay, onDownload, disabled = fal
                   <span className="text-sm text-dark-400 font-medium">HD</span>
                 )}
               </div>
-              <span className="text-white text-xs font-medium truncate">{stream.name || ''}</span>
+              <span className="text-white text-xs font-medium truncate">{streamDisplayName(stream)}</span>
               <div className="flex items-center gap-1 text-xs text-dark-400">
                 <Server size={12} className="flex-shrink-0" />
                 <span className="truncate">{stream.server || stream.pluginName}</span>
@@ -190,7 +229,7 @@ export default function StreamList({ streams, onPlay, onDownload, disabled = fal
               <span className="text-sm text-dark-400 font-medium w-12 text-center flex-shrink-0">HD</span>
             )}
             <div className="flex-1 min-w-0">
-              <p className="text-white text-sm font-medium truncate">{stream.name}</p>
+              <p className="text-white text-sm font-medium truncate">{streamDisplayName(stream)}</p>
               <p className="text-xs text-dark-400 truncate">{stream.channelName || stream.server || stream.pluginName}</p>
             </div>
             {onDownload && (stream.streamType === 'torrent' || isDownloadableDirect(stream)) && (

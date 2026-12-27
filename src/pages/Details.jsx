@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import { useLocation, useParams, useNavigate } from 'react-router-dom'
 import { pluginManager } from '../plugins/manager.js'
 import { getItemSync } from '../utils/storage.js'
+import { nlog } from '../utils/nativeLog.js'
 import { matchEpisodeEntry } from '../utils/torrentPick.js'
 import { tmdbPlugin, getCast, getPersonDetails } from '../plugins/builtIn/tmdb.js'
 import { useStore } from '../store/useStore.js'
@@ -518,6 +519,8 @@ export default function Details() {
           })
         })
         console.log(`[Details] getStreams returned ${s?.length || 0} streams`, s?.slice(0, 5).map(st => `${st.server||st.name} (${st.streamType})`))
+        nlog('STREAMS', `resolución completada | total=${s?.length || 0} fuentes`
+          + (s?.length ? ' top=' + s.slice(0, 3).map(st => `${st.server || st.name || '?'}(${st.streamType || '?'})`).join(',') : ' — ninguna fuente encontrada'))
         if (cancelled) return
         setStreams(s)
         setLoading(false)

@@ -50,29 +50,32 @@ const API_HOST_CANDIDATES = [
   'https://apis-data10.tcdru136ovur.ru',
 ]
 
-// Web-domain fallbacks if both params and hub page fail (fctv33go.mom es el
-// vigente según params nov 2026; los otros dos siguen sirviendo sitemaps).
+// Web-domain fallbacks if both params and hub page fail (fctv33go.buzz es el
+// vigente según params dic 2026; .mom/.cv/.sbs redirigen 301 a los dominios
+// vivos conservando el path, así que siguen sirviendo de puente).
 const WEB_DOMAIN_FALLBACKS = [
+  'https://www.fctv33go.buzz',
+  'https://www.fctv33go.courses',
   'https://www.fctv33go.mom',
-  'https://www.fctv33hd.cv',
-  'https://www.fctv33go.sbs',
 ]
 
-// Player-iframe domain fallbacks (g_player_domains.foth, nov 2026)
+// Player-iframe domain fallbacks (g_player_domains.foth, dic 2026)
 const PLAYER_DOMAIN_FALLBACKS = [
+  'https://nadia11bp.hjhf42ballooni4myqoterm.sbs',
+  'https://nia15cc.ra4zxrjoinedq9bv2heat.sbs',
   'https://jack13eo.mpaver6fuiwild.my',
-  'https://nadia83bc.mp77g69ainei3gx2voxygen.ru',
-  'https://nia03cc.ra4zxrjoinedq9bv2heat.sbs',
 ]
 
 // Direct iframe-player host fallbacks (common:web:client.*.iframePlayerDomains).
-// Refrescados desde /api/common/params (nov 2026): los dos últimos de la
-// tanda anterior (tim01bp/teagan01bp) ya no responden.
+// Refrescados desde /api/common/params (dic 2026): la tanda anterior
+// (nadia01eo/mimi01eo/jack03eo/jack07eo) ya no aparece en params — jack03eo
+// devuelve 401. Los dos primeros (trd) y los dos últimos (seth) son los que
+// sirven player.html con Referer hoy.
 const IFRAME_DOMAIN_FALLBACKS = [
-  'nadia01eo.tn76degree12ec3out.cfd',
-  'mimi01eo.fut0newsiryroquite.cfd',
-  'jack03eo.m8ow6pride8nly2qearly.cfd',
-  'jack07eo.m8ow6pride8nly2qearly.cfd',
+  'morgan01cf.8l3duspoken587uclock.cfd',
+  'tim21bp.2wc4tool8utphnumber.cfd',
+  'morgan15bp.l3qeezeachv2i683fast.cfd',
+  'kami01cf.r5c0m8crackjv0nfell.sbs',
 ]
 
 function safeJson(s) { try { return JSON.parse(s) } catch { return null } }
@@ -125,7 +128,7 @@ function parseConfig(params, apiHost) {
 }
 
 // Resolve { apiHost, webDomain, playerDomains }. Order: cached → params on
-// known API hosts → hubu.ru biolink page → fallbacks.
+// known API hosts → sonda de los web domains de respaldo → fallbacks.
 async function resolveConfig(signal) {
   if (cache && Date.now() - cache.ts < CONFIG_TTL) return cache
 
@@ -144,42 +147,25 @@ async function resolveConfig(signal) {
     return cache
   } catch (e) {
     if (signal?.aborted) { const err = new Error('aborted'); err.name = 'AbortError'; throw err }
-    // Todos los hosts fallaron → hubu.ru biolink como último recurso.
+    // Todos los hosts fallaron → sonda de los web domains de respaldo.
   }
 
-  // 2. hubu.ru biolink: el dominio rota casi cada semana y la página puede
-  // encadenar saltos internos (fctvlink → fclink → dominio real). Se siguen
-  // hasta 3 hops buscando el primer href de la familia fctv/rbtv/sokapicks.
+  // 2. Sondeo de los dominios web de respaldo: hubu.ru (el biolink oficial
+  // histórico) fue reutilizado como generador de QR — el dominio ya no es del
+  // servicio y el descubrimiento por biolink murió con él (dic 2026). En su
+  // lugar se prueba cada fallback pidiendo su sitemap: los dominios rotados
+  // redirigen 301 al vigente conservando el path, así que el primero que
+  // sirva XML válido es usable como webDomain aunque sea un puente.
   let webDomain = null
-  try {
-    let hopUrl = 'https://hubu.ru/fctvlink'
-    const seen = new Set()
-    for (let hop = 0; hop < 3 && !webDomain; hop++) {
-      if (seen.has(hopUrl)) break
-      seen.add(hopUrl)
-      const html = await httpGetText(hopUrl, {}, signal)
-      if (!html) break
-      const m = html.match(/href="(https:\/\/(?:www\.)?(?:fctv|rbtv|sokapicks|rblive)[^"]*)"/i)
-      // El regex admite prefijos libres (fctv-foo.evil.com) — validar que el
-      // HOST sea de la familia antes de adoptarlo como webDomain.
-      if (m) {
-        try {
-          const u = new URL(m[1])
-          if (/^(?:www\.)?(?:fctv|rbtv|sokapicks|rblive)[a-z0-9-]*\.[a-z]{2,}$/.test(u.hostname)) {
-            webDomain = u.origin; break
-          }
-        } catch { /* url inválida */ }
-      }
-      // Siguiente salto interno del biolink (hubu.ru/fclink, /fctv2link…)
-      const next = html.match(/href="(https:\/\/hubu\.ru\/[^"]+)"[^>]*data-track-biolink-block-id/i)
-        || html.match(/href="(https:\/\/hubu\.ru\/[^"]+)"/i)
-      if (!next) break
-      hopUrl = next[1]
+  for (const cand of WEB_DOMAIN_FALLBACKS) {
+    try {
+      const xml = await httpGetText(`${cand}/sitemap/es/index.xml`, {}, shortSignal(signal, 8000))
+      if (xml && xml.includes('<loc>')) { webDomain = cand; break }
+    } catch (e) {
+      // AbortError no es "dominio no encontrado": no degrada al fallback ni
+      // deja una config de respaldo cacheada 30 min.
+      if (e?.name === 'AbortError' || signal?.aborted) throw e
     }
-  } catch (e) {
-    // AbortError no es "dominio no encontrado": no degrada al fallback ni
-    // deja una config de respaldo cacheada 30 min.
-    if (e?.name === 'AbortError' || signal?.aborted) throw e
   }
 
   cache = {
@@ -801,6 +787,18 @@ const CATALOG_SPORT = {
   'fctv-others': SPORT_TYPES.others,
 }
 
+// 'Otros deportes' agrega los sportTypes sin catálogo propio: la plataforma
+// lleva rugby, cricket, NFL, hockey, voleibol, combate, béisbol… pero el
+// sportType 90 literal solo cubre una fracción — el resto era inaccesible
+// desde la UI pese a tener directos (verificado dic 2026: NFL 12 eventos,
+// rugby 13, cricket 9 en una sola tarde).
+const OTHERS_SPORTS = [
+  SPORT_TYPES.others, SPORT_TYPES.rugby, SPORT_TYPES.cricket,
+  SPORT_TYPES['american-football'], SPORT_TYPES.hockey, SPORT_TYPES.volleyball,
+  SPORT_TYPES.fighting, SPORT_TYPES.baseball, SPORT_TYPES['aussie-rules'],
+  SPORT_TYPES.badminton, SPORT_TYPES.cycling, SPORT_TYPES.handball,
+]
+
 async function fetchLive(cfg, sportType, signal) {
   const cacheKey = `live:${sportType}`
   const hit = listCache.get(cacheKey)
@@ -885,7 +883,24 @@ export const fctvFactory = (config) => {
       try {
         const cfg = await resolveConfig(signal)
         const sportType = CATALOG_SPORT[id] ?? 0
-        const items = await fetchLive(cfg, sportType, signal)
+        let items
+        if (id === 'fctv-others') {
+          // Agregado multi-deporte en lotes de 4: en paralelo total el host
+          // responde 429 tras ~10 requests rápidas (verificado dic 2026).
+          // Un deporte que falla no tira el resto.
+          items = []
+          for (let i = 0; i < OTHERS_SPORTS.length; i += 4) {
+            const batch = await Promise.allSettled(
+              OTHERS_SPORTS.slice(i, i + 4).map(st => fetchLive(cfg, st, signal)))
+            for (const r of batch) {
+              if (r.status === 'fulfilled') items.push(...r.value)
+              else if (r.reason?.name === 'AbortError') throw r.reason
+            }
+          }
+          items.sort((a, b) => (b._isLive ? 1 : 0) - (a._isLive ? 1 : 0))
+        } else {
+          items = await fetchLive(cfg, sportType, signal)
+        }
         return items.slice(skip, skip + top)
       } catch (e) {
         if (e?.name === 'AbortError') throw e

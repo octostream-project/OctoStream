@@ -47,4 +47,8 @@ dependencies {
     implementation 'org.libtorrent4j:libtorrent4j-android-arm:2.1.0-39'
     implementation 'org.libtorrent4j:libtorrent4j-android-arm64:2.1.0-39'
     implementation 'org.libtorrent4j:libtorrent4j-android-x86_64:2.1.0-39'
+    // OkHttp para descargas `direct`: su proxySelector(NO_PROXY) sí bypassa
+    // el ProxyController de WARP (URL.openConnection(NO_PROXY) no bastaba —
+    // googlevideo seguía saliendo por el túnel y cortaba con 403).
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
 }

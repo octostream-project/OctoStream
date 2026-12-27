@@ -205,4 +205,65 @@ describe('download queue', () => {
     expect(saved).toHaveLength(0)
     queue.destroy()
   })
+
+  it('persists youtube jobs by watch URL and restores them as http jobs', async () => {
+    const mem = {}
+    const store = { get: k => mem[k] ?? null, set: (k, v) => { mem[k] = v } }
+    const engine = mockEngine()
+    engine.downloadHttp = vi.fn(async () => new Promise(() => {})) // never completes
+    const make = () => createDownloadQueue({
+      getEngine: async () => engine,
+      isPlaybackActive: async () => false,
+      persistStore: store,
+    })
+    const q1 = make()
+    q1.enqueue({
+      name: 'cancion.m4a',
+      kind: 'http',
+      persist: { kind: 'youtube', url: 'https://www.youtube.com/watch?v=abc123', audioOnly: true },
+      start: () => new Promise(() => {}), // se queda activa — no persiste 'downloading'
+    })
+    await tick()
+    const saved = mem.octostream_download_queue || []
+    expect(saved[0].persist).toEqual({
+      kind: 'youtube', url: 'https://www.youtube.com/watch?v=abc123', audioOnly: true,
+    })
+    q1.destroy()
+
+    const q2 = make()
+    expect(q2.restorePersisted()).toBe(1)
+    const job = q2.getSnapshot()[0]
+    expect(job.kind).toBe('http')
+    expect(job.name).toBe('cancion.m4a')
+    await tick()
+    // El start persistido re-resuelve la watch URL vía youtube.js (dynamic
+    // import → varios microtasks) — en el entorno de test no hay plugin
+    // nativo → el job acaba 'failed' con el error de resolución, nunca
+    // guarda la googlevideo en disco.
+    for (let i = 0; i < 20 && q2.getSnapshot()[0].status !== 'failed'; i++) {
+      await new Promise(r => setTimeout(r, 25))
+    }
+    expect(q2.getSnapshot()[0].status).toBe('failed')
+    expect(q2.getSnapshot()[0].error).toMatch(/streams/i)
+    q2.destroy()
+  })
+
+  it('does not persist youtube-kind jobs whose url is not a youtube watch url', async () => {
+    const mem = {}
+    const store = { get: k => mem[k] ?? null, set: (k, v) => { mem[k] = v } }
+    const queue = createDownloadQueue({
+      getEngine: async () => mockEngine(),
+      isPlaybackActive: async () => false,
+      persistStore: store,
+    })
+    queue.enqueue({
+      name: 'disguised',
+      kind: 'http',
+      persist: { kind: 'youtube', url: 'https://cdn.example/signed?token=x' },
+      start: () => ({}),
+    })
+    await tick()
+    expect(mem.octostream_download_queue || []).toHaveLength(0)
+    queue.destroy()
+  })
 })

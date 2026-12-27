@@ -12,7 +12,6 @@
 // antiguos y podía dejar la app bloqueada en "Conectando WARP".
 
 import { CloudProxy as NativeCloudProxy } from '@octostream/cloud-proxy'
-import { setItemSync } from './storage.js'
 
 function api() {
   const bridge = window.octostream?.cloudProxy
@@ -21,16 +20,41 @@ function api() {
 
 // Intención del usuario respecto a la red: el watchdog de warpStatus
 // solo reconecta un plano caído cuando la última acción fue encender.
-const NET_INTENT_KEY = 'octostream_net_intent'
-const setNetIntent = (on) => { try { setItemSync(NET_INTENT_KEY, on ? '1' : '0') } catch { /* sin storage */ } }
+// EN MEMORIA, no persistente: todas las desconexiones de la app están
+// documentadas como "solo esta sesión" (skipWarp, toggleVpn de Settings)
+// — persistir '0' en storage envenenaba el arranque siguiente: el
+// auto-connect se autocensuraba en netIntentOn() y WARP no volvía a
+// conectar jamás sin reinstalar la app (observado en vivo en el Pixel:
+// overlay "reconnect failed" en bucle sin una sola llamada al nativo).
+let netIntentMem = true
+const setNetIntent = (on) => { netIntentMem = on }
+export const netIntentOn = () => netIntentMem
 export const CloudProxy = {
   // opts.exitLoc: ubicación de salida WARP — "auto" (colo más cercano),
   // "random" (doble salto, otro país cualquiera) o código ISO ("DE","NL"…)
   // verificado contra el trace de Cloudflare por el propio aether.
-  connect: (opts) => { setNetIntent(true); return api().connect(opts) },
-  disconnect: () => { setNetIntent(false); return api().disconnect() },
-  disconnectBackground: () => { setNetIntent(false); return api().disconnectBackground() },
+  connect: (opts) => {
+    setNetIntent(true)
+    import('./nativeLog.js').then(({ nlog }) =>
+      nlog('WARP', 'acción de usuario: conectar' + (opts?.exitLoc ? ` | exit=${opts.exitLoc}` : ''))).catch(() => {})
+    return api().connect(opts)
+  },
+  disconnect: () => {
+    setNetIntent(false)
+    import('./nativeLog.js').then(({ nlog }) => nlog('WARP', 'acción de usuario: desconectar')).catch(() => {})
+    return api().disconnect()
+  },
+  // disconnectBackground es una acción INTERNA (rotación de exit, ahorro
+  // de batería) — no es un gesto del usuario: antes ponía net_intent='0'
+  // y una rotación fallida dejaba el watchdog apagado toda la sesión.
+  disconnectBackground: () => api().disconnectBackground(),
   getStatus: () => api().getStatus(),
+  // Evento push del plugin ('warpStatus'): el estado JS se entera del flap
+  // nativo al instante en vez de esperar al poll de hasta 60s.
+  addListener: (event, cb) =>
+    typeof api().addListener === 'function'
+      ? api().addListener(event, cb)
+      : Promise.resolve({ remove() {} }),
   setStrictMode: (enabled) =>
     typeof api().setStrictMode === 'function'
       ? api().setStrictMode({ enabled })

@@ -213,6 +213,19 @@ body {
     0 0 30px rgba(129, 140, 248, 0.7),
     0 10px 35px rgba(0, 0, 0, 0.5) !important;
   z-index: 50;
+}
+/* position: relative solo para que el z-index del anillo funcione en
+   elementos de flujo — sobre los ya posicionados (absolute/fixed) rompía su
+   anclaje al ganar foco: en un tap real el botón saltaba de sitio entre el
+   pointerdown y el pointerup, el click caía en la tarjeta de fondo y ésta
+   reproducía el vídeo en vez de ejecutar la acción del botón. */
+.tv-mode .card:focus:not(.absolute):not(.fixed):not(.sticky),
+.tv-mode button:focus:not(.absolute):not(.fixed):not(.sticky),
+.tv-mode a:focus:not(.absolute):not(.fixed):not(.sticky),
+.tv-mode [tabindex]:focus:not(.absolute):not(.fixed):not(.sticky),
+.tv-mode [data-tv-card]:focus:not(.absolute):not(.fixed):not(.sticky),
+.tv-mode [data-tv-item]:focus:not(.absolute):not(.fixed):not(.sticky),
+.tv-mode [data-tv-focus]:focus:not(.absolute):not(.fixed):not(.sticky) {
   position: relative;
 }
 

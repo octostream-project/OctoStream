@@ -32,7 +32,7 @@ function yearOf(dateStr) {
   return Number.isInteger(y) ? y : null
 }
 
-export function makeCuevanaNext({ id, name, displayName, host, playerHost, routeStyle, hasSearch = true, catalogs }) {
+export function makeCuevanaNext({ id, name, displayName, host, playerHost, routeStyle, hasSearch = true, searchStyle = 'param', catalogs }) {
   const HOST = host
   const PLAYER = playerHost || `https://player.${host.replace(/^https?:\/\/(www\.)?/, '')}`
 
@@ -160,7 +160,13 @@ export function makeCuevanaNext({ id, name, displayName, host, playerHost, route
     async search({ query, type, signal }) {
       if (!hasSearch) return []
       if (type && type !== CONTENT_TYPES.MOVIE && type !== CONTENT_TYPES.SERIES) return []
-      const html = await fetchHtml(`${HOST}/search?q=${encodeURIComponent(query)}`, signal)
+      // Dos variantes de ruta vistas en la red: /search?q={q} (cuevana-3.mx)
+      // y /search/{q} path-segment (areshd — su /search?q= da 404).
+      const html = await fetchHtml(
+        searchStyle === 'path'
+          ? `${HOST}/search/${encodeURIComponent(query)}`
+          : `${HOST}/search?q=${encodeURIComponent(query)}`,
+        signal)
       const pp = nextDataOf(html)
       if (!pp) return []
       const items = []

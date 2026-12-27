@@ -71,6 +71,10 @@ async function resolveYouTube(url) {
     if (shortMatch) {
       normalizedUrl = `https://www.youtube.com/watch?v=${shortMatch[1]}`
     }
+  } else if (!/^https?:\/\//i.test(url) && /^[a-zA-Z0-9_-]{6,}$/.test(url)) {
+    // VideoId pelado (favoritos 'yt:<id>', deeplinks) — sin esquema el
+    // extractor lo rechazaba y los favoritos/historial no podían reproducir.
+    normalizedUrl = `https://www.youtube.com/watch?v=${url}`
   }
 
   try {
@@ -163,7 +167,9 @@ export async function resolveYouTubeStream(url, { force = false } = {}) {
     // calidad: streams[0] confiaba en el orden del extractor y podía ser
     // 144p — o un audio-only si no hay mp4 en absoluto.
     const heightOf = s => parseInt(String(s?.quality || '').match(/\d{3,4}/)?.[0] || '0', 10)
-    const videoStreams = result.streams.filter(s => !/audio/i.test(s?.mimeType || ''))
+    // videoOnly = stream adaptativo sin pista de audio (1080p+): como
+    // fallback directo sonaría en silencio — solo los progresivos sirven.
+    const videoStreams = result.streams.filter(s => !/audio/i.test(s?.mimeType || '') && !s.videoOnly)
     const mp4Streams = videoStreams.filter(s => s.mimeType?.includes('mp4'))
     const pool = mp4Streams.length > 0 ? mp4Streams : (videoStreams.length > 0 ? videoStreams : result.streams)
     const bestStream = [...pool].sort((a, b) => heightOf(b) - heightOf(a))[0]
@@ -191,6 +197,65 @@ export async function resolveYouTubeStream(url, { force = false } = {}) {
   } finally {
     if (inflight.get(id) === work) inflight.delete(id)
   }
+}
+
+/**
+ * Resuelve una URL de YouTube para DESCARGA (no reproducción): devuelve la
+ * URL firmada de googlevideo lista para downloadHttp + nombre de archivo.
+ *   audioOnly=false → mejor progresivo muxed (audio+vídeo, mp4 preferido;
+ *   los videoOnly adaptativos no sirven — sonarían en silencio).
+ *   audioOnly=true  → mejor stream audio-only (m4a preferido sobre webm/
+ *   opus por compatibilidad del archivo resultante).
+ * Las URLs caducan ~6h — cada llamada resuelve de nuevo (no usa la caché de
+ * reproducción, que prioriza hls/dash sobre mp4).
+ * @param {number} [maxHeight=1080] - techo de resolución para el vídeo
+ *   (los 1440p/2160p pesan GBs); se ignora si no hay nada menor disponible.
+ * @returns {Promise<{url: string, name: string, quality: string, direct: true, audioUrl?: string} | null>}
+ */
+export async function resolveYouTubeDownload(url, { audioOnly = false, maxHeight = 1080 } = {}) {
+  const result = await resolveYouTube(url)
+  if (!result) return null
+  const title = (result.title || 'youtube').replace(/[\\/:*?"<>|]/g, ' ').trim().replace(/\s+/g, ' ').slice(0, 100)
+    || 'youtube'
+
+  if (audioOnly) {
+    const pool = (result.audioStreams || []).filter(s => s?.url)
+    if (!pool.length) return null
+    const isM4a = s => /mp4|m4a|aac/i.test(s?.mimeType || '') || /m4a/i.test(s?.format || '')
+    const best = [...pool].sort((a, b) =>
+      ((isM4a(b) ? 1 : 0) - (isM4a(a) ? 1 : 0)) || ((b.bitrate || 0) - (a.bitrate || 0)))[0]
+    const ext = isM4a(best) ? 'm4a' : (/webm|opus/i.test(best.mimeType || best.format || '') ? 'webm' : 'm4a')
+    return { url: best.url, name: `${title}.${ext}`, quality: best.bitrate ? `${best.bitrate}kbps` : '', direct: true }
+  }
+
+  // Vídeo: solo progresivos muxed (getVideoStreams en Android; en Electron
+  // yt-dlp ya filtra vcodec+acodec). mp4 primero, mejor resolución.
+  const heightOf = s => parseInt(String(s?.quality || '').match(/\d{3,4}/)?.[0] || '0', 10)
+  const isM4a = s => /mp4|m4a|aac/i.test(s?.mimeType || '') || /m4a/i.test(s?.format || '')
+  const muxed = (result.streams || []).filter(s => s?.url && !/audio/i.test(s?.mimeType || '') && !s.videoOnly)
+  if (!muxed.length) {
+    // YouTube retiró los progresivos muxed a la mayoría de clientes: bajar
+    // video-only mp4 + audio m4a por separado y el plugin nativo los junta
+    // con MediaMuxer. Solo Android soporta esa pareja (Electron necesitaría
+    // ffmpeg) — en otras plataformas se informa del fallo.
+    if (!isAndroidNative()) return null
+    const mp4Vo = (result.streams || []).filter(s => s?.url && s.videoOnly && s.mimeType?.includes('mp4'))
+    const m4aPool = (result.audioStreams || []).filter(s => s?.url && isM4a(s))
+    if (!mp4Vo.length || !m4aPool.length) return null
+    // Techo de resolución: los avc1 grandes pesan GBs para una descarga de
+    // teléfono (y googlevideo limita por conexión) — solo se escala arriba
+    // si no hay nada menor disponible.
+    const capped = mp4Vo.filter(s => heightOf(s) <= maxHeight)
+    const vPool = capped.length ? capped : mp4Vo
+    const vBest = [...vPool].sort((a, b) => heightOf(b) - heightOf(a))[0]
+    const aBest = [...m4aPool].sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0]
+    return { url: vBest.url, audioUrl: aBest.url, name: `${title}.mp4`, quality: vBest.quality || '', direct: true }
+  }
+  const mp4 = muxed.filter(s => s.mimeType?.includes('mp4'))
+  const pool = mp4.length ? mp4 : muxed
+  const best = [...pool].sort((a, b) => heightOf(b) - heightOf(a))[0]
+  const ext = /webm/i.test(best.mimeType || best.format || '') ? 'webm' : 'mp4'
+  return { url: best.url, name: `${title}.${ext}`, quality: best.quality || '', direct: true }
 }
 
 /**

@@ -38,6 +38,16 @@ export interface CloudProxyPlugin {
   disconnect(): Promise<{ status: string }>;
 
   /**
+   * Puente de logs JS→logcat (fire-and-forget, nunca rechaza).
+   * Los mensajes salen con el tag unificado OctoStream, prefijados por
+   * componente — misma narrativa que los eventos nativos.
+   */
+  log(options: CloudProxyLogOptions): Promise<void>;
+
+  /** Volcado del ring buffer de logs nativos (visor de Ajustes). */
+  getLogs(): Promise<{ logs: string }>;
+
+  /**
    * Background disconnect: stops Aether but keeps proxy pointing to
    * dead port so requests fail instead of leaking the real IP.
    */
@@ -75,4 +85,13 @@ export interface CloudProxyPlugin {
      */
     bypassVpn?: boolean;
   }): Promise<{ status: number; headers: Record<string, string>; data: unknown; url?: string }>;
+}
+
+export interface CloudProxyLogOptions {
+  /** Componente origen (APP, RESOLVER, PLAYER…) — prefijo del mensaje. */
+  component?: string;
+  /** Nivel: d/i/w/e. */
+  level?: string;
+  /** Mensaje legible en una línea. */
+  msg: string;
 }

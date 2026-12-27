@@ -102,7 +102,43 @@ public class WebViewScraperPlugin extends Plugin {
         lp.topMargin = 0;
         ViewGroup root = (ViewGroup) getActivity().findViewById(android.R.id.content);
         root.addView(scraperView, 0, lp);
-        scraperView.setWebViewClient(new WebViewClient());
+        scraperView.setWebViewClient(new WebViewClient() {
+            // Les pages scrapees peuvent enregistrer un service worker qui
+            // intercepte ensuite toutes les navigations de leur origine
+            // (matchora.pro/sw.js servait une page promo a la place du
+            // player). On sert un script vide : register() aboutit, le SW
+            // installe n'a aucun handler fetch et remplace l'ancien.
+            @Override
+            public android.webkit.WebResourceResponse shouldInterceptRequest(WebView view, android.webkit.WebResourceRequest request) {
+                String u = request.getUrl() != null ? request.getUrl().toString() : "";
+                if (u.matches("(?i).*/(sw|service-worker|serviceworker|service_worker|pwa-sw)\\.js([?#].*)?$")) {
+                    return new android.webkit.WebResourceResponse("text/plain", "utf-8",
+                        new java.io.ByteArrayInputStream(new byte[0]));
+                }
+                return null;
+            }
+            // Des-registra los SW del origen cargado y recarga una vez si
+            // habia alguno (matchora servia un stub en vez del player).
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                try {
+                    view.evaluateJavascript(
+                        "(function(){if(!navigator.serviceWorker)return;"
+                        + "navigator.serviceWorker.getRegistrations().then(function(rs){"
+                        + "if(!rs.length)return;"
+                        + "Promise.all(rs.map(function(r){return r.unregister()})).then(function(){"
+                        + "if(!sessionStorage.getItem('__swu')){sessionStorage.setItem('__swu','1');"
+                        + "location.reload()}})}).catch(function(){})})()", null);
+                } catch (Throwable ignored) {}
+                if (interactiveCall != null && interactiveInitScript != null
+                        && !interactiveInitScript.isEmpty() && !interactiveInitRan) {
+                    interactiveInitRan = true;
+                    try {
+                        view.evaluateJavascript(interactiveInitScript, null);
+                    } catch (Throwable ignored) {}
+                }
+            }
+        });
         // Anti-leak compartido: el proxy de WebView es global de la app pero
         // WebRTC (STUN/TURN UDP) lo ignora — una página scrapeada con
         // RTCPeerConnection filtraría la IP real al host objetivo.
@@ -368,7 +404,10 @@ public class WebViewScraperPlugin extends Plugin {
         JSObject ret = new JSObject();
         ret.put("html", html == null ? "" : html);
         // URL final real tras redirects (scraperView.getUrl()), no la pedida.
-        String finalUrl = scraperView.getUrl() != null ? scraperView.getUrl() : url;
+        // scraperView puede ser null aquí si handleOnDestroy corrió entre el
+        // evaluateJavascript y este callback — NPE en hilo UI = crash.
+        WebView v = scraperView;
+        String finalUrl = v != null && v.getUrl() != null ? v.getUrl() : url;
         ret.put("finalUrl", finalUrl);
         ret.put("challenged", challenged);
         // Cookies de sesión (incl. cf_clearance) + UA del WebView: el llamante
@@ -377,7 +416,7 @@ public class WebViewScraperPlugin extends Plugin {
         // FlareSolverr). Sin esto cada página del host CF ocupaba el WebView
         // serializado ~10-25s.
         try {
-            ret.put("userAgent", scraperView.getSettings().getUserAgentString());
+            ret.put("userAgent", v != null ? v.getSettings().getUserAgentString() : "");
             String cookies = CookieManager.getInstance().getCookie(finalUrl);
             ret.put("cookies", cookies == null ? "" : cookies);
         } catch (Exception ignored) { }
@@ -390,8 +429,200 @@ public class WebViewScraperPlugin extends Plugin {
         call.reject(message);
     }
 
+    // --- Navegación interactiva (login de usuario) ---
+    // Saca el WebView de su esquina 1x1 a pantalla completa por ENCIMA de la
+    // app: el usuario hace el login de un sitio a mano (magic-link, OAuth,
+    // captcha) y la cookie queda en el CookieManager compartido — los
+    // fetchHtml posteriores ya llevan la sesión. `authExpr` (JS evaluado en
+    // cada poll) decide el cierre automático al detectar sesión iniciada.
+    private PluginCall interactiveCall;
+    private View interactiveClose;
+    private Handler interactiveHandler;
+    private long interactiveDeadline;
+    private String interactiveAuthExpr;
+    private String interactiveInitScript;
+    private boolean interactiveInitRan;
+
+    @PluginMethod
+    public void openInteractive(PluginCall call) {
+        final String url = call.getString("url");
+        final String authExpr = call.getString("authExpr", "");
+        // Script de una sola ejecución al cargar la primera página de la
+        // sesión interactiva (pre-rellenar un email, clickar el enlace de
+        // recuperación…). NO es un bypass de nada: la página sigue visible
+        // y Turnstile/captcha corren con normalidad — solo automatiza el
+        // tecleo que el usuario ya pidió expresamente. Se ejecuta UNA vez:
+        // tras un submit que navega no debe re-dispararse (re-enviaría el
+        // formulario en la página de confirmación).
+        final String initScript = call.getString("initScript", "");
+        final int timeoutMs = call.getInt("timeoutMs", 240000);
+        if (url == null || url.isEmpty() || (!url.startsWith("http://") && !url.startsWith("https://"))) {
+            call.reject("url http(s) requerida");
+            return;
+        }
+        synchronized (this) {
+            if (busy) { call.reject("busy"); return; }
+            busy = true;
+        }
+        try {
+            android.app.Activity act = getActivity();
+            if (act == null) throw new IllegalStateException("no activity");
+            act.runOnUiThread(() -> {
+                try {
+                    // Asignar ANTES de ensureWebView: si algo lanza, el
+                    // catch cierra la sesión interactiva y resuelve la
+                    // llamada (sin esto el await de JS colgaría).
+                    interactiveCall = call;
+                    ensureWebView();
+                    interactiveAuthExpr = authExpr;
+                    interactiveInitScript = initScript;
+                    interactiveInitRan = false;
+                    interactiveDeadline = System.currentTimeMillis() + timeoutMs;
+                    scraperView.stopLoading();
+                    FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+                    scraperView.setLayoutParams(lp);
+                    scraperView.bringToFront();
+                    scraperView.setFocusable(true);
+                    scraperView.setFocusableInTouchMode(true);
+                    scraperView.requestFocus();
+                    addInteractiveClose();
+                    // BACK no lo ve un View encima del bridge: baja la app
+                    // de fondo con el login aún cubriéndola (parece crash).
+                    // En modo interactivo BACK cierra el modal de login.
+                    scraperView.setOnKeyListener((v, keyCode, event) -> {
+                        if (keyCode == android.view.KeyEvent.KEYCODE_BACK
+                                && event.getAction() == android.view.KeyEvent.ACTION_UP
+                                && interactiveCall != null) {
+                            closeInteractiveUi(false);
+                            return true;
+                        }
+                        return false;
+                    });
+                    Log.i(TAG, "interactive open: " + url);
+                    scraperView.loadUrl(url);
+                    interactiveHandler = new Handler(Looper.getMainLooper());
+                    pollInteractive();
+                } catch (Throwable t) {
+                    // Una excepción dentro del runnable del hilo UI es un
+                    // crash no capturado de la app (new WebView() lanza
+                    // MissingWebViewPackageException si el provider del
+                    // sistema se está actualizando, addView si el root
+                    // cambió, etc). Rechazar la llamada y dejar el scraper
+                    // consistente — nunca tumbar el proceso por un login.
+                    Log.e(TAG, "interactive open failed", t);
+                    closeInteractiveUi(false);
+                }
+            });
+        } catch (Exception e) {
+            busy = false;
+            call.reject("interactive unavailable: " + e.getMessage());
+        }
+    }
+
+    // Botón de cierre superpuesto — el WebView cubre toda la UI de la app,
+    // así que el affordance de salir tiene que ser nativo.
+    private void addInteractiveClose() {
+        if (interactiveClose != null) return;
+        android.app.Activity act = getActivity();
+        if (act == null) return;
+        android.widget.Button b = new android.widget.Button(act);
+        b.setText("CERRAR");
+        b.setTextSize(12);
+        b.setTextColor(0xFFFFFFFF);
+        b.setBackgroundColor(0xCC1F2937);
+        int pad = (int) (16 * act.getResources().getDisplayMetrics().density);
+        b.setPadding(pad, pad / 2, pad, pad / 2);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity = android.view.Gravity.TOP | android.view.Gravity.END;
+        int m = (int) (8 * act.getResources().getDisplayMetrics().density);
+        lp.topMargin = m; lp.rightMargin = m;
+        ViewGroup root = (ViewGroup) act.findViewById(android.R.id.content);
+        root.addView(b, lp);
+        b.bringToFront();
+        b.setOnClickListener(v -> closeInteractiveUi(false));
+        interactiveClose = b;
+    }
+
+    // Poll de la expresión de sesión: cuando evalúa truthy el login ya está
+    // (window.userId, link de logout…) — cerrar solo y devolver authed.
+    private void pollInteractive() {
+        if (interactiveCall == null || scraperView == null) return;
+        if (System.currentTimeMillis() >= interactiveDeadline) {
+            closeInteractiveUi(false);
+            return;
+        }
+        String expr = interactiveAuthExpr;
+        if (expr == null || expr.isEmpty()) {
+            interactiveHandler.postDelayed(this::pollInteractive, 1200);
+            return;
+        }
+        String js = "(function(){try{return (" + expr + ")?'1':'0'}catch(e){return '0'}})()";
+        try {
+            scraperView.evaluateJavascript(js, v -> {
+                if (interactiveCall == null) return;
+                boolean authed = v != null && v.trim().equals("\"1\"");
+                if (authed) {
+                    closeInteractiveUi(true);
+                } else {
+                    interactiveHandler.postDelayed(this::pollInteractive, 1200);
+                }
+            });
+        } catch (Exception e) {
+            interactiveHandler.postDelayed(this::pollInteractive, 1200);
+        }
+    }
+
+    // Restaura el WebView a su estado oculto (1x1 detrás del contenido) y
+    // resuelve la llamada pendiente. `authed` = se detectó sesión iniciada.
+    private void closeInteractiveUi(boolean authed) {
+        PluginCall call = interactiveCall;
+        interactiveCall = null;
+        try {
+            if (scraperView != null) {
+                // De vuelta a 1x1 y al FONDO del z-order: bringToFront() lo
+                // dejó encima y un 1x1 visible encima interceptaría el toque
+                // de esa esquina para siempre.
+                ViewGroup p = (ViewGroup) scraperView.getParent();
+                if (p != null) {
+                    p.removeView(scraperView);
+                    FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(1, 1);
+                    lp.leftMargin = 0; lp.topMargin = 0;
+                    p.addView(scraperView, 0, lp);
+                }
+                scraperView.clearFocus();
+                scraperView.setOnKeyListener(null);
+            }
+            if (interactiveClose != null) {
+                ViewGroup p = (ViewGroup) interactiveClose.getParent();
+                if (p != null) p.removeView(interactiveClose);
+                interactiveClose = null;
+            }
+        } catch (Exception ignored) { }
+        busy = false;
+        if (call != null) {
+            JSObject ret = new JSObject();
+            ret.put("authenticated", authed);
+            call.resolve(ret);
+        }
+    }
+
+    @PluginMethod
+    public void closeInteractive(PluginCall call) {
+        android.app.Activity act = getActivity();
+        if (act != null) act.runOnUiThread(() -> closeInteractiveUi(false));
+        call.resolve();
+    }
+
     @Override
     protected void handleOnDestroy() {
+        if (interactiveCall != null) {
+            PluginCall call = interactiveCall;
+            interactiveCall = null;
+            busy = false;
+            try { call.resolve(new JSObject().put("authenticated", false)); } catch (Exception ignored) { }
+        }
         if (scraperView != null) {
             try {
                 ((ViewGroup) scraperView.getParent()).removeView(scraperView);

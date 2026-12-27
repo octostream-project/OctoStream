@@ -11,6 +11,14 @@ vi.mock('./http.js', async (importOriginal) => {
 })
 import { fetchHtml } from './http.js'
 
+// MegaPlay resuelve por anilist/mal id vía api.ani.zip — fuera del scope de
+// estos tests (y de la red): stub para no inyectar embeds en los resultados.
+vi.mock('./channels/megaplay.js', () => ({ megaplayStreams: vi.fn(async () => []) }))
+
+// idProviders (moviebox/vidrift/embed69/xupalace) resuelven por TMDB/IMDb id
+// contra APIs externas — stub: ningún test debe tocar la red.
+vi.mock('./idProviders/index.js', () => ({ idProviderStreams: vi.fn(async () => []) }))
+
 const channel = CHANNELS.find(item => item.id === 'animeflvone')
 const originalGetMeta = channel.getMeta
 const originalGetStreams = channel.getStreams

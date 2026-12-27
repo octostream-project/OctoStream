@@ -7,6 +7,7 @@ import { validateExternalPluginConfig } from './schemas.js'
 import { withCancelTimeout } from './utils.js'
 import { getJsonSync, setJsonSync, removeItemSync, getItemSync, setItemSync } from '../utils/storage.js'
 import { isFetchableUrl } from './netguard.js'
+import { isWarpPlaneHeld } from '../utils/warpStatus.js'
 
 const META_TIMEOUT_MS = 8000
 const SEARCH_TIMEOUT_MS = 15000
@@ -487,7 +488,7 @@ export class PluginManager {
   // re-resuelven nada si la entrada tiene <60min. En memoria el TTL sigue
   // siendo 4min (frescura); en disco 60min (utilidad real).
   static STREAM_DISK_TTL_MS = 60 * 60 * 1000
-  static STREAM_DISK_KEY = 'octostream_stream_cache_v1'
+  static STREAM_DISK_KEY = 'octostream_stream_cache_v3'
   static _diskLoaded = false
 
   static _loadDiskCache() {
@@ -508,10 +509,41 @@ export class PluginManager {
   static _persistDiskCache() {
     try {
       const arr = [...PluginManager.streamCache.entries()]
-        .filter(([, v]) => !v.streams?.some(s => s._noCache))
+        // _refreshUrl es una FUNCIÓN — JSON.stringify la descarta y el
+        // stream rehidratado ya no puede re-resolver su URL caducada
+        // (moría al primer 4xx del CDN). Esas entradas no se persisten.
+        .filter(([, v]) => !v.streams?.some(s => s._noCache || typeof s._refreshUrl === 'function'))
         .slice(-30)
       setItemSync(PluginManager.STREAM_DISK_KEY, JSON.stringify(arr))
     } catch { /* cuota llena */ }
+  }
+
+  // La clave de caché incluye un hash del set de plugins compatibles:
+  // añadir/quitar un plugin con entradas de hasta 60min en disco servía el
+  // conjunto viejo — el plugin nuevo no aparecía nunca hasta el TTL.
+  static _pluginSetKey(candidates) {
+    const ids = candidates.map(p => p.id).sort().join(',')
+    let h = 0
+    for (let i = 0; i < ids.length; i++) h = ((h << 5) - h + ids.charCodeAt(i)) | 0
+    return h.toString(36)
+  }
+
+  // Sello de ruta en el momento de RESOLUCIÓN: un stream resuelto con WARP
+  // arriba quedó ligado a la IP del túnel (token "expected ip") — si para
+  // cuando el usuario pulsa play WARP ha caído, debe reproducir por túnel
+  // igualmente (y viceversa). Ser property del stream hace que sobreviva
+  // (correctamente) a la caché: la marca es del momento en que se mintió.
+  static _tagStream(s, plugin, resolvedViaWarp) {
+    const direct = s.direct === true || plugin.id === 'tdtspain'
+    const bypassVpn = s.bypassVpn === true || plugin.id === 'tdtspain'
+    return {
+      ...s,
+      pluginId: plugin.id,
+      pluginName: plugin.name,
+      direct,
+      bypassVpn,
+      warpBound: direct || bypassVpn ? false : (s.warpBound === true || resolvedViaWarp),
+    }
   }
 
   static _cacheValid(cached) {
@@ -527,12 +559,31 @@ export class PluginManager {
     PluginManager.streamCache.clear()
   }
 
+  // Invalida las entradas cacheadas de UN item (memoria y disco). Las URLs
+  // firmadas de los CDN van ligadas a la IP que las resolvió (atresmedia
+  // responde HTTP 492 al reproducirlas desde otra IP) — si la red cambia
+  // (flap WiFi↔celular, nueva IP del ISP) la entrada cacheada es un token
+  // muerto y servirla de nuevo solo repite el fallo. El re-resolve de
+  // emergencia (refresh tras error HTTP) la invalida antes de re-resolver,
+  // o pediría al caché la misma URL podrida que acaba de fallar.
+  static invalidateStreamCache(type, id) {
+    const prefix = `${type}:${id}:`
+    let removed = false
+    for (const k of [...PluginManager.streamCache.keys()]) {
+      if (k.startsWith(prefix)) {
+        PluginManager.streamCache.delete(k)
+        removed = true
+      }
+    }
+    if (removed) PluginManager._persistDiskCache()
+  }
+
   async getStreams(type, id, name, signal, genres, season, episode, originalName, originCountry, originalLanguage, seasonsList, englishName, year) {
     await this.ensureReady()
     // Check cache first - avoids re-fetching when navigating back.
     // S/E siempre explícitos: `season ? …` colisionaba episodios sueltos
     // (season=0/sin season) con la entrada sin sufijo.
-    const cacheKey = `${type}:${id}:S${season ?? ''}E${episode ?? ''}`
+    const cacheKey = `${type}:${id}:S${season ?? ''}E${episode ?? ''}:P${PluginManager._pluginSetKey(this.plugins.filter(p => !p.manifest?.types || p.manifest.types.includes(type)))}`
     PluginManager._loadDiskCache()
     const cached = PluginManager.streamCache.get(cacheKey)
     if (PluginManager._cacheValid(cached)) {
@@ -542,6 +593,11 @@ export class PluginManager {
     const candidates = this.plugins.filter(p =>
       !p.manifest?.types || p.manifest.types.includes(type)
     )
+    // Sello por RUTA REAL: durante un swap/reconnect connected=false pero
+    // el plano sigue armado — las peticiones van al proxy igualmente y la
+    // URL queda ligada al túnel. Con isWarpConnected() aquí esas URLs se
+    // sellaban "directas" y el recovery nativo las sacaba por la IP real.
+    const resolvedViaWarp = isWarpPlaneHeld()
     // Streams en paralelo en todos los plugins a la vez (multihilo).
     const promises = candidates.map(async plugin => {
       const t0 = Date.now()
@@ -553,7 +609,7 @@ export class PluginManager {
         recordPluginPerf('getStreams', plugin.id, duration, streams?.length || 0)
         console.log(`[PM perf] getStreams ${plugin.id}: ${duration}ms (${streams?.length || 0})`)
         if (streams && streams.length > 0) {
-          return streams.map(s => ({ ...s, pluginId: plugin.id, pluginName: plugin.name, direct: s.direct === true || plugin.id === 'tdtspain', bypassVpn: s.bypassVpn === true || plugin.id === 'tdtspain' }))
+          return streams.map(s => PluginManager._tagStream(s, plugin, resolvedViaWarp))
         }
         return []
       } catch (e) {
@@ -599,7 +655,7 @@ export class PluginManager {
 
     await this.ensureReady()
     // Check cache first
-    const cacheKey = `${type}:${id}:S${season ?? ''}E${episode ?? ''}`
+    const cacheKey = `${type}:${id}:S${season ?? ''}E${episode ?? ''}:P${PluginManager._pluginSetKey(this.plugins.filter(p => !p.manifest?.types || p.manifest.types.includes(type)))}`
     PluginManager._loadDiskCache()
     const cached = PluginManager.streamCache.get(cacheKey)
     if (PluginManager._cacheValid(cached)) {
@@ -610,6 +666,7 @@ export class PluginManager {
     const candidates = this.plugins.filter(p =>
       !p.manifest?.types || p.manifest.types.includes(type)
     )
+    const resolvedViaWarp = isWarpPlaneHeld()
     let allStreams = []
     // Ajuste "Búsquedas torrent" (Settings) — también en carga progresiva.
     const torrentsOff = getItemSync('octostream_torrent_search') === 'false'
@@ -621,13 +678,7 @@ export class PluginManager {
       const t0 = Date.now()
       try {
         const pluginOnBatch = onBatch ? (batch) => {
-          const tagged = batch.map(s => ({
-            ...s,
-            pluginId: plugin.id,
-            pluginName: plugin.name,
-            direct: s.direct === true || plugin.id === 'tdtspain',
-            bypassVpn: s.bypassVpn === true || plugin.id === 'tdtspain',
-          })).filter(keep)
+          const tagged = batch.map(s => PluginManager._tagStream(s, plugin, resolvedViaWarp)).filter(keep)
           allStreams = allStreams.filter(s => s.pluginId !== plugin.id)
           allStreams = allStreams.concat(tagged)
           onBatch(allStreams)
@@ -639,7 +690,7 @@ export class PluginManager {
         recordPluginPerf('getStreams*', plugin.id, duration, streams?.length || 0)
         console.log(`[PM perf] getStreams* ${plugin.id}: ${duration}ms (${streams?.length || 0})`)
         if (streams && streams.length > 0) {
-          const tagged = streams.map(s => ({ ...s, pluginId: plugin.id, pluginName: plugin.name, direct: s.direct === true || plugin.id === 'tdtspain', bypassVpn: s.bypassVpn === true || plugin.id === 'tdtspain' })).filter(keep)
+          const tagged = streams.map(s => PluginManager._tagStream(s, plugin, resolvedViaWarp)).filter(keep)
           allStreams = allStreams.filter(s => s.pluginId !== plugin.id)
           allStreams = allStreams.concat(tagged)
           if (onBatch) onBatch(allStreams)

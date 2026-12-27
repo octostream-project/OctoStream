@@ -16,6 +16,7 @@ const hostOf = (u) => { try { return new URL(u).host } catch { return 'unknown' 
 import { getTmdbApiKey } from '../../builtIn/tmdb.js'
 import { resolveEmbedWithMeta, resolveEmbed69All, probeM3u8Quality, DEAD_LINK, isFetchableUrl } from './resolver.js'
 import { fetchHtml } from './http.js'
+import { subscribeWarpStatus } from '../../../utils/warpStatus.js'
 import { detectLangFromText, normalizeLang, extractQualityFromUrl, extractQualityFromText } from './meta.js'
 import { inferStreamType } from '../../../utils/streamType.js'
 import { animeflvone } from './channels/animeflvone.js'
@@ -46,7 +47,6 @@ import { grantorrent } from './channels/grantorrent.js'
 import { subtorrents } from './channels/subtorrents.js'
 // bloghorror eliminado (sonda en vivo dic/2026): el dominio sirve
 // "Index of /" de Apache — sitio muerto, canal borrado.
-import { torrentio } from './channels/torrentio.js'
 import { estrenoscinesaa } from './channels/estrenoscinesaa.js'
 import { cinemitas } from './channels/cinemitas.js'
 import { pelispanda } from './channels/pelispanda.js'
@@ -94,12 +94,17 @@ import { areadocumental } from './channels/areadocumental.js'
 import { elvideoclubargento } from './channels/elvideoclubargento.js'
 import { zoowomaniacos } from './channels/zoowomaniacos.js'
 import { cinehdplus } from './channels/cinehdplus.js'
+import { wolfmax4k } from './channels/wolfmax4k.js'
+import { megaplayStreams } from './channels/megaplay.js'
+import { pelis182 } from './channels/pelis182.js'
+import { cinubo } from './channels/cinubo.js'
+import { idProviderStreams } from './idProviders/index.js'
 import { getItemSync } from '../../../utils/storage.js'
 
 // Registry of all available channels.
 // doramedplay excluido: el sitio pasó a ser 100% VIP (páginas de contenido
 // redirigen a /vip/); catálogo y búsqueda siguen públicos pero no hay streams.
-const CHANNELS = [animegratis, animeflvone, animeyt, monoschinos, pelispediais, verpeliculasultra, pelisplushd, repelishd, animeav1, entrepeliculasyseries, serieskao, flizzmovies, pelisgratishd, gnulatv, seriesyonkissx, doramaexpress, doramasyt, tioanime, jkanime, dontorrent, grantorrent, subtorrents, estrenoscinesaa, cinemitas, pelispanda, magistv24, documaniatv, latanime, repelis28, poseidonhd2, sololatino, doramasmp4, estrenosanime, ennovelas, verpelis, doramasflix, seriesdonghua, mundodonghua, lamovie, tubepelis, dramahood, pelisforte, cinezo, subtituladas, kisskh, kissasian, cuevana, cinecalidad, allpeliculas, allcalidad, areshd, cuevanamx, mirandogratis, srnovelas, cinelibreonline, homecine, cuevanavip, megadede, veranimes, animed23, lacartoons, rarovhs, hacktorrent, pelispediamov, elitetorrent, pasateatorrent, detodopeliculas, fuegocine, verpeliculasonline, areadocumental, elvideoclubargento, zoowomaniacos, cinehdplus]
+const CHANNELS = [animegratis, animeflvone, animeyt, monoschinos, pelispediais, verpeliculasultra, pelisplushd, repelishd, animeav1, entrepeliculasyseries, serieskao, flizzmovies, pelisgratishd, gnulatv, seriesyonkissx, doramaexpress, doramasyt, tioanime, jkanime, dontorrent, grantorrent, subtorrents, estrenoscinesaa, cinemitas, pelispanda, magistv24, documaniatv, latanime, repelis28, poseidonhd2, sololatino, doramasmp4, estrenosanime, ennovelas, verpelis, doramasflix, seriesdonghua, mundodonghua, lamovie, tubepelis, dramahood, pelisforte, cinezo, subtituladas, kisskh, kissasian, cuevana, cinecalidad, allpeliculas, allcalidad, areshd, cuevanamx, mirandogratis, srnovelas, cinelibreonline, homecine, cuevanavip, megadede, veranimes, animed23, lacartoons, rarovhs, hacktorrent, pelispediamov, elitetorrent, pasateatorrent, detodopeliculas, fuegocine, verpeliculasonline, areadocumental, elvideoclubargento, zoowomaniacos, cinehdplus, wolfmax4k, pelis182, cinubo]
 
 // Canales caídos (auditoría feb/2026): fuera del registro activo para que no
 // consuman tiempo de búsqueda ni devuelvan errores al usuario. Se conserva el
@@ -145,23 +150,48 @@ const DEAD_CHANNEL_IDS = new Set(['doramaexpress',
 // Canales torrent: se desactivan con el ajuste "Búsquedas torrent" de
 // Settings (octostream_torrent_search). Apagado = no se consultan los sitios
 // de torrents ni se emiten streams .torrent/magnet.
-const TORRENT_CHANNEL_IDS = new Set(['dontorrent', 'grantorrent', 'subtorrents', 'pelispanda', 'hacktorrent', 'elitetorrent', 'pasateatorrent'])
+const TORRENT_CHANNEL_IDS = new Set(['dontorrent', 'grantorrent', 'subtorrents', 'pelispanda', 'hacktorrent', 'elitetorrent', 'pasateatorrent', 'wolfmax4k'])
 const torrentSearchEnabled = () => getItemSync('octostream_torrent_search') !== 'false'
 // Canales que fallan repetidamente en esta sesión (sitio caído en caliente):
 // se excluyen de activeChannels() sin reiniciar la app. Umbral alto para no
 // matar un canal por un timeout aislado.
-const sessionDeadChannels = new Set()
+const sessionDeadChannels = new Map() // id → ts (renace a los 15 min)
 const channelErrorCounts = new Map()
+const SESSION_DEAD_TTL = 15 * 60 * 1000
 const noteChannelError = (id, err) => {
   // AbortError = timeout por canal o cancelación del caller — no es un
   // fallo del canal: 5 zaps rápidos mataban un canal sano para la sesión.
   if (err?.name === 'AbortError') return
   const n = (channelErrorCounts.get(id) || 0) + 1
   channelErrorCounts.set(id, n)
-  if (n >= 5) sessionDeadChannels.add(id)
+  if (n >= 5) sessionDeadChannels.set(id, Date.now())
 }
+// Un corte de red/WARP mata en masa a canales sanos (todos los timeouts
+// cuentan). Al recuperar el túnel se les da otra oportunidad — mismos
+// motivos que clearDownDomains() en http.js.
+let _prevWarpConnected = false
+subscribeWarpStatus((connected) => {
+  if (connected && !_prevWarpConnected && sessionDeadChannels.size > 0) {
+    sessionDeadChannels.clear()
+    channelErrorCounts.clear()
+  }
+  _prevWarpConnected = !!connected
+})
 const activeChannels = () => {
-  const alive = CHANNELS.filter(ch => !DEAD_CHANNEL_IDS.has(ch.id) && !sessionDeadChannels.has(ch.id))
+  const alive = CHANNELS.filter(ch => {
+    if (DEAD_CHANNEL_IDS.has(ch.id)) return false
+    const deadAt = sessionDeadChannels.get(ch.id)
+    if (deadAt == null) return true
+    // TTL: sin él, 5 errores transitorios (corte de red doméstico, ISP
+    // flapping) mataban un canal sano para TODA la sesión — el reset solo
+    // existía al reconectar WARP y en web/desktop no hay WARP.
+    if (Date.now() - deadAt >= SESSION_DEAD_TTL) {
+      sessionDeadChannels.delete(ch.id)
+      channelErrorCounts.delete(ch.id)
+      return true
+    }
+    return false
+  })
   return torrentSearchEnabled()
     ? alive
     : alive.filter(ch => !TORRENT_CHANNEL_IDS.has(ch.id))
@@ -682,13 +712,21 @@ const BLOCKED_SERVERS = [
 
 // File hosts premium (1fichier, rapidgator…): son páginas de descarga
 // con captcha/cuenta de pago, nunca un stream reproducible — se ocultan.
+// ÚNICA fuente: isPremiumHost de resolveOne consumía una regex aparte que
+// ya había divergido (uptobox/mediafire/etc. solo estaban allí).
 const UNPLAYABLE_HOSTS = [
   '1fichier', 'rapidgator', 'turbobit', 'hitfile',
   'katfile', 'filefactory', 'file.al', 'filedot', 'filespace', 'filerio',
   'filezip', 'prefiles', 'alfafile', 'simfileshare', 'world-files',
   'plustream', 'embedsito', 'uploadfox', 'xupalace', 'up2box', 'ddownload',
-  'mega.nz', 'nitroflare', 'wupfile', 'drop.download', 'bigfile',
+  'mega.nz', 'mega.co.nz', 'nitroflare', 'wupfile', 'drop.download', 'bigfile',
+  'uptobox', 'clicknupload', 'hexupload', 'ddl.to', 'filestore', 'filextras',
+  'mediafire', 'uploady', 'wipfiles', 'mexa.sh', 'isra.cloud', 'terabytez',
+  '4shared', 'brupload', 'dailyuploads', 'gigapeta',
 ]
+const PREMIUM_HOST_RE = new RegExp(
+  UNPLAYABLE_HOSTS.map(h => h.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'i')
+const isPremiumUrl = (u) => PREMIUM_HOST_RE.test(String(u || ''))
 
 // Cache of search results by title+type+season+episode (5 min TTL)
 const searchCache = new Map()
@@ -891,11 +929,11 @@ async function resolveStreams(streams, onBatch, context = {}) {
 
   // Resolve all embeds in parallel with a concurrency limit
   const CONCURRENCY = 5
-  const resolveOne = async (s) => {
+  const resolveOne = async (s, sig) => {
     // Check if this is an embed69 URL (cuevana embed wrapper)
     if (s.url && /embed69\.org|cuevanapro\.org|\/vidurl\//.test(s.url)) {
       try {
-        const servers = await resolveEmbed69All(s.url, context.signal)
+        const servers = await resolveEmbed69All(s.url, sig)
         if (servers && servers.length) {
           // Los servidores expandidos por embed69 llegan DESPUÉS del filtro
           // inicial — hay que aplicar BLOCKED_SERVERS aquí también o un host
@@ -910,12 +948,12 @@ async function resolveStreams(streams, onBatch, context = {}) {
                 // sin este gate un ".mp4" apuntando a 169.254.169.254 iba
                 // directo al player sin pasar por isFetchableUrl.
                 if (!isFetchableUrl(srv.url)) return null
-                return { ...srv, directUrl: srv.url, streamType: /\.m3u8/i.test(srv.url) || /m3u8/i.test(srv.url) ? 'hls' : 'mp4' }
+                return { ...srv, directUrl: srv.url, streamType: /m3u8/i.test(srv.url) ? 'hls' : 'mp4' }
               }
               // Try JS resolver
               let srvMeta = {}
               try {
-                const res = await resolveEmbedWithMeta(srv.url, context.signal)
+                const res = await resolveEmbedWithMeta(srv.url, sig)
                 const directUrl = res.url
                 srvMeta = res.meta || {}
                 if (directUrl === DEAD_LINK) return null
@@ -989,12 +1027,12 @@ async function resolveStreams(streams, onBatch, context = {}) {
 
       // Premium/captcha hosts (rapidgator, nitroflare, mega…) need a paid
       // account or captcha — no playable URL exists, they get skipped below
-      const isPremiumHost = /1fichier|rapidgator|turbobit|nitroflare|katfile|filefactory|uptobox|clicknupload|hexupload|hitfile|ddownload|ddl\.to|filespace|filestore|filextras|mediafire|prefiles|uploady|wipfiles|mexa\.sh|isra\.cloud|terabytez|4shared|brupload|dailyuploads|gigapeta|file\.al|filedot|filerio|filezip|alfafile|simfileshare|world-files|mega\.nz|mega\.co\.nz/i.test(s.url)
+      const isPremiumHost = isPremiumUrl(s.url)
 
       let embedMeta = {}
       if (!isPremiumHost) {
         try {
-          const res = await resolveEmbedWithMeta(s.url, context.signal)
+          const res = await resolveEmbedWithMeta(s.url, sig)
           directUrl = res.url
           embedMeta = res.meta || {}
           if (directUrl === DEAD_LINK) {
@@ -1043,7 +1081,7 @@ async function resolveStreams(streams, onBatch, context = {}) {
         // URL directa no la delata, leyendo la playlist m3u8.
         let quality = pickQuality(urlQuality, embedMeta.quality, s.quality)
         if ((!quality || quality === 'HD') && /\.m3u8/i.test(directUrl)) {
-          const probed = await probeM3u8Quality(directUrl, s.url, context.signal)
+          const probed = await probeM3u8Quality(directUrl, s.url, sig)
           if (probed) quality = pickQuality(probed, quality)
         }
         const lang = s.lang || embedMeta.lang || ''
@@ -1091,10 +1129,18 @@ async function resolveStreams(streams, onBatch, context = {}) {
     // El .catch en resolveOne evita que un fallo de un embed mate el batch
     // entero; el .finally va sobre lo retornado (un raced.finally() suelto
     // dejaba una promesa rechazada sin handler → unhandled rejection).
+    // AbortController por embed: el race descarta el resultado tardío pero
+    // el trabajo seguía corriendo en background (PoW embed69 ~30s de CPU,
+    // cadenas resolveEmbed de hasta ~120s × 30 embeds/canal). Al expirar
+    // el timer se aborta de verdad, no solo se ignora la promesa.
+    const ctrl = new AbortController()
+    const link = () => ctrl.abort()
+    if (context.signal?.aborted) ctrl.abort()
+    else context.signal?.addEventListener('abort', link, { once: true })
     return Promise.race([
-      resolveOne(s).catch(() => embedFallback('error')),
-      new Promise(res => t = setTimeout(() => res(embedFallback('timeout')), RESOLVE_ONE_TIMEOUT_MS)),
-    ]).finally(() => clearTimeout(t))
+      resolveOne(s, ctrl.signal).catch(() => embedFallback('error')),
+      new Promise(res => t = setTimeout(() => { ctrl.abort(); res(embedFallback('timeout')) }, RESOLVE_ONE_TIMEOUT_MS)),
+    ]).finally(() => { clearTimeout(t); context.signal?.removeEventListener('abort', link) })
   }
 
   // Process embeds in parallel batches, emitting as they arrive
@@ -1177,8 +1223,11 @@ export const plurtaskoFactory = (config) => {
         if (isEpisodicType(type) && (season == null || episode == null)) return []
       // Los ids de Stremio traen season/episode como string ('1x5'): coerción
       // única aquí para que `===`, `absEp +=` y `season > 1` no comparen strings.
-      if (season != null) season = Number(season)
-      if (episode != null) episode = Number(episode)
+      if (season != null) { season = Number(season); if (!Number.isFinite(season)) season = null }
+      if (episode != null) { episode = Number(episode); if (!Number.isFinite(episode)) episode = null }
+      // Un NaN pasaba el gate de arriba (`NaN != null`) y el matching caía
+      // al fallback episodes[0] → reproducía el capítulo equivocado.
+      if (isEpisodicType(type) && (season == null || episode == null)) return []
 
         // Caso 1: ID propio de un canal (ej: "hdfull:https://...")
         const channel = channelForId(id)
@@ -1729,6 +1778,9 @@ export const plurtaskoFactory = (config) => {
         // PluginManager y arrastrar a TODOS los demás canales — antes un solo
         // canal lento dejaba la búsqueda entera sin enlaces.
         const CHANNEL_STREAMS_TIMEOUT_MS = 10000
+        // Providers por id (megaplay/idProviders): cap propio — sus cadenas
+        // de API son secuenciales y no encajan en el presupuesto de canal.
+        const PROVIDER_TIMEOUT_MS = 20000
         const channelPromises = candidates.map(ch => {
           let finished = false
           // AbortController por canal: el timeout no solo deja de esperar —
@@ -1759,54 +1811,72 @@ export const plurtaskoFactory = (config) => {
           return raced
         })
 
-        // Torrentio ES: providers españoles (MejorTorrent, Wolfmax4k,
-        // Cinecalidad) por IMDb ID — la API no busca por nombre, así que
-        // solo corre cuando el item viene de TMDB y hay fetchImdbId. Misma
-        // maquinaria de merge que un canal normal (resolve, dedupe, onBatch).
-        const torrentioPromise = (async () => {
-          // IMDb directo (id 'tt0111161' sin TMDB): antes el gate !tmdbId
-          // dejaba a torrentio fuera de los ids IMDb puros.
-          const directImdb = /^tt\d{6,9}$/i.test(String(id || '')) ? String(id) : null
-          if ((!tmdbId && !directImdb) || !torrentSearchEnabled()) return
+        // MegaPlay (réplica del "MegaPlay Dub" de VyseTV): no busca por
+        // nombre — resuelve por AniList/MAL id del item y emite embeds
+        // sub/dub en paralelo a los canales, como hacía Torrentio por IMDb.
+        const megaplayPromise = (async () => {
           try {
-            if (imdbId === null) imdbId = directImdb || await imdbIdPromise
-            if (!imdbId) return
-            // Mismo presupuesto que un canal: sin timeout propio un torrentio
-            // colgado bloqueaba el Promise.all final.
-            const tioCtrl = new AbortController()
-            const onAbort = () => tioCtrl.abort()
-            if (signal?.aborted) tioCtrl.abort()
-            else signal?.addEventListener('abort', onAbort, { once: true })
-            let tioT
-            const rawStreams = await Promise.race([
-              torrentio.getStreamsByImdb({ imdbId, type, season, episode, signal: tioCtrl.signal }),
-              new Promise((_, rej) => { tioT = setTimeout(() => { tioCtrl.abort(); rej(new Error('torrentio timeout')) }, CHANNEL_STREAMS_TIMEOUT_MS); tioT.unref?.() }),
-            ]).finally(() => {
-              clearTimeout(tioT)
-              signal?.removeEventListener('abort', onAbort)
-            })
-            if (!rawStreams.length) return
-            const tagTio = (s) => ({ ...s, _channelId: 'torrentio' })
-            const tioOnBatch = onBatch ? (batch) => {
+            const raw = await withCancelTimeout(
+              (s) => megaplayStreams({ id, episode, signal: s }),
+              PROVIDER_TIMEOUT_MS, signal, 'megaplay timeout')
+            if (!raw.length || signal?.aborted) return
+            const mpBatch = (batch) => {
               if (signal?.aborted) return
-              allStreams = allStreams.filter(s => s._channelId !== 'torrentio')
-              allStreams = allStreams.concat(batch.map(tagTio))
+              allStreams = allStreams.filter(s => s._channelId !== 'megaplay')
+              allStreams = allStreams.concat(batch.map(s => ({ ...s, _channelId: 'megaplay' })))
               allStreams = dedupeTorrentStreams(allStreams)
-              onBatch(allStreams)
-            } : null
-            const resolved = await resolveStreams(rawStreams, tioOnBatch, { season, episode, defaultLang: 'Esp', signal: tioCtrl.signal })
-            if (resolved && resolved.length > 0 && !signal?.aborted) {
-              allStreams = allStreams.filter(s => s._channelId !== 'torrentio')
-              allStreams = allStreams.concat(resolved.map(tagTio))
+              if (onBatch) onBatch(allStreams)
+            }
+            const resolved = await resolveStreams(raw, onBatch ? mpBatch : null, { season, episode, defaultLang: 'Sub', signal })
+            if (resolved.length && !signal?.aborted) {
+              allStreams = allStreams.filter(s => s._channelId !== 'megaplay')
+              allStreams = allStreams.concat(resolved.map(s => ({ ...s, _channelId: 'megaplay' })))
               allStreams = dedupeTorrentStreams(allStreams)
-              if (onBatch && !signal?.aborted) onBatch(allStreams)
+              if (onBatch) onBatch(allStreams)
             }
           } catch (e) {
-            logWarn('[Plurtasko] Torrentio failed:', String(e?.message || e))
+            logWarn(`[Plurtasko] MegaPlay failed:`, String(e?.message || e))
           }
         })()
 
-        await Promise.all([...channelPromises, torrentioPromise])
+        // idProviders (plugins hispanos Nuvio/VyseTV portados): resuelven por
+        // TMDB/IMDb id sin buscar por nombre — moviebox (mp4 latino), vidrift
+        // (masters HLS con dubs), embed69/xupalace (embeds por idioma).
+        // mediaType TMDB: movie vs tv (anime TMDB también aplica).
+        const idProvidersPromise = (async () => {
+          if (!tmdbId) return
+          const mediaType = isMovie ? 'movie' : 'tv'
+          let groups
+          try {
+            groups = await idProviderStreams({ tmdbId, mediaType, season, episode, imdbIdPromise, signal, name, originalName, englishName, year })
+          } catch (e) {
+            logWarn(`[Plurtasko] idProviders failed:`, String(e?.message || e))
+            return
+          }
+          for (const { id: providerId, streams: raw } of groups) {
+            if (!raw?.length || signal?.aborted) continue
+            const provBatch = (batch) => {
+              if (signal?.aborted) return
+              allStreams = allStreams.filter(s => s._channelId !== providerId)
+              allStreams = allStreams.concat(batch.map(s => ({ ...s, _channelId: providerId })))
+              allStreams = dedupeTorrentStreams(allStreams)
+              if (onBatch) onBatch(allStreams)
+            }
+            try {
+              const resolved = await resolveStreams(raw, onBatch ? provBatch : null, { season, episode, defaultLang: 'Lat', signal })
+              if (resolved.length && !signal?.aborted) {
+                allStreams = allStreams.filter(s => s._channelId !== providerId)
+                allStreams = allStreams.concat(resolved.map(s => ({ ...s, _channelId: providerId })))
+                allStreams = dedupeTorrentStreams(allStreams)
+                if (onBatch) onBatch(allStreams)
+              }
+            } catch (e) {
+              logWarn(`[Plurtasko] idProvider ${providerId} resolve failed:`, String(e?.message || e))
+            }
+          }
+        })()
+
+        await Promise.all([...channelPromises, megaplayPromise, idProvidersPromise])
 
         // Limpiar el marcador interno _channelId antes de devolver
         allStreams = dedupeTorrentStreams(allStreams)

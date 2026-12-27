@@ -8,6 +8,7 @@ import android.content.Intent;
 import android.os.Build;
 import android.util.Log;
 
+
 /**
  * Guardián de aether: foreground service vacío cuya única función es
  * mantener el proceso de la app en estado "foreground" mientras WARP está
@@ -27,13 +28,21 @@ public class AetherGuardService extends Service {
     private static volatile boolean running = false;
     public static boolean isRunning() { return running; }
 
+    // Generación de arranques: el hilo de onTaskRemoved tarda ~6s en matar
+    // aether — si en esa ventana llega un startService nuevo (pause→resume
+    // rápido), el hilo viejo pisaba running=false y stopSelf() sobre el
+    // servicio recién levantado → guardián zombi marcado "WARP activo".
+    private static final java.util.concurrent.atomic.AtomicLong startGen =
+            new java.util.concurrent.atomic.AtomicLong();
+
     // Parada pendiente: el caller la marca cuando el servicio aún no
     // completó startForeground. stopService() sobre un FGS "en espera"
     // mata el proceso (ForegroundServiceDidNotStartInTimeException) —
     // el servicio se auto-para aquí, ya foregrounded, de forma segura.
-    private static volatile boolean stopRequested = false;
-    public static void requestStop() { stopRequested = true; }
-    public static void clearStopRequest() { stopRequested = false; }
+    private static final java.util.concurrent.atomic.AtomicBoolean stopRequested =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    public static void requestStop() { stopRequested.set(true); }
+    public static void clearStopRequest() { stopRequested.set(false); }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
@@ -59,16 +68,19 @@ public class AetherGuardService extends Service {
             // API 34+) o IllegalState: un crash aquí tumbaba la APP entera
             // justo al ir a background con WARP arriba. Mejor servicio vivo
             // sin foreground (aún sube la prioridad del proceso) que crash.
-            Log.e(TAG, "startForeground failed: " + e.getMessage());
+            OctoLog.e("GUARD", "no se pudo subir el guardián a foreground | error=" + e.getMessage());
             stopSelf();
             return START_NOT_STICKY;
         }
         running = true;
-        if (stopRequested) {
+        startGen.incrementAndGet();
+        OctoLog.i("GUARD", "guardián activo — proceso protegido del phantom killer mientras WARP esté arriba");
+        // getAndSet: una lectura partida (flag true entre el check y el
+        // clear) podía quedar huérfano o consumirse a medias.
+        if (stopRequested.getAndSet(false)) {
             // startForegroundService→stopService en <5s (carrera pause/
             // resume del activity): la parada ya está servida por el
             // flag — auto-parar ahora que startForeground se cumplió.
-            stopRequested = false;
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -86,11 +98,30 @@ public class AetherGuardService extends Service {
         // (y el túnel) aunque el usuario cerrase la app.
         // killAetherProcess hace waitFor(3s) ×2 — ~6s en el hilo principal
         // justo al hacer swipe de recents: ANR. Va a un hilo propio.
-        new Thread(() -> {
-            try { CloudProxyPlugin.killAetherProcess(); } catch (Throwable ignored) {}
-        }, "aether-task-removed").start();
-        running = false;
-        stopSelf();
+        // stopSelf DENTRO del hilo: parar el FGS antes de acabar el kill
+        // dejaba el proceso cached y el reaper podía liquidarlo a mitad
+        // del destroy+waitFor+killall → aether huérfano con los puertos
+        // 1819/1820 retenidos. Mantener el FGS vivo cubre la limpieza.
+        final long myGen = startGen.get();
+        try {
+            new Thread(() -> {
+                try { CloudProxyPlugin.killAetherProcess(); } catch (Throwable ignored) {}
+                // Solo parar si nadie re-arrancó el servicio durante el kill
+                // (~6s) — un startService posterior es un guardián nuevo.
+                if (myGen == startGen.get()) {
+                    running = false;
+                    stopSelf();
+                }
+            }, "aether-task-removed").start();
+        } catch (Throwable spawnErr) {
+            // start() lanzando (OOM) dejaba el FGS vivo con el túnel corriendo
+            // tras el swipe de recents — el guardián se reportaba running sin
+            // hacer nada. Pararse es lo seguro: sin FGS el sistema reclama
+            // el proceso (y con él al hijo libaether).
+            Log.e(TAG, "task-removed thread spawn failed: " + spawnErr.getMessage());
+            running = false;
+            stopSelf();
+        }
         super.onTaskRemoved(rootIntent);
     }
 

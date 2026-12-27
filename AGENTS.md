@@ -25,7 +25,7 @@ OctoStream: media center multiplataforma (web, Electron, Android) con sistema de
   saltarse CORS en Android.
 - SDK objetivo: `compileSdk/targetSdk 36`, `minSdk 24` (actualizado desde
   34/23 — Capacitor 8 lo exige). AGP 8.2.1.
-- Media3 ExoPlayer 1.3.1 se declara en `capacitor-plugins/exoplayer/android/build.gradle`,
+- Media3 ExoPlayer 1.10.1 se declara en `capacitor-plugins/exoplayer/android/build.gradle`,
   incluido `media3-decoder-ffmpeg` (AC3/E-AC-3/DTS/TrueHD — imprescindible para
   .mkv con audio AC3/DTS; sin él esos archivos suenan en silencio).
 - ABIs del APK (`abiFilters` en `android/app/build.gradle`): `arm64-v8a`,
@@ -54,6 +54,24 @@ OctoStream: media center multiplataforma (web, Electron, Android) con sistema de
 
 ## Mejoras aplicadas recientemente
 
+- Descargas YouTube (vídeo/audio, dic/2026):
+  - **YouTube ya no sirve progresivos muxed** a NewPipe (0 en 3 vídeos
+    probados): `getVideoStreams()` vacío, solo `getVideoOnlyStreams()`.
+    Vídeo = video-only mp4 + audio m4a bajados por separado y **muxeados
+    con `MediaMuxer`** (`downloadHttp` con `audioUrl`, output mp4;
+    MediaMuxer solo acepta avc1/hevc+aac → el picker JS filtra mp4+m4a).
+    `audioStreams[]` nuevo en el resolve (plugin + Electron yt-dlp).
+  - `direct:true` en `downloadHttp`/`fetchHttp` → **OkHttp con
+    `proxySelector(NO_PROXY)`**. OJO: `URL.openConnection(Proxy.NO_PROXY)`
+    NO bypassa `ProxyController.setProxyOverride` de WARP — las firmas de
+    googlevideo van ligadas a la IP física y por el túnel daban
+    403/"unexpected end of stream". El resolve NewPipe ya era directo.
+  - `downloadRoots()`: `downloadsDir()` alterna en caliente custom↔interno
+    según permiso/montaje — `listDownloads`/`deleteDownload` cubren TODAS
+    las raíces (activo, interno, legacy, custom) o archivos "huérfanos"
+    quedaban invisibles e imborrables.
+  - Persist de la cola: `kind:'youtube'` guarda la watch URL (nunca la
+    googlevideo firmada — caduca ~6h) y re-resuelve en cada start/retry.
 - Auditoría completa del código (12 dominios, dic/2026) — lo más notable:
   - `netguard.js`/`isFetchableUrl` es el gate SSRF canónico: úsalo en
     cualquier fetch cuya URL pueda venir de contenido remoto (auxGet de
@@ -90,6 +108,256 @@ OctoStream: media center multiplataforma (web, Electron, Android) con sistema de
     se auto-arrancaban al reabrir).
   - Scroll de LiveTV se guarda en scroll-throttle (pagehide no dispara
     en navegación SPA).
+- Auditoría de aether/cloud-proxy (dic/2026, 2 tandas) — lo más notable:
+  - Escalada masque→h2→mim→gool por SESIÓN (streak sin reset por spawn);
+    antes la sonda reiniciaba aether cada ~30-40s y el streak nunca
+    llegaba al umbral — WARP quedaba pinado en masque muerto.
+    Ajuste estabilidad: el switch se VERIFICA antes de actuar — aether
+    loguea "tunnel ended" también en re-handshakes que él mismo cura
+    (churn MASQUE); si isTunnelAlive() pasa al llegar al umbral, la racha
+    era ruido y se resetea sin tocar el túnel (matar ese túnel fijaba un
+    protocolo peor 24h → "se reconecta solo").
+  - `AETHER_WIW_INNER_PEER` solo para gool (el inner es endpoint WG del
+    *gool*.toml; en mim era inválido y quemaba los 55s de presupuesto).
+    Rotación de peers MASQUE excluye masque-h2 (h2 no usa AETHER_PEER —
+    re-spawn con env idéntico). Wipe de aether.toml DESPUÉS de stopAether
+    (aether lo re-escribe al morir) y una vez por PROCESO de app — hacerlo
+    en cada connect cuyo primer intento fallara (caso rutinario con masque
+    bloqueado) perdía el endpoint aprendido en cada reconnect. `wiw_inner`
+    con TTL 14d + validación `host:port` + toml más reciente primero.
+    `AETHER_IP=both` si la red
+    no tiene IPv4 global (NAT64/IPv6-only).
+  - AetherGuardService se arranca SIEMPRE en connect() (Android 12+
+    prohíbe FGS desde background — el start fallaba en silencio) y su
+    stopSelf() va DENTRO del hilo de kill en onTaskRemoved.
+  - Sondas e2e con caché TTL + single-flight + jamás I/O en main thread;
+    misses por histéresis de 3 (no markDisconnected directo desde
+    shouldUseWarpProxy).
+  - ExoPlayerPlugin: isWarpConnRefused detecta también SocketTimeout/
+    SocketException al proxy (aether zombie); recovery por proxy caído
+    aplica a VOD además de live; bypass directo solo si boundToWarp es
+    FALSE explícito (fail-closed real); licencias DRM por el proxy salvo
+    hosts geo; PiP usa la misma factory/política.
+  - Electron `agentFor` fail-closed vía `aetherState.routingHeld` (antes
+    el plano Node salía con IP real durante caída/reconexión).
+  - TorrentEngine exige isLocalProxyUp antes de tocar el swarm (error
+    explícito, no "timeout del magnet").
+  - Zap nativo (LiveTV): streams embed se prefieren directos o se
+    resuelven headless — un embed crudo moría en 3002.
+- Auditoría cloud-proxy 3ª tanda + plurtasko (dic/2026) — lo más notable:
+  - `STATUS_PROBE_LOCK` ya no retiene la sonda e2e (~26s → ANR en UI):
+    flags atómicos; `getStatusSync` aún serializa sondas bajo el lock.
+  - `getHttpProxy()` devuelve la addr mientras el plano proxy esté armado
+    (`proxyPlaneArmed` tras las 6 props; `isFailClosed()` exportado) —
+    cierra el split-brain donde ExoPlayer salía directo con la WebView
+    fail-closed. PiP propaga `boundToWarp` (`pipWarpBound`/`pipUsedWarp`,
+    swap en ambos sentidos); Cast/DLNA gateados cuando el stream es
+    tunnel-bound.
+  - Electron: `aetherConnect` ya no libera routing previo en catch
+    (fail-open tras reconexión); `agentFor` fail-closed en `connecting`;
+    `downloadHttp` agente por hop con flag `direct`; `openExternalPlayer`
+    enruta la URL por el proxy local si el plano está armado; DLNA
+    re-valida `sameHost` por redirect; `electron:build:arch` corre los
+    fetch scripts (incl. `bundle-torrent`).
+  - `warpStatus.isWarpRouteBound()` = ruta realmente bound al túnel (no
+    solo connected) — sello `warpBound`/`resolvedViaWarp` en manager.js
+    y exoPlayer.js. `ensureWarpConnected` también en Electron.
+  - plurtasko: rotadores nuevos en repelishd (cinehdplus .org/.work),
+    cuevana (wv3.cuevana3.eu), elitetorrent (.io), wolfmax4k
+    (wolftorrent.com), doramasmp4 (.io); dontorrent +.bargains/.moi.
+    `toLiveHost()` reescribe ids persistidos al host vivo. animed23
+    `episode` coercionado a Number; doramaexpress descifra embed69 vía
+    idProviders/datalink.js; doramasmpyt sonda eps hasta 60; vidrift
+    ordena por `s.lang`; sessionDeadChannels resetea al reconectar WARP;
+    idProviders/megaplay con timeout 20s (withCancelTimeout);
+    UNPLAYABLE_HOSTS es la única lista premium (PREMIUM_HOST_RE);
+    resolveEmbed69All solo emite http(s); findResolver prefijo ≥3 ('voe').
+- Auditoría ExoPlayerPlugin (dic/2026, 4ª tanda) — lo más notable:
+  - `isRemotePlaybackBlocked()` = boundToWarp==TRUE o (null &&
+    isFailClosed): gatea Cast, DLNA (showDlnaScan y openDlna),
+    sendPlayToOcto y openCastReceiverInBrowser — el dispositivo remoto
+    descarga la URL con su stack → fuga + 403 en streams tunnel-bound.
+  - `resumePlayWhenReady`/`resumePipPlayWhenReady`: handleOnResume solo
+    reanuda lo que sonaba por voluntad del usuario (una pausa deliberada
+    era pisada al volver de background/diálogos de permisos).
+  - Clamp `direct`/`bypassVpn`→false en play/playPip/switchChannel si
+    isFailClosed(); `boundToWarp` se re-sella tras el closePlayer()
+    interno de openPlayer (el reset de closePlayer borraba el sello).
+  - `stopEmbedRelay` resetea relayPort + cierra relaySinks/relayWebView;
+    headlessWebView con onTouch consume todo (bloquea toques en el 1px).
+  - `catch (Throwable)` en el runnable de openPlayer (un OOM del inflate
+    mataba el proceso en main); retry de inflate tras gc+sleep.
+    startAiAudioTap suelta tap + aiFrameThread/handler en el catch.
+    closePlayer llama stopMiracastScan; dlnaSoap con disconnect().
+  - Live: STATE_ENDED no deja overlay eterno; errores 30xx reintentan
+    con el backoff IO; duración por ventana live; pendingSeekMs tardío
+    aplicado en STATE_READY; Cast lleva streamType/resume/contentType.
+  - Seguridad: createStreamHttpClient y la DRM factory lanzan si el
+    stream está bound y getHttpProxyAddr() da null (antes NO_PROXY →
+    IP real); httpGetText/httpPostText y redirects rechazan
+    isLanUrl/isLoopbackUrl/isBaitUrl; subs de provider con mime raro se
+    sniffan por extensión (el default TTML mataba el playback);
+    `scrubMsgUrls()` reemplaza URLs por su host en mensajes de error
+    enviados a JS (los dataSpec.uri llevan tokens firmados);
+    probePlaylist re-chequea `done[]` en main antes del accept.
+  - ExoPlayerPlugin (5ª tanda, menores): `openDlna` gateado con
+    `isRemotePlaybackBlocked()` (reason `warp_bound`); `sleepTimerRunnable`
+    removeCallbacks en `handleOnDestroy`; `adHosts()`/`loadChannelLogo`
+    con try-with-resources; `seekTo` en live va a `seekToDefaultPosition()`
+    (live edge, no borde de ventana); búsqueda/descarga OpenSubtitles
+    bloqueadas si `isFailClosed() && getHttpProxy()==null` (OkHttp lee las
+    props del sistema — con el plano caído salía directo).
+  - CloudProxy: `AetherGuardService.startGen` — el hilo de onTaskRemoved
+    (~6s de kill) solo para si nadie re-arrancó el FGS en la ventana
+    (pause→resume rápido dejaba guardián zombi); `refreshExitInfo` usa
+    `https://1.1.1.1/cdn-cgi/trace` (hostname → DNS del ISP fuera de WARP).
+- Auditoría cloud-proxy + fugas (dic/2026, 6ª tanda, 4 agentes) — aplicado:
+  - **Fuga**: `hostHasLabel` solo casa la etiqueta como SLD
+    ("a.b.datadome.co" sí; "recaptcha.evil.com"/"x.datadome.evil.com" no —
+    esos squats se clasificaban challenge host y proxyEmbedGet salía
+    NO_PROXY bajo strict). `isChallengeHost` ahora lista dominios
+    explícitos (recaptcha.net/.com, hcaptcha.com, datadome.co,
+    captcha-delivery.com, arkoselabs.com, challenges.cloudflare.com).
+  - **Fuga**: `isLoopbackUrl`/`isLanUrl` exigen literal IPv4 antes de los
+    prefijos ("127.0.0.1.evil.com"/"192.168.evil.com" eran loopback/LAN →
+    NO_PROXY). Redirects de `proxyEmbedGet`/`serveInjectedDocument` con
+    loop manual ≤5 hops re-validando cada Location (un Location a LAN
+    era SSRF sin filtro). `isPublicDestination` suma ::/96 (IPv4-
+    compatible) y Teredo 2001::/32 (IPv4 invertida en bytes 12-15).
+  - `protocolSwitching` se libera por `protocolSwitchGen` (gen del
+    armado), no por la gen viva: un bump a mitad de switch lo clavaba
+    true PARA SIEMPRE y la escalada masque→h2→mim→gool moría. Reset
+    extra en connect-sweep/disconnect/killAetherProcess.
+  - Re-checks de gen tras esperas largas antes de tocar el plano proxy:
+    connect-catch post-stopAether, else de setAppProxy, setStrictMode
+    needsClear/needsHold, killall -9 de killAetherProcess (mataba el
+    libaether de una sesión NUEVA) y su markDisconnected(gen).
+    runProbeAndCache solo cachea si la gen no cambió durante la sonda.
+  - `markDisconnected`: emitStatusChanged FUERA de PROCESS_LOCK (el
+    notifyListeners cruza el bridge) y strictKill leído bajo lock.
+    `instance` estático liberado en handleOnDestroy. learnInnerPeer (I/O
+    disco) fuera del hilo main del callback de setAppProxy. Watchdog de
+    setProxyOverride emite clearProxyOverride (override tardío del
+    provider podía aterrizar tras declararse fallido).
+  - Menores: `sessionReconnects` ya no doble-cuenta en el switch;
+    `wiwInner` re-expira en memoria (wiwInnerCachedAt); psi-servers.txt
+    solo re-copia si el fichero es nuestro (marcador .bundled con la
+    longitud) — la descarga remota de psiphon ya no se pisa; "PATCH"
+    fuera de bodyMethod (setRequestMethod lo rechaza); stopRequested del
+    FGS es AtomicBoolean.
+  - Verificado en `.tmpcache/aether-src`: AETHER_EXIT_LOC compara en
+    minúscula (exitLoc 'de'/'nl' OK) y el `//` de RemoteServerListURLs es
+    verbatim de aether — sin cambios.
+- Re-auditoría plurtasko + cloud-proxy (dic/2026, 7ª tanda, 4 agentes) —
+  aplicado:
+  - **elitetorrent muerto en producción**: `decodeAcortame` usaba
+    `Buffer.from` (no existe en WebView/renderer — ReferenceError → catch
+    → siempre null) y el rot13 era incondicional (magnets `zntarg:` y
+    payloads en claro nunca decodificaban). Ahora `atob` + base64url como
+    grantorrent, con salida en claro `^(magnet:|https?:)` o capa rot13.
+  - **cinubo**: cuenta guardada (Ajustes → Cuentas → Cinubo,
+    `octostream_cinubo_email`/`_pass`) → login programático `POST /`
+    {_token,email,password,remember} antes del WebView — en dispositivo
+    nuevo solo queda el código de 6 dígitos. Detector de 'device': la
+    respuesta YA NO es #login-form (el x-data deviceLogin está siempre —
+    no vale). Backoff por credenciales (`credsFailedKey` = email|pass) —
+    un rechazo no re-POSTea en cada llamada. Fixes del audit: `tUrl`
+    relativa → absoluteUrl (era fetchHtml("/t/…") → 0 streams siempre),
+    `data-link-playback` acepta comillas simples (el markup real las usa).
+  - **http.js direct-first**: `tryDirectFetch`/`postDirectFirst` solo
+    aceptan `classifyResponse==='ok'` — un challenge CF/429/404/captcha se
+    devolvía como "contenido" y cortocircuitaba TODA la cadena (WebView
+    scrape podía resolver el challenge; captcha visible podía resolver el
+    captcha). `postHtml` devuelve '' en blocked/cloudflare/ratelimit (la
+    página de intercepción LaLiga llegaba al canal como HTML).
+  - **index.js**: `resolveOne(s, sig)` con AbortController por embed — el
+    race de 6s descartaba el resultado pero el PoW embed69/cadena de
+    resolución seguía quemando CPU en background (×30 embeds). Timeout →
+    abort real. `sessionDeadChannels` con TTL 15min (antes: un corte de
+    red doméstico mataba el canal para TODA la sesión; el reset solo
+    existía al reconectar WARP). `season`/`episode` NaN → return []
+    (antes caía a episodes[0] = capítulo equivocado).
+  - **http.js menores**: `retryViaWarp` prueba la salida actual antes de
+    rotar (rotar quema IP sana); `pageCacheBytes` ya no drift (expiradas
+    se eliminan al leer, re-set resta el length previo); `googleSiteSearch`
+    con shortSignal 8s (r.jina.ai podía tardar 40s+).
+  - **resolver.js**: bucle decryptAES embed69 cap 40 + abort check (página
+    hostil con miles de embeds pinaba la CPU).
+  - **CloudProxyPlugin**: `isPublicDestination` 64:ff9b:1::/48 — RFC 6052
+    parte la v4 en bytes 6-7+9-10 con 'u' en byte 8 (validado fail-closed;
+    un audit lo ubicó mal en 8-11). `protocolSwitchGen` reset en el catch
+    de spawn-fail. `statusMisses` solo cuenta si `genAtStart==gen` (un
+    miss medido en la sesión vieja no se imputa a la nueva).
+  - **ExoPlayerPlugin**: `httpGetText` con redirect loop manual ≤5 hops
+    (último fetcher con followRedirects ciego — SSRF residual);
+    `isLoopbackUrl`/`isLanUrl` ahora parsean inet_aton REAL (127.1,
+    0x7f.0.0.1, 2130706433, octales) + literales IPv6 ([::1], ::ffff:v4,
+    fe80::, fc00::, NAT64/6to4/Teredo con v4 embebida) — clasificación
+    PRECISA porque isLanUrl también decide "no proxear" en
+    shouldUseWarpProxy (falso positivo = bypass del túnel con IP real).
+    captcha-delivery.com permitido en headless nav.
+  - Canales: `animed23` contBase → animed23.online (derivarlo de
+    playerUrl apuntaba a play.animed23.com que no sirve contenedores;
+    mytsumi muerto pasa a último recurso) + startsWith(slug+'-');
+    `sololatino` matcher de botones tolerante (server-btn class O
+    data-server-btn O data-player-*) + guard de episodio
+    episodio-N|capitulo-N|NxM; `dramahood` getMeta tolera id :epN;
+    `doramasmp4` type flip (catálogo SERIES→meta DORAMA) + types sin
+    ANIME huérfano + guard kind:null; `cinezo` getStreams acepta signal.
+  - Descartado: `recentPageMetas` de probeM3u8Quality como peso muerto
+    (marginal); colisión de longitud en el marcador psi-servers
+    (probabilidad ~0); campos stale en el hueco de killAetherProcess
+    (cosmético — la sesión nueva los re-registra).
+- Canal `allcalidad.js` reescrito (dic/2026): el dominio `.re` murió — el
+  sitio oficial es `allcalidad.cc`, tema React "imnest" con API JSON
+  pública `/api/rest/v1/` (search, listing?kind=movie|serie, content/{k}/{slug},
+  episodes?item_id=N&season=S). player_url → videoapp.mov/e/… (embed
+  vimeos.net con JWT) sale como streamType embed. Posters = CDN TMDB
+  (image.tmdb.org/t/p/w500 + poster_path). Ahora también cubre series.
+  `entrepeliculasyseries.nz` y `www2.pelisforte.se` son los dominios
+  correctos y están vivos — varios ISP los bloquean por SNI/DNS (test
+  desde España da reset TCP o "Página prohibida"; por WARP funcionan).
+  `ennovelas`: el UA de DESKTOP_HEADERS estaba truncado (sin
+  "(KHTML, like Gecko)") y el sitio devolvía 403 a cualquier fetch
+  directo — UA completo de Chrome real y vuelve a funcionar (verificado
+  en vivo: search 50 cards + streams vk/uqload).
+- Auditoría live plurtasko (dic/2026, 79 canales × 3 búsquedas + streams,
+  4 agentes) — resultado: 41 OK, ~20 FAILs ambientales (SNI-reset del ISP
+  → van por WARP; CF challenge → va por WebViewScraper). Fixes reales:
+  - `doramasmp4` REESCRITO: el sitio migró a SPA Next.js + GraphQL
+    (user-api.seriesapi.co); rutas /doramas/, /peliculas/, /capitulos/ y
+    links en JWT embedshortener.co/e/. El catálogo -anime desapareció;
+    hay -variedades nuevo ({isTVShow:true}).
+  - `areshd`: la búsqueda existe como ruta path `/search/{q}` (no
+    /search?q=) — cuevananext ganó opción `searchStyle:'path'`.
+  - `cinezo`: search implementado contra `/api/search` (JSON TMDB del
+    SPA — antes devolvía [] "SPA client-side").
+  - `dramahood`: posts migraron a subtype `series` — search usa
+    `/wp-json/wp/v2/search`; hub de episodios en `/series/{slug}/`.
+  - `animed23`: el sitemap ya no indexa películas (`capitulo/{slug}-YYYY`)
+    — match ampliado + suplemento desde li.asan-episodio-item de la ficha;
+    container.php ahora exige `&lang=` (selector a.d23-language-option);
+    mytsumi.com murió → contenedor en animed23.online con fallback.
+  - `sololatino`: el guard anti-ficha rechazaba /serie/…/episodio-N (0
+    streams en TODAS las series); rediseño Tailwind → botones
+    .server-btn[data-player-token][data-player-model] por lang-group +
+    POST /api/player-url con X-CSRF-TOKEN (baile Sanctum); embeds de
+    hoster ya no pasan por resolveEmbed69All.
+  - `grantorrent`: rotación oficial Telegram → .fyi/.quest delante;
+    .wf NXDOMAIN fuera. `elitetorrent`: .com resucitó primero, .io caído.
+  - Falsos negativos del harness (search OK, 0 streams pasando el id de
+    SERIE sin episodio): doramasflix, doramasyt, kissasian,
+    seriesdonghua — el flujo real search→getMeta→episodes→getStreams
+    funciona. Canales sin search() son por diseño (megaplay=idProvider,
+    cuevananext hasSearch, dooplay factory).
+  - Dominios verificados vivos (no tocar): cuevana3.eu→wv3, cuevana3.one,
+    entrepeliculasyseries.nz, gnulahd.nu, homecine.to, megadede.mobi,
+    mundodonghua.xyz (mirror oficial del .com), pasateatorrent.org,
+    pelisforte.se (geo-wall), pelisgratishd.zip, pelispedia.mov,
+    pelisplushd.la, repelis28.org, cinehdplus.org, verpeliculasultra.com,
+    doramaexpress.com (503 transitorio), rarovhs.com, cinemitas.org,
+    verpeliculasonline.net, verpelis.gratis, detodopeliculas.nu,
+    documaniatv.com. pelisgratishd.one EXPIRADO (no usar).
 - `CapacitorHttp.enabled` puesto a `true` y `appId` unificado a `com.octostream.app`.
 - Validación de URLs en el plugin nativo (`http`/`https` solamente).
 - Se pasa correctamente `licenseUrl` a la configuración DRM de MediaItem.
@@ -142,6 +410,68 @@ OctoStream: media center multiplataforma (web, Electron, Android) con sistema de
   addon (MejorTorrent, Wolfmax4k, Cinecalidad). Sin catálogo ni búsqueda
   por nombre — `index.js` lo consulta en paralelo a los canales cuando el
   item trae TMDB→IMDb y `octostream_torrent_search` está activo.
+- Minería plugins Nuvio/VyseTV (dic/2026) — subsistema
+  `plurtasko/idProviders/`: resolvers por **TMDB/IMDb id** sin búsqueda por
+  nombre, corridos por index.js en paralelo a los canales cuando el item
+  trae tmdbId (imdbIdPromise ya existía). Providers portados:
+  - `moviebox.js` (API aoneroom firmada: x-client-token md5(ts rev) +
+    x-tr-signature `ts|2|base64(hmacMD5(canonical, CLAVE))`; token JWT del
+    header `x-user` de ranking-list; dubs[] lleva versiones españolas con
+    subjectIds propios → play-info por cada una). Crypto puro JS en
+    `src/utils/hash.js` (md5Hex + hmacMd5Base64, sin node:crypto).
+    Los mp4 salen de macdn.aoneroom.com con headers del cliente web
+    (Origin/Referer moviebox.ph + signCookie si la hay).
+  - `vidrift.js` (7movies.ac → embed.vidrift.net: `/api/boot/{movie|tv}/…?shell=1`
+    con `x-embed-parent` → bigbangUrl/vexonUrl/orionStreams + playbackToken;
+    `/api/source/…?token&provider&parent` cuando BigBang no trae ES. Los
+    masters HLS se leen para detectar pistas de audio ES).
+  - `embed69.js` + `xupalace.js` — MISMO backend (xupalace.org migró al
+    motor embed69): página con `let dataLink = [{video_language,
+    sortedEmbeds:[{servername,link}]}]` + `LINK_CHALLENGE`/`LINK_SALT`
+    inline; key AES = SHA-256(challenge+salt), link = base64(IV‖AES-256-
+    CBC(url)) — TODO WebCrypto, el PoW viejo desapareció. Helper
+    compartido `datalink.js`. Las URLs descifradas (voe, hglink=
+    streamwish, vidhide, vidhigh-player) salen como streamType 'embed'
+    para resolver.js/WebView. Sonda: `LIVE=1 npx vitest run
+    src/plugins/bundled/plurtasko/idProviders/idProviders.live.test.js`.
+  - Muertos (no reintentar): vidlink (API 404), videasy (522+seed 404),
+    vidfast (formato cambió), tioplus, vimeus, pelisgo-latam, unlimplay,
+    pelishax, rcn, plutotv (Pluto exige boot.pluto.tv propio), veronline,
+    seriesmetro, vitaminagg, cinehax, playx, PlayHubMax/VidEasy-Latino.
+  - Canal `pelis182.js` (pelis182.net, tema WP "cinema-neon"): cards
+    `<article class="p182-card">` href+aria-label (series = slug
+    -temporada-N); ficha → iframe paulinito.com/player/{hash}/ cuyo
+    jwplayer inline lleva `sources:[{"file":"…m3u8"}]` — se extrae por
+    fetch directo (sin WebView) + tracks .srt. Catálogos /catalogo/ y
+    /category/series/ con /page/N/. Series: un player por temporada
+    (no hay páginas por episodio).
+- Canal `cinubo.js` (arbusto-ly.abalos.eu — ex-Seriesly, Alva Majo) —
+  **login-wall total** (dic/2026). Laravel+Livewire+CF Turnstile:
+  - La contraseña sola es RECHAZADA en dispositivo nuevo ("Confirma el
+    acceso por correo"); el login exige magic-link (email con enlace o
+    código de 6 dígitos). Turnstile solo pasa en WebView real.
+  - `WebViewScraperPlugin` ganó `openInteractive({url,authExpr,
+    timeoutMs})`: saca el WebView 1x1 a pantalla completa por encima de
+    la app con botón nativo CERRAR; evalúa `authExpr` cada ~1.2s y se
+    cierra solo al ser truthy (resolve `{authenticated}`). La cookie
+    `seriesly_session` (.abalos.eu, 30d) queda en el CookieManager
+    compartido → `fetchViaWebView` la siembra al jar de http.js.
+    Wrapper JS `openInteractiveWebView` en http.js (single-flight).
+  - Marcadores: authed = `window.userId = 'NNN'`; wall = `id="login-form"`
+    (+userId=null). `ensureSession` (single-flight, TTL 15min):
+    fetchHtml → fetchViaWebView → openInteractive (backoff 15min si el
+    usuario cierra sin entrar).
+  - Búsqueda: POST `/api/search/posts` `{query,page,_token}` +
+    `X-CSRF-TOKEN` (meta csrf-token de cualquier página) → posts[] con
+    `link` /p|s|a/{slug}, `type`, `tmdb_id` (va a `#tmdb=` en item.url
+    para `extractId`/validateById). Catálogos /peliculas /series /animes
+    (cards `<a class="block relative" href>`; páginas 2+ son Livewire
+    loadMore — no portado). Episodios `/{kind}/{slug}/{S}x{E}`.
+  - Streams: `<tr data-server data-quality-name data-language>` +
+    `data-link-playback` JSON → GET `/t/{token}` → `{"e":"<iframe src>"}`
+    → embeds luplaylu/lulustream/voe/vidmoly/streamtape/firestream
+    (ranking ESP>LAT>VOSE + calidad, cap 12, /t/ en tandas de 4).
+  - **Solo Android**: sin WebView no hay sesión → devuelve [] en desktop.
 - Canales asiáticos/doramas portados de Alfa/Balandro a `plurtasko/channels/`:
   `doramasmp4.js`, `estrenosanime.js`, `ennovelas.js`, `verpelis.js`
   (DooPlay factory `dooplay.js` con fallback `playerApi` REST v2),
@@ -193,7 +523,13 @@ OctoStream: media center multiplataforma (web, Electron, Android) con sistema de
   de streams la hace una app compañera aparte (com.asizesoft.pvp.android)
   que no va en la APK. Enlaces cifrados que se abren via dixmax.cc/rl/?c=.
   Conclusion: integracion inviable sin cuenta registrada + reverse
-  de la version nueva + extractor externo — descartada definitivamente.
+  de la version nueva + extractor externo — descartada definitivamente.  - Cambio de contraseña: el sitio no separa "cambiar" de "recuperar" —
+    ambos usan el email de reseteo. La landing tiene deep-link `/?forgot=1`
+    (verificado en auth-guest.js: foca el campo email + envía a
+    /recuperacion-password). `openCinuboPasswordReset()` lo abre en el
+    WebView interactivo; botón "Cambiar contraseña" en Settings junto a
+    "Crear cuenta" (`openCinuboRegister` → `/?tab=register`).
+
 - Canal `detodopeliculas.js` (dic/2026, NO usa la factory dooplay — markup propio):
   - Cards: `<a class="hv2-card">` (no `<article>`); series: `<a class="fv2-epcard">`
     con data-ep (post id ajax) + data-servers JSON inline.
@@ -407,16 +743,22 @@ OctoStream: media center multiplataforma (web, Electron, Android) con sistema de
   asi que ProxyController/isSocksProxyUp/reporte a JS no cambian.
   Verificado end-to-end en Pixel: tunel en ~3s y trafico real por el proxy.
   - Binario: compilado de Psiphon-Labs/psiphon-tunnel-core (ConsoleClient)
-    con Go 1.26.11, `GOOS=android GOARCH=arm64 CGO_ENABLED=0 -ldflags="-s -w"`
-    (23MB), a `jniLibs/arm64-v8a/libpsiphon.so`. SOLO arm64: android/arm y
-    android/amd64 exigen enlazado externo CGO (sin NDK local); en esas ABIs
-    startPsiphon lanza "binary not found" y se comporta como antes.
+    con Go 1.27.5 a `jniLibs/<abi>/libpsiphon.so` en las 3 ABIs:
+    - arm64-v8a: `GOOS=android GOARCH=arm64 CGO_ENABLED=0 -ldflags="-s -w"`
+      (24MB, linker interno → align=0x10000 nativo).
+    - x86_64 / armeabi-v7a: el linker interno no soporta PIE en esas ABIs →
+      enlazado externo con NDK r26d (API 24):
+      `GOOS=android GOARCH=amd64 CGO_ENABLED=1 CC=<ndk>/x86_64-linux-android24-clang
+      -buildmode=pie -ldflags="-s -w -extldflags=-Wl,-z,max-page-size=16384"`
+      (x86_64 sí lleva max-page-size 16K; arm32 se queda en 4K — los kernels
+      de 16KB no ejecutan userspace de 32 bits).
+    Checksums de los .so nativos en capacitor-plugins/cloud-proxy/android/src/main/jniLibs/SHA256SUMS.txt — actualizar al recompilar.
     Parches en fuente necesarios (documentados, replicar al actualizar):
-    1. vendor anet v0.0.5 `interface_android.go`: extirpar los
+    1. (OBSOLETO — upstream migró a `wlynxg/anet` v0.0.5 que ya no usa
+       linkname; solo aplica si se vuelve a `inetaf/anet`) vendor anet
+       `interface_android.go`: extirpar los
        `//go:linkname zoneCache net.zoneCache` — la muralla linkname de
-       Go 1.23+ rechaza la referencia y no linka (anet esta abandonado,
-       v0.0.5 es la ultima). Los .update() al cache de zonas IPv6 son
-       prescindibles para un cliente proxy.
+       Go 1.23+ rechaza la referencia y no linka.
     2. `psiphon/common/parameters/parameters.go`: default de
        `DNSResolverAlternateServers` a 8.8.8.8/1.1.1.1/9.9.9.9/8.8.4.4 —
        Android no tiene /etc/resolv.conf y el resolver Go sin CGO no lee
@@ -623,18 +965,39 @@ OctoStream: media center multiplataforma (web, Electron, Android) con sistema de
   acumulados en la ventana (el contador solo dejaba escapar "se para cada
   ~40s" para siempre). El bypass a directo de `onRebuffer` se salta cuando la
   URL está ligada al túnel (`boundToWarp`) — solo podía dar 403.
-- `libaether.so` se compila desde fuente (Aether v2.4.0) con
-  `scripts/build-libaether.sh <src-dir>` — API 24, NDK r26d, libc++ estático,
-  sin feature `tor`. Los prebuilt de upstream van a API 29 (minSdk 24 de
-  OctoStream) y dependen de nada externo; el script documenta los 3 parches
-  necesarios (wrapper cmake para benchmark/boringssl, bug bindgen
-  `ERR_LIB_SSL :` de boring-sys 5.3, `BORING_BSSL_RUST_CPPLIB=c++_static`).
-  Verificar tras compilar: `file` debe decir "for Android 24" y
-  `readelf -d` NO debe listar `libc++_shared.so`.
+- `libaether.so` v2.5.0 en jniLibs es **compilado desde fuente en Windows
+  puro** (dic/2026) para las 3 ABIs a **API 24 + align 16KB** — verificado
+  en vivo en el Pixel (`Aether process started` → `WARP exit ip=104.28.x`).
+  El prebuilt upstream (aether-android-*.tar.gz) exige API 29 y quedó
+  descartado por minSdk 24.
+- `libaether.so` se compila desde fuente (Aether v2.5.0) con
+  `scripts/build-libaether.sh <src-dir>` (Linux) o
+  `.tmpcache/build-libaether-win.ps1 [-Only arm64-v8a|armeabi-v7a|x86_64]`
+  (Windows puro — port PowerShell que usa NDK r26d en `.tmpcache/ndk`,
+  Strawberry perl en `.tmpcache/perl`, libclang de `C:\Program Files\LLVM`,
+  fuente en `.tmpcache/aether-src`). API 24, libc++ estático, sin feature
+  `tor`, `-z max-page-size=16384` obligatorio (kernels 16KB — Google Play).
+  Trampas del port Windows: los `.cmd` del NDK rompen `-march=armv7-a` al
+  linkear → se copian `clang.exe`/`clang++.exe` renombrados
+  `<triple><api>-clang.exe` DENTRO del bin del NDK (fuera pierden el
+  resource-dir); cmake-rs hay que forzar `-G Ninja` (por defecto elige
+  Visual Studio); boring-sys 5.3.0 se parchea por el bug `ERR_LIB_SSL :`.
+  Verificar tras compilar: LOAD align=0x4000 y `readelf -d` sin
+  `libc++_shared.so`.
   `scripts/rebuild-libaether-debian.sh` es la versión auto-contenida para
-  Debian/Ubuntu limpia (instala rustup+NDK+deps, clona, compila y verifica) —
-  incluye `-z max-page-size=16384` obligatorio: sin él la lib no carga en
-  kernels de 16 KB (Android 15+, requisito Google Play desde nov/2025).
+  Debian/Ubuntu limpia (instala rustup+NDK+deps, clona, compila y verifica).
+- `libpsiphon.so` recompilado desde fuente (psiphon-src @515c936, dic/2026)
+  con Go 1.27.5 para las 3 ABIs (antes solo arm64): arm64 align=0x10000,
+  x86_64 align=0x4000 (PIE via NDK r26d + max-page-size=16384),
+  armeabi-v7a align=0x1000 (arm32 es 4K nativo, no aplica 16K). El
+  prebuilt v2.5.0 del bundle aether (`pt/psiphon-tunnel-core`) trae
+  align=0x1000 y queda descartado. El fork `wlynxg/anet` ya no necesita el
+  parche de linkname (upstream lo arregló); sigue necesario el parche de
+  DNSResolverAlternateServers (ya aplicado en psiphon-src).
+- Binarios desktop (Electron): `scripts/fetch-aether.mjs` apunta a v2.5.0
+  (win32-x64/linux-x64/linux-arm64 con sha256 del SHA256SUMS.txt de la
+  release). El script ya es portable (bsdtar de Windows + fs.walk — antes
+  exigía /bin/bash).
 - WebView de embeds por WARP (`warpWebViewGet` en ExoPlayerPlugin): los
   WebViews de Android ignoran el proxy de la app y durante el bloqueo LaLiga
   los hosts de embed morían por timeout aunque WARP estuviera arriba. Ahora
@@ -1303,6 +1666,72 @@ controles ya existentes:
   cerrar el player se eliminaron a peticion del usuario: el zapping vive solo
   en el OSD nativo durante la reproduccion.
 
+## ANR por flood de logs del bridge (dic/2026)
+
+- capacitor.config.json tenia android.loggingBehavior=production ->
+  Capacitor.isLoggingEnabled=true -> CADA llamada a plugin nativo imprime
+  LOG TO/FROM NATIVE en la consola del WebView (el body COMPLETO de cada
+  respuesta CapacitorHttp incluido). Cada console.* cruza a logcat por el
+  hilo UI (BridgeWebChromeClient.onConsoleMessage -> isValidMsg/String.contains).
+  Con EPG+FCTV+SofaScore+HLS activos fueron 300+ dumps/min -> ANR 5s ->
+  "app no responde" (medido en /data/anr).
+- OJO: en Capacitor loggingBehavior es al reves de lo intuitivo:
+  "production" => loggingEnabled=true (loguea SIEMPRE, tambien en release),
+  "debug" => solo si el build es debuggable (los APKs que instalamos SI
+  loguearian), "none" => nunca. Ademas el verbose nativo de
+  Bridge.callPluginMethod (Bridge.java ~linea 841) serializa
+  call.getData().toString() del payload COMPLETO en el hilo UI por cada
+  llamada JS->nativo: con rafagas de CapacitorHttp esa serialization +
+  Log.v por binder en main saturaba la UI -> ANR
+  "Waited 5001ms for MotionEvent" (main Runnable en
+  Bridge.callPluginMethod->StringBuilder.toString, visto en
+  /data/anr/anr_2026-12-25-19-54).
+- window.Capacitor.isLoggingEnabled=false (main.jsx) solo corta el lado JS:
+  el Logger nativo lee el CapConfig estatico y seguia volcando "callback:
+  ...methodData:{...}" en logcat. Fix definitivo:
+  loggingBehavior="none" en capacitor.config.json (25/12/2026).
+  Coste: console.* del WebView deja de cruzar a logcat (onConsoleMessage
+  pasa por el mismo Logger.shouldLog()); para depurar hace falta
+  devtools o reactivar temporalmente.
+- Sintoma guia: "Killing pkg: user request after error" + stacks en
+  /data/anr/anr_* con main Runnable en BridgeWebChromeClient.onConsoleMessage
+  o en Bridge.callPluginMethod->StringBuilder.toString.
+- Segundo fix Live TV: errores de decoder/DRM en directos (4001/4003/6006 -
+  codec del SoC y MediaDrm fallan transitoriamente al re-inicializar entre
+  canales) ahora reintentan x2 el prepare nativo igual que los IO errors
+  (decodeErrorRetries en ExoPlayerPlugin.onPlayerError).
+- Tercer fix Live TV (dic/2026): canales muxeados por tvup
+  (live.tvup.edge2befaster.io — Antena 3, La Sexta, Telecinco, Cuatro, Neox…
+  en el catalogo teleonline) son DASH+ClearKey **cbcs** (AES-CBC pattern).
+  El ClearKey CDM de Android SOLO soporta AES-CTR (cenc) — cbcs muere
+  siempre, en cualquier dispositivo: CryptoHalAidl "selected encryption
+  mode is not supported by the ClearKey DRM Plugin" -> codec released ->
+  cascada queueInputBuffer/flush "valid only at Executing states" ->
+  4003/6006/1004. NO es un fallo del codec ni transitorio.
+- Fix real: teleonline.getStreams, cuando el stream ganador es
+  dash+clearkey y el canal es de España, casa el nombre con TDTChannels
+  (resolveLiveStream de tdtSpain — Atresplayer NODRM / Mediaset / RTVE →
+  HLS limpio) y lo antepone. El mpd tvup queda como respaldo.
+  resolveTdtFallback + compactName en teleonline/index.js; test:
+  `LIVE=1 npx vitest run src/plugins/bundled/teleonline/tdtFallback.test.js`.
+- InsecureDecoderExoMediaDrm se queda como ExoMediaDrm.Provider de ClearKey
+  (requiresSecureDecoder=false): ClearKey es CDM software L3 y el camino
+  secure de Pixel/Tensor daba falsos ERROR_DRM_CANNOT_HANDLE adicionales.
+  OJO: FrameworkMediaDrm es final con ctor privado — no se puede
+  subclasear, hay que delegar la interfaz ExoMediaDrm entera (firma real
+  media3 1.10: requiresSecureDecoder(byte[] sessionId, String mimeType)).
+- Sintoma guia del fallo DRM: "Codec reported err 0xfffff82a/
+  ERROR_DRM_CANNOT_HANDLE" en logcat + stream DASH con clearKeys. Si el
+  subyacente es CryptoHalAidl "encryption mode is not supported" => cbcs,
+  no se arregla en el reproductor: hace falta fuente alternativa o
+  descifrador cbcs propio (futuro: proxy local que reescriba MPD+mp4).
+- Dos trampas adicionales vistas al activarlo: (1) el stream cache de
+  PluginManager persiste 60min en disco (STREAM_DISK_KEY) — servia el mpd
+  tvup viejo sin llamar a getStreams tras reinstalar; bump a _v2.
+  (2) El stream del fallback debe llevar direct+bypassVpn (como los de
+  tdtSpain): la resolucion Atresplayer sale por la red fisica y el token
+  firmado va ligado a esa IP — reproducir por WARP devuelve HTTP 492.
+
 ## Secretos y endurecimiento (dic/2026)
 
 - Los `aether*.toml` de la raiz eran restos de ejecuciones de desarrollo con
@@ -1324,6 +1753,7 @@ controles ya existentes:
   loop del relay de embeds de ExoPlayer (moria silenciosa => player sin segmentos).
 
 ## Borrado de features (peticion del usuario)
+- **Xtream IPTV eliminado por completo** (dic/2026, petición del usuario): plugin `src/plugins/bundled/xtream/`, página `IptvPortals.jsx`, ruta `/iptv`, botón "Portales" de LiveTV, loader en bundled/index.js y manifiesto en manager.js. Los configs persistidos se filtran solos (ya no está en INCLUDED_PLUGIN_IDS). OJO: `wideiptv` de dlive/resolvechain.js NO tiene nada que ver (es un proveedor de streams de dlive).
 
 - Palantir, AllDebrid/debrid, el modo VPS/SSH remoto y el canal HDFull se
   eliminaron POR COMPLETO del repo (plugins JS y nativos, ajustes, backups,
@@ -1382,6 +1812,20 @@ controles ya existentes:
   picker conviviendo con las otras tres fuentes.
 - OJO al compilar: `npm run build` solo genera dist/ — hace falta
   `npx cap sync android` antes del gradlew o el APK lleva assets viejos.
+- **Service worker envenenado** (`matchora.pro/sw.js`, dic/2026): la pagina
+  registra un SW cuyo fetch handler intercepta `mode==="navigate"` y, si el
+  fetch real tarda >12s (por WARP), 302 a mirrors que sirven el stub
+  "Watch free at matchora.st". Persiste en el perfil WebView compartido
+  (`app_webview/Default/Service Worker/`) y envenena TODA navegacion
+  posterior del origen. Fix en ExoPlayerPlugin: `isSwScript` bloquea la
+  request del script SW en los 3 `shouldInterceptRequest` (resolver
+  headless + embed ×2) — register() cae con script vacio y el SW nuevo
+  sin fetch handler REEMPLAZA al viejo; `unregisterServiceWorkers(view)`
+  en `onPageFinished` desregistra los existentes y recarga una vez
+  (guard `sessionStorage.__swu`). `ServiceWorkerController` NO tiene
+  deleteAllData() — la purga quirurgica es JS por origen. El mismo
+  bloqueo+unregister vive en WebViewScraperPlugin (su WebViewClient era
+  bare `new WebViewClient()` sin interception).
 
 ## Apariencia — presets, nav configurable, tipografia (dic/2026)
 
@@ -2609,3 +3053,124 @@ alfaresolver*.py estan ofuscados en base64, usar los .py individuales).
   con la var dentro de @supports (lo genera compat-css con lightningcss): en
   WebViews modernos el acento se aplica tambien a los tintes; en TVs viejos
   (Chrome 66) quedan violeta — degradacion aceptable, no un bug.
+
+## Logging unificado estilo Kodi (dic/2026)
+
+- **Tag único `OctoStream`** para TODA la app (nativo + JS). Leer logs:
+  `scripts/octo-logcat.sh` (`-e` solo warn/error, `-f file` guarda, `-d` vuelca y sale)
+  o manual: `adb logcat -v threadtime -s OctoStream:V`.
+- Formato: `COMPONENTE | frase legible | clave=valor`. Componentes:
+  `WARP` (túnel/proxy/escalada), `GUARD` (foreground service), `PLAY`
+  (player nativo), `APP`/`STREAMS`/`PLAYER`/etc (narrativa JS).
+- `OctoLog.java` (duplicado en cloud-proxy y exoplayer — módulos Gradle
+  independientes): helper con niveles d/i/w/e y `secs(ms)` para timings.
+- **Puente JS→logcat**: método `log` del plugin CloudProxy (fire-and-forget,
+  nunca rechaza) + `src/utils/nativeLog.js` (`nlog`). RATE-LIMIT
+  OBLIGATORIO (1 msg/150ms, cola 20) — el flood de logs por el bridge
+  causó un ANR documentado; loggingBehavior sigue en "none" a propósito.
+- `installConsoleHook()` (main.jsx) reenvía TODOS los console.warn/error
+  + excepciones no capturadas + unhandledrejection a logcat, extrayendo
+  el componente del prefijo `[Tag]`. console.log NO se engancha (flood).
+- Regla: por nlog solo pasan eventos de NARRATIVA (fuente elegida, error,
+  decisión de la app) — nunca spam por frame/segmento/sonda.
+
+### net_intent persistente envenenaba el arranque (dic/2026, encontrado en vivo)
+
+- `octostream_net_intent` se persistía en storage y `ensureWarpConnected`
+  se autocensuraba con él INCLUSO con `force:true`. Todas las
+  desconexiones de la app son "solo de sesión" por diseño (skipWarp,
+  toggleVpn), pero el '0' sobrevivía al reinicio → el auto-connect del
+  arranque nunca llamaba al nativo: overlay "reconnect failed" en bucle
+  infinito sin una sola línea de log nativa. La trampa se diagnosticó en
+  minutos gracias al logging estilo Kodi (ausencia total de narrativa
+  WARP nativa = el connect no llegaba al plugin).
+- Fix: intent EN MEMORIA en cloudProxy.js (`netIntentOn()` exportado,
+  arranca true en cada boot). warpStatus.js lo lee de ahí. Regla:
+  cualquier flag de intención de red es de sesión — nunca en storage.
+
+### Visor de logs in-app + cuentas verificadas (dic/2026)
+
+- **LogViewer** (`src/components/LogViewer.jsx`, tab Sistema): lee los
+  ring buffers nativos de OctoLog (1000 líneas, memoria — Android no
+  permite leer logcat sin permiso de sistema) vía `getLogs()` de
+  CloudProxy y ExoPlayer, fusiona por timestamp, colorea por nivel,
+  filtra avisos+errores y copia al portapapeles. Para reportar bugs:
+  pedir al usuario ese volcado.
+- **PasswordInput** (`src/components/ui/PasswordInput.jsx`): input de
+  contraseña con toggle ojo — usar en TODO campo tipo password.
+- **Cinubo**: `testCinuboCredentials(email, pass)` exportado del canal —
+  login programático real sin side-effects devolviendo 'ok'/'device'/
+  'invalid'/'unreachable'. `openCinuboRegister()` abre `/?tab=register`
+  en el WebView interactivo (registro multi-paso + verificación email —
+  NO automatizable). Settings verifica en vivo al guardar.
+
+## Auditoría plugins de deportes (dic/2026, 5 agentes en vivo)
+
+Todos los plugins auditados contra sus APIs/CDNs reales; bugs corregidos en cada uno:
+
+- **matchora**: la schedule API marca `live:true` a eventos sin ningún canal —
+  phantom-live inundaba el rail. Ahora live exige presencia en `/live` o canales
+  no muertos (rail 42→29, todos reproducibles). + label de calidad base-variant
+  perdido en la dedup del picker.
+- **offside**: canales 24/7 (Willow, NFL Network…) se colaban como eventos live
+  permanentes — la waves API cambió: ahora vienen mezclados por deporte con
+  `tag:"24/7 channel"`/`always_live:1` POR STREAM; el filtro es por stream.
+  Cadenas embed verificadas vivas: aura→embedme.cfd m3u8 200, tim, ppv→streamer.st,
+  echo→hls.st.
+- **dlive**: **`dlstreams.pk` es el dominio canónico** y no estaba en
+  BASE_CANDIDATES (cadena de hasta 3 redirects por petición: dlhd.st→thedaddy.pk
+  →thedaddy.li→dlstreams.pk). tvnow247 sigue siendo la vía directa buena
+  (`chunk.tvnow247.today/api/proxy/playlist` 200). dembed (`edge.wedd48c.top`)
+  muerto confirmado — exige cf-turnstile; los streams `_viaRelay` son cebo
+  documentado. ksohls.ru NXDOMAIN, chaosdie.net 403 por TLS-fingerprint (la ruta
+  embed/WebView es el fallback correcto). tvnow rate-limita con
+  "too many channel switches" si se resuelven muchos canales seguidos (transitorio).
+- **fctv**: `hubu.ru` (biolink oficial) MUERTO — reusado como generador de QR
+  ruso; el discovery por biolink se reemplazó por sonda de sitemap sobre los
+  dominios web de respaldo. Listas WEB/PLAYER/IFRAME refrescadas con los valores
+  vigentes de `/api/common/params`. `fctv-others` ahora agrega los 12 sportTypes
+  minoritarios en lotes de 4 (10→89 items, 1→21 live); el host API da 429 con
+  ráfagas de ~10 paralelas — no exceder el batching. Tenis a 0 es el parón de
+  temporada ATP/WTA, no bug.
+- **streamxhd**: el verificador oficial `streamveri.xyz` publica los dominios
+  vigentes (`streamxhd1.com` principal, `.click`, `.st`) — `streamxhd.com` NO está
+  en la lista oficial. Cascada de mirrors con memoria + reescritura live1/live2 al
+  mirror que sirvió el JSON. El playbackURL ofuscado se descifra en JS puro
+  (array desordenado de fragmentos base64 → orden por índice → atob → dígitos →
+  resta de clave de 2 constantes → fromCharCode) — 22/22 masters HLS 200 sin
+  ejecutar la página con adware. AbortSignal propagado a la cascada (antes se
+  ignoraba). Corrección de liga de baloncesto clasificada como fútbol +
+  canonicalización de deportes en español.
+
+## HTTP 492 atresmedia — token ligado a IP (dic/2026)
+
+Reproducido y confirmado en vivo: la URL firmada de atresmedia
+(`atres-live.atresmedia.com/<hash>_ES_<desde>_<hasta>/…`) se liga a la IP que
+la RESUELVE — pedirla desde otra IP devuelve **HTTP 492** (master y variant,
+reproducido con túnel aether: misma IP 200, otra IP 492). El token vive ~8h.
+
+La cadena del fallo permanente era triple:
+1. Las URLs se cachean (memoria 4min / disco 60min) — tras un cambio de red
+   (flap WiFi↔celular, rotación de IP del ISP) la entrada sirve un token
+   ligado a la IP VIEJA → 492.
+2. El re-resolve de emergencia (`_refreshUrl` de LiveTV / `_fctvItem` de
+   VideoPlayer) pedía a la MISMA caché → devolvía la misma URL podrida →
+   `u !== stream.url` lo rechazaba por "no nuevo" → fallo permanente.
+3. El nativo reintentaba el 492 como IO genérico (3 reintentos, ~10-15s de
+   pantalla negra) pese a ser determinista por URL.
+
+Fix:
+- `PluginManager.invalidateStreamCache(type, id)` (nuevo) borra las entradas
+  del item (memoria+disco); `_refreshUrl` (LiveTV) y la vía `_fctvItem`
+  (VideoPlayer) invalidan ANTES de re-resolver.
+- ExoPlayerPlugin: `isIpBoundTokenReject` detecta responseCode==492 en la
+  cadena de causas y anula los reintentos IO → el error llega a JS en ~1s
+  y la auto-recuperación completa tarda ~3-5s en vez de ~20s.
+
+Lección: cualquier CDN con tokens IP-bound necesita que la re-resolución de
+emergencia pase por alto la caché — la entrada cacheada es exactamente la
+URL que acaba de fallar. La resolución tdtspain siempre va por la red física
+(bypassVpn/directFetch) y el playback también, así que en red estable no hay
+mismatch; el 492 solo aparece cuando la IP pública cambia entre resolver y
+reproducir. No hay forma de evitar el flap en sí — la cura es la
+re-resolución rápida.

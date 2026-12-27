@@ -166,6 +166,19 @@ public class TorrentEnginePlugin extends Plugin {
         return ti;
     }
 
+    // Gate WARP: todo el P2P va por el SOCKS5 de aether (SettingsPack de
+    // ensureSession) — con el túnel caído ("Continuar sin WARP" o aether
+    // muerto) el proxy es un puerto muerto y fetchMagnet expiraba a los
+    // 90s con un "Timeout obteniendo metadatos" críptico. Rechazo rápido
+    // y explícito antes de tocar la sesión o el swarm.
+    // isLocalProxyUp hace una sonda e2e con I/O (~cacheada 5s) — llamarlo
+    // SOLO desde hilos de fondo, nunca en el hilo UI.
+    private void requireWarpTunnel() throws Exception {
+        if (!CloudProxyPlugin.isLocalProxyUp()) {
+            throw new Exception("WARP no está activo — los torrents van por el túnel");
+        }
+    }
+
     /**
      * Lista los archivos de vídeo de un torrent para que el usuario elija
      * (packs de temporada con varios .mkv). Solo lee metadatos — el TorrentInfo
@@ -181,6 +194,7 @@ public class TorrentEnginePlugin extends Plugin {
         Log.i(TAG, "listFiles: " + (url.startsWith("magnet") ? "magnet" : url.substring(0, Math.min(60, url.length()))));
         new Thread(() -> {
             try {
+                requireWarpTunnel();
                 SessionManager sm = ensureSession();
                 TorrentInfo ti = fetchTorrentInfo(url, sm);
                 FileStorage fs = ti.files();
@@ -285,6 +299,7 @@ public class TorrentEnginePlugin extends Plugin {
 
         new Thread(() -> {
             try {
+                requireWarpTunnel();
                 SessionManager sm = ensureSession();
                 stopTorrentInternal();
 
@@ -363,6 +378,89 @@ public class TorrentEnginePlugin extends Plugin {
         }, "torrent-start").start();
     }
 
+    /**
+     * Scrape de trackers para mostrar seeders en la lista de fuentes: descarga
+     * los metadatos, anuncia el torrent con TODAS las piezas en IGNORE (sin
+     * tráfico de piezas) y lee complete/incomplete del status tras el
+     * announce. Resuelve {seeds, peers} — -1 si ningún tracker respondió.
+     * Pensado para uso lazy por stream; cada llamada hace un announce.
+     */
+    @PluginMethod
+    public void scrape(PluginCall call) {
+        String url = call.getString("url");
+        if (url == null || url.isEmpty()) {
+            call.reject("url is required");
+            return;
+        }
+        final String torrentUrl = url;
+        new Thread(() -> {
+            TorrentHandle scrapeTh = null;
+            try {
+                requireWarpTunnel();
+                SessionManager sm = ensureSession();
+                TorrentInfo ti = fetchTorrentInfo(torrentUrl, sm);
+                // Si el torrent que se está reproduciendo es el mismo, añadirlo
+                // otra vez no vale (y quitarlo después mataría el stream) —
+                // leer su status en vivo directamente.
+                if (th != null && th.isValid() && ti.infoHash().toHex().equals(th.infoHash().toHex())) {
+                    TorrentStatus st = th.status();
+                    JSObject ret = new JSObject();
+                    ret.put("seeds", Math.max(st.numComplete(), st.listSeeds()));
+                    ret.put("peers", Math.max(st.numIncomplete(), st.numPeers() - st.numSeeds()));
+                    ret.put("infoHash", ti.infoHash().toHex());
+                    call.resolve(ret);
+                    return;
+                }
+                FileStorage fs = ti.files();
+                Priority[] pri = new Priority[fs.numFiles()];
+                Arrays.fill(pri, Priority.IGNORE);
+                File scrapeDir = new File(getContext().getCacheDir(), "scrape-tmp");
+                scrapeDir.mkdirs();
+                sm.download(ti, scrapeDir, null, pri, null, new torrent_flags_t());
+                for (int i = 0; i < 50 && scrapeTh == null; i++) {
+                    scrapeTh = sm.find(ti.infoHash());
+                    if (scrapeTh == null) Thread.sleep(100);
+                }
+                if (scrapeTh == null) throw new Exception("No se pudo añadir el torrent");
+                // numComplete/numIncomplete se rellenan con el scrape del
+                // tracker (el announce inicial también lo trae).
+                scrapeTh.scrapeTracker();
+                int seeds = -1;
+                int peers = -1;
+                long deadline = System.currentTimeMillis() + 14000;
+                while (System.currentTimeMillis() < deadline) {
+                    try {
+                        TorrentStatus st = scrapeTh.status();
+                        if (st.numComplete() >= 0) seeds = Math.max(seeds, st.numComplete());
+                        if (st.numIncomplete() >= 0) peers = Math.max(peers, st.numIncomplete());
+                        if (seeds >= 0 || peers >= 0) break;
+                        // Fallback: sin scrape válido, lo que ve el swarm.
+                        int ls = st.listSeeds();
+                        int lp = st.listPeers();
+                        if (ls > 0 || lp > 0) { seeds = Math.max(seeds, ls); peers = Math.max(peers, lp); break; }
+                    } catch (Throwable ignored) {}
+                    Thread.sleep(700);
+                }
+                JSObject ret = new JSObject();
+                ret.put("seeds", seeds);
+                ret.put("peers", peers);
+                ret.put("infoHash", ti.infoHash().toHex());
+                call.resolve(ret);
+            } catch (Exception e) {
+                Log.e(TAG, "scrape failed", e);
+                call.reject("Scrape: " + e.getMessage());
+            } finally {
+                if (scrapeTh != null && scrapeTh.isValid()) {
+                    try { sm_remove(scrapeTh); } catch (Throwable ignored) {}
+                }
+            }
+        }, "torrent-scrape").start();
+    }
+
+    private void sm_remove(TorrentHandle h) {
+        try { ensureSession().remove(h); } catch (Throwable ignored) {}
+    }
+
     @PluginMethod
     public void stop(PluginCall call) {
         stopTorrentInternal();
@@ -410,6 +508,22 @@ public class TorrentEnginePlugin extends Plugin {
         String t = getContext().getSharedPreferences(PREFS, 0)
                 .getString("download_tree", null);
         return t != null ? Uri.parse(t) : null;
+    }
+
+    // TODAS las raíces donde puede haber descargas: downloadsDir() cambia de
+    // raíz en caliente (custom ↔ interno según permiso/montaje) y un archivo
+    // bajado antes del cambio quedaba invisible E imborrable ("ruta fuera
+    // del directorio de descargas"). Listado y borrado cubren todas.
+    private java.util.List<File> downloadRoots() {
+        java.util.List<File> roots = new java.util.ArrayList<>();
+        roots.add(downloadsDir());
+        roots.add(new File(getContext().getFilesDir(), "downloads"));
+        File legacyBase = getContext().getExternalFilesDir(null);
+        if (legacyBase != null) roots.add(new File(legacyBase, "downloads"));
+        String custom = getContext().getSharedPreferences(PREFS, 0)
+                .getString("download_dir", null);
+        if (custom != null) roots.add(new File(custom));
+        return roots;
     }
 
     /** Carpeta de descarga actual + si es personalizada + acceso all-files. */
@@ -864,6 +978,7 @@ public class TorrentEnginePlugin extends Plugin {
 
         new Thread(() -> {
             try {
+                requireWarpTunnel();
                 SessionManager sm = ensureSession();
                 stopTorrentInternal();
                 startProgressPoll();
@@ -993,18 +1108,16 @@ public class TorrentEnginePlugin extends Plugin {
         JSArray files = new JSArray();
         String error = null;
         try {
-            collectVideoFiles(downloadsDir(), downloadsDir(), files);
-            // Compat: descargas previas vivían en getExternalFilesDir —
-            // se siguen listando aunque las nuevas van al interno.
-            try {
-                File legacyBase = getContext().getExternalFilesDir(null);
-                if (legacyBase != null) {
-                    File legacy = new File(legacyBase, "downloads");
-                    if (!legacy.getCanonicalPath().equals(downloadsDir().getCanonicalPath())) {
-                        collectVideoFiles(legacy, legacy, files);
-                    }
-                }
-            } catch (Throwable ignored) {}
+            // Todas las raíces conocidas (ver downloadRoots): el dir activo,
+            // el interno por si downloadsDir() apuntó a otro sitio, el legacy
+            // getExternalFilesDir y la custom aunque ahora no sea escribible.
+            java.util.Set<String> seenRoots = new HashSet<>();
+            for (File root : downloadRoots()) {
+                try {
+                    if (!seenRoots.add(root.getCanonicalPath())) continue;
+                    collectVideoFiles(root, root, files);
+                } catch (Throwable ignored) {}
+            }
             // La query del árbol SAF va al DocumentsProvider: un montaje
             // stale (SD/USB zombi) bloquea cr.query para siempre — hilo con
             // timeout como en downloadVolumes.
@@ -1048,7 +1161,7 @@ public class TorrentEnginePlugin extends Plugin {
                 while (c.moveToNext()) {
                     String name = c.getString(1);
                     long size = c.getLong(2);
-                    if (name == null || !isVideoFile(name.toLowerCase(Locale.ROOT)) || size <= 0) continue;
+                    if (name == null || !isMediaFile(name.toLowerCase(Locale.ROOT)) || size <= 0) continue;
                     Uri doc = DocumentsContract.buildDocumentUriUsingTree(tree, c.getString(0));
                     JSObject o = new JSObject();
                     o.put("name", name);
@@ -1066,7 +1179,7 @@ public class TorrentEnginePlugin extends Plugin {
         for (File f : children) {
             if (f.isDirectory()) { collectVideoFiles(root, f, out); continue; }
             String name = f.getName().toLowerCase(Locale.ROOT);
-            if (!isVideoFile(name) || f.length() <= 0) continue;
+            if (!isMediaFile(name) || f.length() <= 0) continue;
             // Los archivos anidados los crea el motor torrent (layout del
             // torrent = subdir). Un parcial sparse sin .done NO se lista —
             // una descarga abortada a medias aparecía como completada.
@@ -1097,20 +1210,39 @@ public class TorrentEnginePlugin extends Plugin {
                 call.resolve(new JSObject().put("deleted", deleted));
                 return;
             }
-            File dir = downloadsDir();
             File f = new File(path);
-            String canonSave = dir.getCanonicalPath();
-            // Misma contención que en start(): nunca borrar fuera de downloads/.
-            if (!f.getCanonicalPath().startsWith(canonSave + File.separator)) {
+            String canonPath = f.getCanonicalPath();
+            // Contención: solo dentro de alguna raíz de descargas conocida
+            // (el dir activo, interno, legacy o la custom configurada — las
+            // raíces alternan en caliente y el archivo puede vivir en otra).
+            boolean inRoot = false;
+            for (File root : downloadRoots()) {
+                try {
+                    String canon = root.getCanonicalPath();
+                    if (canonPath.startsWith(canon + File.separator)
+                            || canonPath.equals(canon)) {
+                        inRoot = true;
+                        break;
+                    }
+                } catch (Throwable ignored) {}
+            }
+            if (!inRoot) {
                 call.reject("ruta fuera del directorio de descargas");
                 return;
             }
             boolean deleted = f.exists() && f.delete();
             try { doneMarker(f).delete(); } catch (Throwable ignored) {}
-            // Limpiar carpetas vacías del pack.
+            // Limpiar carpetas vacías del pack (sin salirse de la raíz).
             File parent = f.getParentFile();
-            while (parent != null && !parent.getCanonicalPath().equals(canonSave)) {
-                if (!parent.delete()) break;
+            while (parent != null) {
+                String pCanon = parent.getCanonicalPath();
+                boolean isRoot = false;
+                for (File root : downloadRoots()) {
+                    try {
+                        if (pCanon.equals(root.getCanonicalPath())) { isRoot = true; break; }
+                    } catch (Throwable ignored) {}
+                }
+                if (isRoot || !parent.delete()) break;
                 parent = parent.getParentFile();
             }
             call.resolve(new JSObject().put("deleted", deleted));
@@ -1177,9 +1309,18 @@ public class TorrentEnginePlugin extends Plugin {
     public void downloadHttp(PluginCall call) {
         final String url = call.getString("url");
         final String nameArg = call.getString("name");
+        final String audioUrl = call.getString("audioUrl");
         final JSObject headers = call.getObject("headers");
+        // direct=true: red física, ignorando el proxy WARP. YouTube lo exige:
+        // la resolución NewPipe ya sale directa y googlevideo rechaza el
+        // egress de Cloudflare (403 / cortes de stream).
+        final boolean direct = call.getBoolean("direct") == Boolean.TRUE;
         if (url == null || (!url.startsWith("http://") && !url.startsWith("https://"))) {
             call.reject("url http(s) requerida");
+            return;
+        }
+        if (audioUrl != null && !audioUrl.startsWith("https://") && !audioUrl.startsWith("http://")) {
+            call.reject("audioUrl http(s) requerida");
             return;
         }
 
@@ -1198,9 +1339,9 @@ public class TorrentEnginePlugin extends Plugin {
                 // Extensión de vídeo garantizada (debrid URLs suelen acabar sin ella).
                 String urlExt = extOf(sanitizeName(basenameFromUrl(url)));
                 String nameExt = extOf(fname);
-                if (nameExt == null || !isVideoFile("x." + nameExt)) {
+                if (nameExt == null || !isMediaFile("x." + nameExt)) {
                     fname = fname.replaceAll("\\.[^.]*$", "")
-                            + "." + (urlExt != null && isVideoFile("x." + urlExt) ? urlExt : "mp4");
+                            + "." + (urlExt != null && isMediaFile("x." + urlExt) ? urlExt : "mp4");
                 }
 
                 final Uri tree = downloadTree();
@@ -1225,46 +1366,16 @@ public class TorrentEnginePlugin extends Plugin {
                     part = new File(dir, fname + ".part");
                 }
 
-                // Conexión (respeta el proxy de sistema — WARP — vía propiedades Java).
-                HttpURLConnection conn = null;
-                String current = url;
-                final String originHost = new URL(url).getHost();
-                for (int hop = 0; hop <= 5; hop++) {
-                    URL u = new URL(current);
-                    conn = (HttpURLConnection) u.openConnection();
-                    // Redirects manuales: así se controlan las cabeceras de auth.
-                    conn.setInstanceFollowRedirects(false);
-                    conn.setConnectTimeout(15000);
-                    conn.setReadTimeout(30000);
-                    conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36");
-                    final boolean sameHost = originHost.equalsIgnoreCase(u.getHost());
-                    if (headers != null) {
-                        java.util.Iterator<String> keys = headers.keys();
-                        while (keys.hasNext()) {
-                            String k = keys.next();
-                            // Nunca reenviar credenciales a otro host tras un redirect.
-                            if (!sameHost && (k.equalsIgnoreCase("Authorization")
-                                    || k.equalsIgnoreCase("Cookie")
-                                    || k.equalsIgnoreCase("Proxy-Authorization"))) continue;
-                            try {
-                                String v = headers.getString(k);
-                                if (v != null) conn.setRequestProperty(k, v);
-                            } catch (Throwable ignored) {}
-                        }
-                    }
-                    int code = conn.getResponseCode();
-                    if (code >= 300 && code < 400) {
-                        String loc = conn.getHeaderField("Location");
-                        conn.disconnect();
-                        if (loc == null) throw new Exception("redirect sin Location");
-                        current = new URL(new URL(current), loc).toString();
-                        conn = null;
-                        continue;
-                    }
-                    if (code < 200 || code >= 300) throw new Exception("HTTP " + code);
-                    break;
+                if (audioUrl != null) {
+                    // Pareja video-only + audio-only (YouTube ya no sirve
+                    // progresivos muxed a este cliente): dos bajadas a .part
+                    // y MediaMuxer las junta en un mp4 con audio.
+                    runHttpPairDownload(url, audioUrl, headers, fname, tree, out, call, direct);
+                    return;
                 }
-                if (conn == null) throw new Exception("demasiados redirects");
+
+                // Conexión (respeta el proxy de sistema — WARP — vía propiedades Java).
+                HttpURLConnection conn = openHttpConn(url, headers);
 
                 long total = conn.getContentLengthLong();
                 if (out != null && out.exists() && total > 0 && out.length() == total) {
@@ -1351,6 +1462,369 @@ public class TorrentEnginePlugin extends Plugin {
                 }
             }
         }, "http-download").start();
+    }
+
+    // Cliente OkHttp para descargas `direct` (red física): el proxySelector
+    // NO_PROXY SÍ bypassa el ProxyController de WARP (URL.openConnection
+    // (NO_PROXY) no bastaba — googlevideo seguía saliendo por el túnel).
+    private static final okhttp3.OkHttpClient directHttpClient = new okhttp3.OkHttpClient.Builder()
+            .proxySelector(new java.net.ProxySelector() {
+                @Override
+                public java.util.List<java.net.Proxy> select(java.net.URI uri) {
+                    return java.util.Collections.singletonList(java.net.Proxy.NO_PROXY);
+                }
+                @Override
+                public void connectFailed(java.net.URI uri, java.net.SocketAddress sa, java.io.IOException e) {}
+            })
+            .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build();
+
+    // Conexión con redirects manuales (así se controlan las cabeceras de auth)
+    // — respeta el proxy de sistema (WARP) vía propiedades Java.
+    private HttpURLConnection openHttpConn(String url, JSObject headers) throws Exception {
+        String current = url;
+        final String originHost = new URL(url).getHost();
+        HttpURLConnection conn = null;
+        for (int hop = 0; hop <= 5; hop++) {
+            URL u = new URL(current);
+            conn = (HttpURLConnection) u.openConnection();
+            conn.setInstanceFollowRedirects(false);
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(30000);
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36");
+            final boolean sameHost = originHost.equalsIgnoreCase(u.getHost());
+            if (headers != null) {
+                java.util.Iterator<String> keys = headers.keys();
+                while (keys.hasNext()) {
+                    String k = keys.next();
+                    // Nunca reenviar credenciales a otro host tras un redirect.
+                    if (!sameHost && (k.equalsIgnoreCase("Authorization")
+                            || k.equalsIgnoreCase("Cookie")
+                            || k.equalsIgnoreCase("Proxy-Authorization"))) continue;
+                    try {
+                        String v = headers.getString(k);
+                        if (v != null) conn.setRequestProperty(k, v);
+                    } catch (Throwable ignored) {}
+                }
+            }
+            int code = conn.getResponseCode();
+            if (code >= 300 && code < 400) {
+                String loc = conn.getHeaderField("Location");
+                conn.disconnect();
+                if (loc == null) throw new Exception("redirect sin Location");
+                current = new URL(new URL(current), loc).toString();
+                conn = null;
+                continue;
+            }
+            if (code < 200 || code >= 300) throw new Exception("HTTP " + code);
+            break;
+        }
+        if (conn == null) throw new Exception("demasiados redirects");
+        return conn;
+    }
+
+    // Baja una URL a un .part emitiendo progreso ponderado
+    // (base + prog*scale — la pareja video+audio comparte la barra).
+    private long fetchHttp(String url, JSObject headers, File part,
+            double progBase, double progScale, String fname, boolean direct) throws Exception {
+        return fetchHttp(url, headers, part, progBase, progScale, fname, direct, null, 0);
+    }
+
+    // Variante con slots de progreso compartido: cuando `pairProg` no es null,
+    // cada stream escribe SOLO su fracción ponderada en su slot y el evento
+    // emite la SUMA — así la barra de la pareja es monótona (sin saltos
+    // 0↔86% al alternar emisores).
+    private long fetchHttp(String url, JSObject headers, File part,
+            double progBase, double progScale, String fname, boolean direct,
+            double[] pairProg, int pairIdx) throws Exception {
+        if (direct) return fetchHttpDirect(url, headers, part, progBase, progScale, fname, pairProg, pairIdx);
+        HttpURLConnection conn = openHttpConn(url, headers);
+        long total = conn.getContentLengthLong();
+        if (part != null && total > 0
+                && part.getParentFile().getUsableSpace() < total + (100L << 20)) {
+            conn.disconnect();
+            throw new Exception("espacio insuficiente en el dispositivo");
+        }
+        InputStream in = conn.getInputStream();
+        java.io.OutputStream fos = new java.io.FileOutputStream(part);
+        byte[] buf = new byte[64 * 1024];
+        long doneBytes = 0, lastEmit = 0, lastBytes = 0;
+        int r;
+        try {
+            while ((r = in.read(buf)) >= 0) {
+                if (httpDlCancel) throw new Exception("descarga cancelada");
+                fos.write(buf, 0, r);
+                doneBytes += r;
+                long now = System.currentTimeMillis();
+                if (now - lastEmit >= 1000) {
+                    long rate = (doneBytes - lastBytes) * 1000 / Math.max(now - lastEmit, 1);
+                    double prog = total > 0 ? Math.min(doneBytes / (double) total, 1.0) : 0;
+                    double shown;
+                    if (pairProg != null) {
+                        pairProg[pairIdx] = prog * progScale;
+                        shown = progBase + pairProg[0] + pairProg[1];
+                    } else {
+                        shown = progBase + prog * progScale;
+                    }
+                    emitHttpProgress("downloading", shown,
+                            doneBytes, Math.max(total, 0), rate, fname);
+                    lastEmit = now; lastBytes = doneBytes;
+                }
+            }
+            fos.flush();
+        } finally {
+            try { fos.close(); } catch (Throwable ignored) {}
+            try { in.close(); } catch (Throwable ignored) {}
+            conn.disconnect();
+        }
+        if (total > 0 && doneBytes < total) {
+            throw new Exception("descarga incompleta: " + doneBytes + " de " + total);
+        }
+        return Math.max(total, doneBytes);
+    }
+
+    // Variante `direct` por OkHttp: red física garantizada (proxySelector
+    // NO_PROXY bypassa el override de WARP — ver directHttpClient).
+    // REANUDA con Range ante cortes: googlevideo cierra la conexión a mitad
+    // de stream ("unexpected end of stream") — se reabre con
+    // "Range: bytes=<done>-" y se sigue appendeando al .part.
+    private long fetchHttpDirect(String url, JSObject headers, File part,
+            double progBase, double progScale, String fname,
+            double[] pairProg, int pairIdx) throws Exception {
+        long doneBytes = 0, total = -1;
+        long lastEmit = 0, lastBytes = 0;
+        Exception lastErr = null;
+        for (int attempt = 0; attempt < 10; attempt++) {
+            if (httpDlCancel) throw new Exception("descarga cancelada");
+            if (attempt > 0) {
+                try { Thread.sleep(Math.min(1500L * attempt, 8000)); } catch (InterruptedException ignored) {}
+            }
+            okhttp3.Request.Builder rb = new okhttp3.Request.Builder().url(url)
+                    .header("User-Agent", "Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36")
+                    .get();
+            if (headers != null) {
+                java.util.Iterator<String> keys = headers.keys();
+                while (keys.hasNext()) {
+                    String k = keys.next();
+                    try {
+                        String v = headers.getString(k);
+                        if (v != null) rb.header(k, v);
+                    } catch (Throwable ignored) {}
+                }
+            }
+            if (doneBytes > 0) rb.header("Range", "bytes=" + doneBytes + "-");
+            try (okhttp3.Response resp = directHttpClient.newCall(rb.build()).execute()) {
+                if (resp.code() == 416 && total > 0 && doneBytes >= total) break; // ya estaba entero
+                if (!resp.isSuccessful()) throw new Exception("HTTP " + resp.code());
+                if (resp.body() == null) throw new Exception("respuesta sin cuerpo");
+                // 206 (Range) o 200 (reinicio): si el server ignora el Range,
+                // se trunca el .part y se baja desde cero.
+                boolean resumed = resp.code() == 206;
+                if (!resumed) doneBytes = 0;
+                long thisTotal = resp.body().contentLength();
+                if (thisTotal > 0) total = resumed ? doneBytes + thisTotal : thisTotal;
+                if (part != null && total > 0
+                        && part.getParentFile().getUsableSpace() < total + (100L << 20)) {
+                    throw new Exception("espacio insuficiente en el dispositivo");
+                }
+                okio.BufferedSource src = resp.body().source();
+                java.io.OutputStream fos = new java.io.FileOutputStream(part, resumed);
+                byte[] buf = new byte[64 * 1024];
+                int r;
+                try {
+                    while ((r = src.read(buf)) >= 0) {
+                        if (httpDlCancel) throw new Exception("descarga cancelada");
+                        fos.write(buf, 0, r);
+                        doneBytes += r;
+                        long now = System.currentTimeMillis();
+                        if (now - lastEmit >= 1000) {
+                            long rate = (doneBytes - lastBytes) * 1000 / Math.max(now - lastEmit, 1);
+                            double prog = total > 0 ? Math.min(doneBytes / (double) total, 1.0) : 0;
+                            double shown;
+                            if (pairProg != null) {
+                                pairProg[pairIdx] = prog * progScale;
+                                shown = progBase + pairProg[0] + pairProg[1];
+                            } else {
+                                shown = progBase + prog * progScale;
+                            }
+                            emitHttpProgress("downloading", shown,
+                                    doneBytes, Math.max(total, 0), rate, fname);
+                            lastEmit = now; lastBytes = doneBytes;
+                        }
+                    }
+                    fos.flush();
+                } finally {
+                    try { fos.close(); } catch (Throwable ignored) {}
+                }
+            } catch (Exception e) {
+                lastErr = e;
+                String m = String.valueOf(e.getMessage());
+                if (m.contains("cancelada") || m.contains("espacio insuficiente")
+                        || m.matches("HTTP 4\\d\\d")) throw e;
+                continue; // reintenta con Range desde doneBytes
+            }
+            if (total > 0 && doneBytes >= total) return doneBytes;
+            if (total <= 0) return doneBytes;
+            lastErr = new Exception("descarga incompleta: " + doneBytes + " de " + total);
+        }
+        throw lastErr != null ? lastErr : new Exception("descarga incompleta tras reintentos");
+    }
+
+    // Baja video-only + audio-only a .part y los junta en el destino con
+    // MediaMuxer (mp4 — YouTube muxa-compatible: avc1/hevc + aac). El mux se
+    // hace en cacheDir y luego se copia/renombra al destino real, que puede
+    // ser un documento SAF sin path directo.
+    private void runHttpPairDownload(String url, String audioUrl, JSObject headers,
+            String fname, Uri tree, File out, PluginCall call, boolean direct) {
+        File vPart = null, aPart = null, muxTmp = null;
+        Uri outDoc = null;
+        boolean finished = false;
+        try {
+            File cache = new File(getContext().getCacheDir(), "dlmux");
+            cache.mkdirs();
+            vPart = new File(cache, "v.part");
+            aPart = new File(cache, "a.part");
+            muxTmp = new File(cache, "mux.mp4");
+
+            emitHttpProgress("downloading", 0, 0, 0, 0, fname);
+            call.resolve(new JSObject()
+                    .put("name", fname)
+                    .put("path", out != null ? out.getAbsolutePath() : fname)
+                    .put("sizeBytes", 0)
+                    .put("complete", false));
+
+            // Vídeo y audio EN PARALELO: googlevideo limita por conexión —
+            // dos sockets casi duplican la velocidad total de la pareja.
+            // Progreso combinado monótono: el vídeo pesa 85% de la barra y el
+            // audio 12% (el 3% restante es el mux). Cada hilo escribe solo su
+            // fracción en su slot y el evento emite la suma.
+            final double[] pairProg = { 0.0, 0.0 };
+            final Exception[] audioErr = { null };
+            final long[] aBytesRef = { 0 };
+            final File aPartF = aPart;
+            Thread audioThread = new Thread(() -> {
+                try {
+                    aBytesRef[0] = fetchHttp(audioUrl, headers, aPartF, 0.0, 0.12, fname, direct, pairProg, 1);
+                } catch (Exception e) {
+                    audioErr[0] = e;
+                }
+            }, "http-download-audio");
+            audioThread.setDaemon(true);
+            audioThread.start();
+            long vBytes;
+            try {
+                vBytes = fetchHttp(url, headers, vPart, 0.0, 0.85, fname, direct, pairProg, 0);
+            } catch (Exception e) {
+                // El vídeo falló → cortar también la bajada del audio.
+                httpDlCancel = true;
+                try { audioThread.join(30000); } catch (InterruptedException ignored) {}
+                throw e;
+            }
+            try { audioThread.join(); } catch (InterruptedException ignored) {}
+            if (audioErr[0] != null) throw audioErr[0];
+            long aBytes = aBytesRef[0];
+            emitHttpProgress("downloading", 0.97, 0, vBytes + aBytes, 0, fname);
+            muxToMp4(vPart, aPart, muxTmp);
+
+            if (tree != null) {
+                android.content.ContentResolver cr = getContext().getContentResolver();
+                Uri parent = DocumentsContract.buildDocumentUriUsingTree(
+                        tree, DocumentsContract.getTreeDocumentId(tree));
+                outDoc = DocumentsContract.createDocument(cr, parent, "video/mp4", fname);
+                if (outDoc == null) throw new Exception("no se pudo crear el archivo en la carpeta elegida");
+                try (InputStream in = new java.io.FileInputStream(muxTmp);
+                     java.io.OutputStream os = cr.openOutputStream(outDoc, "w")) {
+                    if (os == null) throw new Exception("no se pudo abrir el destino de la descarga");
+                    byte[] b = new byte[64 * 1024];
+                    int r;
+                    while ((r = in.read(b)) >= 0) os.write(b, 0, r);
+                }
+            } else {
+                if (out != null && out.exists()) out.delete();
+                if (out == null || !muxTmp.renameTo(out)) {
+                    // renameTo falla en algunos filesystems: copiar + borrar.
+                    try (InputStream pin = new java.io.FileInputStream(muxTmp);
+                         java.io.FileOutputStream pout = new java.io.FileOutputStream(out)) {
+                        byte[] cb = new byte[64 * 1024];
+                        int cr;
+                        while ((cr = pin.read(cb)) >= 0) pout.write(cb, 0, cr);
+                    }
+                    muxTmp.delete();
+                }
+            }
+            finished = true;
+            long outSize = out != null && out.exists() ? out.length() : muxTmp.length();
+            emitHttpProgress("finished", 1.0, outSize, Math.max(outSize, vBytes + aBytes), 0, fname);
+        } catch (Exception e) {
+            Log.e(TAG, "downloadHttp pair failed: " + e.getMessage());
+            emitHttpProgress("error", 0, 0, 0, 0, "");
+            // El call ya se resolvió al arrancar — el error llega por evento.
+        } finally {
+            try { if (vPart != null && vPart.exists()) vPart.delete(); } catch (Throwable ignored) {}
+            try { if (aPart != null && aPart.exists()) aPart.delete(); } catch (Throwable ignored) {}
+            try { if (muxTmp != null && muxTmp.exists()) muxTmp.delete(); } catch (Throwable ignored) {}
+            if (!finished && outDoc != null) {
+                try {
+                    DocumentsContract.deleteDocument(getContext().getContentResolver(), outDoc);
+                } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private static int firstTrackOf(android.media.MediaExtractor ext, String prefix) {
+        for (int i = 0; i < ext.getTrackCount(); i++) {
+            String mime = ext.getTrackFormat(i).getString(android.media.MediaFormat.KEY_MIME);
+            if (mime != null && mime.startsWith(prefix)) return i;
+        }
+        return -1;
+    }
+
+    private static void copyTrackToMuxer(android.media.MediaExtractor ext, int trackIdx,
+            android.media.MediaMuxer muxer, int muxTrack) {
+        ext.selectTrack(trackIdx);
+        java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocate(512 * 1024);
+        android.media.MediaCodec.BufferInfo info = new android.media.MediaCodec.BufferInfo();
+        while (true) {
+            info.offset = 0;
+            int size = ext.readSampleData(buf, 0);
+            if (size < 0) break;
+            info.size = size;
+            info.presentationTimeUs = ext.getSampleTime();
+            info.flags = (ext.getSampleFlags()
+                    & android.media.MediaExtractor.SAMPLE_FLAG_SYNC) != 0
+                            ? android.media.MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
+            muxer.writeSampleData(muxTrack, buf, info);
+            ext.advance();
+        }
+        ext.unselectTrack(trackIdx);
+    }
+
+    private static void muxToMp4(File videoFile, File audioFile, File out) throws Exception {
+        android.media.MediaExtractor vExt = new android.media.MediaExtractor();
+        android.media.MediaExtractor aExt = new android.media.MediaExtractor();
+        android.media.MediaMuxer muxer = null;
+        try {
+            vExt.setDataSource(videoFile.getAbsolutePath());
+            aExt.setDataSource(audioFile.getAbsolutePath());
+            int vIdx = firstTrackOf(vExt, "video/");
+            int aIdx = firstTrackOf(aExt, "audio/");
+            if (vIdx < 0 || aIdx < 0) throw new Exception("streams sin pistas válidas para juntar");
+            muxer = new android.media.MediaMuxer(out.getAbsolutePath(),
+                    android.media.MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+            int vTrack = muxer.addTrack(vExt.getTrackFormat(vIdx));
+            int aTrack = muxer.addTrack(aExt.getTrackFormat(aIdx));
+            muxer.start();
+            copyTrackToMuxer(vExt, vIdx, muxer, vTrack);
+            copyTrackToMuxer(aExt, aIdx, muxer, aTrack);
+            muxer.stop();
+        } finally {
+            try { if (muxer != null) muxer.release(); } catch (Throwable ignored) {}
+            try { vExt.release(); } catch (Throwable ignored) {}
+            try { aExt.release(); } catch (Throwable ignored) {}
+        }
     }
 
     @Override
@@ -1522,6 +1996,18 @@ public class TorrentEnginePlugin extends Plugin {
 
     private static boolean isVideoFile(String name) {
         return name.matches(".*\\.(mp4|mkv|avi|m4v|wmv|mov|ts|mpg|mpeg|webm|flv|vob|m2ts)$");
+    }
+
+    private static boolean isAudioFile(String name) {
+        return name.matches(".*\\.(m4a|aac|mp3|ogg|opus|weba|wav|flac)$");
+    }
+
+    // Vídeo O audio: naming de downloadHttp y listado de Descargas (una
+    // descarga "solo audio" de YouTube no debe quedar invisible ni renombrada
+    // a .mp4). pickFileIndex del torrent sigue usando isVideoFile a secas —
+    // en un pack mixto hay que preferir el archivo de vídeo.
+    private static boolean isMediaFile(String name) {
+        return isVideoFile(name) || isAudioFile(name);
     }
 
     private byte[] downloadTorrentFile(String url) throws Exception {

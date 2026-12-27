@@ -67,10 +67,24 @@ function embedSes() {
   })
   embedSession.webRequest.onBeforeRequest((details, cb) => {
     const w = details.webContentsId && watchers.get(details.webContentsId)
-    if (w && isMediaUrl(details.url, details.resourceType)) {
+    if (w && isTorrentUrl(details.url)) {
+      w.onTorrent?.(details.url)
+    } else if (w && isMediaUrl(details.url, details.resourceType)) {
       w.onMedia(details.url)
     }
     cb({ cancel: false })
+  })
+  // .torrent servido como attachment: no llega como navegación sino como
+  // descarga — cancelarla y entregar la URL al flujo de torrent.
+  embedSession.on('will-download', (event, item, webContents) => {
+    const w = webContents && watchers.get(webContents.id)
+    const u = item.getURL()
+    if (w && (isTorrentUrl(u)
+      || (item.getMimeType() || '').toLowerCase() === 'application/x-bittorrent'
+      || (item.getFilename() || '').toLowerCase().endsWith('.torrent'))) {
+      event.preventDefault()
+      w.onTorrent?.(u)
+    }
   })
   return embedSession
 }
@@ -81,6 +95,16 @@ function applySessionRouting() {
   const r = getRouting()
   ses.setProxy(r ? { proxyRules: r.proxyRules, proxyBypassRules: r.proxyBypassRules } : { mode: 'direct' })
     .catch(() => {})
+}
+
+// Enlace a .torrent o magnet — el embed lo produce al final del flujo de
+// descarga (wolfmax4k: captcha → redirect al .torrent). No es media: el
+// renderer arranca el engine P2P con esa URL (status 'torrent').
+function isTorrentUrl(url) {
+  if (!url) return false
+  if (/^magnet:/i.test(url)) return true
+  if (!/^https?:\/\//i.test(url)) return false
+  return /\.torrent([?#]|$)/i.test(url)
 }
 
 // URL de vídeo "real": manifest HLS/DASH o archivo progresivo que la página
@@ -135,7 +159,24 @@ function makeWindow({ visible, title }) {
     },
   })
   // Los embeds intentan abrir popups de publicidad — se bloquean todos.
-  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  // Excepción de captura: un enlace magnet: llega como window.open al
+  // protocolo externo — se reporta como torrent antes de denegarlo.
+  win.webContents.setWindowOpenHandler((details) => {
+    if (isTorrentUrl(details.url)) {
+      const w = watchers.get(win.webContents.id)
+      w?.onTorrent?.(details.url)
+    }
+    return { action: 'deny' }
+  })
+  // Navegación a protocolo externo (magnet:): Chromium intenta abrir el
+  // gestor del SO — se intercepta como torrent y se queda en la ventana.
+  win.webContents.on('will-navigate', (event, navUrl) => {
+    if (isTorrentUrl(navUrl)) {
+      event.preventDefault()
+      const w = watchers.get(win.webContents.id)
+      w?.onTorrent?.(navUrl)
+    }
+  })
   return win
 }
 
@@ -152,9 +193,10 @@ async function cookiesFor(urls) {
   }
 }
 
-// watchId: registra el callback de detección de media para una webContentsId.
-function watchWindow(win, onMedia) {
-  watchers.set(win.webContents.id, { onMedia })
+// watchId: registra los callbacks de detección (media y torrent) de una
+// webContentsId.
+function watchWindow(win, onMedia, onTorrent) {
+  watchers.set(win.webContents.id, { onMedia, onTorrent })
 }
 
 function unwatchWindow(win) {
@@ -211,7 +253,9 @@ async function resolve({ url, referer = '', timeout = 20000, waitUntil = 0 } = {
           streamType: streamTypeFor(mediaUrl),
         })
       }
-      watchWindow(win, (u) => { onMedia(u).catch(() => finish({ status: 'resolved', url: u, referer: url })) })
+      watchWindow(win,
+        (u) => { onMedia(u).catch(() => finish({ status: 'resolved', url: u, referer: url })) },
+        (u) => finish({ status: 'torrent', url: u, referer: url }))
       win.webContents.on('did-finish-load', () => {
         win.webContents.executeJavaScript(AUTOPLAY_JS).catch(() => {})
       })
@@ -267,6 +311,12 @@ async function play({ url, title = '', referer = '', playback = false, timeout =
           try { sendState?.({ state: 'embed_webview_playing', url: mediaUrl }) } catch {}
           return
         }
+        await new Promise(r => setTimeout(r, 0))
+        const headers = sentHeaders.get(win.webContents.id + '\n' + mediaUrl) || {}
+        const cookies = await cookiesFor([mediaUrl, url])
+        finish({ status: 'resolved', url: mediaUrl, referer: url, requestHeaders: headers, cookies, streamType: streamTypeFor(mediaUrl) })
+      }, (u) => finish({ status: 'torrent', url: u, referer: url }))
+      win.webContents.on('did-finish-load', () => {
         await new Promise(r => setTimeout(r, 0))
         const headers = sentHeaders.get(win.webContents.id + '\n' + mediaUrl) || {}
         const cookies = await cookiesFor([mediaUrl, url])

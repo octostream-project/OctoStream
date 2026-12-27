@@ -9,7 +9,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, postJson, cleanHtml, decodeEntities, absoluteUrl } from '../http.js'
-import { findSingleMatch, findMultipleMatches, normalizeServer } from '../scraper.js'
+import { findSingleMatch, findMultipleMatches, normalizeServer, detectServerFromUrl } from '../scraper.js'
 import { resolveEmbed69All } from '../resolver.js'
 
 const HOST = 'https://sololatino.net/'
@@ -58,32 +58,86 @@ function parseCards(html, typeFilter) {
   return items
 }
 
+// data-lang-group="mx|es|sub…" → etiqueta de idioma del bloque.
+const LANG_GROUPS = { mx: 'LAT', lat: 'LAT', es: 'ESP', esp: 'ESP', cast: 'ESP', sub: 'VOSE', vose: 'VOSE', en: 'ENG', jp: 'VOSE' }
+
 async function playerUrlsFrom(html, referer, signal) {
   const urls = new Set()
+  const urlLangs = new Map() // url → lang del data-lang-group del botón
   // iframes directos
   for (const m of findMultipleMatches(html, '<iframe[^>]*src="([^"]+)"')) {
     const u = m[1]
     if (/youtube|googletagmanager|facebook/i.test(u)) continue
     urls.add(absoluteUrl(u, HOST))
   }
-  // tokens de player → POST api/player-url (puede fallar por CSRF; abajo
-  // va el fallback de Balandro: embed69.org/f/tt{imdbId} directo).
-  const tokens = []
-  for (const m of findMultipleMatches(html, 'data-(?:player-id|server-url|player-token)="([^"]+)"')) {
+  // Botones <button class="server-btn" data-server-btn data-player-token|id="…"
+  // (data-player-model="…"> → GET api/player-url/{model}/{id}). El idioma
+  // sale del data-lang-group envolvente.
+  const groupAt = (offset) => {
+    let lang = ''
+    for (const g of findMultipleMatches(html.slice(0, offset), 'data-lang-group="([^"]+)"')) lang = g[1]
+    return LANG_GROUPS[String(lang).toLowerCase()] || ''
+  }
+  const buttons = []
+  // Tolerante a las tres formas vistas: data-server-btn (atributo),
+  // class="server-btn" (rediseño Tailwind) o cualquier <button> con
+  // data-player-token|model|id — el regex literal de antes exigía el
+  // atributo exacto y caía al fallback sin data-player-model.
+  for (const m of findMultipleMatches(html, '<button[^>]*(?:server-btn|data-player-(?:token|model|id))[^>]*>[\\s\\S]*?</button>')) {
+    const tag = m[0]
+    const label = decodeEntities(findSingleMatch(tag, '>([\\s\\S]*?)</button>') || '').replace(/<[^>]+>/g, '').trim()
+    if (/premium/i.test(label)) continue // servers premium de pago — Alfa los omite
+    const model = findSingleMatch(tag, 'data-player-model="([^"]+)"')
+    const token = findSingleMatch(tag, 'data-player-(?:token|id)="([^"]+)"') || findSingleMatch(tag, 'data-server-url="([^"]+)"')
+    if (!token && !model) continue
+    buttons.push({ token, model, lang: groupAt(m.index), label })
+  }
+  // Fallback legacy: atributos sueltos sin wrapper server-btn.
+  if (!buttons.length) {
+    for (const m of findMultipleMatches(html, 'data-(?:player-id|server-url|player-token)="([^"]+)"')) {
+      if (/^(?:https?:)?\/\//.test(m[1])) { urls.add(absoluteUrl(m[1], HOST)); continue }
+      buttons.push({ token: m[1], model: '', lang: '', label: '' })
+    }
+  }
+  // CSRF: Sanctum valida el token de sesión — el meta csrf-token de la
+  // página equivale al X-CSRF-TOKEN (las cookies de sesión van por el jar).
+  const csrf = findSingleMatch(html, 'csrf-token"\\s*content="([^"]+)"') || ''
+  const apiHeaders = () => ({ Referer: referer, 'X-Requested-With': 'XMLHttpRequest', ...(csrf ? { 'X-CSRF-TOKEN': csrf } : {}) })
+  const pushApiUrl = (u, lang) => {
+    try { if (u && !u.startsWith('http')) u = decodeURIComponent(u) } catch { /* malformed % */ }
+    if (u) {
+      const abs = absoluteUrl(u.replace(/\\\//g, '/'), HOST)
+      urls.add(abs)
+      if (lang) urlLangs.set(abs, lang)
+    }
+  }
+  let csrfRefreshed = false
+  for (const b of buttons) {
+    const t = b.token
     // Un data-server-url que ya ES una URL va directo — mandarlo como
     // token {t:url} al POST era una petición desperdiciada.
-    if (/^(?:https?:)?\/\//.test(m[1])) { urls.add(absoluteUrl(m[1], HOST)); continue }
-    if (!tokens.includes(m[1])) tokens.push(m[1])
-  }
-  for (const t of tokens) {
-    if (/iframe|player|embed/i.test(t)) { urls.add(absoluteUrl(t, HOST)); continue }
+    if (t && (/^(?:https?:)?\/\//.test(t) || /iframe|player|embed/i.test(t))) { pushApiUrl(t, b.lang); continue }
     try {
-      const res = await postJson(`${HOST}api/player-url`, { t }, signal, { Referer: referer, 'X-Requested-With': 'XMLHttpRequest' })
+      // data-player-model: GET api/player-url/{model}/{id}; si no, POST {t}.
+      if (b.model && t) {
+        const res = await fetchHtml(`${HOST}api/player-url/${b.model}/${encodeURIComponent(t)}`, signal, apiHeaders())
+        let u = ''
+        try { const j = JSON.parse(res); u = j?.url || j?.player_url || j?.data || '' } catch { u = res }
+        pushApiUrl(u, b.lang)
+        continue
+      }
+      if (!t) continue
+      let res = await postJson(`${HOST}api/player-url`, { t }, signal, apiHeaders())
       let u = typeof res === 'string' ? res : (res?.url || res?.player_url || res?.data || '')
-      // La API a veces devuelve la URL percent-encoded — decodificarla o
-      // absoluteUrl la trata como path relativo y la corrompe.
-      try { if (u && !u.startsWith('http')) u = decodeURIComponent(u) } catch { /* malformed % */ }
-      if (u) urls.add(absoluteUrl(u.replace(/\\\//g, '/'), HOST))
+      if (!u && !csrfRefreshed) {
+        // Sesión XSRF caducada (419/403): /sanctum/csrf-cookie renueva el
+        // jar y se reintenta — mismo baile que hace streamflix.
+        csrfRefreshed = true
+        await fetchHtml(`${HOST}sanctum/csrf-cookie`, signal, { Referer: referer })
+        res = await postJson(`${HOST}api/player-url`, { t }, signal, apiHeaders())
+        u = typeof res === 'string' ? res : (res?.url || res?.player_url || res?.data || '')
+      }
+      pushApiUrl(u, b.lang)
     } catch { /* CSRF/token caído → fallback imdb */ }
   }
   // Fallback: la página lleva el imdbId en /title/ttNNN → embed69 directo.
@@ -95,13 +149,33 @@ async function playerUrlsFrom(html, referer, signal) {
   // Solo en fichas /pelicula/: las rutas /episodio/, /serie/ y /anime/
   // resuelven /f/tt al embed del show o a otra SxE — stream equivocado.
   if (imdb && /\/pelicula\//.test(String(referer))) urls.add(`https://embed69.org/f/tt${imdb}`)
-  return [...urls]
+  return { urls: [...urls], urlLangs }
 }
 
-const emitEmbed69 = async (urls, signal) => {
+const emitEmbed69 = async ({ urls, urlLangs }, signal) => {
   const streams = []
   const seen = new Set()
+  const pushPlain = (u, lang) => {
+    if (!/^https?:/i.test(u) || seen.has(u)) return
+    seen.add(u)
+    const server = detectServerFromUrl(u) !== 'embed' ? detectServerFromUrl(u) : ((u.match(/^https?:\/\/(?:www\.)?([a-z0-9-]+)/i) || [])[1] || 'embed')
+    streams.push({
+      name: `${server} (${lang || 'embed'})`,
+      url: u,
+      streamType: normalizeServer(server),
+      quality: 'HD',
+      server,
+      lang,
+      pluginName: 'SoloLatino',
+      pluginId: 'plurtasko',
+    })
+  }
   for (let u of urls) {
+    const btnLang = urlLangs?.get(u) || ''
+    // URLs que NO son embed69/pelisserieshoy: embeds directos de hoster
+    // (voe, streamwish…) — emitirlos tal cual, resolveEmbed69All los
+    // trituraría buscando dataLink/PoW que no existe ahí.
+    if (!/embed69\.org|player\.pelisserieshoy\.com/i.test(u)) { pushPlain(u, btnLang); continue }
     if (/\/player\.pelisserieshoy\.com\//i.test(u)) u = u.replace('/player.pelisserieshoy.com/', '/embed69.org/')
     try {
       const servers = await resolveEmbed69All(u, signal)
@@ -109,8 +183,8 @@ const emitEmbed69 = async (urls, signal) => {
         if (!s?.url || seen.has(s.url)) continue
         seen.add(s.url)
         const server = s.server || (s.url.match(/^https?:\/\/(?:www\.)?([a-z0-9-]+)/i) || [])[1] || 'embed'
-        const raw = (s.lang || '').toUpperCase()
-        const lang = raw.startsWith('LAT') ? 'LAT' : raw.startsWith('ESP') || raw.startsWith('CAS') ? 'ESP' : raw.startsWith('SUB') ? 'VOSE' : ''
+        const raw = (s.lang || btnLang || '').toUpperCase()
+        const lang = raw.startsWith('LAT') ? 'LAT' : raw.startsWith('ESP') || raw.startsWith('CAS') ? 'ESP' : raw.startsWith('SUB') || raw.startsWith('VOS') ? 'VOSE' : btnLang || ''
         streams.push({
           name: `${server} (${lang || 'embed69'})`,
           url: s.url,
@@ -196,10 +270,13 @@ export const sololatino = {
     const url = id.replace(/^sololatino:/, '')
     // Igual que repelis28/pelisgratishd/serieskao: en ficha /serie//anime/ el
     // player precargado es del show entero (episodio ambiguo — servía E1).
-    if (/\/(serie|anime)\//i.test(url)) return []
+    // OJO: las páginas de EPISODIO también cuelgan de /serie/{slug}/
+    // temporada-{s}/episodio-{e} — el guard las rechazaba a todas y las
+    // series devolvían 0 streams siempre.
+    if (/\/(serie|anime)\//i.test(url) && !/episodio-\d+|capitulo-\d+|\/\d+x\d+\b/i.test(url)) return []
     const html = cleanHtml(await fetchHtml(url, signal))
     if (!html) return []
-    const urls = await playerUrlsFrom(html, url, signal)
-    return emitEmbed69(urls, signal)
+    const { urls, urlLangs } = await playerUrlsFrom(html, url, signal)
+    return emitEmbed69({ urls, urlLangs }, signal)
   },
 }

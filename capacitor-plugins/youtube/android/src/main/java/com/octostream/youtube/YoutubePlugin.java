@@ -119,11 +119,34 @@ public class YoutubePlugin extends Plugin {
                         streamObj.put("quality", vs.getResolution() != null ? vs.getResolution() : "");
                         streamObj.put("format", vs.getFormat() != null && vs.getFormat().getSuffix() != null
                                 ? vs.getFormat().getSuffix() : "mp4");
+                        // Sin pista de audio: descargarlo suena en silencio —
+                        // el picker de descargas y el fallback mp4 lo excluyen.
+                        streamObj.put("videoOnly", true);
                         streamsArray.put(streamObj);
                     }
                 }
 
                 result.put("streams", streamsArray);
+
+                // Audio-only (descarga "solo audio" — m4a/opus).
+                try {
+                    List<org.schabi.newpipe.extractor.stream.AudioStream> audioStreams =
+                            extractor.getAudioStreams();
+                    org.json.JSONArray audioArray = new org.json.JSONArray();
+                    if (audioStreams != null) {
+                        for (org.schabi.newpipe.extractor.stream.AudioStream st : audioStreams) {
+                            if (st == null || st.getContent() == null || st.getContent().isEmpty()) continue;
+                            JSObject a = new JSObject();
+                            a.put("url", st.getContent());
+                            a.put("mimeType", st.getFormat() != null ? st.getFormat().getMimeType() : "audio/webm");
+                            a.put("bitrate", st.getAverageBitrate());
+                            a.put("format", st.getFormat() != null && st.getFormat().getSuffix() != null
+                                    ? st.getFormat().getSuffix() : "webm");
+                            audioArray.put(a);
+                        }
+                    }
+                    result.put("audioStreams", audioArray);
+                } catch (Exception ignored) {}
 
                 // DASH MPD (VOD): todas las calidades + pistas de audio en un
                 // manifest adaptativo → selector de calidad real en ExoPlayer.

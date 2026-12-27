@@ -152,25 +152,47 @@ export const animed23 = {
 
   // Lista completa de episodios del anime vía sitemap — la ficha solo
   // lleva los últimos 3 (li.asan-episodio-item). Dedupe + sort por ep.
-  async _episodes(animeUrl, signal) {
+  // Además de `{slug}-ep-{n}` el sitemap publica películas/especiales como
+  // `{slug}-{año}` (sin -ep-): el filtro viejo los descartaba y la ficha
+  // salía con 0 episodios (p.ej. Avatar Aang).
+  async _episodes(animeUrl, signal, fichaHtml = '') {
     const slug = (animeUrl.match(/\/anime\/([^/]+)/) || [])[1]
     if (!slug) return []
     const locs = await this._episodeLocs(signal)
     const episodes = []
     const seen = new Set()
-    const prefix = `/capitulo/${slug}-ep-`
-    for (const loc of locs) {
-      if (!loc.includes(prefix) || seen.has(loc)) continue
+    const pushEp = (loc, num) => {
+      if (seen.has(loc)) return
       seen.add(loc)
-      const m = loc.match(/\/(\d+)\/capitulo\/[a-z0-9-]+-ep-(\d+)\//i)
-      const num = m ? parseInt(m[2], 10) : episodes.length + 1
       episodes.push({
         id: `animed23:${loc}`,
-        name: `Episodio ${num}`,
+        name: num ? `Episodio ${num}` : 'Episodio 1',
         season: 1,
-        episode: num,
+        episode: num || 1,
         url: loc,
       })
+    }
+    for (const loc of locs) {
+      const rest = (loc.split('/capitulo/')[1] || '').replace(/\/+$/, '')
+      if (!rest) continue
+      // {slug}-ep-N normal; {slug}-YYYY película/especial; {slug} exacto.
+      // Sufijos distintos ({slug}-otra-cosa-ep-2) son OTRA serie — excluir.
+      if (rest === slug) { pushEp(loc, 1); continue }
+      if (!rest.startsWith(`${slug}-`)) continue
+      const suffix = rest.slice(slug.length + 1)
+      if (/^ep-\d+$/i.test(suffix)) pushEp(loc, parseInt(suffix.slice(3), 10))
+      else if (/^\d{4}$/.test(suffix)) pushEp(loc, 1)
+    }
+    // Complemento: la ficha lista los últimos episodios como
+    // li.asan-episodio-item — cubre posts que el sitemap aún no indexa.
+    if (fichaHtml) {
+      for (const m of findMultipleMatches(fichaHtml, 'asan-episodio-item[^>]*>[\\s\\S]*?href="([^"]*\\/capitulo\\/[^"]+)"')) {
+        const loc = absoluteUrl(decodeEntities(m[1]), HOST)
+        const rest = (loc.split('/capitulo/')[1] || '').replace(/\/+$/, '')
+        if (rest !== slug && !rest.startsWith(slug + '-')) continue
+        const num = parseInt((loc.match(/-ep-(\d+)\//) || [])[1] || '', 10) || 1
+        pushEp(loc, num)
+      }
     }
     episodes.sort((a, b) => a.episode - b.episode)
     return episodes
@@ -191,7 +213,7 @@ export const animed23 = {
       findSingleMatch(html, 'og:description"\\s*content="([^"]*)"')
     ).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
     const year = parseInt(findSingleMatch(html, '((?:19|20)\\d{2})'), 10) || null
-    const episodes = /\/anime\//.test(url) ? await this._episodes(url, signal) : []
+    const episodes = /\/anime\//.test(url) ? await this._episodes(url, signal, html) : []
     return {
       id,
       type: CONTENT_TYPES.ANIME,
@@ -212,8 +234,11 @@ export const animed23 = {
     // Ítem de ficha: resolver la URL del episodio pedido vía sitemap.
     if (/\/anime\//.test(url)) {
       const eps = await this._episodes(url, signal)
-      const ep = episode
-        ? eps.find(e => e.episode === episode)
+      // episode llega como string desde la UI — === contra el parseInt del
+      // sitemap nunca casaba y la ficha devolvía 0 streams.
+      const epNum = Number(episode)
+      const ep = epNum
+        ? eps.find(e => e.episode === epNum)
         : eps[eps.length - 1]
       if (!ep) return []
       url = ep.url
@@ -228,10 +253,9 @@ export const animed23 = {
       findSingleMatch(html, '<iframe[^>]*src="([^"]+)"')
     )
 
-    const lang = 'VOSE'
     const streams = []
     const seen = new Set()
-    const push = (embed, srvName, { isMp4 = false, quality = '' } = {}) => {
+    const push = (embed, srvName, { isMp4 = false, quality = '', lang = 'VOSE' } = {}) => {
       const link = absoluteUrl(decodeEntities(String(embed || '')).replace(/&amp;/g, '&').trim(), HOST)
       if (!/^https?:/i.test(link) || seen.has(link)) return
       seen.add(link)
@@ -249,34 +273,85 @@ export const animed23 = {
     }
 
     // Salto 2 (variante vieja): options.php es un splash — el contenedor
-    // real es mytsumi.com/multiplayer/contenedor.php?id={vid} con el JSON
+    // real es {host}/multiplayer/contenedor.php?id={vid} con el JSON
     // literal `videoTabs` ({tab_name, url, is_mp4, is_fake_player}).
+    // ACTUALIZACIÓN: mytsumi.com murió — el contenedor vive ahora en
+    // animed23.online (mismo formato). Y `value=` ya puede llevar
+    // `{b64json}.{firma}` con ids por idioma ({"sub","lat","cast"})
+    // en vez de un vid simple — decodificarlo y pedir cada contenedor.
     const vid = (playerUrl.match(/[?&]value=([^&]+)/) || [])[1]
     if (vid) {
-      const cont = await fetchHtml(`${CONTENEDOR}${encodeURIComponent(vid)}`, signal,
-        { ...DESKTOP_HEADERS, Referer: PLAY_REFERER })
-      const tabsRaw = findSingleMatch(cont, 'videoTabs\\s*=\\s*(\\[[\\s\\S]*?\\])\\s*;')
-      let tabs = []
-      try { tabs = JSON.parse(tabsRaw) } catch { tabs = [] }
-      for (const tab of tabs) {
-        // is_fake_player = pestañas de publicidad disfrazadas de player.
-        if (!tab || tab.is_fake_player === true || !/^https?:/i.test(tab.url || '')) continue
-        push(tab.url, tab.tab_name, { isMp4: tab.is_mp4 === true })
+      // Los contenedores viven en animed23.online — derivarlo del host de
+      // playerUrl (play.animed23.com) apuntaba a un host que no los sirve.
+      const contBase = 'https://animed23.online/multiplayer/contenedor.php?id='
+      const pushTabs = (cont, lang, isMp4Hint) => {
+        const tabsRaw = findSingleMatch(cont, 'videoTabs\\s*=\\s*(\\[[\\s\\S]*?\\])\\s*;')
+        let tabs = []
+        try { tabs = JSON.parse(tabsRaw) } catch { tabs = [] }
+        for (const tab of tabs) {
+          // is_fake_player = pestañas de publicidad disfrazadas de player.
+          if (!tab || tab.is_fake_player === true || !/^https?:/i.test(tab.url || '')) continue
+          if (tab.status && tab.status !== 'active') continue
+          push(tab.url, tab.tab_name, { isMp4: tab.is_mp4 === true || isMp4Hint || /\.mp4(?:[?#]|$)/i.test(tab.url), lang })
+        }
+      }
+      // ¿value={b64json}.{firma}? → ids de contenedor por idioma.
+      let byLang = null
+      try {
+        const j = JSON.parse(decodeURIComponent(escape(atob(vid.split('.')[0]))))
+        if (j && (j.sub || j.lat || j.cast)) byLang = j
+      } catch { byLang = null }
+      if (byLang) {
+        for (const [key, lang] of [['sub', 'VOSE'], ['lat', 'LAT'], ['cast', 'ESP']]) {
+          const cid = byLang[key]
+          if (!cid) continue
+          const cont = await fetchHtml(`${contBase}${encodeURIComponent(cid)}`, signal,
+            { ...DESKTOP_HEADERS, Referer: playerUrl })
+          pushTabs(cont, lang)
+        }
+      } else {
+        // vid simple: animed23.online primero (los contenedores nuevos
+        // solo existen ahí); mytsumi queda de último recurso (muerto).
+        for (const base of [contBase, CONTENEDOR]) {
+          if (streams.length) break
+          const cont = await fetchHtml(`${base}${encodeURIComponent(vid)}`, signal,
+            { ...DESKTOP_HEADERS, Referer: /mytsumi/.test(base) ? PLAY_REFERER : playerUrl })
+          pushTabs(cont, 'VOSE')
+        }
       }
     }
 
     // Salto 2 (variante nueva): container.php?id=X es una intro "play" —
     // con &open=1 devuelve <button data-player-url data-player-label
-    // title="Nombre · 720p"> por servidor.
+    // title="Nombre · 720p"> por servidor. ACTUALIZACIÓN (dic/2026): open=1
+    // ahora muestra un selector de idioma (a.d23-language-option con
+    // &lang=SUB/LAT) — hay que pedir open=1&lang=… para ver los botones.
     if (!streams.length && /container\.php/.test(playerUrl)) {
       const openUrl = playerUrl + (playerUrl.includes('?') ? '&' : '?') + 'open=1'
+      const extractButtons = (openHtml, lang) => {
+        for (const m of findMultipleMatches(openHtml, '<button[^>]*data-player-url="([^"]+)"[^>]*>')) {
+          const tag = m[0]
+          const label = findSingleMatch(tag, 'data-player-label="([^"]*)"')
+          const quality = findSingleMatch(tag, '((?:\\d{3,4})p)')
+          const kind = findSingleMatch(tag, 'data-player-kind="([^"]*)"')
+          push(m[1], label, { isMp4: /mp4/i.test(kind), quality, lang })
+        }
+      }
       const open = cleanHtml(await fetchHtml(openUrl, signal, { ...DESKTOP_HEADERS, Referer: url }))
-      for (const m of findMultipleMatches(open, '<button[^>]*data-player-url="([^"]+)"[^>]*>')) {
-        const tag = m[0]
-        const label = findSingleMatch(tag, 'data-player-label="([^"]*)"')
-        const quality = findSingleMatch(tag, '((?:\\d{3,4})p)')
-        const kind = findSingleMatch(tag, 'data-player-kind="([^"]*)"')
-        push(m[1], label, { isMp4: /mp4/i.test(kind), quality })
+      extractButtons(open, 'VOSE')
+      if (!streams.length) {
+        // Selector de idioma: una entrada por idioma disponible.
+        const langLinks = []
+        for (const m of findMultipleMatches(open, 'd23-language-option[^"]*"[^>]*href="([^"]+)"')) {
+          const href = decodeEntities(m[1]).replace(/&amp;/g, '&')
+          const code = ((href.match(/[?&]lang=([A-Z]+)/i) || [])[1] || 'SUB').toUpperCase()
+          langLinks.push({ href: absoluteUrl(href, playerUrl), code })
+        }
+        const LANG_MAP = { SUB: 'VOSE', LAT: 'LAT', CAST: 'ESP', ESP: 'ESP' }
+        await Promise.all(langLinks.map(async ({ href, code }) => {
+          const page = cleanHtml(await fetchHtml(href, signal, { ...DESKTOP_HEADERS, Referer: url }))
+          extractButtons(page, LANG_MAP[code] || 'VOSE')
+        }))
       }
     }
 

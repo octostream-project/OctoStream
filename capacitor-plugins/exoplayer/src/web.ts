@@ -2,6 +2,9 @@ import { WebPlugin } from '@capacitor/core'
 import type { ExoPlayerPlugin, PlayOptions, PlayPipOptions, PickVideoResult, SeekOptions, RateOptions, PlayEmbedOptions, PlayEmbedResult, ResolveEmbedOptions, PlayRelayOptions, PlayRelayResult, SetChannelsOptions, SetEpisodesOptions, SwitchChannelOptions, SetExternalCuesOptions } from './definitions'
 
 export class ExoPlayerWeb extends WebPlugin implements ExoPlayerPlugin {
+  async getLogs(): Promise<{ logs: string }> {
+    return { logs: '' }
+  }
   async play(_options: PlayOptions): Promise<{ status: string }> {
     throw new Error('ExoPlayer is only available on Android native')
   }

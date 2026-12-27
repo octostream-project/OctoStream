@@ -8,18 +8,20 @@ import { fetchHtml, absoluteUrl, decodeEntities, makeHostRotator, makeHtmlFetche
 import { findSingleMatch, findMultipleMatches, baseTitle, makeTorrentStream, isSerieUrl } from '../scraper.js'
 import { extractQualityFromText } from '../meta.js'
 
-// Rotación publicada por el canal oficial de Telegram (@grantorrent1).
-// Los .zip/.foo/.mov/.net/.one ya no resuelven; los .lol/.wf pueden estar
-// aparcados (parklogic) entre migraciones — el canal está en
-// DEAD_CHANNEL_IDS mientras no haya ninguno vivo.
+// Rotación publicada por el canal/grupo oficial de Telegram
+// (@grantorrent1 / @Grantorrentoficial). dic/2026: "web nueva" .fyi y
+// grantorrent.org redirige a .quest (confirmado también en el listado de
+// salvaguarda de cultura.gob.es). www4.grantorrent.wf ya no resuelve
+// (NXDOMAIN) — fuera. .lol comparte origen con .quest; .foo/.zip quedan
+// como fallback (mismo markup verificado dic/2026).
 const HOSTS = [
-  // dic/2026: .zip redirige 301 → grantorrent.foo (sitio vivo, mismo markup).
+  'https://grantorrent.fyi/',
+  'https://grantorrent.quest/',
   'https://grantorrent.foo/',
   'https://grantorrent.zip/',
   'https://www3.grantorrent.lol/',
   'https://www2.grantorrent.lol/',
   'https://www1.grantorrent.lol/',
-  'https://www4.grantorrent.wf/',
   'https://grantorrent.lol/',
 ]
 const rotator = makeHostRotator(HOSTS, 'octostream_host_grantorrent')

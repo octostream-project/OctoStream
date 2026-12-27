@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { langFromChannelLabel } from './streamMeta.js'
+import { langFromChannelLabel, parseStreamLang } from './streamMeta.js'
 
 describe('langFromChannelLabel', () => {
   it('detects language words in channel names', () => {
@@ -32,5 +32,28 @@ describe('langFromChannelLabel', () => {
     expect(langFromChannelLabel('Stream 1')).toBe('')
     expect(langFromChannelLabel('')).toBe('')
     expect(langFromChannelLabel(null)).toBe('')
+  })
+})
+
+describe('parseStreamLang', () => {
+  it('reconoce las variantes de VyseTV', () => {
+    expect(parseStreamLang({ name: 'Release [SPA] 1080p' })).toBe('ESP')
+    expect(parseStreamLang({ name: 'Movie castilian bluray' })).toBe('ESP')
+    expect(parseStreamLang({ name: 'Title ES-ES x264' })).toBe('ESP')
+    expect(parseStreamLang({ name: 'Title latin american 720p' })).toBe('LAT')
+    expect(parseStreamLang({ name: 'Movie mexican audio' })).toBe('LAT')
+    expect(parseStreamLang({ name: 'Show ES-419 webrip' })).toBe('LAT')
+    expect(parseStreamLang({ name: 'Show ES-LA hd' })).toBe('LAT')
+  })
+
+  it('latino gana cuando el nombre mezcla ambos', () => {
+    expect(parseStreamLang({ name: 'Pelicula Spanish Latino 1080p' })).toBe('LAT')
+  })
+
+  it('sigue reconociendo los formatos anteriores', () => {
+    expect(parseStreamLang({ name: 'vidhide (LAT)' })).toBe('LAT')
+    expect(parseStreamLang({ name: 'HDFull Esp hd1080' })).toBe('ESP')
+    expect(parseStreamLang({ name: 'vose subtitulado' })).toBe('SUB')
+    expect(parseStreamLang({ name: 'dual audio eng' })).toBe('DUAL')
   })
 })

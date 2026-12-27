@@ -3,7 +3,7 @@
 // userspace) a build/aether/<platform>-<arch>/ — van como extraResources
 // en el paquete Electron y electron/main.cjs los lanza cuando el usuario
 // activa WARP (SOCKS5 :1819 + HTTP CONNECT :1820, igual que en Android).
-import { writeFileSync, readFileSync, existsSync, mkdirSync, chmodSync, rmSync } from 'node:fs'
+import { writeFileSync, readFileSync, existsSync, mkdirSync, chmodSync, rmSync, readdirSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { execSync } from 'node:child_process'
 import path from 'node:path'
@@ -11,7 +11,7 @@ import os from 'node:os'
 import { fileURLToPath } from 'node:url'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const TAG = 'v2.3.0'
+const TAG = 'v2.5.0'
 const BASE = `https://github.com/CluvexStudio/Aether/releases/download/${TAG}`
 const OUT_DIR = path.join(ROOT, 'build', 'aether')
 
@@ -19,17 +19,17 @@ const OUT_DIR = path.join(ROOT, 'build', 'aether')
 const TARGETS = {
   'linux-x64': {
     asset: 'aether-linux-x86_64.tar.gz',
-    sha256: '77c6ce41695a616660d834b55be235c17e7588a474dfd737b71ca80b685bdc8a',
+    sha256: '9568f2a608bc8807edd8e9730199905748b45cf4751d460570fa99045db74ca3',
     exe: 'aether',
   },
   'linux-arm64': {
     asset: 'aether-linux-arm64.tar.gz',
-    sha256: '7251cbb90c4a0eccb62412727ebee9f0a7b775d20d26492c082ba5df64f8c21f',
+    sha256: '5ec83bc752b77d5413e6699ec1e4b734d6ceeded238be911a2dbd08f314cb679',
     exe: 'aether',
   },
   'win32-x64': {
     asset: 'aether-windows-x86_64.zip',
-    sha256: '0cc32dd2d7573f91d2e55d4f427bfe4c6f6252342494e1b410d61b12d1e4dc79',
+    sha256: '5e1200abf0c4ad0ed26677d4af8622b08aa4adb8005abd9bd28ed1e03102ed0e',
     exe: 'aether.exe',
   },
 }
@@ -46,8 +46,12 @@ for (const [plat, t] of Object.entries(TARGETS)) {
   if (filter !== 'all' && !plat.startsWith(filter)) continue
   const dir = path.join(OUT_DIR, plat)
   const out = path.join(dir, t.exe)
-  if (existsSync(out)) {
-    console.log(`✓ ${plat} ya existe — se omite`)
+  // El binario va acompañado de <exe>.tag con el TAG descargado — sin él
+  // el existsSync ignoraba la versión y subir TAG no refrescaba binarios
+  // viejos. Solo se omite si binario Y tag coinciden con el TAG actual.
+  const tagFile = `${out}.tag`
+  if (existsSync(out) && existsSync(tagFile) && readFileSync(tagFile, 'utf8').trim() === TAG) {
+    console.log(`✓ ${plat} ya existe (${TAG}) — se omite`)
     continue
   }
   mkdirSync(dir, { recursive: true })
@@ -63,19 +67,23 @@ for (const [plat, t] of Object.entries(TARGETS)) {
   const arc = path.join(tmp, t.asset)
   writeFileSync(arc, buf)
   try {
-    if (t.asset.endsWith('.zip')) {
-      execSync(`unzip -o -j "${arc}" -d "${tmp}/x"`, { stdio: 'pipe' })
-    } else {
-      execSync(`tar -xzf "${arc}" -C "${tmp}"`, { stdio: 'pipe' })
-      // El tar puede tener subdirectorio; localizar el binario.
-      execSync(`find "${tmp}" -name "${t.exe}" -type f -exec mv {} "${tmp}/x/" \\; -quit`, { stdio: 'pipe', shell: '/bin/bash' })
-      mkdirSync(path.join(tmp, 'x'), { recursive: true })
+    // bsdtar (tar de Windows) también extrae .zip — un solo camino.
+    execSync(`tar -xf "${arc}" -C "${tmp}"`, { stdio: 'pipe' })
+    // Localizar el binario dentro de lo extraído (puede llevar subdirectorio).
+    const stack = [tmp]
+    let found = null
+    while (stack.length) {
+      const dir = stack.pop()
+      for (const e of readdirSync(dir, { withFileTypes: true })) {
+        const p = path.join(dir, e.name)
+        if (e.isDirectory()) stack.push(p)
+        else if (e.name === t.exe) { found = p; stack.length = 0; break }
+      }
     }
-    // Buscar el ejecutable en lo extraído.
-    const found = execSync(`find "${tmp}" -name "${t.exe}" -type f | head -1`, { encoding: 'utf8' }).trim()
     if (!found) throw new Error(`no se encontró ${t.exe} dentro de ${t.asset}`)
     writeFileSync(out, readFileSync(found)) // copy — /tmp puede ser otro FS
     chmodSync(out, 0o755)
+    writeFileSync(tagFile, TAG + '\n')
   } finally {
     rmSync(tmp, { recursive: true, force: true })
   }

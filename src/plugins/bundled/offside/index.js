@@ -115,8 +115,14 @@ function mergeWaves(events, wavesJson) {
   for (const cat of wavesJson?.streams || []) {
     // Los canales 24/7 no casan con ningún evento (sin equipos ni hora) y
     // quedarían como cobertura fantasma permanente — se descartan aquí.
+    // OJO: la API ya no los agrupa en una categoría "24/7" — ahora van
+    // mezclados dentro de cada deporte con tag "24/7 channel"/always_live,
+    // así que el filtro es POR STREAM además de por categoría.
     if (!/24\/7/i.test(cat.category)) {
-      for (const s of cat.streams || []) waves.push(normalizeWave(s))
+      for (const s of cat.streams || []) {
+        if (s.always_live || /24\/7/i.test(s.tag || '') || /24\/7/i.test(s.name || '')) continue
+        waves.push(normalizeWave(s))
+      }
     }
   }
   const byPair = new Map()

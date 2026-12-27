@@ -225,6 +225,8 @@ export interface PlayPipOptions {
 }
 
 export interface ExoPlayerPlugin {
+  /** Volcado del ring buffer de logs nativos del player (visor de Ajustes). */
+  getLogs(): Promise<{ logs: string }>;
   play(options: PlayOptions): Promise<{ status: string }>
   /**
    * Abre el picker de documentos del sistema (SAF) filtrado a vídeo —

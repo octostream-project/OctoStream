@@ -4,7 +4,8 @@
 //   pelicula /pelicula/{slug}  serie /serie/{slug}
 //   episodio /episodio/{name}-temporada-{s}-episodio-{e}
 //   player   player.areshd.com/player.php?h= → regex extrae el hoster real
-//   SIN busqueda (/search, /buscar, /api/search → 404) — canal de catalogo
+//   busqueda /search/{query} (path-segment — /search?q= da 404) →
+//            pageProps.movies[] con url.slug "movies|series/{id}/{slug}"
 
 import { makeCuevanaNext } from './cuevananext.js'
 
@@ -15,5 +16,6 @@ export const areshd = makeCuevanaNext({
   host: 'https://areshd.com',
   playerHost: 'https://player.areshd.com',
   routeStyle: 'slug',
-  hasSearch: false,
+  hasSearch: true,
+  searchStyle: 'path',
 })

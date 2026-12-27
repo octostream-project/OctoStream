@@ -6,8 +6,14 @@
 //                        UNIX, marcador+minuto y los canales ya embebidos:
 //                        [{ id, name, country, quality, lang, dead,
 //                           embed_url: 'https://matchora.pro/embed/channel/N' }]
-// GET /api/v1/schedule → lo mismo pero la agenda completa (~1.500 eventos),
-//                        payload más ligero (sin canales ni liga).
+// GET /api/v1/schedule → lo mismo pero la agenda completa (~1.500 eventos).
+//                        Desde dic/2026 trae los mismos campos que /live
+//                        (channels incluidos para muchos eventos, aun próximos).
+//                        OJO: schedule marca live:true a partidos EN JUEGO aunque
+//                        no tenga ningún canal — /live solo incluye partidos con
+//                        cobertura real. Esos "phantom live" (channel_count 0, la
+//                        propia página embed dice "No channel is showing this
+//                        match yet") no deben salir en el rail En directo.
 //
 // Resolución de un evento sin canales embebidos: la página
 // matchora.pro/embed/match/{id} trae el picker de canales server-rendered:
@@ -107,7 +113,9 @@ async function fetchAllEvents(signal) {
   ])
   const byId = new Map()
   for (const e of sched) byId.set(String(e.id), e)
-  for (const e of live) byId.set(String(e.id), { ...byId.get(String(e.id)), ...e })
+  // _liveApi marca presencia en /live: el endpoint solo lista partidos con
+  // canales reales — es el criterio del propio sitio para "watchable en directo".
+  for (const e of live) byId.set(String(e.id), { ...byId.get(String(e.id)), ...e, _liveApi: true })
   const now = Date.now()
   const horizon = now + 24 * 3600 * 1000
   const pastGrace = now - 5 * 3600 * 1000 // los recién acabados aguantan unas horas
@@ -189,7 +197,11 @@ function parseMatchPicker(html) {
     let q
     while ((q = qbRe.exec(block))) {
       const qv = q[2].trim().toUpperCase()
-      if (!variants.some(v => v.id === q[1])) variants.push({ id: q[1], quality: qv })
+      const existing = variants.find(v => v.id === q[1])
+      // el primer qb suele apuntar al propio chanmain ("SD") — en vez de
+      // descartarlo, etiqueta la variante base con su calidad real.
+      if (existing) { if (!existing.quality) existing.quality = qv }
+      else variants.push({ id: q[1], quality: qv })
     }
     for (const v of variants) {
       out.push({ id: v.id, name, quality: v.quality, lang })
@@ -245,7 +257,13 @@ export function matchoraFactory(config = {}) {
         const items = events
           .filter(e => e.home && e.away)
           .filter(e => id === 'matchora-live'
-            ? (e.live || e.status === 'LIVE')
+            // El rail En directo exige cobertura real: /live solo trae partidos
+            // con canales; el schedule marca live:true también a partidos en
+            // juego SIN ningún canal (phantom live — clicarles da 0 streams
+            // siempre). Se admiten live-api, o schedule-live con canales no
+            // muertos por si el endpoint omitiera alguno.
+            ? ((e.live || e.status === 'LIVE') &&
+               (e._liveApi || (e.channels || []).some(c => !c.dead) || e.channel_count > 0))
             : catFor(e.sport) === id)
           .map(e => toItem(e, id === 'matchora-live' ? catFor(e.sport) : id))
           .sort((a, b) => (b._isLive ? 1 : 0) - (a._isLive ? 1 : 0) || (a._matchDate || 0) - (b._matchDate || 0))

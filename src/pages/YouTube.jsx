@@ -1,9 +1,13 @@
 import { useState, useRef, useCallback, useEffect, useMemo } from 'react'
 import { useLocation } from 'react-router-dom'
-import { Search, Youtube, Clock, Eye, X, History, Filter, ArrowUpDown, Heart } from 'lucide-react'
+import { Search, Youtube, Clock, Eye, X, History, Filter, ArrowUpDown, Heart, ListMusic, Play, Trash2, Plus, Check, Bookmark, Download, Music, Film } from 'lucide-react'
 import VideoPlayer from '../components/VideoPlayer.jsx'
+import Modal from '../components/ui/Modal.jsx'
 import LazyImage from '../components/LazyImage.jsx'
-import { searchYouTubeFull, resolveYouTubeStream, prefetchYouTubeStream, suggestYouTube, dedupeYouTubeItems, getChannelInfo, youtubeVideoId } from '../utils/youtube.js'
+import { searchYouTubeFull, resolveYouTubeStream, resolveYouTubeDownload, prefetchYouTubeStream, suggestYouTube, dedupeYouTubeItems, getChannelInfo, youtubeVideoId } from '../utils/youtube.js'
+import { enqueueDownload } from '../utils/downloadQueue.js'
+import { getTorrentEngine } from '../utils/torrentEngine.js'
+import { toast } from '../components/ui/Toast.jsx'
 import { isAndroidNative, isElectron } from '../utils/platform.js'
 import { useStore } from '../store/useStore.js'
 import OctoLoader from '../components/OctoLoader.jsx'
@@ -68,15 +72,50 @@ export default function YouTube() {
   const suggestTimerRef = useRef(null)
   const suggestSeqRef = useRef(0)
   const playBusyRef = useRef(false)
+  // Pulsación larga sobre "+" → abrir el selector de playlist sin añadir.
+  // lpSuppressRef se consume en tapPlaylist para tragar el click que el
+  // navegador dispara al soltar tras la pulsación larga.
+  const plPressTimerRef = useRef(null)
+  const plSuppressRef = useRef(false)
+  const openPlPicker = (item) => {
+    plSuppressRef.current = true
+    setPlModal({ mode: 'add', item })
+  }
+  const startPlLongPress = (item) => {
+    plSuppressRef.current = false
+    if (plPressTimerRef.current) clearTimeout(plPressTimerRef.current)
+    plPressTimerRef.current = setTimeout(() => { plPressTimerRef.current = null; openPlPicker(item) }, 550)
+  }
+  const cancelPlLongPress = () => {
+    if (plPressTimerRef.current) { clearTimeout(plPressTimerRef.current); plPressTimerRef.current = null }
+  }
+  // Playlists: vista abierta (id), modal añadir/gestionar y cola de
+  // reproducción continua (auto-siguiente vía onEnded del player).
+  const [playlistViewId, setPlaylistViewId] = useState(null)
+  const [plModal, setPlModal] = useState(null) // {mode:'add', item} | {mode:'manage'}
+  const [dlModal, setDlModal] = useState(null) // {item} — elegir vídeo o solo audio
+  const [dlBusy, setDlBusy] = useState(false)  // resolviendo streams para descarga
+  // Playlist destino del "+" de un toque: la última usada (o la primera).
+  const [plTarget, setPlTarget] = useState(null)
+  const [newPlaylistName, setNewPlaylistName] = useState('')
+  const [queue, setQueue] = useState(null) // {items, index, name} — la ref marca el índice real en curso
+  const queueRef = useRef(null)
 
   const addToHistory = useStore(s => s.addToHistory)
   const watchHistory = useStore(s => s.watchHistory)
   const favorites = useStore(s => s.favorites)
   const toggleFavorite = useStore(s => s.toggleFavorite)
+  const watchlist = useStore(s => s.watchlist)
+  const toggleWatchlist = useStore(s => s.toggleWatchlist)
   const youtubeSearchHistory = useStore(s => s.youtubeSearchHistory)
   const addYoutubeSearch = useStore(s => s.addYoutubeSearch)
   const removeYoutubeSearch = useStore(s => s.removeYoutubeSearch)
   const clearYoutubeSearchHistory = useStore(s => s.clearYoutubeSearchHistory)
+  const youtubePlaylists = useStore(s => s.youtubePlaylists)
+  const createYoutubePlaylist = useStore(s => s.createYoutubePlaylist)
+  const deleteYoutubePlaylist = useStore(s => s.deleteYoutubePlaylist)
+  const addToYoutubePlaylist = useStore(s => s.addToYoutubePlaylist)
+  const removeFromYoutubePlaylist = useStore(s => s.removeFromYoutubePlaylist)
 
   // Hidratación diferida de las historias de búsqueda (se cargan lazy, no en arranque)
   useEffect(() => {
@@ -92,12 +131,20 @@ export default function YouTube() {
     return m
   }, [watchHistory])
 
-  // Lookup O(1) de favoritos por "type:id" (vídeo yt:url, canal ytchannel:url)
+  // Lookup O(1) de favoritos por "type:id" (vídeo yt:id, canal ytchannel:url)
   const favIds = useMemo(() => {
     const s = new Set()
     for (const f of favorites) s.add(`${f.type}:${f.id}`)
     return s
   }, [favorites])
+
+  // Ídem para la watchlist ("Mi lista") — los vídeos YT son contenido
+  // finito y sí entran en Pendientes/Finalizadas.
+  const listIds = useMemo(() => {
+    const s = new Set()
+    for (const w of watchlist) s.add(`${w.type}:${w.id}`)
+    return s
+  }, [watchlist])
 
   // Debounced suggestions
   useEffect(() => {
@@ -360,6 +407,72 @@ export default function YouTube() {
     handlePlayVideoRef.current = handlePlayVideo
   })
 
+  // Playlist abierta: se deriva del store para que añadir/quitar vídeos se
+  // refleje en caliente (la copia persistida es la fuente de verdad).
+  const playlistView = playlistViewId ? youtubePlaylists.find(p => p.id === playlistViewId) : null
+
+  // Cola de playlist: al terminar un vídeo, resolve+play del siguiente con
+  // el mismo camino que un click de tarjeta (historial, resume, refresh).
+  const playQueueItem = useCallback(async (items, index, name) => {
+    queueRef.current = { items, index }
+    setQueue({ items, index, name })
+    await handlePlayVideoRef.current?.(items[index])
+  }, [])
+
+  const advanceQueue = useCallback(() => {
+    const q = queueRef.current
+    if (!q || q.index + 1 >= q.items.length) {
+      queueRef.current = null
+      setQueue(null)
+      setPlaying(null)
+      return
+    }
+    playQueueItem(q.items, q.index + 1, queue?.name)
+  }, [queue, playQueueItem])
+
+  const clearQueue = useCallback(() => { queueRef.current = null; setQueue(null) }, [])
+
+  // Descarga (vídeo mp4 progresivo o solo audio m4a): se resuelve al pulsar
+  // para fallar rápido con toast; el job re-resuelve en cada start/retry —
+  // las URLs de googlevideo caducan ~6h y el descriptor persistido guarda
+  // solo la watch URL + flag audioOnly (nunca la firmada).
+  const queueYoutubeDownload = async (item, audioOnly, maxHeight = 1080) => {
+    if (dlBusy) return
+    setDlBusy(true)
+    try {
+      const engine = await getTorrentEngine()
+      if (!engine?.downloadHttp) {
+        toast.error('Descargas no disponibles en esta plataforma')
+        return
+      }
+      const resolved = await resolveYouTubeDownload(item.url, { audioOnly, maxHeight })
+      if (!resolved?.url) {
+        toast.error('No se pudieron obtener los streams del vídeo')
+        return
+      }
+      let fresh = resolved
+      const startFn = async downloadEngine => {
+        if (!fresh) fresh = await resolveYouTubeDownload(item.url, { audioOnly, maxHeight })
+        if (!fresh?.url) throw new Error('No se pudieron obtener los streams del vídeo')
+        const r = fresh
+        fresh = null
+        return downloadEngine.downloadHttp({ url: r.url, audioUrl: r.audioUrl, name: r.name, direct: r.direct })
+      }
+      enqueueDownload({
+        name: resolved.name,
+        kind: 'http',
+        persist: { kind: 'youtube', url: item.url, audioOnly, maxHeight: audioOnly ? undefined : maxHeight },
+        start: startFn,
+      })
+      setDlModal(null)
+      toast.success(audioOnly ? 'Audio añadido a la cola de descargas' : 'Vídeo añadido a la cola de descargas')
+    } catch (e) {
+      toast.error(`Error al descargar: ${e?.message || 'fallo desconocido'}`)
+    } finally {
+      setDlBusy(false)
+    }
+  }
+
   // Apply filters and sort to search results
   const filteredResults = useMemo(() => {
     if (!results.length) return []
@@ -369,6 +482,199 @@ export default function YouTube() {
       .filter(item => filter.test(item.duration))
       .sort(sortFn)
   }, [results, durationFilter, sortBy])
+
+  // Tarjeta de vídeo compartida por la grid de resultados y la vista de
+  // playlist. inPlaylist: el click entra en la cola de reproducción y la
+  // tarjeta muestra el botón de quitar de la lista.
+  const videoCard = (item, i, inPlaylist = false) => {
+    const videoId = `yt:${youtubeVideoId(item.url) || item.url}`
+    const historyItem = ytHistoryMap.get(videoId)
+    const hasProgress = historyItem && historyItem.progress > 0.05 && historyItem.progress < 0.95
+    const isResolving = resolving === item.url
+    const play = () => inPlaylist && playlistView
+      ? playQueueItem(playlistView.items, i, playlistView.name)
+      : handlePlayVideo(item)
+    return (
+      <div
+        key={i}
+        data-tv-card
+        tabIndex={0}
+        role="button"
+        className="bg-dark-800 rounded-lg overflow-hidden border border-dark-700 hover:border-primary-500 transition-colors cursor-pointer"
+        onClick={play}
+        onKeyDown={e => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), play())}
+        onFocus={() => handleCardFocus(item.url)}
+        onMouseEnter={() => handleCardFocus(item.url)}
+      >
+        <div className="relative aspect-video bg-dark-900">
+          {item.thumbnailUrl ? (
+            <LazyImage src={item.thumbnailUrl} alt={item.name} className="w-full h-full object-cover" />
+          ) : (
+            <div className="w-full h-full flex items-center justify-center">
+              <Youtube size={32} className="text-dark-600" />
+            </div>
+          )}
+          {(() => {
+            const fav = favIds.has(`youtube:${videoId}`)
+            const toggle = (e) => {
+              e.stopPropagation()
+              toggleFavorite({ id: videoId, type: 'youtube', name: item.name, poster: item.thumbnailUrl })
+            }
+            return (
+              <button
+                type="button"
+                data-tv-item
+                tabIndex={0}
+                title={fav ? 'Quitar de favoritos' : 'Añadir a favoritos'}
+                onClick={toggle}
+                onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(e) } }}
+                className="absolute top-1 right-1 z-10 p-1.5 rounded-full bg-black/70 backdrop-blur transition-colors hover:bg-black/90"
+              >
+                <Heart size={14} className={fav ? 'fill-red-500 text-red-500' : 'text-white'} />
+              </button>
+            )
+          })()}
+          {(() => {
+            // Un solo golpe como el corazón: si el vídeo no está en ninguna
+            // playlist, un toque lo añade al destino (última usada / primera /
+            // "Mi playlist" autocreada). Si ya está en alguna, el toque abre
+            // el selector para quitarla o moverla a otra.
+            const inPl = youtubePlaylists.find(pl => pl.items.some(i => i.url === item.url))
+            const tapPlaylist = (e) => {
+              e.stopPropagation()
+              if (plSuppressRef.current) { plSuppressRef.current = false; return }
+              if (inPl || plModal) { setPlModal({ mode: 'add', item }); return }
+              let target = plTarget && youtubePlaylists.some(p => p.id === plTarget)
+                ? plTarget : youtubePlaylists[0]?.id
+              if (!target) target = createYoutubePlaylist('Mi playlist')?.id
+              if (!target) { setPlModal({ mode: 'add', item }); return }
+              addToYoutubePlaylist(target, item)
+              setPlTarget(target)
+            }
+            const targetName = inPl?.name
+              || youtubePlaylists.find(p => p.id === plTarget)?.name
+              || youtubePlaylists[0]?.name || 'Mi playlist'
+            return (
+              <button
+                type="button"
+                data-tv-item
+                tabIndex={0}
+                title={inPl ? `En playlist: ${inPl.name}` : `Añadir a ${targetName} — mantén pulsado para elegir lista`}
+                onClick={tapPlaylist}
+                onPointerDown={() => startPlLongPress(item)}
+                onPointerUp={cancelPlLongPress}
+                onPointerLeave={cancelPlLongPress}
+                onPointerCancel={cancelPlLongPress}
+                onContextMenu={e => { e.preventDefault(); e.stopPropagation(); openPlPicker(item) }}
+                onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); tapPlaylist(e) } }}
+                className="absolute top-1 right-9 z-10 p-1.5 rounded-full bg-black/70 backdrop-blur transition-colors hover:bg-black/90"
+              >
+                {inPl
+                  ? <Check size={14} className="text-primary-400" />
+                  : <Plus size={14} className="text-white" />}
+              </button>
+            )
+          })()}
+          {(() => {
+            const listed = listIds.has(`youtube:${videoId}`)
+            const toggleList = (e) => {
+              e.stopPropagation()
+              toggleWatchlist({ id: videoId, type: 'youtube', name: item.name, poster: item.thumbnailUrl })
+            }
+            return (
+              <button
+                type="button"
+                data-tv-item
+                tabIndex={0}
+                title={listed ? 'Quitar de Mi lista' : 'Añadir a Mi lista'}
+                onClick={toggleList}
+                onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); toggleList(e) } }}
+                className="absolute top-1 right-[4.25rem] z-10 p-1.5 rounded-full bg-black/70 backdrop-blur transition-colors hover:bg-black/90"
+              >
+                <Bookmark size={14} className={listed ? 'fill-primary-400 text-primary-400' : 'text-white'} />
+              </button>
+            )
+          })()}
+          <button
+            type="button"
+            data-tv-item
+            tabIndex={0}
+            title="Descargar (vídeo o solo audio)"
+            onClick={e => { e.stopPropagation(); setDlModal({ item }) }}
+            onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); setDlModal({ item }) } }}
+            className="absolute top-1 right-[6.5rem] z-10 p-1.5 rounded-full bg-black/70 backdrop-blur transition-colors hover:bg-black/90"
+          >
+            <Download size={14} className="text-white" />
+          </button>
+          {inPlaylist && (
+            <button
+              type="button"
+              data-tv-item
+              tabIndex={0}
+              title="Quitar de la playlist"
+              onClick={e => { e.stopPropagation(); removeFromYoutubePlaylist(playlistViewId, item.url) }}
+              onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); removeFromYoutubePlaylist(playlistViewId, item.url) } }}
+              className="absolute bottom-1 left-1 z-10 p-1.5 rounded-full bg-black/70 backdrop-blur transition-colors hover:bg-red-900/80"
+            >
+              <X size={14} className="text-white" />
+            </button>
+          )}
+          {item.duration > 0 && (
+            <span className="absolute bottom-1 right-1 bg-black/80 text-white text-xs px-1.5 py-0.5 rounded">
+              {formatDuration(item.duration)}
+            </span>
+          )}
+          {item.isLive && (
+            <span className="absolute top-1 left-1 bg-red-600 text-white text-xs px-1.5 py-0.5 rounded font-bold">
+              EN VIVO
+            </span>
+          )}
+          {hasProgress && (
+            <div className="absolute bottom-0 left-0 right-0 h-1 bg-dark-700">
+              <div className="h-full bg-primary-500" style={{ width: `${(historyItem.progress * 100).toFixed(1)}%` }} />
+            </div>
+          )}
+          {isResolving && (
+            <div className="absolute inset-0 bg-black/60 flex items-center justify-center">
+              <OctoLoader size={24} className="text-primary-400" />
+            </div>
+          )}
+        </div>
+        <div className="p-2">
+          <h3 className="text-xs font-medium text-white line-clamp-2 mb-0.5">{item.name}</h3>
+          {item.uploaderUrl ? (
+            <button
+              type="button"
+              data-tv-item
+              tabIndex={0}
+              title={`Abrir canal de ${item.uploader}`}
+              onClick={e => { e.stopPropagation(); loadChannel({ name: item.uploader, url: item.uploaderUrl }) }}
+              onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); loadChannel({ name: item.uploader, url: item.uploaderUrl }) } }}
+              className="text-xs text-dark-400 truncate hover:text-primary-400 transition-colors text-left max-w-full"
+            >
+              {item.uploader}
+            </button>
+          ) : (
+            <p className="text-xs text-dark-400 truncate">{item.uploader}</p>
+          )}
+          <div className="flex items-center gap-2 mt-0.5 text-xs text-dark-500">
+            {item.views > 0 && (
+              <span className="flex items-center gap-1">
+                <Eye size={10} />
+                {formatViews(item.views)}
+              </span>
+            )}
+            {hasProgress && (
+              <span className="flex items-center gap-1 text-primary-400">
+                <Clock size={10} />
+                Continuar
+              </span>
+            )}
+          </div>
+        </div>
+      </div>
+    )
+  }
 
   // En desktop la superficie la da yt-dlp por IPC (electron/youtube.cjs) —
   // misma API que el plugin Android. Solo la web pura no tiene extractor.
@@ -447,7 +753,88 @@ export default function YouTube() {
                 <Filter size={20} />
               </button>
             )}
+            <button
+              type="button"
+              data-tv-item
+              tabIndex={0}
+              onClick={() => setPlModal({ mode: 'manage' })}
+              className="px-4 py-3 rounded-lg flex items-center gap-2 transition-colors bg-dark-800 text-dark-300 hover:bg-dark-700"
+              title="Mis playlists"
+            >
+              <ListMusic size={20} />
+            </button>
           </form>
+
+          {/* Playlists: chips de acceso rápido bajo el buscador */}
+          {youtubePlaylists.length > 0 && !playlistView && (
+            <div data-tv-list className="flex items-center gap-2 flex-wrap mb-4">
+              {youtubePlaylists.map(pl => (
+                <button
+                  key={pl.id}
+                  type="button"
+                  data-tv-item
+                  tabIndex={0}
+                  onClick={() => setPlaylistViewId(pl.id)}
+                  className="flex items-center gap-1.5 bg-dark-800 border border-dark-700 rounded-full px-3.5 py-1.5 text-sm text-dark-200 hover:bg-dark-700 hover:text-white transition-colors"
+                >
+                  <ListMusic size={14} className="text-primary-400" />
+                  <span className="truncate max-w-[160px]">{pl.name}</span>
+                  <span className="text-xs text-dark-500">{pl.items.length}</span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* Vista de playlist abierta */}
+          {playlistView && (
+            <div>
+              <div className="flex items-center gap-3 mb-4 bg-dark-800 border border-dark-700 rounded-lg p-3">
+                <ListMusic size={22} className="text-primary-400 flex-shrink-0" />
+                <div className="flex-1 min-w-0">
+                  <p className="text-white font-medium truncate">{playlistView.name}</p>
+                  <p className="text-xs text-dark-500">{playlistView.items.length} vídeos</p>
+                </div>
+                <button
+                  type="button"
+                  data-tv-item
+                  tabIndex={0}
+                  disabled={!playlistView.items.length}
+                  onClick={() => playQueueItem(playlistView.items, 0, playlistView.name)}
+                  className="btn-primary px-4 py-2 flex items-center gap-2 text-sm disabled:opacity-50"
+                >
+                  <Play size={16} />
+                  <span>Reproducir</span>
+                </button>
+                <button
+                  type="button"
+                  data-tv-item
+                  tabIndex={0}
+                  title="Borrar playlist"
+                  onClick={() => { deleteYoutubePlaylist(playlistViewId); setPlaylistViewId(null) }}
+                  className="p-2 rounded-full bg-dark-700 hover:bg-red-900/60 transition-colors"
+                >
+                  <Trash2 size={18} className="text-dark-300" />
+                </button>
+                <button
+                  type="button"
+                  data-tv-item
+                  tabIndex={0}
+                  title="Cerrar playlist"
+                  onClick={() => setPlaylistViewId(null)}
+                  className="p-2 rounded-full bg-dark-700 hover:bg-dark-600 transition-colors"
+                >
+                  <X size={18} className="text-dark-300" />
+                </button>
+              </div>
+              {playlistView.items.length > 0 ? (
+                <div data-tv-grid className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-3">
+                  {playlistView.items.map((item, i) => videoCard(item, i, true))}
+                </div>
+              ) : (
+                <EmptyState icon={ListMusic} minH="min-h-[30vh]">Playlist vacía — añade vídeos con el botón + de cualquier tarjeta</EmptyState>
+              )}
+            </div>
+          )}
 
           {/* Filters bar */}
           {showFilters && results.length > 0 && (
@@ -552,110 +939,10 @@ export default function YouTube() {
           )}
 
           {/* Results grid */}
-          {!loading && filteredResults.length > 0 && (
+          {!loading && !playlistView && filteredResults.length > 0 && (
             <>
             <div data-tv-grid className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-3">
-              {filteredResults.map((item, i) => {
-                const videoId = `yt:${youtubeVideoId(item.url) || item.url}`
-                const historyItem = ytHistoryMap.get(videoId)
-                const hasProgress = historyItem && historyItem.progress > 0.05 && historyItem.progress < 0.95
-                const isResolving = resolving === item.url
-                return (
-                  <div
-                    key={i}
-                    data-tv-card
-                    tabIndex={0}
-                    role="button"
-                    className="bg-dark-800 rounded-lg overflow-hidden border border-dark-700 hover:border-primary-500 transition-colors cursor-pointer"
-                    onClick={() => handlePlayVideo(item)}
-                    onKeyDown={e => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), handlePlayVideo(item))}
-                    onFocus={() => handleCardFocus(item.url)}
-                    onMouseEnter={() => handleCardFocus(item.url)}
-                  >
-                    <div className="relative aspect-video bg-dark-900">
-                      {item.thumbnailUrl ? (
-                        <LazyImage src={item.thumbnailUrl} alt={item.name} className="w-full h-full object-cover" />
-                      ) : (
-                        <div className="w-full h-full flex items-center justify-center">
-                          <Youtube size={32} className="text-dark-600" />
-                        </div>
-                      )}
-                      {(() => {
-                        const fav = favIds.has(`youtube:${videoId}`)
-                        const toggle = (e) => {
-                          e.stopPropagation()
-                          toggleFavorite({ id: videoId, type: 'youtube', name: item.name, poster: item.thumbnailUrl })
-                        }
-                        return (
-                          <button
-                            type="button"
-                            data-tv-item
-                            tabIndex={0}
-                            title={fav ? 'Quitar de favoritos' : 'Añadir a favoritos'}
-                            onClick={toggle}
-                            onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(e) } }}
-                            className="absolute top-1 right-1 z-10 p-1.5 rounded-full bg-black/70 backdrop-blur transition-colors hover:bg-black/90"
-                          >
-                            <Heart size={14} className={fav ? 'fill-red-500 text-red-500' : 'text-white'} />
-                          </button>
-                        )
-                      })()}
-                      {item.duration > 0 && (
-                        <span className="absolute bottom-1 right-1 bg-black/80 text-white text-xs px-1.5 py-0.5 rounded">
-                          {formatDuration(item.duration)}
-                        </span>
-                      )}
-                      {item.isLive && (
-                        <span className="absolute top-1 left-1 bg-red-600 text-white text-xs px-1.5 py-0.5 rounded font-bold">
-                          EN VIVO
-                        </span>
-                      )}
-                      {hasProgress && (
-                        <div className="absolute bottom-0 left-0 right-0 h-1 bg-dark-700">
-                          <div className="h-full bg-primary-500" style={{ width: `${(historyItem.progress * 100).toFixed(1)}%` }} />
-                        </div>
-                      )}
-                      {isResolving && (
-                        <div className="absolute inset-0 bg-black/60 flex items-center justify-center">
-                          <OctoLoader size={24} className="text-primary-400" />
-                        </div>
-                      )}
-                    </div>
-                    <div className="p-2">
-                      <h3 className="text-xs font-medium text-white line-clamp-2 mb-0.5">{item.name}</h3>
-                      {item.uploaderUrl ? (
-                        <button
-                          type="button"
-                          data-tv-item
-                          tabIndex={0}
-                          title={`Abrir canal de ${item.uploader}`}
-                          onClick={e => { e.stopPropagation(); loadChannel({ name: item.uploader, url: item.uploaderUrl }) }}
-                          onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); loadChannel({ name: item.uploader, url: item.uploaderUrl }) } }}
-                          className="text-xs text-dark-400 truncate hover:text-primary-400 transition-colors text-left max-w-full"
-                        >
-                          {item.uploader}
-                        </button>
-                      ) : (
-                        <p className="text-xs text-dark-400 truncate">{item.uploader}</p>
-                      )}
-                      <div className="flex items-center gap-2 mt-0.5 text-xs text-dark-500">
-                        {item.views > 0 && (
-                          <span className="flex items-center gap-1">
-                            <Eye size={10} />
-                            {formatViews(item.views)}
-                          </span>
-                        )}
-                        {hasProgress && (
-                          <span className="flex items-center gap-1 text-primary-400">
-                            <Clock size={10} />
-                            Continuar
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                )
-              })}
+              {filteredResults.map((item, i) => videoCard(item, i))}
             </div>
 
             {/* Load more (next page) */}
@@ -679,7 +966,7 @@ export default function YouTube() {
           )}
 
           {/* Empty state with search history */}
-          {!loading && !error && results.length === 0 && (
+          {!loading && !error && !playlistView && results.length === 0 && (
             <div className="py-8">
               {youtubeSearchHistory.length > 0 ? (
                 <div>
@@ -719,15 +1006,163 @@ export default function YouTube() {
           )}
         </>
 
+      {/* Modal playlists: añadir el vídeo de una tarjeta, o gestionar */}
+      {plModal && (
+        <Modal onClose={() => { setPlModal(null); setNewPlaylistName('') }} labelledBy="ytpl-title">
+          <h3 id="ytpl-title" className="text-lg font-bold text-white mb-3 flex items-center gap-2">
+            <ListMusic size={20} className="text-primary-400" />
+            {plModal.mode === 'add' ? 'Añadir a playlist' : 'Mis playlists'}
+          </h3>
+          <div data-tv-list className="max-h-60 overflow-y-auto space-y-1 mb-3">
+            {youtubePlaylists.map(pl => {
+              const inThis = plModal.mode === 'add' && plModal.item
+                && pl.items.some(i => i.url === plModal.item.url)
+              return (
+              <div key={pl.id} className="flex items-center gap-1">
+                <button
+                  type="button"
+                  data-tv-item
+                  tabIndex={0}
+                  className="flex-1 text-left px-3 py-2.5 rounded-lg bg-dark-700 hover:bg-dark-600 text-sm text-dark-200 flex items-center justify-between transition-colors"
+                  onClick={() => {
+                    if (plModal.mode === 'add' && plModal.item) {
+                      // Toggle: si el vídeo ya está en esta playlist se quita,
+                      // si no está se añade — elegir OTRA lo mueve de sitio.
+                      if (inThis) removeFromYoutubePlaylist(pl.id, plModal.item.url)
+                      else { addToYoutubePlaylist(pl.id, plModal.item); setPlTarget(pl.id) }
+                    } else {
+                      setPlaylistViewId(pl.id)
+                    }
+                    setPlModal(null)
+                    setNewPlaylistName('')
+                  }}
+                >
+                  <span className="truncate flex items-center gap-1.5">
+                    {inThis && <Check size={14} className="text-primary-400 flex-shrink-0" />}
+                    {pl.name}
+                  </span>
+                  <span className="text-xs text-dark-400 ml-2 flex-shrink-0">{pl.items.length} vídeos</span>
+                </button>
+                <button
+                  type="button"
+                  data-tv-item
+                  tabIndex={0}
+                  title="Borrar playlist"
+                  onClick={() => deleteYoutubePlaylist(pl.id)}
+                  className="p-2 text-dark-500 hover:text-red-400 transition-colors"
+                >
+                  <Trash2 size={15} />
+                </button>
+              </div>
+              )
+            })}
+            {!youtubePlaylists.length && (
+              <p className="text-sm text-dark-500 py-2">No hay playlists todavía.</p>
+            )}
+          </div>
+          <div className="flex gap-2">
+            <input
+              type="text"
+              data-tv-item
+              tabIndex={0}
+              value={newPlaylistName}
+              onChange={e => setNewPlaylistName(e.target.value)}
+              placeholder="Nombre de playlist nueva"
+              className="flex-1 bg-dark-700 border border-dark-600 rounded-lg px-3 py-2 text-sm text-white placeholder-dark-500 focus:outline-none focus:border-primary-500"
+              onKeyDown={e => {
+                if (e.key !== 'Enter') return
+                e.preventDefault()
+                const pl = createYoutubePlaylist(newPlaylistName)
+                setNewPlaylistName('')
+                if (pl && plModal.mode === 'add' && plModal.item) {
+                  addToYoutubePlaylist(pl.id, plModal.item)
+                  setPlTarget(pl.id)
+                  setPlModal(null)
+                }
+              }}
+            />
+            <button
+              type="button"
+              data-tv-item
+              tabIndex={0}
+              className="btn-primary px-4 py-2 text-sm"
+              onClick={() => {
+                const pl = createYoutubePlaylist(newPlaylistName)
+                setNewPlaylistName('')
+                if (pl && plModal.mode === 'add' && plModal.item) {
+                  addToYoutubePlaylist(pl.id, plModal.item)
+                  setPlTarget(pl.id)
+                  setPlModal(null)
+                }
+              }}
+            >
+              Crear
+            </button>
+          </div>
+        </Modal>
+      )}
+
+      {/* Modal descarga: vídeo progresivo o solo audio */}
+      {dlModal && (
+        <Modal onClose={() => !dlBusy && setDlModal(null)} labelledBy="ytdl-title">
+          <h3 id="ytdl-title" className="text-lg font-bold text-white mb-1 flex items-center gap-2">
+            <Download size={20} className="text-primary-400" />
+            Descargar
+          </h3>
+          <p className="text-xs text-dark-400 mb-3 truncate">{dlModal.item?.name}</p>
+          <div className="space-y-1">
+            <button
+              type="button"
+              data-tv-item
+              tabIndex={0}
+              disabled={dlBusy}
+              className="w-full text-left px-3 py-2.5 rounded-lg bg-dark-700 hover:bg-dark-600 text-sm text-dark-200 flex items-center gap-2.5 transition-colors disabled:opacity-50"
+              onClick={() => queueYoutubeDownload(dlModal.item, false, 1080)}
+            >
+              <Film size={16} className="text-primary-400 flex-shrink-0" />
+              <span>Vídeo HD (hasta 1080p)</span>
+            </button>
+            <button
+              type="button"
+              data-tv-item
+              tabIndex={0}
+              disabled={dlBusy}
+              className="w-full text-left px-3 py-2.5 rounded-lg bg-dark-700 hover:bg-dark-600 text-sm text-dark-200 flex items-center gap-2.5 transition-colors disabled:opacity-50"
+              onClick={() => queueYoutubeDownload(dlModal.item, false, 480)}
+            >
+              <Film size={16} className="text-primary-400 flex-shrink-0" />
+              <span>Vídeo ligero (hasta 480p, más rápido)</span>
+            </button>
+            <button
+              type="button"
+              data-tv-item
+              tabIndex={0}
+              disabled={dlBusy}
+              className="w-full text-left px-3 py-2.5 rounded-lg bg-dark-700 hover:bg-dark-600 text-sm text-dark-200 flex items-center gap-2.5 transition-colors disabled:opacity-50"
+              onClick={() => queueYoutubeDownload(dlModal.item, true)}
+            >
+              <Music size={16} className="text-primary-400 flex-shrink-0" />
+              <span>Solo audio (m4a)</span>
+            </button>
+          </div>
+          {dlBusy && (
+            <p className="text-xs text-dark-400 mt-3 flex items-center gap-2">
+              <OctoLoader size={14} className="text-primary-400" /> Resolviendo streams…
+            </p>
+          )}
+        </Modal>
+      )}
+
       {/* Player */}
       {playing && (
         <VideoPlayer
           mode="youtube"
           stream={playing}
-          title={playing.title}
+          title={queue ? `[${queue.index + 1}/${queue.items.length}] ${playing.title}` : playing.title}
           meta={playing.meta}
           startTime={playing.startTime}
-          onClose={() => setPlaying(null)}
+          onEnded={queue ? advanceQueue : undefined}
+          onClose={() => { setPlaying(null); clearQueue() }}
         />
       )}
     </div>

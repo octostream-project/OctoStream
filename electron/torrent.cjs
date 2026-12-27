@@ -27,6 +27,10 @@ const SPOOF_UA = 'qBittorrent/4.6.2'
 
 // â”€â”€ Port de pickTorrentEntries (src/utils/torrentPick.js) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 const VIDEO_EXT = /\.(?:mkv|mp4|m4v|avi|wmv|mov|ts|webm|mpg|mpeg)$/i
+// Vídeo O audio: naming de downloadHttp y listado de Descargas (una bajada
+// "solo audio" no debe quedar invisible ni renombrada a .mp4). El picking de
+// archivo dentro de un torrent sigue con VIDEO_EXT a secas.
+const MEDIA_EXT = /\.(?:mkv|mp4|m4v|avi|wmv|mov|ts|webm|mpg|mpeg|m4a|aac|mp3|ogg|opus|weba|wav|flac)$/i
 const SAMPLE_JUNK = /\b(?:sample|trailer|extra|bonus|deleted\.scene|behind\.the\.scenes)\b/i
 
 function episodePatterns(season, episode) {
@@ -126,7 +130,7 @@ function fetchTorrentFile(url, depth = 0, agents = null, isSafeTarget = defaultI
 }
 
 class TorrentEngine {
-  constructor({ sendEvent, downloadDir, offlineDir, socksAddr, httpAgent, httpsAgent, isSafeTarget, lookup } = {}) {
+  constructor({ sendEvent, downloadDir, offlineDir, socksAddr, httpAgent, httpsAgent, agentFor, isSafeTarget, lookup } = {}) {
     this.sendEvent = typeof sendEvent === 'function' ? sendEvent : () => {}
     this.downloadDir = downloadDir || path.join(os.tmpdir(), 'octostream-torrent')
     // Descargas offline: persistente (no temp). Main pasa ~/Downloads/OctoStream.
@@ -136,6 +140,11 @@ class TorrentEngine {
     this.socksAddr = typeof socksAddr === 'function' ? socksAddr : () => ({ host: '127.0.0.1', port: 1819 })
     this.httpAgent = httpAgent
     this.httpsAgent = httpsAgent
+    // Selector por URL (el de main cubre bypass LAN/host): las descargas
+    // http progresivas sin flag `direct` iban SIEMPRE por la IP física —
+    // fuga real y, peor, las firmas resueltas por el túnel daban 403.
+    this.agentFor = typeof agentFor === 'function' ? agentFor
+      : (u) => (u && u.protocol === 'https:' ? this.httpsAgent : this.httpAgent)
     // Anti-SSRF inyectado por main (validProxyTarget/safeLookup) â€” el
     // default local cubre standalone y el bundle empaquetado.
     this.isSafeTarget = typeof isSafeTarget === 'function' ? isSafeTarget : defaultIsSafeTarget
@@ -400,7 +409,7 @@ class TorrentEngine {
     for (const c of children) {
       const p = path.join(dir, c.name)
       if (c.isDirectory()) { this._walkVideos(p, root, out); continue }
-      if (!VIDEO_EXT.test(c.name)) continue
+      if (!MEDIA_EXT.test(c.name)) continue
       let size = 0
       try { size = fs.statSync(p).size } catch { continue }
       if (size <= 0) continue
@@ -422,7 +431,7 @@ class TorrentEngine {
 
   // Descarga directa http(s): vÃ­deo progresivo (mp4/mkv). Mismo
   // directorio y eventos 'torrentProgress' que la descarga torrent.
-  async downloadHttp({ url, name, headers } = {}) {
+  async downloadHttp({ url, name, headers, direct } = {}) {
     if (!url || !/^https?:\/\//i.test(url)) throw new Error('url http(s) requerida')
     await this.stop()
     fs.mkdirSync(this.offlineDir, { recursive: true })
@@ -434,8 +443,8 @@ class TorrentEngine {
     let fname = sanitize(name) || sanitize(baseOf(url)) || 'video'
     const urlExt = (baseOf(url).match(/\.([a-z0-9]+)$/i) || [])[1]?.toLowerCase()
     const nameExt = (fname.match(/\.([a-z0-9]+)$/i) || [])[1]?.toLowerCase()
-    if (!nameExt || !VIDEO_EXT.test('x.' + nameExt)) {
-      fname = fname.replace(/\.[^.]*$/, '') + '.' + (urlExt && VIDEO_EXT.test('x.' + urlExt) ? urlExt : 'mp4')
+    if (!nameExt || !MEDIA_EXT.test('x.' + nameExt)) {
+      fname = fname.replace(/\.[^.]*$/, '') + '.' + (urlExt && MEDIA_EXT.test('x.' + urlExt) ? urlExt : 'mp4')
     }
     const out = path.join(this.offlineDir, fname)
     const part = out + '.part'
@@ -467,11 +476,19 @@ class TorrentEngine {
         try { u = new URL(current) } catch { return reject(new Error('URL invÃ¡lida')) }
         if (!this.isSafeTarget(u.href)) return reject(new Error('target no permitido'))
         const lib = u.protocol === 'https:' ? https : http
+        // `direct` (bypassVpn/firma ligada a IP física, p.ej. googlevideo)
+        // baja por la red física; el resto por los agentes WARP — antes la
+        // descarga salía siempre directa y un URL resuelto vía túnel daba
+        // 403 + fuga de IP. Se re-evalúa EN CADA salto de redirect.
+        const agent = direct === true ? undefined : this.agentFor(u)
         const req = lib.get({
           hostname: u.hostname, port: u.port || (u.protocol === 'https:' ? 443 : 80),
           path: u.pathname + u.search,
           headers: { 'User-Agent': 'OctoStream/1.0', ...safeHeaders },
-          lookup: this.lookup,
+          agent,
+          // Con agente (proxy CONNECT) el DNS lo resuelve el proxy — el
+          // lookup local pinharía el connect a una IP stale del target.
+          lookup: agent ? undefined : this.lookup,
           timeout: 30000,
         }, (r) => {
           if (r.statusCode >= 300 && r.statusCode < 400 && r.headers.location) {

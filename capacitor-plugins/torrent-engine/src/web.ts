@@ -1,9 +1,13 @@
 import { WebPlugin } from '@capacitor/core'
-import type { DownloadDirInfo, DownloadVolume, HttpDownloadOptions, HttpDownloadResult, PickDownloadDirResult, TorrentDownloadResult, TorrentEnginePlugin, TorrentListResult, TorrentStartOptions, TorrentStartResult, TorrentStatusResult } from './definitions'
+import type { DownloadDirInfo, DownloadVolume, HttpDownloadOptions, HttpDownloadResult, PickDownloadDirResult, TorrentDownloadResult, TorrentEnginePlugin, TorrentListResult, TorrentScrapeResult, TorrentStartOptions, TorrentStartResult, TorrentStatusResult } from './definitions'
 
 export class TorrentEngineWeb extends WebPlugin implements TorrentEnginePlugin {
   async start(_options: TorrentStartOptions): Promise<TorrentStartResult> {
     throw new Error('Torrent streaming is only available on Android')
+  }
+
+  async scrape(_options: { url: string }): Promise<TorrentScrapeResult> {
+    return { seeds: -1, peers: -1 }
   }
 
   async listFiles(_options: { url: string }): Promise<TorrentListResult> {

@@ -5,10 +5,13 @@
 //   catalogo  GET /page/N/ — tarjetas de episodios server-rendered
 //             (<a href="/slug-episode-N/" class="img"> con data-original
 //             poster, h2.title, span.ep). Se agrupan por serie.
-//   busqueda  WP REST abierto: /wp-json/wp/v2/posts?search={q}&per_page=30
-//             devuelve posts de episodios (link, title) — agrupar por slug
-//   episodios la pagina de cualquier episodio lista TODOS los de la serie
-//             (hasta 40+ verificados)
+//   busqueda  GET /wp-json/wp/v2/search?search={q} — devuelve las series
+//             ({title, url:"/series/{slug}/"}). OJO: /wp/v2/posts?search=
+//             devuelve [] y /?s= renderiza la zona de resultados vacia
+//             (ambos rotos dic/2026) — el endpoint /search es el unico vivo.
+//   episodios /series/{slug}/ lista TODOS los episodios
+//             ({slug}-episode-N[-M]/) — antes lo hacia cualquier post de
+//             episodio; la pagina de serie es el indice canonico ahora.
 //   streams   iframe unico vidnest.fun/tv/{tmdbId}/{season}/{episode}
 //             vidnest es SPA Next.js multi-fuente — se emite como embed
 //             para reproduccion WebView.
@@ -47,8 +50,10 @@ function parseCards(html) {
 }
 
 async function fetchEpisodeLinks(seriesSlug, signal) {
-  // cualquier pagina de episodio lista todos — usar el 1 como canonico
-  const html = await fetchHtml(`${HOST}/${seriesSlug}-episode-1/`, signal)
+  // La pagina /series/{slug}/ es el indice canonico de episodios (dic/2026).
+  // Fallback al post del episodio 1 por si una serie vieja no tiene hub.
+  let html = await fetchHtml(`${HOST}/series/${seriesSlug}/`, signal)
+  if (!html) html = await fetchHtml(`${HOST}/${seriesSlug}-episode-1/`, signal)
   if (!html) return { episodes: [], html: null }
   // El slug se interpola en un RegExp — escapar metacaracteres o un id
   // con '.'/'(' guardado en biblioteca rompe la regex entera.
@@ -81,44 +86,53 @@ export const dramahood = {
 
   async search({ query, type, signal }) {
     if (type && type !== CONTENT_TYPES.DORAMA && type !== CONTENT_TYPES.SERIES) return []
+    // /wp/v2/posts?search= devuelve [] y /?s= sale vacia — el indice REST
+    // /wp/v2/search si responde y devuelve las series directamente.
     const raw = await fetchHtml(
-      `${HOST}/wp-json/wp/v2/posts?search=${encodeURIComponent(query)}&per_page=30`, signal)
+      `${HOST}/wp-json/wp/v2/search?search=${encodeURIComponent(query)}&per_page=60`, signal)
     if (!raw) return []
-    let posts
-    try { posts = JSON.parse(raw) } catch { return [] }
-    if (!Array.isArray(posts)) return []
-    const series = new Map()
-    for (const p of posts) {
-      const slugMatch = (p.link || '').match(/dramahood\.mom\/([a-z0-9-]*?)-episode-\d+(?:-\d+)?\//i)
-      if (!slugMatch) continue
-      const seriesSlug = slugMatch[1]
-      if (series.has(seriesSlug)) continue
-      const title = (p.title?.rendered || '')
-        .replace(/\s*episode\s*\d+.*$/i, '')
-        .replace(/&#038;/g, '&').replace(/&#8217;/g, "'").trim()
-      series.set(seriesSlug, {
-        id: `dramahood:${seriesSlug}`,
-        url: `${HOST}/${seriesSlug}-episode-1/`,
+    let hits
+    try { hits = JSON.parse(raw) } catch { return [] }
+    if (!Array.isArray(hits)) return []
+    const items = []
+    const seen = new Set()
+    for (const h of hits) {
+      const slug = (h.url || '').match(/\/series\/([a-z0-9-]+)\/?$/i)?.[1]
+      if (!slug || seen.has(slug)) continue
+      seen.add(slug)
+      const title = String(h.title || '')
+        .replace(/&#038;/g, '&').replace(/&#8217;/g, "'").replace(/&#039;/g, "'")
+        .replace(/&amp;/g, '&').trim()
+      items.push({
+        id: `dramahood:${slug}`,
+        url: `${HOST}/series/${slug}/`,
         type: CONTENT_TYPES.DORAMA,
-        name: title || seriesSlug.replace(/-/g, ' '),
-        title: title || seriesSlug.replace(/-/g, ' '),
+        name: title || slug.replace(/-/g, ' '),
+        title: title || slug.replace(/-/g, ' '),
         pluginId: 'plurtasko',
       })
     }
-    return [...series.values()]
+    return items
   },
 
   async getMeta({ id, signal }) {
-    const seriesSlug = String(id).replace(/^dramahood:/, '')
+    // La UI puede pasar un id de episodio (`dramahood:{slug}:epN`) —
+    // fetchear /series/{slug}:epN/ devolvía una ficha degradada.
+    const seriesSlug = String(id).replace(/^dramahood:/, '').replace(/:ep\d+$/i, '')
     const { episodes, html } = await fetchEpisodeLinks(seriesSlug, signal)
     // La ficha necesita título/poster — antes devolvía solo los episodios y
     // la página quedaba sin nombre ni carátula.
     const ogTitle = html?.match(/<meta[^>]+property="og:title"[^>]+content="([^"]+)"/i)?.[1]
       || html?.match(/<h1[^>]*>([^<]+)<\/h1>/i)?.[1]
       || ''
-    const name = ogTitle.replace(/\s*episode\s*\d+.*$/i, '').replace(/&#038;/g, '&').replace(/&#8217;/g, "'").trim()
+    const name = ogTitle.replace(/\s*episode\s*\d+.*$/i, '').replace(/\s*(?:english\s*sub\s*)?dramahood\s*$/i, '')
+      .replace(/&#038;/g, '&').replace(/&#8217;/g, "'").trim()
       || seriesSlug.replace(/-/g, ' ')
-    const poster = html?.match(/<meta[^>]+property="og:image"[^>]+content="([^"]+)"/i)?.[1] || null
+    // /series/ no trae og:image — el poster es el <img> de uploads con
+    // alt = nombre de la serie (data-fallback apunta a tmdb).
+    const poster = html?.match(/<meta[^>]+property="og:image"[^>]+content="([^"]+)"/i)?.[1]
+      || html?.match(/<img[^>]+src="(https:\/\/dramahood\.mom\/wp-content\/uploads\/[^"]+)"/i)?.[1]
+      || null
     return {
       id,
       type: CONTENT_TYPES.DORAMA,

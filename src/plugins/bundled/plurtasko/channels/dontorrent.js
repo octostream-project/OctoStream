@@ -16,6 +16,10 @@ import { extractQualityFromText, detectLangFromText } from '../meta.js'
 // TLDs weekly (supply → cloud → dad → city…).
 const HOSTS = [
   // Alfa (26-11-2026): dontorrent.shopping es el vivo; .meme está en su black_list.
+  // dic/2026: el dominio vigente es .bargains (.shopping redirige); .moi es el
+  // candidato documentado por Jackett si .bargains cae.
+  'https://dontorrent.bargains/',
+  'https://dontorrent.moi/',
   'https://dontorrent.shopping/',
   'https://4144-don.mirror.pm/',
   'https://dontorrent.city/',

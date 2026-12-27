@@ -6,7 +6,7 @@ import { isAndroidNative, isElectron } from './platform.js'
 import { sanitizeHttpUrl } from './sanitizeUrl.js'
 import { initAiSubs, disposeAiSubs, maybeAutoSubs } from './aiSubs.js'
 import { pushSubStyle } from './subStyle.js'
-import { isWarpConnected } from './warpStatus.js'
+import { isWarpPlaneHeld } from './warpStatus.js'
 import { getItemSync, setItemSync, removeItemSync } from './storage.js'
 
 let stateListener = null
@@ -161,11 +161,18 @@ export async function playStream(options, onStateChange) {
     url,
     streamType: options.streamType || 'hls',
     direct: options.direct === true,
-    // El enlace se resolvió saliendo por la ruta actual — si era WARP, la
-    // URL quedó ligada a la IP del túnel ("expected ip …"): reproducirla
-    // en directo la rompe con IP-mismatch, y al revés igual. El nativo
-    // fuerza la misma ruta con esta marca.
-    warpBound: isWarpConnected(),
+    // El enlace se resolvió saliendo por una ruta concreta — si era WARP,
+    // la URL quedó ligada a la IP del túnel ("expected ip …"): reproducirla
+    // en directo la rompe con IP-mismatch, y al revés igual. La marca
+    // correcta es la ruta del momento de RESOLUCIÓN (stream.warpBound lo
+    // sella el plugin manager), no el estado fresco del túnel — si WARP
+    // conectó entre resolver y play, un token de IP física salía por el
+    // túnel (mismo bug que el HTTP 492 de atresmedia). Sin sello (streams
+    // antiguos/en vivo), fallback al estado actual. Jamás con direct/
+    // bypassVpn: esos streams van por la red física a propósito.
+    warpBound: typeof options.warpBound === 'boolean'
+      ? options.warpBound
+      : (isWarpPlaneHeld() && options.direct !== true && options.bypassVpn !== true),
     bypassVpn: options.bypassVpn === true,
     // licenseUrl/logo/subtitles también viajaban sin sanear: un stream
     // malicioso podía empujar javascript:/file: a la capa nativa.
@@ -340,6 +347,11 @@ export async function switchChannel(options) {
     streamType: options.streamType || 'hls',
     direct: options.direct === true,
     bypassVpn: options.bypassVpn === true,
+    // Misma semántica que play(): el zap a una URL ligada al túnel debe
+    // conservar la marca — sin ella el nativo no reforzaba la ruta.
+    warpBound: typeof options.warpBound === 'boolean'
+      ? options.warpBound
+      : (isWarpPlaneHeld() && options.direct !== true && options.bypassVpn !== true),
     headers: options.headers || {},
     title: options.title || '',
     channelIndex: options.channelIndex ?? -1,

@@ -3,6 +3,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, decodeEntities, absoluteUrl } from '../http.js'
+import { parseDataLinkPage, dataLinkKeyBytes, decryptLink } from '../idProviders/datalink.js'
 import { findSingleMatch, findMultipleMatches, normalizeServer } from '../scraper.js'
 import { detectLangFromText } from '../meta.js'
 
@@ -245,37 +246,29 @@ export const doramaexpress = {
     return streams
   },
 
-  _parseEmbed69(html) {
+  async _parseEmbed69(html) {
     const streams = []
-    let dataLink = findSingleMatch(html, 'const dataLink =(.*?);')
-    if (!dataLink) dataLink = findSingleMatch(html, 'dataLink(.*?);')
-    if (!dataLink) return []
+    // Mismo backend embed69 que embed69.org/xupalace: dataLink lleva los
+    // embeds cifrados (AES-256-CBC, clave SHA-256(challenge+salt)) — el
+    // parser viejo emitía el ciphertext como URL → todos los streams
+    // muertos. Reusa el helper de idProviders/datalink.js.
+    const parsed = parseDataLinkPage(html)
+    if (!parsed) return []
+    const keyBytes = await dataLinkKeyBytes(parsed.challenge, parsed.salt)
 
-    const eLinks = dataLink.replace(']},', '"type":"file"').replace(']}]', '"type":"file"')
-    const langs = findMultipleMatches(eLinks, '"video_language":(.*?)"type":"file"')
-
-    for (let langBlock of langs) {
-      let lang = ''
-      if (/SUB/.test(langBlock)) lang = 'Vose'
-      else if (/LAT/.test(langBlock)) lang = 'Lat'
-      else if (/ESP/.test(langBlock)) lang = 'Esp'
-
-      langBlock = langBlock + '"type":"video"'
-      const links = findMultipleMatches(langBlock, '"servername":"(.*?)","link":"(.*?)".*?"type":"video"')
-
-      for (const m of links) {
-        const srv = m[1]
-        const link = m[2]
-        const serverName = srv.toLowerCase().trim()
+    const LANG_TAG = { LAT: 'Lat', ESP: 'Esp', SUB: 'Vose' }
+    for (const file of parsed.dataLink) {
+      const lang = LANG_TAG[file.video_language] || ''
+      for (const embed of file.sortedEmbeds || []) {
+        const serverName = String(embed.servername || '').toLowerCase().trim()
         if (!serverName) continue
         if (/1fichier|plustream|embedsito|disable|xupalace|uploadfox|streamsito/.test(serverName)) continue
-
-        const server = this._detectServer(link)
-        if (!server) continue
-
+        const plain = await decryptLink(embed.link, keyBytes)
+        if (!plain || !/^https?:\/\//i.test(plain)) continue
+        const server = this._detectServer(plain) || serverName
         streams.push({
           name: `${server}${lang ? ` (${lang})` : ''}`,
-          url: link,
+          url: plain,
           streamType: normalizeServer(server),
           quality: '',
           server,

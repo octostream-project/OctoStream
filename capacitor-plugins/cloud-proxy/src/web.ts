@@ -1,6 +1,9 @@
 import type { CloudProxyPlugin, CloudProxyStatus } from './definitions'
 
 export class CloudProxyWeb implements CloudProxyPlugin {
+  async getLogs(): Promise<{ logs: string }> {
+    return { logs: '' }
+  }
   async connect(): Promise<{ status: string }> {
     return { status: 'unsupported' }
   }
@@ -15,6 +18,9 @@ export class CloudProxyWeb implements CloudProxyPlugin {
   }
   async setStrictMode(): Promise<{ enabled: boolean }> {
     return { enabled: false }
+  }
+  async log(): Promise<void> {
+    // Web: el log ya vive en la consola del navegador — no-op.
   }
   async directFetch(): Promise<{ status: number; headers: Record<string, string>; data: unknown; url?: string }> {
     throw new Error('directFetch unsupported')

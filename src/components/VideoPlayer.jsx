@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, useCallback } from 'react'
 import { sanitizeUrl, sanitizeHttpUrl } from '../utils/sanitizeUrl.js'
 import { isFetchableUrl } from '../plugins/netguard.js'
 import { inferStreamType } from '../utils/streamType.js'
+import { nlog } from '../utils/nativeLog.js'
 import { parseStreamLang } from '../utils/streamMeta.js'
 import { isAndroidNative, isElectron } from '../utils/platform.js'
 import { resolveYouTubeStream } from '../utils/youtube.js'
@@ -18,7 +19,7 @@ import { getTorrentEngine } from '../utils/torrentEngine.js'
 import { reserveDownloadsForPlayback } from '../utils/downloadQueue.js'
 import { recordStreamOutcome } from '../utils/streamReliability.js'
 import { resolveEmbed as resolveEmbedJs } from '../plugins/bundled/plurtasko/resolver.js'
-import { pluginManager } from '../plugins/manager.js'
+import { pluginManager, PluginManager } from '../plugins/manager.js'
 import { ExoPlayer } from '@octostream/exo-player'
 import { useStore } from '../store/useStore.js'
 import { addBookmark, getBookmarks, mediaKeyFor } from '../utils/bookmarks.js'
@@ -47,7 +48,8 @@ function torrentStatusText(ev) {
     return `Conectando a peers…${ev?.peers ? ` (${ev.peers})` : ''}`
   }
   const pct = Math.round((ev.progress || 0) * 100)
-  const parts = [`${fmtRate(ev.downloadRate || 0)} ↓`, `${ev.peers || 0} peers`]
+  const parts = [`${fmtRate(ev.downloadRate || 0)} ↓`]
+  parts.push(`${ev.seeds || 0} seeds · ${ev.peers || 0} peers`)
   if (ev.totalSize > 0) parts.push(`${fmtBytes(ev.totalDone || 0)} / ${fmtBytes(ev.totalSize)}`)
   if (ev.fileName) parts.push(ev.fileName)
   return `Descargando torrent… ${pct}%\n${parts.join(' · ')}`
@@ -393,6 +395,9 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
   useEffect(() => {
     if (!stream) return
     console.log('[Player] main effect running, stream=', urlHost(stream?.url || ''), 'streamChanged=', lastStreamRef.current !== stream, 'closedRef=', closedRef.current)
+    nlog('PLAYER', 'nuevo stream | host=' + urlHost(stream?.url || '')
+      + ' tipo=' + (stream?.streamType || '?')
+      + (stream?.server ? ' server=' + stream.server : ''))
     let outcomeRecorded = false
     let attemptStartedAt = Date.now()
     const recordOutcomeOnce = (success) => {
@@ -496,6 +501,10 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
           setZapListener((...a) => onZapRef.current?.(...a))
           return playEmbed(stream.url, title || '', embedReferer, true, embedWaitUntil, stream._wvOnly).then(result => {
             if (embedCancelled) return
+            if (result?.status === 'torrent' && result.url) {
+              openEmbedTorrent(result.url)
+              return
+            }
             setResolvingEmbed(false)
             if (result?.status === 'closed') {
               if (!closedRef.current) { closedRef.current = true; markPlayerClosed(); onClose?.() }
@@ -597,9 +606,78 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
           return () => { embedCancelled = true; setPlaybackStateListener(null); setPlayerOpen(false); stopPlayback().catch(() => {}) }
         }
 
+        // El embed derivó a un .torrent/magnet (wolfmax4k): el usuario resolvió
+        // el captcha del sitio en el WebView y el nativo interceptó la
+        // navegación al fichero — arrancar el engine P2P y servir su loopback.
+        const openEmbedTorrent = async (torrentUrl) => {
+          setResolvingEmbed(true)
+          lastPlayAt = Date.now()
+          try {
+            const TorrentEngine = await Promise.race([
+              getTorrentEngine(),
+              new Promise((_, rej) => setTimeout(() => rej(new Error('motor torrent no responde')), 15000)),
+            ])
+            if (!TorrentEngine) throw new Error('Motor torrent no disponible')
+            torrentListenerRef.current = await TorrentEngine.addListener('torrentProgress', ev => {
+              if (!embedCancelled) setTorrentProgress(ev)
+              setLoadingText(torrentStatusText(ev)).catch(() => {})
+            })
+            const res = await TorrentEngine.start({
+              url: torrentUrl,
+              season: meta?.season ?? undefined,
+              episode: meta?.episode ?? undefined,
+              title: title || '',
+            })
+            if (embedCancelled || !res) {
+              try { torrentListenerRef.current?.remove?.() } catch { /* noop */ }
+              torrentListenerRef.current = null
+              try { TorrentEngine.stop?.() } catch { /* noop */ }
+              return
+            }
+            torrentActiveRef.current = true
+            setResolvingEmbed(false)
+            setPlayerOpen(true)
+            lastPlayAt = Date.now()
+            await playStream({
+              url: res.url,
+              streamType: 'mp4',
+              title: title || '',
+              direct: true,
+              longBuffering: true,
+              loadingText: 'Descargando torrent…',
+              mode: 'vod',
+              season: meta?.season ?? 0,
+              episode: meta?.episode ?? 0,
+              imdbId: meta?.imdbId || '',
+              lang: parseStreamLang(stream) || '',
+              episodes: episodes?.length ? episodes.map(e => ({
+                name: e.name || `Episodio ${e.episode}`,
+                season: e.season ?? 1,
+                episode: e.episode ?? 0,
+                watched: !!e.watched,
+              })) : null,
+              episodeIndex: episodes?.length && meta?.season != null
+                ? episodes.findIndex(e => e.season === meta.season && e.episode === meta.episode)
+                : -1,
+              bookmarks: getBookmarks(
+                mediaKeyFor(meta) || `url|${stream.url}`).map(b => b.t),
+              onZap: (...a) => onZapRef.current?.(...a),
+            }, onEmbedState)
+          } catch (e) {
+            if (embedCancelled) return
+            console.warn('[Player] embed torrent failed:', e?.message)
+            setResolvingEmbed(false)
+            setError(e?.message || 'No se pudo iniciar el torrent')
+          }
+        }
+
         const openVisibleEmbed = () => {
           return playEmbed(stream.url, title || '', embedReferer, false, embedWaitUntil).then(result => {
           if (embedCancelled) return
+          if (result?.status === 'torrent' && result.url) {
+            openEmbedTorrent(result.url)
+            return
+          }
           setResolvingEmbed(false)
           if (result && result.status === 'resolved') {
             // Video URL was found and ExoPlayer started automatically
@@ -629,6 +707,11 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
         queueMicrotask(() => { if (!embedCancelled) setResolvingEmbed(true) })
         resolveEmbed(stream.url, 15000, embedReferer).then(res => {
           if (embedCancelled) return
+          if (res?.status === 'torrent' && res.url) {
+            // .torrent/magnet capturado en headless (sin captcha necesario).
+            openEmbedTorrent(res.url)
+            return
+          }
           if (res?.status === 'resolved' && res.url) {
             console.log('[Player] Headless embed resolved:', urlHost(res.url))
             // Si la reproducción directa falla (CDN ligado al documento),
@@ -648,6 +731,14 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
               streamType: res.streamType || 'hls',
               title: title || '',
               headers,
+              // Los flags de ruta del stream original (p.ej. embeds tdtspain
+              // marcados direct+bypassVpn por el manager) sobreviven al
+              // resolve headless — sin ellos la URL resuelta salía por el
+              // túnel con el WebView del resolver en directo (IP-mismatch,
+              // el mismo bug del HTTP 492).
+              direct: stream.direct === true,
+              bypassVpn: stream.bypassVpn === true,
+              warpBound: stream.warpBound,
               mode: mode === 'live' ? 'live' : 'vod',
               onZap: (...a) => onZapRef.current?.(...a),
               // Misma clave que saveBookmarkAtCurrentPos: sin meta la URL
@@ -743,6 +834,10 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
       }
       const src = stream._fctvItem
       if (src?.type && src?.id) {
+        // La URL que acaba de fallar puede venir de la caché — sin invalidar,
+        // la re-resolución serviría el mismo token podrido (p.ej. ligado a
+        // una IP que ya no es la de salida).
+        PluginManager.invalidateStreamCache(src.type, src.id)
         const list = await pluginManager.getStreams(src.type, src.id, src.name)
         const direct = (list || []).filter(s => s.streamType !== 'embed' && /^https?:/i.test(s.url || ''))
         const pick = direct.find(s => s.name === stream.name && s.url !== stream.url) || direct.find(s => s.url !== stream.url)
@@ -872,12 +967,13 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
       // HTTP local que el player nativo lee con Range requests.
       const isTorrent = stream.streamType === 'torrent'
       if (isTorrent) {
-        // El tráfico P2P sale siempre por la red física — WARP no transporta
-        // UDP ni conexiones entrantes. Con el túnel activo avisar una vez:
-        // el swarm ve tu IP real aunque el resto de la app vaya protegida.
+        // El tráfico P2P va por el SOCKS5 de aether cuando WARP está
+        // activo — el swarm no ve la IP real. Aviso único: al ser SOCKS5
+        // sin UDP-associate, el DHT y los trackers udp:// quedan limitados
+        // (swarm reducido → menos fuentes y metadatos más lentos).
         if (isWarpConnected() && !_p2pWarned) {
           _p2pWarned = true
-          setLoadingText('⚠ Torrent P2P: el swarm ve tu IP real — WARP no cubre P2P').catch(() => {})
+          setLoadingText('⚠ Torrent P2P por WARP: swarm reducido (sin UDP — DHT/trackers limitados)').catch(() => {})
           setTimeout(() => setLoadingText('').catch(() => {}), 5000)
         }
         try {
@@ -948,6 +1044,11 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
         direct: stream.direct === true || isTorrent,
         // Solo los streams de TV geobloqueados evitan Aether/WARP.
         bypassVpn: stream.bypassVpn === true,
+        // Sello del plugin manager: la ruta en el momento de RESOLUCIÓN
+        // (el token puede ser IP-bound — mezclar resolve físico con play
+        // por túnel es el bug del HTTP 492). Sin él caía al
+        // isWarpConnected() de play-time, que puede haber cambiado.
+        warpBound: stream.warpBound,
         longBuffering: isTorrent,
         // CDNs rápidos y adaptativos (YouTube/googlevideo): menos buffer
         // inicial → primer frame antes. El ABR de ExoPlayer cubre el resto.
@@ -1608,6 +1709,9 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
           url: safeStreamUrl,
           headers: stream.headers || {},
           title: title || '',
+          // Stream marcado directo/bypassVpn → red física a propósito; el
+          // resto va por el proxy WARP local (firma ligada al túnel).
+          direct: stream.direct === true || stream.bypassVpn === true,
         })
         if (!r?.ok) setError(r?.error || `No se pudo abrir ${player}`)
       } catch (e) {
@@ -2099,6 +2203,11 @@ export default function VideoPlayer(props) {
       let res = null
       try { res = await resolveEmbed(url, 15000, referer) } catch { /* fallthrough */ }
       if (cancelled) return
+      // .torrent/magnet capturado en headless → stream torrent normal.
+      if (res?.status === 'torrent' && res.url) {
+        setResolution({ for: stream, stream: { ...stream, url: res.url, streamType: 'torrent' } })
+        return
+      }
       if (res?.status === 'resolved' && res.url && !stream._wvPlayback) {
         // URL extraída reproducible con headers — los del request real de la
         // página (Referer/Origin/UA/cookies) los exige el CDN firmado.
@@ -2138,6 +2247,10 @@ export default function VideoPlayer(props) {
         if (stream._wvPlayback) {
           const r = await playEmbed(url, title || '', referer, true, waitUntil)
           if (cancelled) return
+          if (r?.status === 'torrent' && r.url) {
+            setResolution({ for: stream, stream: { ...stream, url: r.url, streamType: 'torrent' } })
+            return
+          }
           if (r?.status === 'closed') { onCloseRef.current?.(); return }
           // playback:true deja el vídeo corriendo DENTRO de la ventana del
           // embed — caer al paso 4 abría una segunda ventana embed encima.
@@ -2145,6 +2258,10 @@ export default function VideoPlayer(props) {
         } else {
           const r = await playEmbed(url, title || '', referer, false, waitUntil)
           if (cancelled) return
+          if (r?.status === 'torrent' && r.url) {
+            setResolution({ for: stream, stream: { ...stream, url: r.url, streamType: 'torrent' } })
+            return
+          }
           if (r?.status === 'resolved' && r.url) {
             const headers = { ...(r.requestHeaders || {}), ...(stream.headers || {}) }
             if (r.referer && !headers.Referer && !headers.referer) headers.Referer = r.referer

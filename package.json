@@ -15,7 +15,7 @@
     "preview": "vite preview",
     "electron:dev": "concurrently \"vite\" \"wait-on http://localhost:5173 && electron electron/main.cjs\"",
     "electron:build": "vite build && node scripts/fetch-aether.mjs && node scripts/fetch-ytdlp.mjs && node scripts/fetch-mpv.mjs && node scripts/bundle-torrent.mjs && electron-builder",
-    "electron:build:arch": "vite build && electron-builder --linux pacman",
+    "electron:build:arch": "vite build && node scripts/bundle-torrent.mjs && electron-builder --linux pacman",
     "android:init": "cap init",
     "android:add": "cap add android",
     "android:sync": "npm run build && cap sync && node scripts/prepare-android.mjs",

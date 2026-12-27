@@ -21,7 +21,7 @@ const M_SEARCH =
 
 // Redirects acotados (un loop nunca terminaba — el timeout era por request
 // individual) y body capado (un description UPnP cabe en 512KB sobrado).
-function httpGet(url, timeoutMs = 4000, depth = 0) {
+function httpGet(url, timeoutMs = 4000, depth = 0, mustHost = null) {
   return new Promise((resolve, reject) => {
     if (depth > 5) return reject(new Error('demasiados redirects'))
     const req = http.get(url, { timeout: timeoutMs }, (res) => {
@@ -29,7 +29,13 @@ function httpGet(url, timeoutMs = 4000, depth = 0) {
         res.resume()
         const next = /^https?:/i.test(res.headers.location)
           ? res.headers.location : new URL(res.headers.location, url).href
-        httpGet(next, timeoutMs, depth + 1).then(resolve, reject)
+        // La description vive en el dispositivo que respondió el SSDP: un
+        // redirect a otro host (router/NAS hostil) es SSRF por la LAN.
+        if (mustHost) {
+          try { if (new URL(next).hostname !== mustHost) return reject(new Error('redirect a host ajeno')) }
+          catch { return reject(new Error('redirect inválido')) }
+        }
+        httpGet(next, timeoutMs, depth + 1, mustHost).then(resolve, reject)
         return
       }
       const chunks = []
@@ -119,7 +125,7 @@ function scan(timeoutMs = 3500) {
       const devices = []
       const jobs = [...locations.values()].map(async ({ location, address }) => {
         try {
-          const { body } = await httpGet(location)
+          const { body } = await httpGet(location, 4000, 0, address)
           const svc = parseDescription(body, location)
           if (svc) devices.push({ name: svc.name, location, controlUrl: svc.controlUrl, serviceType: svc.serviceType, address })
         } catch {}

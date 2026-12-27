@@ -10,7 +10,9 @@ const PERSIST_KEY = 'octostream_download_queue'
 const MAX_PERSISTED = 20
 
 // Descriptor serializable de un trabajo: permite reencolarlo tras reabrir la
-// app. NUNCA se guardan URLs firmadas ni cabeceras: solo magnets/infoHash.
+// app. NUNCA se guardan URLs firmadas ni cabeceras: solo magnets/infoHash o,
+// para YouTube, la watch URL (la googlevideo firmada se re-resuelve al
+// arrancar el trabajo — caduca a las ~6h y no debe tocar disco).
 function sanitizePersist(persist) {
   if (!persist || typeof persist !== 'object') return null
   const url = String(persist.url || '')
@@ -23,11 +25,30 @@ function sanitizePersist(persist) {
       fileIndex: Number.isFinite(persist.fileIndex) ? persist.fileIndex : undefined,
     }
   }
+  if (persist.kind === 'youtube') {
+    // Solo watch URLs de YouTube: cualquier otra URL http podría ser una
+    // URL firmada/temporal y seguiría vetada como antes.
+    if (!/(?:youtube(?:-nocookie)?\.com|youtu\.be)\//i.test(url)) return null
+    return {
+      kind: 'youtube', url, audioOnly: persist.audioOnly === true,
+      maxHeight: Number.isFinite(persist.maxHeight) ? persist.maxHeight : undefined,
+    }
+  }
   return null
 }
 
 // Reconstruye la función start() de un descriptor persistido.
-function persistedStart(persist) {
+function persistedStart(persist, name) {
+  if (persist.kind === 'youtube') {
+    return async engine => {
+      const { resolveYouTubeDownload } = await import('./youtube.js')
+      const resolved = await resolveYouTubeDownload(persist.url, {
+        audioOnly: persist.audioOnly, maxHeight: persist.maxHeight,
+      })
+      if (!resolved?.url) throw new Error('No se pudieron obtener los streams del vídeo')
+      return engine.downloadHttp({ url: resolved.url, audioUrl: resolved.audioUrl, name: name || resolved.name, direct: resolved.direct })
+    }
+  }
   return engine => engine.download({
     url: persist.url,
     season: persist.season,
@@ -108,11 +129,11 @@ export function createDownloadQueue({
         && job.persist.fileIndex === persist.fileIndex)
       if (dup) continue
       const name = String(entry.name || 'Descarga').slice(0, 180)
-      const start = persistedStart(persist)
+      const start = persistedStart(persist, name)
       jobs.push({
         id: globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`,
         name,
-        kind: 'torrent',
+        kind: persist.kind === 'torrent' ? 'torrent' : 'http',
         status: entry.status === 'paused' ? 'paused' : 'queued',
         progress: 0,
         error: '',

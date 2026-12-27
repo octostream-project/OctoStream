@@ -95,7 +95,9 @@ export const doramasyt = {
       // La lista completa de episodios carga por AJAX con CSRF (Laravel) —
       // inalcanzable sin jar de cookies. Pero las URLs son deterministas
       // (/ver/slug-episodio-N, 200 si existe / 404 limpio si no): sondear
-      // N=2..24 en paralelo y quedarse hasta el primer hueco.
+      // N=2..60 en paralelo y quedarse hasta el primer hueco (el cap de 24
+      // truncaba doramas largos; el primer hueco frena antes de que el
+      // coste crezca — las sondas van en paralelo).
       const first = meta.episodes[0]?.url?.match(/^(https:\/\/www\.doramasyt\.com\/ver\/.+-episodio-)\d+$/)
       // Sin enlaces /ver/ en el SSR la ficha salía con 0 episodios — derivar
       // el base de episodios del slug de la propia URL.
@@ -105,7 +107,7 @@ export const doramasyt = {
       if (base) {
         const startAt = first ? 2 : 1 // sin seed: sondear también el episodio 1
         const probes = await Promise.all(
-          Array.from({ length: 25 - startAt }, (_, i) => i + startAt).map(async n => {
+          Array.from({ length: 61 - startAt }, (_, i) => i + startAt).map(async n => {
             const h = await fetchHtml(`${base}${n}`, signal).catch(() => '')
             // Soft-200: una página de error "bonita" cuenta como episodio
             // fantasma — exigir señal de página de capítulo real.
@@ -146,7 +148,9 @@ export const doramasyt = {
     const seen = new Set()
     for (const m of matches) {
       const epUrl = absoluteUrl(m[1], HOST)
-      if (slug && !epUrl.includes(`/ver/${slug}-`)) continue
+      // Anclar a "-episodio-": un slug prefix de otra serie ("mi-dorama"
+      // casaba "/ver/mi-dorama-otra-…") mezclaba capítulos ajenos.
+      if (slug && !epUrl.includes(`/ver/${slug}-episodio-`) && !epUrl.includes(`/ver/${slug}-capitulo-`)) continue
       if (seen.has(epUrl)) continue
       seen.add(epUrl)
       // Extract episode number from URL

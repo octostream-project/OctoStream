@@ -7,7 +7,7 @@
 
 import { httpGetText, httpPostText, httpPostJson, httpGetWithHeaders, httpPostWithHeaders, shortSignal } from '../../../utils/httpClient.js'
 import { isAndroidNative } from '../../../utils/platform.js'
-import { isWarpConnected, refreshWarpStatus, rotateWarpExit } from '../../../utils/warpStatus.js'
+import { isWarpConnected, refreshWarpStatus, rotateWarpExit, ensureWarpConnected } from '../../../utils/warpStatus.js'
 import { getItemSync, setItemSync } from '../../../utils/storage.js'
 import { isFetchableUrl } from '../../netguard.js'
 
@@ -157,7 +157,7 @@ function markdownToHtml(md) {
 export async function googleSiteSearch(siteDomain, query, signal) {
   try {
     const googleUrl = `https://www.google.com/search?q=site:${encodeURIComponent(siteDomain)}+${encodeURIComponent(query)}&num=10`
-    const html = await httpGetText(`https://r.jina.ai/${googleUrl}`, {}, signal)
+    const html = await httpGetText(`https://r.jina.ai/${googleUrl}`, {}, shortSignal(signal, 8000))
     if (!html) return []
     const urls = []
     const escapedDomain = siteDomain.replace(/\./g, '\\.')
@@ -258,7 +258,33 @@ function enqueueWebViewScrape(task) {
 const wvChallengedHosts = new Map()
 const WV_CHALLENGE_CACHE_MS = 5 * 60 * 1000
 
-async function fetchViaWebView(url, timeoutMs = 12000, state = null, signal = null) {
+// WebView interactivo a pantalla completa para logins manuales (sitios con
+// login-wall: magic-link, OAuth, captcha que no se pueden reproducir por
+// HTTP). La cookie de sesión queda en el CookieManager compartido y un
+// fetchViaWebView posterior la siembra en el jar para fetches directos.
+// `authExpr` es una expresión JS evaluada en la página cada ~1.2s — al ser
+// truthy el WebView se cierra solo y resuelve {authenticated:true}.
+// Single-flight: dos canales pidiendo login a la vez comparten la apertura.
+let interactiveLoginPromise = null
+export function openInteractiveWebView({ url, authExpr = '', timeoutMs = 240000, initScript = '' } = {}) {
+  if (!isAndroidNative() || !url) return Promise.resolve({ authenticated: false })
+  if (interactiveLoginPromise) return interactiveLoginPromise
+  interactiveLoginPromise = (async () => {
+    try {
+      console.warn(`[Plurtasko] WebView interactive open: ${hostOf(url)}`)
+      const { default: WebViewScraper } = await import('@optopus/webview-scraper')
+      return await WebViewScraper.openInteractive({ url, authExpr, timeoutMs, initScript })
+    } catch (e) {
+      console.warn(`[Plurtasko] WebView interactive fail: ${hostOf(url)} — ${e?.message || e}`)
+      return { authenticated: false }
+    } finally {
+      interactiveLoginPromise = null
+    }
+  })()
+  return interactiveLoginPromise
+}
+
+export async function fetchViaWebView(url, timeoutMs = 12000, state = null, signal = null) {
   if (!isAndroidNative()) return ''
   let host = ''
   try { host = new URL(url).hostname } catch { return '' }
@@ -441,12 +467,13 @@ async function connectWarpForBlocked() {
   if (Date.now() - warpConnectAttemptAt < DOWN_TTL_MS) return false
   warpConnectAttemptAt = Date.now()
   try {
-    const { CloudProxy } = await import('../../../utils/cloudProxy.js')
-    // The Aether handshake can take many seconds; cap it so a stuck tunnel
-    // cannot hang a catalog/search request indefinitely.
+    // ensureWarpConnected: single-flight global — comparte el intento con
+    // el watchdog/App y respeta "Continuar sin WARP" (antes conectaba aunque
+    // el usuario hubiera elegido seguir sin túnel). Se mantiene el cap de
+    // 12s para no colgar peticiones de catálogo.
     let timer
     await Promise.race([
-      CloudProxy.connect(),
+      ensureWarpConnected(),
       new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('warp connect timeout')), 12000); timer.unref?.() }),
     ]).finally(() => clearTimeout(timer))
     await refreshWarpStatus()
@@ -462,13 +489,14 @@ async function connectWarpForBlocked() {
 async function retryViaWarp(url, headers, signal) {
   // Connect first if the tunnel is down; if it's already up the retry
   // goes through the app-wide proxy anyway.
-  const newlyConnected = await connectWarpForBlocked()
+  await connectWarpForBlocked()
   // WARP ya arriba y el host siguió bloqueado a través del túnel → la IP
-  // de salida está quemada (bloqueo por rango, CDN que veta el egress CF,
-  // bloqueo LaLiga por país). Rotar y reintentar hasta 2 salidas antes de
-  // caer a proxies públicos — "rotar hasta que cargue".
-  for (let r = 0; r < 2; r++) {
-    if (r > 0 || !newlyConnected) {
+  // de salida puede estar quemada (bloqueo por rango, CDN que veta el
+  // egress CF, bloqueo LaLiga por país). Se intenta primero con la salida
+  // actual (el bloqueo pudo ser transitorio — rotar quema una IP sana) y
+  // luego hasta 2 salidas nuevas antes de caer a proxies públicos.
+  for (let r = 0; r < 3; r++) {
+    if (r > 0) {
       if (!(await rotateWarpExit())) return ''
       console.log('[Plurtasko] Exit IP rotated — retrying blocked request through new egress')
       clearDownDomains()
@@ -641,7 +669,14 @@ export async function fetchHtml(url, signal, extraHeaders) {
   if (!isFetchableUrl(url)) return ''
   const cacheKey = extraHeaders ? `${url}\n${JSON.stringify(extraHeaders)}` : url
   const hit = pageCache.get(cacheKey)
-  if (hit && Date.now() - hit.ts < PAGE_CACHE_TTL) return hit.html
+  if (hit) {
+    if (Date.now() - hit.ts < PAGE_CACHE_TTL) return hit.html
+    // Entrada expirada: eliminarla ya — quedaba contando bytes en
+    // pageCacheBytes y un re-set sobre la misma clave sumaba sin restar
+    // (drift → evicción prematura de páginas útiles).
+    pageCache.delete(cacheKey)
+    pageCacheBytes -= hit.html.length
+  }
   const attach = (entry, sig) => {
     entry.waiters++
     // Cuando el ÚLTIMO waiter aborta, el fetch interno muere con él —
@@ -692,6 +727,8 @@ export async function fetchHtml(url, signal, extraHeaders) {
             pageCacheBytes -= pageCache.get(oldest)?.html.length || 0
             pageCache.delete(oldest)
           }
+          const prev = pageCache.get(cacheKey)
+          if (prev) pageCacheBytes -= prev.html.length
           pageCache.set(cacheKey, { html, ts: Date.now() })
           pageCacheBytes += html.length
         }
@@ -733,16 +770,18 @@ function isEmbedHoster(url) {
   try { return EMBED_HOSTER_RE.test(new URL(url).hostname) } catch { return false }
 }
 
-// Fetch directo (sin túnel) con presupuesto corto. Devuelve el HTML si la
-// respuesta es usable ('ok', 'notfound' o 'captcha' — el captcha directo es
-// el mismo que daría WARP, pero nos ahorramos la espera) o null si hay que
-// caer al flujo normal (blocked/down/timeout = posible bloqueo ISP).
+// Fetch directo (sin túnel) con presupuesto corto. Devuelve el HTML solo
+// si la respuesta es 'ok' — cualquier challenge/404/captcha cae al flujo
+// normal, que decide (WebView scrape, proxies, captcha solver visible).
 async function tryDirectFetch(url, headers, signal) {
   try {
     const result = await httpGetText(url, headers, shortSignal(signal, 6000), true)
     if (!result) return null
     const status = classifyResponse(result, null)
-    if (status === 'blocked' || status === 'down') return null
+    // Solo 'ok' es aprovechable: un challenge CF/429/404/captcha devuelto
+    // como "contenido" cortocircuitaba TODA la cadena de fallback (el
+    // WebView podía resolver el challenge; los parsers veían el shell).
+    if (status !== 'ok') return null
     return result
   } catch { return null }
 }
@@ -752,7 +791,7 @@ async function postDirectFirst(url, body, headers, signal) {
     const result = await httpPostText(url, body, headers, shortSignal(signal, 6000), true)
     if (!result) return null
     const status = classifyResponse(result, null)
-    if (status === 'blocked' || status === 'down') return null
+    if (status !== 'ok') return null
     return result
   } catch { return null }
 }
@@ -917,13 +956,17 @@ export async function postHtml(url, body, signal, extraHeaders) {
     // Android: CapacitorHttp auto-parsea application/json a objeto — los
     // callers esperan texto (regex sobre HTML o JSON.parse propio).
     const text = typeof result === 'string' ? result : (result == null ? '' : JSON.stringify(result))
-    if (classifyResponse(text, null) === 'blocked' && await connectWarpForBlocked()) {
+    const st = classifyResponse(text, null)
+    if (st === 'blocked' && await connectWarpForBlocked()) {
       try {
         const r2 = await httpPostWithHeaders(url, body, withCookies(url, headers), signal)
         harvestCookies(url, r2.headers)
-        return typeof r2.data === 'string' ? r2.data : (r2.data == null ? text : JSON.stringify(r2.data))
-      } catch { return text }
+        return typeof r2.data === 'string' ? r2.data : (r2.data == null ? '' : JSON.stringify(r2.data))
+      } catch { return '' }
     }
+    // La página de bloqueo/challenge no es contenido del canal — mismo
+    // criterio que fetchHtml (''), no el HTML de la intercepción.
+    if (st === 'blocked' || st === 'cloudflare' || st === 'ratelimit') return ''
     return text
   } catch (e) {
     if (signal?.aborted || e?.name === 'AbortError') return ''

@@ -13,7 +13,10 @@
 //             — se emite como embed WebView (el player es JS-ofuscado,
 //             devuelve 403 sin referer de cinezo.st)
 //
-//   SIN busqueda server-side (SPA client-side) — solo catalogo.
+//   busqueda GET /api/search?q={q} → array JSON TMDB multi-search
+//             ({id, media_type:"movie"|"tv"|"person", title|name,
+//             poster_path, release_date|first_air_date}) — la pagina
+//             /search?q= es SPA pero el endpoint si es server-side.
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, decodeEntities } from '../http.js'
@@ -81,9 +84,35 @@ export const cinezo = {
     return parseCards(html).slice(skip, skip + top)
   },
 
-  async search() {
-    // search es SPA client-side sin endpoints server-side — sin soporte
-    return []
+  async search({ query, type, signal }) {
+    // /search?q= es SPA client-side pero la propia app consume
+    // /api/search?q= — JSON TMDB multi-search server-rendered.
+    const raw = await czFetch(`${HOST}/api/search?q=${encodeURIComponent(query)}`, signal)
+    if (!raw) return []
+    let results
+    try { results = JSON.parse(raw) } catch { return [] }
+    if (!Array.isArray(results)) return []
+    const items = []
+    for (const r of results) {
+      const isMovie = r.media_type === 'movie'
+      if (r.media_type !== 'movie' && r.media_type !== 'tv') continue // person
+      if (type === CONTENT_TYPES.MOVIE && !isMovie) continue
+      if (type === CONTENT_TYPES.SERIES && isMovie) continue
+      const title = (isMovie ? r.title : r.name) || r.original_title || r.original_name || ''
+      if (!r.id || !title) continue
+      const date = isMovie ? r.release_date : r.first_air_date
+      items.push({
+        id: `cinezo:${isMovie ? 'movie' : 'tv'}:${r.id}`,
+        type: isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.SERIES,
+        name: title,
+        title,
+        year: parseInt(String(date || '').slice(0, 4), 10) || null,
+        url: `${HOST}/${isMovie ? 'movie' : 'tv'}/${r.id}`,
+        poster: r.poster_path ? `https://image.tmdb.org/t/p/w500${r.poster_path}` : null,
+        pluginId: 'plurtasko',
+      })
+    }
+    return items
   },
 
   async getMeta({ id, signal }) {
@@ -139,7 +168,7 @@ export const cinezo = {
     return meta
   },
 
-  async getStreams({ id }) {
+  async getStreams({ id, signal }) {
     const raw = String(id)
     let embedUrl = null
     let m = raw.match(/^cinezo:movie:(\d+)$/)

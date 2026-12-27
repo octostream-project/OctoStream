@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { useStore } from '../store/useStore.js'
 import { Users, Plus, Shield, Trash2, UserRound } from 'lucide-react'
+import PasswordInput from './ui/PasswordInput.jsx'
 
 export default function ProfileSettings() {
   const profiles = useStore(s => s.profiles)
@@ -100,8 +101,7 @@ export default function ProfileSettings() {
           <div className="mt-3 rounded-xl border border-primary-500/30 bg-dark-900 p-3">
             <p className="mb-2 text-sm text-white">Cambiar a <strong>{target.name}</strong></p>
             {active?.kids && active.pinHash && (
-              <input
-                type="password"
+              <PasswordInput
                 inputMode="numeric"
                 maxLength={8}
                 value={switchPin}
@@ -130,7 +130,7 @@ export default function ProfileSettings() {
               <span className="mt-1 block text-xs text-dark-400">Oculta contenido que el proveedor marca como adulto. No es un control parental a prueba de evasión: los metadatos pueden estar incompletos.</span>
             </span>
           </label>
-          {kids && <input type="password" inputMode="numeric" maxLength={8} minLength={4} required value={pin} onChange={e => setPin(e.target.value.replace(/\D/g, ''))} placeholder="PIN adulto (4–8 dígitos)" className="w-full rounded-xl border border-dark-700 bg-dark-900 px-3 py-2.5 text-white placeholder:text-dark-500 focus:border-primary-500 focus:outline-none" />}
+          {kids && <PasswordInput inputMode="numeric" maxLength={8} minLength={4} required value={pin} onChange={e => setPin(e.target.value.replace(/\D/g, ''))} placeholder="PIN adulto (4–8 dígitos)" className="w-full rounded-xl border border-dark-700 bg-dark-900 px-3 py-2.5 text-white placeholder:text-dark-500 focus:border-primary-500 focus:outline-none" />}
           <button disabled={busy} className="inline-flex items-center gap-2 rounded-xl bg-primary-600 px-4 py-2.5 font-medium text-white hover:bg-primary-500 disabled:opacity-50"><Plus size={17} /> Crear perfil</button>
         </form>
       </section>

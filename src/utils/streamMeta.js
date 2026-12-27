@@ -8,12 +8,12 @@ export function parseStreamLang(stream) {
   const fromText = (text) => {
     if (!text) return ''
     const t = String(text).toUpperCase()
-    const m = t.match(/[()[{_\-\s](LAT(?:INO)?|ESP(?:SUB)?|CAST|VOSE|SUBS?|SUBT(?:ITULAD[OA])?|ENG|JAP|JPN|CAT|DUAL|MULTI)[)\]}_\-\s]/)
-      || t.match(/^[\s()[_-]*(LAT(?:INO)?|ESP(?:SUB)?|CAST|VOSE|SUBS?|SUBT(?:ITULAD[OA])?|ENG|JAP|JPN|CAT|DUAL|MULTI)[)\]_\-\s.]/)
+    const m = t.match(/[()[{_\-\s](LAT(?:INO)?|ESP(?:SUB)?|CAST|SPA|VOSE|SUBS?|SUBT(?:ITULAD[OA])?|ENG|JAP|JPN|CAT|DUAL|MULTI)[)\]}_\-\s]/)
+      || t.match(/^[\s()[_-]*(LAT(?:INO)?|ESP(?:SUB)?|CAST|SPA|VOSE|SUBS?|SUBT(?:ITULAD[OA])?|ENG|JAP|JPN|CAT|DUAL|MULTI)[)\]_\-\s.]/)
     const c = m?.[1] || ''
     if (c) {
       if (/^ESPSUB|^VOSE|^SUB/.test(c)) return 'SUB'
-      if (/^ESP|^CAST/.test(c)) return 'ESP'
+      if (/^ESP|^CAST|^SPA/.test(c)) return 'ESP'
       if (/^LAT/.test(c)) return 'LAT'
       if (/^ENG/.test(c)) return 'ENG'
       if (/^JAP|^JPN/.test(c)) return 'JAP'
@@ -22,8 +22,10 @@ export function parseStreamLang(stream) {
     }
     if (/\bVOSE\b|\bESPSUB\b|\bSUBT(ITULAD[OA]|ITULOS)?\b|\bSUBS?\b/.test(t)) return 'SUB'
     if (/\bDUAL\b|\bMULTI(AUDIO|LANG)?\b/.test(t)) return 'DUAL'
-    if (/\bCASTELLANO\b|\bCAST\b|\bESPAÑOL\b|\bESPANOL\b|\bSPANISH\b|\bESP\b/.test(t)) return 'ESP'
-    if (/\bLATINO\b|\bLATAM\b|\bLAT\b/.test(t)) return 'LAT'
+    // Variantes latinas primero: "SPANISH LATINO"/"LATIN AMERICAN" contienen
+    // también tokens de España — deben ganar el check latino.
+    if (/\bLATINO\b|\bLATAM\b|\bLAT\b|\bLATIN\s*AMERICAN\b|\bMEXICAN\b|\bES-?(LA|419|MX)\b|\bSPA-?LA\b/.test(t)) return 'LAT'
+    if (/\bCASTELLANO\b|\bCAST\b|\bESPAÑOL\b|\bESPANOL\b|\bSPANISH\b|\bCASTILIAN\b|\bES-?ES\b|\bSPA\b|\bESP\b/.test(t)) return 'ESP'
     if (/\bENGLISH\b|\bINGLES\b|\bINGL[EÉ]S\b|\bENG\b/.test(t)) return 'ENG'
     if (/\bJAPON[EÉ]S\b|\bJAP\b|\bJPN\b/.test(t)) return 'JAP'
     if (/\bCATAL[AÀ]N?\b|\bCAT\b/.test(t)) return 'CAT'
@@ -32,8 +34,8 @@ export function parseStreamLang(stream) {
   if (stream.lang) {
     const l = stream.lang.toUpperCase()
     if (l.includes('ESPSUB') || l.includes('VOSE') || l.includes('SUB')) return 'SUB'
-    if (l.includes('ESP') || l.includes('CAST')) return 'ESP'
     if (l.includes('LAT')) return 'LAT'
+    if (l.includes('ESP') || l.includes('CAST') || l.includes('SPA')) return 'ESP'
     if (l.includes('DUAL') || l.includes('MULTI')) return 'DUAL'
     if (l.includes('ENG')) return 'ENG'
     if (l.includes('JAP') || l.includes('JPN')) return 'JAP'
@@ -204,6 +206,23 @@ export function langFromChannelLabel(text) {
   const cc = t.match(/\(([A-Za-z]{2})\)\s*$/) || t.match(/[\s\-|]([A-Z]{2})\s*$/)
   if (cc) return CHANNEL_CC_LANG[cc[1].toUpperCase()] || ''
   return ''
+}
+
+// Etiqueta principal de la lista de fuentes:
+//   torrent → "Torrent" (la web/proveedor se ve en la línea secundaria)
+//   directo → "{servidor} Directo"
+//   embed   → nombre tal cual (suele traer "servidor (idioma)")
+// Los chips de idioma/calidad/seeds se extraen de stream.name aparte —
+// este helper solo afecta al texto visible.
+export function streamDisplayName(stream) {
+  if (!stream) return ''
+  const type = inferStreamType(stream.url, stream.streamType || '')
+  if (type === 'torrent') return 'Torrent'
+  if (type === 'mp4' || type === 'hls' || type === 'dash') {
+    const server = stream.server || stream.channelName || stream.pluginName
+    return server ? `${server} Directo` : 'Directo'
+  }
+  return stream.name || ''
 }
 
 // Directo descargable: mp4/mkv progresivo. HLS/DASH/embed/torrent no son

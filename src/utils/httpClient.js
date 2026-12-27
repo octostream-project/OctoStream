@@ -6,7 +6,7 @@
 import { CapacitorHttp } from '@capacitor/core'
 import { isAndroidNative } from './platform.js'
 import { CloudProxy } from './cloudProxy.js'
-import { waitForWarp } from './warpStatus.js'
+import { waitForWarp, isWarpConnected, refreshWarpStatus } from './warpStatus.js'
 
 async function requireWarpForNativeTraffic() {
   if (!isAndroidNative()) return
@@ -159,6 +159,7 @@ async function _httpGetJson(url, headers = {}, signal, bypassVpn = false, strict
     } catch (e) {
       if (bypassVpn || strictNative || e?.code === 'WARP_NOT_CONNECTED') throw e
       if (e?.name === 'AbortError' || e?.httpStatus) throw e
+      if (!(await fetchFallbackAllowed())) throw e
       const res = await fetch(url, { headers: { 'User-Agent': DEFAULT_UA, ...headers }, signal })
       if (!res.ok) {
         throw httpError({ status: res.status, data: typeof res.text === 'function' ? await res.text() : '' })
@@ -295,6 +296,7 @@ async function _httpGetWithHeaders(url, headers = {}, signal, bypassVpn = false)
       return { data: toText(response.data), headers: response.headers || {} }
     } catch (e) {
       if (bypassVpn || e?.name === 'AbortError' || e?.code === 'WARP_NOT_CONNECTED' || e?.httpStatus) throw e
+      if (!(await fetchFallbackAllowed())) throw e
       const res = await fetch(url, { headers: { 'User-Agent': DEFAULT_UA, ...headers }, signal })
       if (!res.ok) throw httpError({ status: res.status, data: await res.text().catch(() => '') })
       const text = await res.text()
@@ -421,6 +423,17 @@ async function _httpPostWithHeaders(url, body, headers = {}, signal) {
 // Capacitor decodificó el cuerpo como texto, corrompiendo los bytes.
 const isBase64 = (s) => typeof s === 'string' && /^[A-Za-z0-9+/]+={0,2}$/.test(s)
 
+// Fallback a fetch() plano en Android: solo cuando WARP está confirmado
+// caído. Con el túnel "arriba" la petición iba dirigida al proxy — si el
+// override del WebView ya se limpió (markDisconnected) o el estado JS está
+// stale, el fetch sale por la IP física a un endpoint que el usuario quiere
+// anonimizado. Con WARP caído el fail-open ya es el diseño.
+async function fetchFallbackAllowed() {
+  if (!isAndroidNative()) return true
+  try { await refreshWarpStatus() } catch { /* estado desconocido → prudente */ }
+  return !isWarpConnected()
+}
+
 async function fetchBlobFallback(url, headers, signal) {
   const res = await fetch(url, { headers: { 'User-Agent': DEFAULT_UA, ...headers }, signal })
   if (!res.ok) throw new Error(`HTTP ${res.status}`)
@@ -430,13 +443,13 @@ async function fetchBlobFallback(url, headers, signal) {
 /**
  * Fetch blob/binary with platform-aware HTTP client.
  */
-export function httpGetBlob(url, headers = {}, signal) {
+export function httpGetBlob(url, headers = {}, signal, bypassVpn = false) {
   signal = effectiveSignal(signal)
-  return _httpGetBlob(url, headers, signal)
+  return _httpGetBlob(url, headers, signal, bypassVpn)
     .finally(() => releaseShortSignal(signal))
 }
 
-async function _httpGetBlob(url, headers = {}, signal) {
+async function _httpGetBlob(url, headers = {}, signal, bypassVpn = false) {
   signal = effectiveSignal(signal)
   if (isAndroidNative()) {
     try {
@@ -446,6 +459,7 @@ async function _httpGetBlob(url, headers = {}, signal) {
         url,
         headers: { 'User-Agent': DEFAULT_UA, ...headers },
         responseType: 'blob',
+        bypassVpn,
       }, signal)
       if (response.status >= 400) {
         const err = new Error(`HTTP ${response.status}`); err.httpStatus = response.status
@@ -453,15 +467,19 @@ async function _httpGetBlob(url, headers = {}, signal) {
       }
       if (isBase64(response.data)) return response.data
       // Contenido corrupto por decodificación de texto: reintentar con fetch
-      // (los endpoints afectados exponen CORS abierto).
+      // (los endpoints afectados exponen CORS abierto) — solo si la ruta
+      // directa está permitida (WARP caído), si no es fuga de IP.
       try {
-        return await (await fetchBlobFallback(url, headers, signal)).blob()
+        if (await fetchFallbackAllowed()) {
+          return await (await fetchBlobFallback(url, headers, signal)).blob()
+        }
       } catch (fe) {
         if (fe?.name === 'AbortError') throw fe
-        return response.data
       }
+      return response.data
     } catch (e) {
       if (e?.name === 'AbortError' || e?.code === 'WARP_NOT_CONNECTED' || e?.httpStatus) throw e
+      if (!(await fetchFallbackAllowed())) throw e
     }
   }
 
@@ -497,8 +515,12 @@ async function _httpGetBlobWithHeaders(url, headers = {}, signal, bypassVpn = fa
         throw err
       }
       if (isBase64(response.data)) return { data: response.data, headers: response.headers || {} }
-      // Mismo fallback de fetch que httpGetBlob (CORS abierto en el endpoint).
+      // Mismo fallback de fetch que httpGetBlob (CORS abierto en el endpoint)
+      // — gateado por ruta: sin WARP caído es fuga de IP.
       try {
+        if (!(await fetchFallbackAllowed())) {
+          return { data: response.data, headers: response.headers || {} }
+        }
         const res = await fetchBlobFallback(url, headers, signal)
         const hdrs = { ...(response.headers || {}) }
         res.headers?.forEach?.((v, k) => { hdrs[k] = v })
@@ -516,6 +538,7 @@ async function _httpGetBlobWithHeaders(url, headers = {}, signal, bypassVpn = fa
       }
     } catch (e) {
       if (e?.name === 'AbortError' || e?.code === 'WARP_NOT_CONNECTED' || e?.httpStatus) throw e
+      if (!(await fetchFallbackAllowed())) throw e
     }
   }
 

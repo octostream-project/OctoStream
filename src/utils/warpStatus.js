@@ -7,11 +7,12 @@
 // - Desktop/Electron dev: Aether SOCKS5 on 127.0.0.1:1819 acts as WARP
 
 import { isAndroidNative } from './platform.js'
-import { CloudProxy } from './cloudProxy.js'
+import { CloudProxy, netIntentOn as netIntentOnMem } from './cloudProxy.js'
 import { getItemSync } from './storage.js'
 
 let _connected = false
 let _connecting = false
+let _planeHeld = false
 let _listeners = []
 let _pollTimer = null
 let _refreshing = null
@@ -63,6 +64,12 @@ function notifyWaiters(connected) {
 function setConnected(connected) {
   const changed = _connected !== connected
   _connected = connected
+  if (changed) {
+    import('./nativeLog.js').then(({ nlog }) =>
+      nlog('WARP', connected
+        ? 'estado: CONECTADO — el tráfico de la app sale por el túnel'
+        : 'estado: DESCONECTADO — tráfico directo o bloqueado')).catch(() => {})
+  }
   notifyWaiters(connected)
   if (!changed) return
   for (const listener of _listeners) {
@@ -96,6 +103,7 @@ async function refresh() {
     .then(() => CloudProxy.getStatus())
     .then(status => {
       _connecting = !!status.connecting
+      _planeHeld = !!status.held
       setConnected(!!status.connected)
       return _connected
     })
@@ -125,6 +133,64 @@ export function isWarpConnected() {
   return _connected
 }
 
+// Plano proxy retenido/armado (proxyHeld || proxyPlaneArmed nativo):
+// durante un swap/reconnect las peticiones SIGUEN yendo al puerto del
+// proxy aunque connected=false — es la ruta real, no la creencia del
+// flag. Sellar warpBound con isWarpConnected() solo marcaba "directo"
+// URLs que en realidad salieron ligadas al túnel → el recovery nativo
+// las reconstruía en claro.
+export function isWarpPlaneHeld() {
+  return _connected || _planeHeld
+}
+
+// Reconnect centralizado: single-flight + backoff exponencial (5s→120s
+// cap) + respeta la intención del usuario — 'octostream_net_intent'='0'
+// es "Continuar sin WARP" y NINGÚN auto-reconnect debe rearmar el túnel
+// (antes waitForWarp lo relanzaba y connect() volvía a poner intent='1',
+// anulando la elección del usuario en el primer httpGetJson posterior).
+// Los lazos previos (waitForWarp, watchdog 45s, App onResume con
+// retryTimer 15s infinito, connectWarpForBlocked de plurtasko) llamaban
+// connect() directo sin coordinación ni límite.
+let _reconnectBackoffMs = 5_000
+let _nextReconnectAt = 0
+
+function netIntentOn() {
+  // Memoria de sesión (cloudProxy.js) — ver comentario allí: persistir
+  // este flag envenenaba el auto-connect del arranque siguiente.
+  try { return netIntentOnMem() } catch { return true }
+}
+
+export function ensureWarpConnected({ force = false } = {}) {
+  // Electron: el bridge del proceso principal SÍ puede conectar aether —
+  // antes el return false de no-Android dejaba el catálogo scrapeando con
+  // la IP real hasta la primera reproducción.
+  const bridge = typeof window !== 'undefined' ? window.octostream?.cloudProxy : null
+  if (!isAndroidNative() && !bridge) return Promise.resolve(false)
+  if (!netIntentOn()) return Promise.resolve(false)
+  if (_connected) return Promise.resolve(true)
+  if (_reconnecting) return _reconnecting
+  const now = Date.now()
+  if (!force && now < _nextReconnectAt) return Promise.resolve(false)
+  _nextReconnectAt = now + _reconnectBackoffMs
+  _reconnecting = (bridge ? bridge.connect() : CloudProxy.connect())
+    .then(() => {
+      _reconnectBackoffMs = 5_000
+      _nextReconnectAt = 0
+      return refresh()
+    })
+    .catch(() => false)
+    .finally(() => { _reconnecting = null })
+  _reconnectBackoffMs = Math.min(_reconnectBackoffMs * 2, 120_000)
+  return _reconnecting
+}
+
+// Acción explícita del usuario (botón conectar en Ajustes): resetea el
+// backoff para que responda al instante.
+export function resetWarpBackoff() {
+  _reconnectBackoffMs = 5_000
+  _nextReconnectAt = 0
+}
+
 export function waitForWarp(timeoutMs = 15000) {
   if (_connected) return Promise.resolve(true)
   // On desktop/Electron, refresh() probes the Aether/WARP session proxy.
@@ -150,19 +216,17 @@ export function waitForWarp(timeoutMs = 15000) {
       for (let i = 0; i < 3 && !settled; i++) {
         await refresh()
         if (_connected || _connecting) return // handshake in progress → wait for it
-        // A mitad de sesión el túnel puede marcarse caído (la sonda del
-        // puerto local del ExoPlayer llama a markDisconnected()) y nadie lo
-        // reconectaba hasta reabrir la app. Relanzar connect() una vez: el
-        // plugin mata el aether ahogado y levanta uno nuevo (~2s).
-        // Single-flight: varios waiters concurrentes comparten el mismo
-        // connect() — antes cada uno lanzaba el suyo (6 arranques a la vez).
+        // A mitad de sesión el túnel puede marcarse caído y nadie lo
+        // reconectaba hasta reabrir la app. Relanzar UNA vez vía
+        // ensureWarpConnected: single-flight + backoff + respeta
+        // "Continuar sin WARP" (intent='0'). Se espera al connect en vuelo
+        // — antes el waiter resolvía false mientras el handshake seguía
+        // (WARP_NOT_CONNECTED prematuro); el timeout externo sigue acotando.
         if (!reconnectTried && isAndroidNative()) {
           reconnectTried = true
-          if (!_reconnecting) {
-            _reconnecting = CloudProxy.connect()
-              .catch(() => {})
-              .finally(() => { _reconnecting = null; refresh() })
-          }
+          try { await ensureWarpConnected() } catch { /* ignorado */ }
+          await refresh()
+          if (_connected || _connecting) return
         }
         if (i < 2) await new Promise(r => setTimeout(r, 700))
       }
@@ -176,8 +240,26 @@ export function resetWarpReady() {
   setConnected(false)
 }
 
+// Push del plugin: 'warpStatus' se emite en markDisconnected/connect —
+// el estado JS deja de diverger del nativo hasta 60s entre polls.
+let _nativeStatusSub = null
+function ensureNativeStatusListener() {
+  if (_nativeStatusSub || !isAndroidNative()) return
+  try {
+    const p = CloudProxy.addListener('warpStatus', st => {
+      _connecting = !!st?.connecting
+      _planeHeld = !!st?.held
+      setConnected(!!st?.connected)
+    })
+    _nativeStatusSub = p
+    // addListener devuelve una promesa de handle; si rechaza, reintentar.
+    if (p && typeof p.catch === 'function') p.catch(() => { _nativeStatusSub = null })
+  } catch { _nativeStatusSub = null }
+}
+
 export function subscribeWarpStatus(listener) {
   if (!_listeners.includes(listener)) _listeners.push(listener)
+  ensureNativeStatusListener()
   try { listener(_connected) } catch { /* ignorado */ }
   schedulePoll(0)
   return () => {
@@ -219,6 +301,10 @@ const _burnedExits = new Set()
 let _futileUntil = 0
 
 export async function rotateWarpExit() {
+  // El estado JS puede ir stale hasta 60s respecto al nativo — rotar sobre
+  // un túnel muerto quemaba una rotación (disconnectBackground + connect)
+  // para nada. Refrescar antes de gatear por _connected.
+  await refresh()
   if (!_connected) return false
   if (_rotating) return _rotating
   const now = Date.now()
@@ -333,11 +419,11 @@ export function startNetWatchdog() {
   _watchTimer = setInterval(async () => {
     const st = await getWarpDetails().catch(() => null)
     if (!st) return
-    const intentOn = (() => { try { return getItemSync('octostream_net_intent') !== '0' } catch { return true } })()
+    const intentOn = netIntentOn()
     if (_wasConnected && !st.connected && !st.connecting && intentOn) {
       _wasConnected = false // un intento; la siguiente sonda evalúa de nuevo
       console.warn('[NetWatchdog] plano caído con sesión viva — reconectando')
-      CloudProxy.connect({}).catch(() => {})
+      ensureWarpConnected() // single-flight + backoff global
       return
     }
     _wasConnected = st.connected

@@ -2706,15 +2706,20 @@ export async function resolveEmbed69All(url, signal, depth = 0) {
   for (const file of dataLink) {
     if (!file.sortedEmbeds) continue
     for (const embed of file.sortedEmbeds) {
+      // Cap + abort: una página hostil con miles de embeds pinaba la CPU
+      // (cada decryptAES es un await crypto.subtle).
+      if (resolved.length >= 40 || signal?.aborted) break
       if (embed.link && typeof embed.link === 'string') {
         const decrypted = await decryptAES(embed.link)
-        // Duplicados entre sortedEmbeds salían como servers distintos.
-        if (decrypted && !seenUrl.has(decrypted)) {
+        // Solo http(s): un payload descifrado javascript:/data: pasaba
+        // isBlockedStream y salía como stream 'embed' ejecutable.
+        if (decrypted && /^https?:\/\//i.test(decrypted) && !seenUrl.has(decrypted)) {
           seenUrl.add(decrypted)
           resolved.push({ server: embed.servername, url: decrypted, lang: file.video_language })
         }
       }
     }
+    if (resolved.length >= 40 || signal?.aborted) break
   }
   console.log('[embed69] Resolved', resolved.length, 'servers from', url)
   return resolved
@@ -2759,7 +2764,10 @@ function findResolver(url) {
   for (const r of resolvers) {
     if (r.domains.some(d => d.includes('.')
       ? host === d || host.endsWith(`.${d}`)
-      : labels.some(label => label === d || (d.length >= 4 && label.startsWith(d))))) return r
+      // Umbral 3 (antes 4): 'voe' es catch-all intencionado — rota mirrors
+      // cortos constantemente y con el cap de 4 un mirror nuevo tipo
+      // 'voexyz.com' no casaba ni como label exacto ni como prefijo.
+      : labels.some(label => label === d || (d.length >= 3 && label.startsWith(d))))) return r
   }
   return null
 }

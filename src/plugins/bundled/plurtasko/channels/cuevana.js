@@ -22,9 +22,16 @@
 //              confirme el match por TMDB id.
 
 import { CONTENT_TYPES } from '../../../base.js'
-import { fetchHtml } from '../http.js'
+import { fetchHtml, makeHostRotator, makeHtmlFetcher } from '../http.js'
 
-const HOST = 'https://cuevana3.eu'
+// cuevana3.eu ya no sirve el portal — el vivo es wv3.cuevana3.eu (dic/2026).
+const HOSTS = [
+  'https://wv3.cuevana3.eu',
+  'https://cuevana3.eu',
+]
+const rotator = makeHostRotator(HOSTS, 'octostream_host_cuevana')
+const fetchHost = makeHtmlFetcher(rotator, fetchHtml)
+const HOST = HOSTS[0]
 const PLAYER = 'https://player.cuevana3.eu'
 
 const LANG_MAP = { latino: 'Lat', spanish: 'Esp', english: 'ENG', japanese: 'Jap' }
@@ -82,7 +89,7 @@ function serieToItem(s) {
 
 // Extrae la URL real del hoster de la página intermedia player.php
 async function resolvePlayerToken(playerUrl, signal) {
-  const html = await fetchHtml(playerUrl, signal, { referer: `${HOST}/` })
+  const html = await fetchHtml(playerUrl, signal, { referer: `${rotator.working}/` })
   if (!html) return null
   // hosters habituales de la red cuevana — voe, doodstream, streamwish,
   // filemoon, mixdrop, vidhide, upstream… patrón genérico de embed externo
@@ -144,7 +151,7 @@ export const cuevana = {
       : catId === 'cuevana-trending' ? '/peliculas/tendencias/semana'
       : '/peliculas'
     const sep = base.includes('?') ? '&' : '?'
-    const html = await fetchHtml(`${HOST}${base}${sep}page=${page}`, signal)
+    const { html } = await fetchHost(`${base}${sep}page=${page}`, signal)
     const pp = nextDataOf(html)
     if (!pp) return []
     const arr = pp.movies || pp.series || pp.results
@@ -157,7 +164,7 @@ export const cuevana = {
 
   async search({ query, type, signal }) {
     if (type && type !== CONTENT_TYPES.MOVIE && type !== CONTENT_TYPES.SERIES) return []
-    const html = await fetchHtml(`${HOST}/search?q=${encodeURIComponent(query)}`, signal)
+    const { html } = await fetchHost(`/search?q=${encodeURIComponent(query)}`, signal)
     const pp = nextDataOf(html)
     if (!pp) return []
     // la busqueda mezcla todo en movies[] (y a veces series[]) — se
@@ -178,7 +185,7 @@ export const cuevana = {
     const serieM = raw.match(/^cuevana:serie:([a-z0-9-]+)$/)
     const movieM = raw.match(/^cuevana:movie:([a-z0-9-]+)$/)
     if (serieM) {
-      const html = await fetchHtml(`${HOST}/ver-serie/${serieM[1]}`, signal)
+      const html = await fetchHtml(`${rotator.working}/ver-serie/${serieM[1]}`, signal)
       const pp = nextDataOf(html)
       const s = pp?.thisSerie
       if (!s) return null
@@ -209,7 +216,7 @@ export const cuevana = {
       }
     }
     if (movieM) {
-      const html = await fetchHtml(`${HOST}/ver-pelicula/${movieM[1]}`, signal)
+      const html = await fetchHtml(`${rotator.working}/ver-pelicula/${movieM[1]}`, signal)
       const pp = nextDataOf(html)
       const m = pp?.thisMovie
       if (!m) return null
@@ -235,7 +242,7 @@ export const cuevana = {
     const epM = raw.match(/^cuevana:ep:([a-z0-9-]+):(\d+):(\d+)$/)
     if (epM) {
       const [, name, season, epNum] = epM
-      const html = await fetchHtml(`${HOST}/episodio/${name}-temporada-${season}-episodio-${epNum}`, signal)
+      const html = await fetchHtml(`${rotator.working}/episodio/${name}-temporada-${season}-episodio-${epNum}`, signal)
       const pp = nextDataOf(html)
       // El payload del episodio ha cambiado de nombre entre despliegues —
       // aceptar cualquier campo que traiga .videos.
@@ -249,7 +256,7 @@ export const cuevana = {
     // película
     const movieM = raw.match(/^cuevana:movie:([a-z0-9-]+)$/)
     if (movieM) {
-      const html = await fetchHtml(`${HOST}/ver-pelicula/${movieM[1]}`, signal)
+      const html = await fetchHtml(`${rotator.working}/ver-pelicula/${movieM[1]}`, signal)
       const pp = nextDataOf(html)
       const movie = pp?.thisMovie || Object.values(pp || {}).find(v => v?.videos && typeof v.videos === 'object' && !Array.isArray(v.videos))
       if (!movie?.videos) return []

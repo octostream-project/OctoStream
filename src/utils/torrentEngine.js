@@ -13,6 +13,8 @@ export async function getTorrentEngine() {
     const t = window.octostream.torrent
     return {
       start: (o) => t.start(o),
+      // WebTorrent no expone tracker-scrape — sin seeds en desktop por ahora.
+      scrape: () => Promise.resolve(null),
       listFiles: (o) => t.listFiles(o),
       download: (o) => t.download(o),
       downloadHttp: (o) => t.downloadHttp(o),
@@ -45,6 +47,7 @@ export async function getTorrentEngine() {
     const t = TorrentEngine
     return {
       start: (o) => t.start(o),
+      scrape: (o) => t.scrape(o),
       listFiles: (o) => t.listFiles(o),
       download: (o) => t.download(o),
       downloadHttp: (o) => t.downloadHttp(o),

@@ -91,9 +91,12 @@ function ContentCard({ item }) {
       navigate('/youtube', { state: { channel: { ...item, url: item.id.slice(10) } } })
       return
     }
-    // YouTube videos are favorited with type 'youtube' and id 'yt:<watch url>'
+    // YouTube videos are favorited with type 'youtube' and id 'yt:<videoId>'
+    // (o 'yt:<url>' en entradas viejas) — el resolver exige URL completa.
     if (item.type === 'youtube' && item.id?.startsWith('yt:')) {
-      navigate('/youtube', { state: { video: { url: item.id.slice(3), name: item.name, thumbnailUrl: item.poster } } })
+      const vid = item.id.slice(3)
+      const url = /^https?:\/\//.test(vid) ? vid : `https://www.youtube.com/watch?v=${vid}`
+      navigate('/youtube', { state: { video: { url, name: item.name, thumbnailUrl: item.poster } } })
       return
     }
     navigate(`/details/${item.type}/${encodeURIComponent(item.id)}`)

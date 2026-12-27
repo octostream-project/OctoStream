@@ -5,6 +5,8 @@ import { invalidateImageQuality } from '../plugins/builtIn/tmdb.js'
 import { traktDeviceCode, traktDeviceToken, traktMe, clearTraktTokens, getTraktToken } from '../plugins/builtIn/extProviders.js'
 import OctoLoader from '../components/OctoLoader.jsx'
 import Toggle from '../components/ui/Toggle.jsx'
+import PasswordInput from '../components/ui/PasswordInput.jsx'
+import LogViewer from '../components/LogViewer.jsx'
 import SyncDevices from '../components/SyncDevices.jsx'
 import { isAndroidNative, isElectron, isAndroidTv } from '../utils/platform.js'
 import { CloudProxy } from '../utils/cloudProxy.js'
@@ -181,6 +183,18 @@ const [autoBkMsg, setAutoBkMsg] = useState('')
   // Chrome real — desbloquea webs con challenge interactivo.
   const [flareUrl, setFlareUrl] = useState(getItemSync('octostream_flaresolverr_url') || '')
   const [flareKey, setFlareKey] = useState(getItemSync('octostream_flaresolverr_key') || '')
+
+  // Cinubo (plurtasko): login-wall total — email+contraseña hace el login
+  // por HTTP; si el sitio pide el código de dispositivo solo hay que
+  // teclearlo en el WebView que se abre al usar el canal.
+  const [cinuboEmail, setCinuboEmail] = useState(getItemSync('octostream_cinubo_email') || '')
+  const [cinuboPass, setCinuboPass] = useState(getItemSync('octostream_cinubo_pass') || '')
+  const [cinuboSaved, setCinuboSaved] = useState(false)
+  // Verificación en vivo contra el sitio: null | 'checking' | 'ok' |
+  // 'device' | 'invalid' | 'unreachable' (ver cinubo.js testCredentials).
+  const [cinuboCheck, setCinuboCheck] = useState(null)
+  const [cinuboRegistering, setCinuboRegistering] = useState(false)
+  const [cinuboPwResetting, setCinuboPwResetting] = useState(false)
 
   const handleScreensaverSave = () => {
     setItemSync('octostream_screensaver_enabled', ssEnabled ? 'true' : 'false')
@@ -394,6 +408,58 @@ const [autoBkMsg, setAutoBkMsg] = useState('')
     clearTraktTokens()
     setTraktUser('')
   }, [])
+
+  const handleCinuboSave = async () => {
+    const email = cinuboEmail.trim()
+    if (email && cinuboPass) {
+      setItemSync('octostream_cinubo_email', email)
+      setItemSync('octostream_cinubo_pass', cinuboPass)
+    } else {
+      removeItemSync('octostream_cinubo_email')
+      removeItemSync('octostream_cinubo_pass')
+      setCinuboCheck(null)
+      setCinuboSaved(true)
+      setTimeout(() => setCinuboSaved(false), 2000)
+      return
+    }
+    setCinuboSaved(true)
+    setTimeout(() => setCinuboSaved(false), 2000)
+    // Verificación en vivo contra el sitio — las credenciales solo se
+    // usan en Android (el canal es Android-only); en otras plataformas
+    // el test no puede correr y se informa como inalcanzable.
+    setCinuboCheck('checking')
+    try {
+      const { testCinuboCredentials } = await import('../plugins/bundled/plurtasko/channels/cinubo.js')
+      const result = await testCinuboCredentials(email, cinuboPass,
+        AbortSignal.timeout ? AbortSignal.timeout(20000) : undefined)
+      setCinuboCheck(result)
+    } catch {
+      setCinuboCheck('unreachable')
+    }
+  }
+
+  const handleCinuboRegister = async () => {
+    if (cinuboRegistering) return
+    setCinuboRegistering(true)
+    try {
+      const { openCinuboRegister } = await import('../plugins/bundled/plurtasko/channels/cinubo.js')
+      const res = await openCinuboRegister()
+      if (res?.authenticated) setCinuboCheck('ok')
+    } catch { /* el cierre manual no es error */ }
+    setCinuboRegistering(false)
+  }
+
+  const handleCinuboPasswordReset = async () => {
+    if (cinuboPwResetting) return
+    setCinuboPwResetting(true)
+    try {
+      const { openCinuboPasswordReset } = await import('../plugins/bundled/plurtasko/channels/cinubo.js')
+      // El email guardado se pre-rellena solo en la página (y se auto-clicka
+      // el enlace de recuperación) — el usuario no tiene que teclear nada.
+      await openCinuboPasswordReset(cinuboEmail.trim())
+    } catch { /* el cierre manual no es error */ }
+    setCinuboPwResetting(false)
+  }
 
   return (
     <div className="p-4 lg:p-6 max-w-2xl settings-page">
@@ -647,8 +713,7 @@ const [autoBkMsg, setAutoBkMsg] = useState('')
                   <Key size={14} />
                   Client ID
                 </label>
-                <input
-                  type="password"
+                <PasswordInput
                   value={traktKey}
                   onChange={e => setTraktKey(e.target.value)}
                   placeholder="Introduce tu Trakt Client ID"
@@ -662,8 +727,7 @@ const [autoBkMsg, setAutoBkMsg] = useState('')
                   <Key size={14} />
                   Client Secret <span className="text-dark-500">(para conectar tu cuenta)</span>
                 </label>
-                <input
-                  type="password"
+                <PasswordInput
                   value={traktSecret}
                   onChange={e => setTraktSecret(e.target.value)}
                   placeholder="Introduce tu Trakt Client Secret"
@@ -791,6 +855,127 @@ const [autoBkMsg, setAutoBkMsg] = useState('')
             </div>
           </div>
 
+          {/* Cinubo — canal plurtasko con login-wall */}
+          <div className="bg-dark-800 rounded-xl p-5 border border-dark-700">
+            <div className="flex items-center gap-3 mb-4">
+              <div className="w-10 h-10 bg-primary-600/20 rounded-lg flex items-center justify-center">
+                <Key className="text-primary-400" size={22} />
+              </div>
+              <div>
+                <h3 className="text-white font-bold">Cinubo</h3>
+                <p className="text-dark-400 text-sm">
+                  Cuenta del canal Cinubo (arbusto-ly) — exige sesión para todo
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label className="flex items-center gap-2 text-sm text-dark-300 mb-2">
+                  <Key size={14} />
+                  Usuario o email
+                </label>
+                <input
+                  type="text"
+                  value={cinuboEmail}
+                  onChange={e => setCinuboEmail(e.target.value)}
+                  placeholder="Tu usuario de Cinubo"
+                  className="input w-full"
+                  autoCapitalize="off"
+                  autoCorrect="off"
+                  spellCheck="false"
+                />
+              </div>
+
+              <div>
+                <label className="flex items-center gap-2 text-sm text-dark-300 mb-2">
+                  <Key size={14} />
+                  Contraseña
+                </label>
+                <PasswordInput
+                  value={cinuboPass}
+                  onChange={e => setCinuboPass(e.target.value)}
+                  placeholder="Tu contraseña de Cinubo"
+                  className="input w-full"
+                  onKeyDown={e => e.key === 'Enter' && handleCinuboSave()}
+                />
+              </div>
+
+              <p className="text-dark-500 text-xs">
+                La primera vez el sitio puede pedir un código de 6 dígitos enviado
+                a tu email (verificación de dispositivo) — al usar el canal se abre
+                una pantalla solo para teclearlo.
+              </p>
+
+              {cinuboSaved && (
+                <div className="flex items-center gap-2 text-green-400 text-sm bg-green-500/10 rounded-lg p-3">
+                  <Check size={16} />
+                  Cuenta guardada correctamente
+                </div>
+              )}
+
+              {cinuboCheck === 'checking' && (
+                <div className="flex items-center gap-2 text-dark-300 text-sm bg-dark-700/50 rounded-lg p-3">
+                  <OctoLoader size={14} />
+                  Verificando credenciales contra el sitio…
+                </div>
+              )}
+              {cinuboCheck === 'ok' && (
+                <div className="flex items-center gap-2 text-green-400 text-sm bg-green-500/10 rounded-lg p-3">
+                  <Check size={16} />
+                  Credenciales correctas — sesión iniciada en el sitio
+                </div>
+              )}
+              {cinuboCheck === 'device' && (
+                <div className="flex items-center gap-2 text-amber-400 text-sm bg-amber-500/10 rounded-lg p-3">
+                  <AlertCircle size={16} />
+                  Credenciales correctas, pero el sitio pide el código de 6 dígitos
+                  enviado a tu email — se abrirá la pantalla para teclearlo al usar el canal.
+                </div>
+              )}
+              {cinuboCheck === 'invalid' && (
+                <div className="flex items-center gap-2 text-red-400 text-sm bg-red-500/10 rounded-lg p-3">
+                  <AlertCircle size={16} />
+                  Credenciales rechazadas por el sitio — revisa usuario y contraseña
+                </div>
+              )}
+              {cinuboCheck === 'unreachable' && (
+                <div className="flex items-center gap-2 text-dark-300 text-sm bg-dark-700/50 rounded-lg p-3">
+                  <AlertCircle size={16} />
+                  No se pudo verificar (el sitio no respondió — revisa WARP/red)
+                </div>
+              )}
+
+              <div className="flex flex-wrap gap-2">
+                <button onClick={handleCinuboSave} className="btn-primary">
+                  <Check size={18} />
+                  Guardar y verificar
+                </button>
+                {isAndroidNative() && (
+                  <button
+                    onClick={handleCinuboRegister}
+                    disabled={cinuboRegistering}
+                    className="px-4 py-2 rounded-lg bg-dark-700 text-dark-200 text-sm font-medium hover:bg-dark-600 disabled:opacity-50 flex items-center gap-2"
+                  >
+                    <ExternalLink size={16} />
+                    {cinuboRegistering ? 'Registro abierto…' : 'Crear cuenta'}
+                  </button>
+                )}
+                {isAndroidNative() && (
+                  <button
+                    onClick={handleCinuboPasswordReset}
+                    disabled={cinuboPwResetting}
+                    title="Abre el flujo de recuperación del sitio: recibirás un email con el enlace para fijar la nueva contraseña"
+                    className="px-4 py-2 rounded-lg bg-dark-700 text-dark-200 text-sm font-medium hover:bg-dark-600 disabled:opacity-50 flex items-center gap-2"
+                  >
+                    <ExternalLink size={16} />
+                    {cinuboPwResetting ? 'Abierto…' : 'Cambiar contraseña'}
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+
           <div className="bg-dark-800/50 rounded-xl p-5 border border-dark-700">
             <h3 className="text-white font-bold mb-2">Estado de la configuración</h3>
             <div className="space-y-2 text-sm">
@@ -815,6 +1000,18 @@ const [autoBkMsg, setAutoBkMsg] = useState('')
                 ) : (
                   <span className="flex items-center gap-1 text-dark-500">
                     <AlertCircle size={14} /> No conectada
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-dark-400">Cinubo cuenta</span>
+                {getItemSync('octostream_cinubo_email') ? (
+                  <span className="flex items-center gap-1 text-green-400">
+                    <Check size={14} /> Guardada
+                  </span>
+                ) : (
+                  <span className="flex items-center gap-1 text-dark-500">
+                    <AlertCircle size={14} /> No configurada
                   </span>
                 )}
               </div>
@@ -1316,6 +1513,8 @@ const [autoBkMsg, setAutoBkMsg] = useState('')
             )}
           </div>
 
+          <LogViewer />
+
         </div>
       )}
 
@@ -1394,8 +1593,7 @@ const [autoBkMsg, setAutoBkMsg] = useState('')
                 <Key size={14} />
                 Token (solo si tu solver lo pide)
               </label>
-              <input
-                type="password"
+              <PasswordInput
                 value={flareKey}
                 onChange={e => {
                   setFlareKey(e.target.value)

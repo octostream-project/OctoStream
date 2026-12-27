@@ -58,10 +58,9 @@ public class CloudProxyPlugin extends Plugin {
     // aether): cuando TODA la cadena WARP (masque/h2/mim/gool) falla — red
     // que bloquea Cloudflare entero — se levanta psiphon en los MISMOS
     // puertos 1819/1820, así el ProxyController, isSocksProxyUp y el
-    // reporte a JS no cambian. Solo arm64-v8a lleva el binario
-    // (psiphon-tunnel-core en Go: android/arm y android/amd64 exigen
-    // enlazado externo CGO — sin NDK no se compilan; en esas ABIs el
-    // fallback simplemente no existe y se comporta como antes).
+    // reporte a JS no cambian. Las 3 ABIs llevan el binario (arm64 con
+    // linker interno de Go; x86_64/armeabi-v7a con enlazado externo via
+    // NDK — ver AGENTS.md).
     private static volatile Process psiphonProcess = null;
     private static volatile boolean psiphonActive = false;
     private static volatile boolean psiphonTunnelUp = false;
@@ -73,6 +72,10 @@ public class CloudProxyPlugin extends Plugin {
     private static volatile int statusMisses = 0;
     // Persist and retry the last protocol that passed a data-plane probe.
     private static volatile String preferredProtocol = "masque";
+    // Cuándo se validó el preferido EN MEMORIA: el TTL de 24h solo se
+    // aplicaba al pref en disco — en un proceso long-lived el campo volátil
+    // quedaba poblado para siempre y el TTL quedaba derrotado.
+    private static volatile long preferredProtocolAt = 0;
     private static final long CONNECT_PROTOCOL_BUDGET_MS = 150_000L;
     // Protocolo que corre el proceso aether actual â€” MASQUE a veces no
     // sostiene el tÃºnel bajo carga ("tunnel ended: Operation not
@@ -81,9 +84,46 @@ public class CloudProxyPlugin extends Plugin {
     // startAether ya habÃ­a "tenido Ã©xito". Tras varias muertes seguidas
     // se reinicia con el otro protocolo.
     private static volatile String currentProtocol = null;
-    private volatile int tunnelFailStreak = 0;
-    private volatile long lastTunnelFailAt = 0;
-    private volatile boolean protocolSwitching = false;
+    // Estáticos como el resto del estado de sesión: si el bridge recrea el
+    // plugin con WARP vivo, una instancia nueva con protocolSwitching=false
+    // podía lanzar un segundo worker de switch sobre la misma sesión.
+    // El streak cuenta por SESIÓN+protocolo (tunnelFailProtocol), no por
+    // proceso: la vía de sondas reinicia aether cada ~30-40s antes de que
+    // el mismo proceso acumule 5 "tunnel ended" — con reset por spawn la
+    // escalada masque→h2→mim→gool era inalcanzable (streak máximo real=1).
+    private static volatile int tunnelFailStreak = 0;
+    private static volatile long lastTunnelFailAt = 0;
+    private static volatile String tunnelFailProtocol = null;
+    private static volatile boolean protocolSwitching = false;
+    // Generación del worker que armó protocolSwitching — solo él lo libera.
+    // Sin ello, un bump de gen a mitad de switch dejaba el flag clavado
+    // true PARA SIEMPRE y la escalada moría por vida del proceso.
+    private static volatile long protocolSwitchGen = -1;
+    // Proceso en parada intencionada (stopAether): sus líneas "tunnel
+    // ended" del cierre no son muertes reales del data-plane.
+    private static volatile Process stoppingProcess = null;
+    // Purga de aether.toml por TOML corrupto: una vez por proceso de app —
+    // hacerla en cada connect cuyo primer intento fallara eliminaba el
+    // endpoint aprendido en cada reconexión rutinaria.
+    private static volatile boolean aetherCfgWiped = false;
+    // Caché de la sonda e2e: shouldUseWarpProxy/shouldWarpWebView la
+    // invocan desde el hilo main por cada stream y por cada subrecurso del
+    // WebView — sin caché, cada llamada era SOCKS+TLS+GET completo en el
+    // UI thread (ANR) y un miss suelto llamaba markDisconnected() directo,
+    // saltándose la histéresis de 3 misses de getStatusSync.
+    private static volatile long probeCacheAt = 0L;
+    // Default pesimista: en el primer boot (sin sonda previa) afirmar "up"
+    // mandaba a los consumidores contra un puerto que nadie bindeó aún.
+    private static volatile boolean probeCacheResult = false;
+    // Atómico aparte de STATUS_PROBE_LOCK: los checks del flag corrían en
+    // el hilo UI/bridge y esperaban a la sonda e2e entera (~26s) que retiene
+    // ese lock — ANR seguro con túnel degradado.
+    private static final java.util.concurrent.atomic.AtomicBoolean probeRefreshRunning =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static final long PROBE_CACHE_TTL_MS = 5_000L;
+    // Instancia viva para emitir eventos a JS desde métodos estáticos
+    // (markDisconnected es llamado por ExoPlayerPlugin sin referencia).
+    private static volatile CloudProxyPlugin instance = null;
     private static volatile String lastError = null;
     // UbicaciÃ³n de salida WARP: "auto" = el colo mÃ¡s cercano (tu paÃ­s);
     // "random" = otro paÃ­s cualquiera (gool/mim: segundo salto dentro de
@@ -114,16 +154,46 @@ public class CloudProxyPlugin extends Plugin {
     }
     private String exitSpec() { return "random".equals(warpExitLoc()) ? "" : warpExitLoc(); }
 
+    private static boolean isWarpProtocolName(String p) {
+        return "masque".equals(p) || "masque-h2".equals(p)
+                || "mim".equals(p) || "gool".equals(p);
+    }
+
+    // La preferencia caduca en 24h: un protocolo que validó una vez fijaba
+    // la cadena para siempre — cada reconnect pagaba su presupuesto (40-55s
+    // + rotación de peers) aunque luego tormenteara en sesión.
+    private static final long PREFERRED_PROTOCOL_TTL_MS = 24 * 3600_000L;
+
     private String preferredWarpProtocol() {
         if (preferredProtocol == null || preferredProtocol.isEmpty()) {
             preferredProtocol = "masque";
         }
+        // TTL también sobre el valor en memoria: un proto validado hace
+        // >24h dejaba de encabezar la cadena (mismo criterio que el pref).
+        if (preferredProtocolAt > 0
+                && System.currentTimeMillis() - preferredProtocolAt > PREFERRED_PROTOCOL_TTL_MS) {
+            preferredProtocol = "masque";
+            preferredProtocolAt = 0;
+        }
         try {
             String stored = getContext().getSharedPreferences(PREFS_WARP, 0)
-                    .getString("preferred_protocol", preferredProtocol);
-            if ("masque".equals(stored) || "masque-h2".equals(stored)
-                    || "mim".equals(stored) || "gool".equals(stored)) {
+                    .getString("preferred_protocol", "");
+            // Formato "proto|epochMs". El formato viejo sin timestamp se
+            // migra con la fecha actual.
+            int sep = stored != null ? stored.lastIndexOf('|') : -1;
+            if (sep > 0) {
+                long okAt;
+                try { okAt = Long.parseLong(stored.substring(sep + 1)); }
+                catch (NumberFormatException nfe) { okAt = 0; }
+                String proto = stored.substring(0, sep);
+                if (System.currentTimeMillis() - okAt <= PREFERRED_PROTOCOL_TTL_MS
+                        && isWarpProtocolName(proto)) {
+                    preferredProtocol = proto;
+                    preferredProtocolAt = okAt;
+                }
+            } else if (isWarpProtocolName(stored)) {
                 preferredProtocol = stored;
+                rememberWarpProtocol(stored);
             }
         } catch (Exception ignored) {
             // Keep the in-memory/default protocol if preferences are unavailable.
@@ -132,12 +202,13 @@ public class CloudProxyPlugin extends Plugin {
     }
 
     private void rememberWarpProtocol(String protocol) {
-        if (!"masque".equals(protocol) && !"masque-h2".equals(protocol)
-                && !"mim".equals(protocol) && !"gool".equals(protocol)) return;
+        if (!isWarpProtocolName(protocol)) return;
         preferredProtocol = protocol;
+        preferredProtocolAt = System.currentTimeMillis();
         try {
             getContext().getSharedPreferences(PREFS_WARP, 0).edit()
-                    .putString("preferred_protocol", protocol).apply();
+                    .putString("preferred_protocol",
+                            protocol + "|" + System.currentTimeMillis()).apply();
         } catch (Exception ignored) {
             // The active session can still use the in-memory preference.
         }
@@ -156,20 +227,39 @@ public class CloudProxyPlugin extends Plugin {
     // Exit pegajoso: el edge interior que usÃ³ el Ãºltimo gool bueno. Al
     // fijarlo con AETHER_WIW_INNER_PEER la salida vuelve al mismo colo/
     // pool â€” la IP visible se mantiene entre sesiones en vez de rotar.
+    // TTL del inner pegajoso: un endpoint memorizado muere con el tiempo —
+    // sin expiración cada connect que llegara a gool pagaba un intento
+    // fallido contra un edge retirado meses atrás.
+    private static final long WIW_INNER_TTL_MS = 14L * 24 * 60 * 60 * 1000;
+    private static final java.util.regex.Pattern WIW_INNER_FMT =
+            java.util.regex.Pattern.compile("^[A-Za-z0-9._\\-]+:\\d{1,5}$");
     private static volatile String wiwInner = null;
+    // Cuándo se cargó el valor en memoria — sin esto el campo cacheado
+    // nunca re-expiraba: el TTL solo se evaluaba en el primer miss y un
+    // inner peer de >14d seguía fijándose en cada arranque del proceso.
+    private static volatile long wiwInnerCachedAt = 0;
     private String wiwInner() {
-        if (wiwInner != null) return wiwInner;
+        if (wiwInner != null
+                && System.currentTimeMillis() - wiwInnerCachedAt < WIW_INNER_TTL_MS)
+            return wiwInner;
         try {
-            wiwInner = getContext().getSharedPreferences(PREFS_WARP, 0)
-                    .getString("wiw_inner", "");
+            android.content.SharedPreferences p =
+                    getContext().getSharedPreferences(PREFS_WARP, 0);
+            long at = p.getLong("wiw_inner_at", 0);
+            wiwInner = (System.currentTimeMillis() - at < WIW_INNER_TTL_MS)
+                    ? p.getString("wiw_inner", "") : "";
+            if (!WIW_INNER_FMT.matcher(wiwInner).matches()) wiwInner = "";
         } catch (Throwable t) { wiwInner = ""; }
+        wiwInnerCachedAt = System.currentTimeMillis();
         return wiwInner;
     }
     private void setWiwInner(String v) {
         wiwInner = v == null ? "" : v;
+        wiwInnerCachedAt = System.currentTimeMillis();
         try {
             getContext().getSharedPreferences(PREFS_WARP, 0).edit()
-                    .putString("wiw_inner", wiwInner).apply();
+                    .putString("wiw_inner", wiwInner)
+                    .putLong("wiw_inner_at", System.currentTimeMillis()).apply();
         } catch (Throwable ignored) {}
     }
     // Tras un gool bueno, aether persiste "assigned_endpoint" en su
@@ -179,6 +269,10 @@ public class CloudProxyPlugin extends Plugin {
             File dir = getContext().getFilesDir();
             File[] files = dir.listFiles((d, n) -> n.contains("gool") && n.endsWith(".toml"));
             if (files == null) return;
+            // El primero sin orden era un toml arbitrario de una sesión
+            // anterior — el inner más fresco es el más probable vivo.
+            java.util.Arrays.sort(files, (a, b) ->
+                    Long.compare(b.lastModified(), a.lastModified()));
             for (File f : files) {
                 boolean found = false;
                 try (java.io.BufferedReader br =
@@ -186,7 +280,11 @@ public class CloudProxyPlugin extends Plugin {
                     String line;
                     while ((line = br.readLine()) != null) {
                         line = line.trim();
-                        if (!line.startsWith("assigned_endpoint")) continue;
+                        // Regex anclada: startsWith casaba también
+                        // "assigned_endpoint_extra = 5" → wiwInner="5:2408"
+                        // (válido para WIW_INNER_FMT) quemando los 55s del
+                        // próximo gool.
+                        if (!line.matches("^assigned_endpoint\\s*=.*")) continue;
                         // indexOf('=')==-1 → substring(0) guardaba la línea
                         // ENTERA como wiwInner (basura exportada al próximo
                         // arranque como AETHER_WIW_INNER_PEER).
@@ -198,9 +296,10 @@ public class CloudProxyPlugin extends Plugin {
                         // AETHER_WIW_INNER_PEER quedaba inválido.
                         int hash = v.indexOf('#');
                         if (hash >= 0) v = v.substring(0, hash).trim();
-                        if (!v.isEmpty()) {
-                            setWiwInner(v.contains(":") ? v : v + ":2408");
-                            Log.i(TAG, "sticky exit: inner peer " + wiwInner());
+                        String cand = v.contains(":") ? v : v + ":2408";
+                        if (WIW_INNER_FMT.matcher(cand).matches()) {
+                            setWiwInner(cand);
+                            OctoLog.i("WARP", "salida pegajosa — peer interior fijado | peer=" + wiwInner());
                             found = true;
                         }
                         break;
@@ -246,6 +345,12 @@ public class CloudProxyPlugin extends Plugin {
     // apuntando al puerto muerto a propósito — getHttpProxy() debe seguir
     // devolviéndolo para que ExoPlayer/OkHttp tampoco salgan en claro.
     private static volatile boolean proxyHeld = false;
+    // Plano proxy ARMADO (props del sistema apuntando al puerto local) aunque
+    // el túnel esté caído: durante un swap de protocolo/reconexión,
+    // connected=false pero HttpURLConnection y el override del WebView siguen
+    // yendo al puerto — getHttpProxy() debe dar la addr para que ExoPlayer/
+    // OkHttp también fallen cerrado en vez de salir en claro (split-brain).
+    private static volatile boolean proxyPlaneArmed = false;
     // Context de aplicación para persistir proxyHeld desde métodos
     // estáticos (markDisconnected, killAetherProcess).
     private static volatile android.content.Context appContext = null;
@@ -302,15 +407,16 @@ public class CloudProxyPlugin extends Plugin {
     // El override del WebView falló (PROXY_OVERRIDE no soportado o excepción):
     // onReady lo consulta para NO declarar "connected" — reportar éxito con
     // el WebView sin proxy era una fuga de IP silenciosa (fail-open).
-    private volatile boolean webViewProxyFailed = false;
+    private static volatile boolean webViewProxyFailed = false;
     // Foreground real de la app (handleOnResume/Pause) â€” el guardiÃ¡n solo
     // se arranca con la app en background o al entrar en Ã©l.
-    private volatile boolean appInForeground = true;
+    private static volatile boolean appInForeground = true;
 
     @Override
     public void load() {
-            Log.i(TAG, "CloudProxyPlugin loaded");
+            OctoLog.i("WARP", "plugin cargado | version=debug");
             appContext = getContext().getApplicationContext();
+            instance = this;
             android.content.SharedPreferences prefs = null;
             try {
                 prefs = getContext().getSharedPreferences(PREFS_WARP, 0);
@@ -332,6 +438,12 @@ public class CloudProxyPlugin extends Plugin {
                 // datos borrados) — sin re-aplicarlo el WebView arrancaba
                 // fail-open aunque JS cree el proxy retenido.
                 postDeadProxyOverride();
+            } else if (strictKill) {
+                // strict persistido SIN proxy retenido: el usuario pidió
+                // kill-switch — arrancar fail-open lo traicionaría justo en
+                // su modo. Armar el dead-proxy (la app queda sin internet
+                // hasta conectar: eso ES strict).
+                holdDeadProxy();
             } else {
                 // NO markDisconnected(): bajo strictKill ese path hace
                 // holdDeadProxy() → rearmaba el proxy muerto en CADA
@@ -356,18 +468,27 @@ public class CloudProxyPlugin extends Plugin {
         appInForeground = false;
         // En modo SSH el aether local tambiÃ©n corre (salida del trÃ¡fico
         // general) â€” solo el modo remoto plano se queda sin guardiÃ¡n.
-        if (connected || connecting) startAetherGuard();
+        // Proceso registrado aunque los flags caigan: un zombi con puertos
+        // retenidos es exactamente lo que el guardián protege del phantom
+        // killer en background.
+        if (connected || connecting || aetherProcess != null || psiphonProcess != null) {
+            startAetherGuard();
+        }
         super.handleOnPause();
     }
 
     @Override
     protected void handleOnResume() {
         appInForeground = true;
-        // En foreground el proceso de la app ya tiene prioridad â€” el
-        // guardiÃ¡n solo hace falta contra el phantom kill en background.
-        // Pararlo aquÃ­ quita la notificaciÃ³n permanente y el gasto de
-        // baterÃ­a mientras el usuario usa la app.
-        stopAetherGuard();
+        // El guardián se mantiene mientras haya sesión o proceso aunque la
+        // app vuelva a foreground: si el usuario swipea la app desde
+        // recents con ella en foreground, onTaskRemoved solo lo recibe el
+        // servicio — parándolo aquí, ese swipe mataba la app y dejaba
+        // libaether.so huérfano con el túnel VIVO drenando red/batería y
+        // reteniendo 1819/1820. El coste de un FGS idle es marginal.
+        if (!connected && !connecting && aetherProcess == null && psiphonProcess == null) {
+            stopAetherGuard();
+        }
         // Si el bridge recreó el WebView (foldable, reload) con WARP vivo,
         // el document-start anti-leak quedó en la instancia muerta — la
         // reinstalación solo ocurría en el próximo connect → ventana de
@@ -393,14 +514,55 @@ public class CloudProxyPlugin extends Plugin {
         // recrea (matÃ¡bamos WARP al rotar/plegar). isChangingConfigurations()
         // distingue el relaunch del cierre real.
         if (activity != null && activity.isFinishing() && !activity.isChangingConfigurations()) {
-            new Thread(() -> {
-                if (connected || aetherProcess != null) disconnect(false);
-                else clearAppProxy();
-            }, "aether-destroy").start();
+            try {
+                new Thread(() -> {
+                    if (connected || aetherProcess != null) disconnect(false);
+                    else clearAppProxy();
+                }, "aether-destroy").start();
+            } catch (Throwable t) {
+                Log.e(TAG, "aether-destroy spawn failed: " + t);
+            }
         } else {
             Log.i(TAG, "Activity destroyed but not finishing; keeping WARP alive");
         }
+        // Liberar la referencia estática: sin esto la instancia vieja (bridge,
+        // WebView, Activity) quedaba viva para siempre tras el destroy —
+        // leak del contexto entero por cada recreación de la Activity.
+        if (instance == this) instance = null;
         super.handleOnDestroy();
+    }
+
+    /**
+     * Puente de logs JS→logcat (estilo Kodi): la narrativa de la app
+     * (resolución de streams, plugins, selección de fuente) convive en el
+     * mismo tag OctoStream que los eventos nativos. Fire-and-forget:
+     * nunca rechaza — un log no puede romper la cadena de reproducción.
+     * El rate-limit vive en el lado JS (nativeLog.js) por el ANR
+     * documentado del flood del bridge.
+     */
+    @PluginMethod
+    public void log(PluginCall call) {
+        String comp = call.getString("component", "APP");
+        String msg = call.getString("msg", "");
+        String level = call.getString("level", "i");
+        if (msg.isEmpty()) { call.resolve(); return; }
+        if (msg.length() > 800) msg = msg.substring(0, 800);
+        switch (level) {
+            case "d": OctoLog.d(comp, msg); break;
+            case "w": OctoLog.w(comp, msg); break;
+            case "e": OctoLog.e(comp, msg); break;
+            default:  OctoLog.i(comp, msg); break;
+        }
+        call.resolve();
+    }
+
+    /**
+     * Volcado del ring buffer de logs (visor de Ajustes). Incluye la
+     * narrativa JS porque el método log() pasa por el mismo OctoLog.
+     */
+    @PluginMethod
+    public void getLogs(PluginCall call) {
+        call.resolve(new JSObject().put("logs", OctoLog.dump()));
     }
 
     /**
@@ -409,11 +571,13 @@ public class CloudProxyPlugin extends Plugin {
      */
     @PluginMethod
     public void connect(PluginCall call) {
-        Log.i(TAG, "connect() called");
+        final long connectStartMs = System.currentTimeMillis();
+        OctoLog.i("WARP", "conexión solicitada");
         // exitLoc opcional ("auto"|"random"|"DE"|â€¦): se persiste â€” las
         // reconexiones automÃ¡ticas (JS retry, guardiÃ¡n, escalada) leen la
         // preferencia guardada, asÃ­ que solo hace falta mandarla una vez.
         String reqExit = call.getString("exitLoc");
+        if (reqExit != null) OctoLog.i("WARP", "salida solicitada | exit=" + reqExit);
         if (reqExit != null && !reqExit.isEmpty()) setWarpExitLoc(reqExit);
 
         final long generation;
@@ -442,30 +606,36 @@ public class CloudProxyPlugin extends Plugin {
                 // resultado de una sesión que nadie le pidió (o quemaba el
                 // presupuesto entero mientras B seguía conectando bien).
                 final long waitGen = connectionGeneration;
-                new Thread(() -> {
-                    int waited = 0;
-                    long maxWait = EXIT_CONNECT_MAX_MS;
-                    while (connecting && connectionGeneration == waitGen
-                            && waited < maxWait) {
-                        try { Thread.sleep(500); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
-                        waited += 500;
-                    }
-                    // Estado final con identidad de proceso: un miss de
-                    // sonda concurrente pudo flipar connected justo tras
-                    // un connect exitoso → el waiter rechazaba un connect
-                    // bueno y alimentaba el retry loop de JS.
-                    boolean ok;
-                    synchronized (PROCESS_LOCK) {
-                        ok = connected && (psiphonActive
-                                ? psiphonProcess != null && psiphonProcess.isAlive()
-                                : aetherProcess != null && aetherProcess.isAlive());
-                    }
-                    if (ok) {
-                        call.resolve(new JSObject().put("status", "connected").put("socks", socksAddr()).put("http", httpProxyAddr()));
-                    } else {
-                        call.reject("WARP connection failed");
-                    }
-                }, "aether-connect-wait").start();
+                try {
+                    new Thread(() -> {
+                        int waited = 0;
+                        long maxWait = EXIT_CONNECT_MAX_MS;
+                        while (connecting && connectionGeneration == waitGen
+                                && waited < maxWait) {
+                            try { Thread.sleep(500); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
+                            waited += 500;
+                        }
+                        // Estado final con identidad de proceso: un miss de
+                        // sonda concurrente pudo flipar connected justo tras
+                        // un connect exitoso → el waiter rechazaba un connect
+                        // bueno y alimentaba el retry loop de JS.
+                        boolean ok;
+                        synchronized (PROCESS_LOCK) {
+                            ok = connected && (psiphonActive
+                                    ? psiphonProcess != null && psiphonProcess.isAlive()
+                                    : aetherProcess != null && aetherProcess.isAlive());
+                        }
+                        if (ok) {
+                            call.resolve(new JSObject().put("status", "connected").put("socks", socksAddr()).put("http", httpProxyAddr()));
+                        } else {
+                            call.reject("WARP connection failed");
+                        }
+                    }, "aether-connect-wait").start();
+                } catch (Throwable spawnErr) {
+                    // start() lanzando (OOM) dejaba el PluginCall colgado
+                    // para siempre — reject para que JS no espere.
+                    call.reject("connect-wait: " + spawnErr.getMessage());
+                }
                 return;
             }
             // Aether can remain alive while its tunnel is down and retrying.
@@ -488,13 +658,14 @@ public class CloudProxyPlugin extends Plugin {
         // GuardiÃ¡n foreground: el proceso de la app pasa a estado
         // foreground ANTES del scan de gateways â€” es ahÃ­ donde aether
         // quema CPU y el phantom killer lo liquidaba (~2s tras arrancar).
-        // Solo si la app estÃ¡ en background (o se va durante el scan â€”
-        // handleOnPause lo cubre por connecting=true); en foreground no
-        // hace falta y solo dejaba notificaciÃ³n permanente. En modo remoto
-        // no hay proceso local que proteger.
-        if (!appInForeground) startAetherGuard();
+        // Se arranca SIEMPRE en connect, mientras la app aún está en
+        // foreground: en Android 12+ startForegroundService desde
+        // background lanza ForegroundServiceStartNotAllowedException —
+        // un connect/reconnect disparado ya en background dejaba aether
+        // desprotegido ante el phantom killer justo durante el scan.
+        startAetherGuard();
 
-        new Thread(() -> {
+        Thread connectThread = new Thread(() -> {
             try {
                 // Fast-path: no basta con que el proceso/sesión viva —
                 // verifica que el túnel responde, si no un túnel medio
@@ -536,8 +707,14 @@ public class CloudProxyPlugin extends Plugin {
                 }
                 // Parar el proceso viejo fuera del lock y del hilo del bridge:
                 // waitFor(5s) aquÃ­ es tolerable (hilo propio), no en el caller.
-                if (needsStop && !stopAether(generation)) {
-                    throw new InterruptedException("connect cancelled");
+                if (needsStop) {
+                    // fastAlive=true pero la sonda del fast-path falló →
+                    // esto SÍ es una reconexión real (stopAether+scan
+                    // completo) que el contador del connect no veía.
+                    if (fastAlive) sessionReconnects++;
+                    if (!stopAether(generation)) {
+                        throw new InterruptedException("connect cancelled");
+                    }
                 }
                 // Igual con una sesiÃ³n SSH zombi: puede seguir viva con el
                 // estado marcado caÃ­do; si no se cierra antes, el nuevo
@@ -561,7 +738,7 @@ public class CloudProxyPlugin extends Plugin {
                 Process startedProc = null;
                 for (int exitAttempt = 0; exitAttempt < (fixedExit ? 2 : 1) && !started; exitAttempt++) {
                 if (exitAttempt == 1) {
-                    Log.w(TAG, "fixed exit '" + requestedExit + "' no validó — cayendo a auto");
+                    OctoLog.w("WARP", "salida fija no valida — reintentando en auto | exit=" + requestedExit);
                     setWarpExitLoc("auto");
                 }
                 boolean tryFixed = fixedExit && exitAttempt == 0;
@@ -586,6 +763,16 @@ public class CloudProxyPlugin extends Plugin {
                 long connectionDeadline = android.os.SystemClock.elapsedRealtime()
                         + CONNECT_PROTOCOL_BUDGET_MS;
                 masquePeerOverride = null;
+                // aether.toml (y los *gool*.toml del sticky peer) los escribe
+                // el binario — un SIGKILL a mitad de escritura deja el TOML
+                // truncado y TODOS los arranques siguientes fallan al
+                // parsear config, sin que nadie lo regenerara. Una purga por
+                // PROCESO de app (no por connect): borrarla en cada
+                // reconexión cuyo primer protocolo fallara — caso rutinario
+                // en redes que bloquean masque — perdía el endpoint y el
+                // sticky peer aprendidos en cada reconnect, convirtiendo
+                // cada uno en un scan ironclad completo (~30-55s) con
+                // endpoint nuevo al azar.
                 protocolAttempts:
                 for (int oi = 0; oi < order.size() && !started; oi++) {
                     String proto = order.get(oi);
@@ -606,6 +793,7 @@ public class CloudProxyPlugin extends Plugin {
                         long protocolDeadline = Math.min(connectionDeadline,
                                 android.os.SystemClock.elapsedRealtime() + protocolBudgetMs);
                         try {
+                            OctoLog.i("WARP", "intentando protocolo | proto=" + proto + " presupuesto=" + (protocolBudgetMs / 1000) + "s");
                             if ("psiphon".equals(proto)) {
                                 psiphonTried = true;
                                 startedProc = startPsiphon(generation, protocolDeadline);
@@ -621,9 +809,16 @@ public class CloudProxyPlugin extends Plugin {
                     // un fallo de peer: rotar peers/protocolos alargaba un
                     // connect ya condenado hasta agotar el presupuesto.
                     if (err instanceof InterruptedException) throw err;
-                    Log.w(TAG, "egress " + proto + " failed (" + err.getMessage() + ") â€” trying next");
+                    OctoLog.w("WARP", "protocolo falló — probando siguiente | proto=" + proto + " error=" + err.getMessage());
+                    // stop ANTES del wipe: aether escribe aether.toml al
+                    // morir — un wipe con el proceso vivo se re-escribía
+                    // justo después con el mismo estado que se quería purgar.
                     if (!stopAether(generation)) {
                         throw new InterruptedException("connect cancelled");
+                    }
+                    if (!aetherCfgWiped) {
+                        aetherCfgWiped = true;
+                        wipeAetherConfig();
                     }
                             if (android.os.SystemClock.elapsedRealtime() >= connectionDeadline) {
                                 lastErr = new java.net.SocketTimeoutException(
@@ -638,14 +833,18 @@ public class CloudProxyPlugin extends Plugin {
                             // mientras otros rangos de edge siguen abiertos —
                             // rotar por los candidatos antes de pagar el scan
                             // del siguiente protocolo de la cadena.
-                            if (masqueFamily && masquePeerIdx < MASQUE_PEERS.length - 1) {
+                            // Rotación solo para masque QUIC: masque-h2
+                            // ignora AETHER_PEER (siempre escanea) — rotar
+                            // aquí respawnaba aether con un env idéntico,
+                            // quemando ~22s de presupuesto por intento.
+                            if ("masque".equals(proto) && masquePeerIdx < MASQUE_PEERS.length - 1) {
                                 masquePeerIdx++;
                                 masquePeerOverride = MASQUE_PEERS[masquePeerIdx];
-                                Log.w(TAG, "masque peer posiblemente bloqueado — rotando a " + masquePeerOverride);
+                                OctoLog.w("WARP", "peer masque posiblemente bloqueado — rotando | peer=" + masquePeerOverride);
                                 continue;
                             }
                             if ("gool".equals(proto) && !unpinnedRetry && !wiwInner().isEmpty()) {
-                                Log.w(TAG, "pinned inner peer dead â€” retrying gool unpinned");
+                                OctoLog.w("WARP", "peer interior fijado muerto — reintento gool sin fijar");
                                 setWiwInner("");
                                 unpinnedRetry = true;
                                 continue;
@@ -655,12 +854,15 @@ public class CloudProxyPlugin extends Plugin {
                     }
                 }
                 // Memoria del edge interior que funcionÃ³ (salida pegajosa).
-                if (started && "gool".equals(preferredProtocol)) learnInnerPeer();
+                // Gate al protocolo ARRANCADO, no al preferido: si el que
+                // levantó túnel fue psiphon (preferredProtocol seguía en
+                // "gool") releía el toml viejo en balde.
+                if (started && "gool".equals(currentProtocol)) learnInnerPeer();
                 } // exitAttempt
                 if (!started && !psiphonTried) {
                     // Salida fijada (tryFixed): psiphon no va en la cadena
                     // corta mim/gool — se conserva como ultimo plano aqui.
-                    Log.w(TAG, "WARP chain exhausted — trying psiphon fallback plane");
+                    OctoLog.w("WARP", "cadena WARP agotada — probando plano psiphon");
                     try {
                         // Cola acotada: el presupuesto de la cadena ya se
                         // agotó — darle su propio tramo y no otro ciclo de
@@ -669,7 +871,7 @@ public class CloudProxyPlugin extends Plugin {
                                 android.os.SystemClock.elapsedRealtime() + 90_000L);
                         started = true;
                     } catch (Exception perr) {
-                        Log.e(TAG, "psiphon fallback failed: " + perr.getMessage());
+                        OctoLog.e("WARP", "plano psiphon también falló | error=" + perr.getMessage());
                         throw lastErr != null ? lastErr
                                 : new RuntimeException("no aether protocol worked");
                     }
@@ -712,11 +914,11 @@ public class CloudProxyPlugin extends Plugin {
                             startedProc.destroy();
                             if (!startedProc.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)
                                     && startedProc.isAlive()) {
-                                startedProc.destroyForcibly();
+                                forciblyKill(startedProc);
                             }
                         } catch (InterruptedException ie) {
                             Thread.currentThread().interrupt();
-                            startedProc.destroyForcibly();
+                            forciblyKill(startedProc);
                         }
                     }
                     call.reject("WARP connection cancelled");
@@ -740,16 +942,36 @@ public class CloudProxyPlugin extends Plugin {
                         if (connected) connectedSince = System.currentTimeMillis();
                     }
                     if (connected) {
+                        OctoLog.i("WARP", "túnel activo | proto=" + currentProtocol
+                                + " exit=" + exitSpec()
+                                + " proxy=" + httpProxyAddr()
+                                + " strict=" + strictKill
+                                + " en=" + OctoLog.secs(System.currentTimeMillis() - connectStartMs));
+                        // Guardián también en foreground: es quien recibe
+                        // onTaskRemoved si el usuario swipea la app desde
+                        // recents — sin él el swipe dejaba aether huérfano.
+                        startAetherGuard();
+                        emitStatusChanged();
                         refreshExitInfo();
                         call.resolve(new JSObject()
                             .put("status", "connected")
                             .put("socks", socksAddr()).put("http", httpProxyAddr()));
                     } else {
+                        // Re-check de gen: entre el unlock y este punto un
+                        // connect nuevo pudo armar su plano — clearAppProxy
+                        // pisaría el routing de la nueva sesión.
+                        synchronized (PROCESS_LOCK) {
+                            if (generation != connectionGeneration) {
+                                call.reject("WARP connection cancelled");
+                                return;
+                            }
+                        }
                         // Mismo fail-closed que el catch del worker: con
                         // kill-switch el proxy muerto se conserva — limpiarlo
                         // aquí abría la red aunque el usuario pidió strict.
                         if (!strictKill) clearAppProxy();
                         else holdDeadProxy();
+                        OctoLog.e("WARP", "conexión fallida | error=" + lastError);
                         call.reject(lastError != null ? lastError : "WARP process stopped before proxy setup completed");
                     }
                 }, generation);
@@ -758,7 +980,7 @@ public class CloudProxyPlugin extends Plugin {
             // clavado true ~480s hasta el sweep y el PluginCall colgado
             // sin resolve/reject para siempre.
             } catch (Throwable e) {
-                Log.e(TAG, "Failed to start Aether: " + e.getMessage(), e);
+                OctoLog.e("WARP", "error arrancando el túnel | error=" + e.getMessage(), e);
                 boolean own;
                 synchronized (PROCESS_LOCK) {
                     own = generation == connectionGeneration;
@@ -773,16 +995,34 @@ public class CloudProxyPlugin extends Plugin {
                 // connect() y las sondas de ExoPlayer.
                 if (own) {
                     stopAether(generation);
-                    // Con kill-switch estricto el proxy muerto se conserva
-                    // (fail-closed) â€” sin Ã©l se abre la red para no dejar
-                    // la app colgada si el usuario decide seguir sin WARP.
-                    if (!strictKill) clearAppProxy();
-                    else holdDeadProxy();
-                    stopAetherGuard();
+                    // stopAether tarda ~5s (waitFor): durante ese tiempo un
+                    // connect nuevo pudo bump la gen y armar su plano proxy —
+                    // re-verificar antes de limpiar/retener o se pisa el
+                    // routing de la nueva sesión (fail-open window).
+                    synchronized (PROCESS_LOCK) {
+                        own = generation == connectionGeneration;
+                    }
+                    if (own) {
+                        // Con kill-switch estricto el proxy muerto se conserva
+                        // (fail-closed) â€” sin Ã©l se abre la red para no dejar
+                        // la app colgada si el usuario decide seguir sin WARP.
+                        if (!strictKill) clearAppProxy();
+                        else holdDeadProxy();
+                        stopAetherGuard();
+                        emitStatusChanged();
+                    }
                 }
                 call.reject("Failed to start WARP proxy: " + e.getMessage());
             }
-        }, "aether-connect").start();
+        }, "aether-connect");
+        try {
+            connectThread.start();
+        } catch (Throwable t) {
+            // Un start() que lanza (OOM/límite de hilos) dejaba
+            // connecting=true clavado hasta el sweep de 480s.
+            connecting = false;
+            call.reject("Failed to start WARP proxy: " + t.getMessage());
+        }
     }
 
     /**
@@ -792,7 +1032,7 @@ public class CloudProxyPlugin extends Plugin {
      *                  Used for battery-save background disconnect.
      */
     public void disconnect(boolean keepProxy) {
-        Log.i(TAG, "disconnect() called (keepProxy=" + keepProxy + ")");
+        OctoLog.i("WARP", "desconexión solicitada | conservarProxyMuerto=" + keepProxy);
         final long generation;
         synchronized (PROCESS_LOCK) {
             generation = ++connectionGeneration;
@@ -812,6 +1052,8 @@ public class CloudProxyPlugin extends Plugin {
             sessionExitCountry = "";
             sessionExitColo = "";
             tunnelFailStreak = 0;
+            protocolSwitching = false;
+            protocolSwitchGen = -1;
             lastError = null;
         }
         stopAether(generation);
@@ -830,8 +1072,9 @@ public class CloudProxyPlugin extends Plugin {
             // WebView y HttpURLConnection saldrían EN CLARO en la ventana
             // que keepProxy existe para bloquear.
             holdDeadProxy();
-            Log.i(TAG, "Proxy kept (dead) to prevent IP leak during reconnect");
+            OctoLog.i("WARP", "proxy muerto conservado — tráfico bloqueado (sin fuga de IP) durante la reconexión");
         }
+        emitStatusChanged();
     }
 
     /**
@@ -843,16 +1086,20 @@ public class CloudProxyPlugin extends Plugin {
         // stopAether() does process.waitFor(5s) which would block the main
         // (Capacitor plugin) thread â†’ ANR risk. Run on a background thread
         // and resolve immediately so the JS side doesn't wait.
-        new Thread(() -> {
-            try {
-                disconnect(false);
-            } catch (Throwable t) {
-                Log.e(TAG, "disconnect failed: " + t.getMessage());
-            }
-            // Resolver SIEMPRE: una excepción dentro de disconnect dejaba el
-            // PluginCall colgado para siempre en el lado JS.
-            call.resolve(new JSObject().put("status", "disconnected"));
-        }, "aether-disconnect").start();
+        try {
+            new Thread(() -> {
+                try {
+                    disconnect(false);
+                } catch (Throwable t) {
+                    Log.e(TAG, "disconnect failed: " + t.getMessage());
+                }
+                // Resolver SIEMPRE: una excepción dentro de disconnect dejaba el
+                // PluginCall colgado para siempre en el lado JS.
+                call.resolve(new JSObject().put("status", "disconnected"));
+            }, "aether-disconnect").start();
+        } catch (Throwable spawnErr) {
+            call.reject("disconnect: " + spawnErr.getMessage());
+        }
     }
 
     /**
@@ -862,14 +1109,18 @@ public class CloudProxyPlugin extends Plugin {
      */
     @PluginMethod
     public void disconnectBackground(PluginCall call) {
-        new Thread(() -> {
-            try {
-                disconnect(true); // keep proxy (dead) to prevent leaks
-            } catch (Throwable t) {
-                Log.e(TAG, "disconnectBackground failed: " + t.getMessage());
-            }
-            call.resolve(new JSObject().put("status", "disconnected"));
-        }, "aether-disconnect-bg").start();
+        try {
+            new Thread(() -> {
+                try {
+                    disconnect(true); // keep proxy (dead) to prevent leaks
+                } catch (Throwable t) {
+                    Log.e(TAG, "disconnectBackground failed: " + t.getMessage());
+                }
+                call.resolve(new JSObject().put("status", "disconnected"));
+            }, "aether-disconnect-bg").start();
+        } catch (Throwable spawnErr) {
+            call.reject("disconnectBackground: " + spawnErr.getMessage());
+        }
     }
 
     /**
@@ -881,18 +1132,19 @@ public class CloudProxyPlugin extends Plugin {
     // concurrentes — y statusMisses++ iba POR SONDA, no por ronda: 3 sondas
     // concurrentes en un solo stall de ~8s alcanzaban el umbral.
     private static final Object STATUS_PROBE_LOCK = new Object();
-    private static boolean statusProbeRunning = false;
+    // Atómico aparte: el check del flag corre en el hilo del bridge y
+    // STATUS_PROBE_LOCK puede estar retenido ~26s por una sonda e2e en
+    // vuelo — un getStatus durante ese tramo congelaba el bridge entero.
+    private static final java.util.concurrent.atomic.AtomicBoolean statusProbeRunning =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
 
     @PluginMethod
     public void getStatus(PluginCall call) {
-        synchronized (STATUS_PROBE_LOCK) {
-            if (statusProbeRunning) {
-                // Sondeo ya en vuelo: responder el estado conocido sin
-                // lanzar otro hilo — los callers comparten la misma ronda.
-                getStatusSync(call, false);
-                return;
-            }
-            statusProbeRunning = true;
+        if (!statusProbeRunning.compareAndSet(false, true)) {
+            // Sondeo ya en vuelo: responder el estado conocido sin
+            // lanzar otro hilo — los callers comparten la misma ronda.
+            getStatusSync(call, false);
+            return;
         }
         try {
             // Las sondas (TCP + SOCKS5 + TLS e2e) NO pueden correr en el
@@ -901,15 +1153,13 @@ public class CloudProxyPlugin extends Plugin {
             // indicador UI y los waiters lo sondeaban.
             new Thread(() -> {
                 try { getStatusSync(call, true); }
-                finally {
-                    synchronized (STATUS_PROBE_LOCK) { statusProbeRunning = false; }
-                }
+                finally { statusProbeRunning.set(false); }
             }, "warp-status").start();
         } catch (Throwable spawnErr) {
             // Si start() lanza (OOM/límite de hilos), el flag quedaba true
             // para siempre → todos los getStatus caían al snapshot y el
             // túnel muerto nunca se declaraba.
-            synchronized (STATUS_PROBE_LOCK) { statusProbeRunning = false; }
+            statusProbeRunning.set(false);
             call.reject("getStatus: " + spawnErr.getMessage());
         }
     }
@@ -940,6 +1190,8 @@ public class CloudProxyPlugin extends Plugin {
                     connecting = false;
                     connectionGeneration++;
                     sweptGen = connectionGeneration;
+                    protocolSwitching = false;
+                    protocolSwitchGen = -1;
                     // El proceso registrado pertenece al connect barrido:
                     // sin matarlo aquí quedaba vivo con puertos 1819/1820 y
                     // el túnel arriba mientras la app creía WARP apagado —
@@ -960,11 +1212,11 @@ public class CloudProxyPlugin extends Plugin {
                     sp.destroy();
                     if (!sp.waitFor(2, java.util.concurrent.TimeUnit.SECONDS)
                             && sp.isAlive()) {
-                        sp.destroyForcibly();
+                        forciblyKill(sp);
                     }
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
-                    sp.destroyForcibly();
+                    forciblyKill(sp);
                 } catch (Exception ignored) {}
             }
             if (swept) {
@@ -989,7 +1241,21 @@ public class CloudProxyPlugin extends Plugin {
                 : aetherProcess != null && aetherProcess.isAlive();
         // Puerto + data-plane: un aether zombi escucha en 1819/1820 con el
         // tÃºnel muerto â€” solo el handshake SOCKS real distingue ambos casos.
-        boolean probeUp = probe && connected && processAlive && isSocksProxyUp() && isTunnelAlive();
+        // Bajo STATUS_PROBE_LOCK: sin él esta sonda (~12s) se solapaba con
+        // runProbeAndCache() y dos SOCKS+TLS+GET simultáneos saturaban la
+        // accept-queue de aether (autoinducido).
+        boolean probeUp;
+        synchronized (STATUS_PROBE_LOCK) {
+            probeUp = probe && connected && processAlive && isSocksProxyUp() && isTunnelAlive();
+        }
+        // Recheck post-sonda: el proceso pudo morir DURANTE los ~12s de
+        // sonda y el snapshot reportaba connected sobre un proceso muerto
+        // hasta el siguiente ciclo.
+        if (processAlive) {
+            processAlive = psiphonActive
+                    ? psiphonProcess != null && psiphonProcess.isAlive()
+                    : aetherProcess != null && aetherProcess.isAlive();
+        }
         // Un fallo transitorio de la sonda no debe tumbar la sesiÃ³n: en
         // hardware lento el socket de 500ms falla a veces y un solo miss
         // antes dejaba connected=false para siempre aunque el tÃºnel siguiera
@@ -1033,7 +1299,10 @@ public class CloudProxyPlugin extends Plugin {
         if (declaredDead) markDisconnected(statusGen);
         // El estado reportado es el creÃ­do (con histÃ©resis), no la sonda
         // instantÃ¡nea â€” evita parpadeo del overlay ante misses sueltos.
-        boolean isConnected = connected && processAlive;
+        // `connected` bajo lock: leerlo suelto junto a processAlive
+        // reportaba un estado que nunca existió en un solo instante.
+        boolean isConnected;
+        synchronized (PROCESS_LOCK) { isConnected = connected && processAlive; }
         JSObject result = new JSObject();
         result.put("connected", isConnected);
         result.put("connecting", connecting);
@@ -1047,6 +1316,10 @@ public class CloudProxyPlugin extends Plugin {
         result.put("guard", AetherGuardService.isRunning());
         result.put("tunnelFails", tunnelFailStreak);
         result.put("strict", strictKill);
+        // Plano proxy retenido/armado aunque connected=false: JS lo usa
+        // para sellar warpBound por la RUTA REAL (durante un swap las
+        // peticiones siguen yendo al proxy) en vez del snapshot de creencia.
+        result.put("held", proxyHeld || proxyPlaneArmed);
         result.put("reconnects", sessionReconnects);
         result.put("uptimeMs", isConnected && connectedSince > 0
                 ? System.currentTimeMillis() - connectedSince : 0);
@@ -1067,8 +1340,9 @@ public class CloudProxyPlugin extends Plugin {
     }
 
     /**
-     * Devuelve el proxy HTTP CONNECT local ("127.0.0.1:1820") o null si WARP
-     * no estÃ¡ conectado. A pesar del nombre legacy {@code getSocksProxy}, los
+     * Devuelve el proxy HTTP CONNECT local ("127.0.0.1:1820") o null si el
+     * plano proxy está libre (ni conectado, ni retenido, ni armado en un
+     * swap). A pesar del nombre legacy {@code getSocksProxy}, los
      * consumidores (ExoPlayer DataSource, OkHttp) lo usan como Proxy.Type.HTTP.
      */
     public static String getHttpProxy() {
@@ -1076,7 +1350,23 @@ public class CloudProxyPlugin extends Plugin {
         // consumidores Java (ExoPlayer DataSource, OkHttp) también deben
         // fallar, no salir en claro: con `connected` solo salían directos
         // justo en la ventana en que el kill-switch prometía bloquear.
-        return (connected || proxyHeld) ? httpProxyAddr() : null;
+        // proxyPlaneArmed cubre la ventana del swap (reconnect/protocol
+        // switch): connected=false pero las props y el override del WebView
+        // siguen apuntando al puerto — devolver null ahí hacía que
+        // ExoPlayer/OkHttp salieran DIRECTOS mientras HttpURLConnection y
+        // el WebView fallaban cerrado (split-brain entre planos).
+        return (connected || proxyHeld || proxyPlaneArmed) ? httpProxyAddr() : null;
+    }
+
+    /**
+     * true mientras el plano proxy está fail-closed: kill-switch estricto,
+     * proxy muerto retenido a propósito o props/override armados durante un
+     * swap de túnel. Los consumidores que consideren un bypass directo
+     * (p.ej. recovery de ExoPlayer tras "connection refused") DEBEN
+     * consultarlo: salir en claro aquí contradice la promesa strict.
+     */
+    public static boolean isFailClosed() {
+        return strictKill || proxyHeld || proxyPlaneArmed;
     }
 
     /** La direcciÃ³n del proxy efectivo (local o remoto) aunque el estado
@@ -1092,30 +1382,119 @@ public class CloudProxyPlugin extends Plugin {
      * puede fallar por WARP, pero jamÃ¡s sale en claro).
      */
     public static boolean isLocalProxyUp() {
+        // Resultado cacheado ~5s: los callers calientes (shouldUseWarpProxy
+        // por stream, shouldWarpWebView por subrecurso del WebView)
+        // comparten una sonda en vez de lanzar SOCKS+TLS+GET cada vez —
+        // ráfagas de sondas e2e saturaban la cola de accept de aether y
+        // CAUSABAN los mismos "connection refused" que pretendían medir.
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (now - probeCacheAt < PROBE_CACHE_TTL_MS) return probeCacheResult;
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            // Jamás I/O de red en el hilo UI (hasta ~12s de deadline e2e =
+            // ANR seguro). Devolver el último estado conocido y refrescar
+            // en background; los misses reales los contabiliza la sonda
+            // async con la misma histéresis de getStatusSync.
+            refreshProbeAsync();
+            return probeCacheResult;
+        }
+        return runProbeAndCache();
+    }
+
+    private static void refreshProbeAsync() {
+        // compareAndSet sin tocar STATUS_PROBE_LOCK — el hilo UI llega aquí
+        // vía isLocalProxyUp() y no puede esperar a una sonda en vuelo.
+        if (!probeRefreshRunning.compareAndSet(false, true)) return;
+        try {
+            new Thread(() -> {
+                try { runProbeAndCache(); }
+                finally { probeRefreshRunning.set(false); }
+            }, "warp-probe-refresh").start();
+        } catch (Throwable t) {
+            probeRefreshRunning.set(false);
+        }
+    }
+
+    private static boolean runProbeAndCache() {
+        final boolean prevUp = probeCacheResult;
+        // Single-flight: los hilos de interceptación del WebView llaman
+        // aquí en paralelo por subrecurso y cada uno lanzaba su propia
+        // sonda e2e (SOCKS+TLS+GET ~12s) — N sondas concurrentes saturaban
+        // la cola de accept de aether y causaban los connection-refused
+        // que pretendían medir. El bloqueo serializa: el segundo caller
+        // encuentra la caché fresca al entrar.
+        synchronized (STATUS_PROBE_LOCK) {
+            long now = android.os.SystemClock.elapsedRealtime();
+            if (now - probeCacheAt < PROBE_CACHE_TTL_MS) return probeCacheResult;
+        // Gen capturada ANTES de la sonda (~12s): si un disconnect/connect
+        // bumpea la generación durante la espera, el resultado pertenece a
+        // la sesión muerta y cachearlo mintiendo "up" a los callers de la
+        // nueva sesión (o "down" sobre un túnel recién armado).
+        final long genAtStart;
+        synchronized (PROCESS_LOCK) { genAtStart = connectionGeneration; }
         // Un TCP connect a loopback de 400ms puede fallar aunque el proxy
         // siga vivo si aether tiene la cola de accept saturada (tÃºnel
         // reconectando con CONNECTs pendientes). Un reintento corto separa
         // "muerto de verdad" (connection refused, instantÃ¡neo) de un
-        // momento de saturaciÃ³n â€” antes un solo timeout marcaba todo el
-        // estado WARP caÃ­do hasta reabrir la app.
-        for (int attempt = 0; attempt < 2; attempt++) {
+        // momento de saturaciÃ³n.
+        boolean up = false;
+        for (int attempt = 0; attempt < 2 && !up; attempt++) {
             try (java.net.Socket s = new java.net.Socket()) {
                 s.connect(new java.net.InetSocketAddress(proxyHost(), HTTP_PROXY_PORT),
                         proxyHost().equals("127.0.0.1") ? 400 : 1500);
                 // Puerto arriba no basta: tÃºnel zombi (acepta CONNECT que
                 // nunca salen). El handshake SOCKS e2e es la prueba real â€”
                 // un stream enrutado a un tÃºnel muerto colgaba ~15s.
-                return isTunnelAlive();
+                up = isTunnelAlive();
             } catch (Exception e) {
+                // Log del motivo: un catch mudo hacía indistinguible un
+                // fallo de la sonda (socket local) de un túnel muerto.
+                OctoLog.d("WARP", "sonda e2e intento " + attempt + ": "
+                        + e.getClass().getSimpleName() + " " + e.getMessage());
                 if (attempt == 0) {
                     try { Thread.sleep(200); } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
-                        return false;
+                        break;
                     }
                 }
             }
         }
-        return false;
+        // Solo cachear si la sesión no cambió durante la sonda — un
+        // disconnect a mitad de espera dejaba probeCacheResult="up" de una
+        // sesión ya muerta (o el miss declaraba muerta la sesión nueva).
+        synchronized (PROCESS_LOCK) {
+            if (genAtStart == connectionGeneration) {
+                probeCacheResult = up;
+        if (up != prevUp) OctoLog.i("WARP", up
+                ? "sonda e2e: túnel VIVO — el plano de datos responde de extremo a extremo"
+                : "sonda e2e: túnel CAÍDO — los proxies aceptan pero no pasa tráfico");
+                probeCacheAt = android.os.SystemClock.elapsedRealtime();
+            }
+        }
+        if (up) {
+            synchronized (PROCESS_LOCK) { statusMisses = 0; }
+        } else {
+            // Misma histéresis que getStatusSync: solo una sesión creída
+            // conectada acumula misses, y muere al tercero — un miss suelto
+            // de sonda ya no tumba el túnel (ese era el loop de
+            // markDisconnected desde ExoPlayer que reiniciaba WARP en cada
+            // play/zap aunque el túnel estuviera sano).
+            boolean declared = false;
+            final long gen;
+            synchronized (PROCESS_LOCK) {
+                gen = connectionGeneration;
+                // El miss pertenece a la sesión medida (genAtStart): si un
+                // connect nuevo bumpeó la gen durante los ~12s de sonda, no
+                // imputar el miss a la sesión recién armada.
+                if (gen == genAtStart && connected && ++statusMisses >= 3) {
+                    connected = false;
+                    statusMisses = 0;
+                    declared = true;
+                }
+            }
+            if (declared) markDisconnected(gen);
+        }
+        return up;
+        }
     }
 
     /**
@@ -1208,23 +1587,41 @@ public class CloudProxyPlugin extends Plugin {
     /** Activa/desactiva el kill-switch estricto (fail-closed total). */
     @PluginMethod
     public void setStrictMode(PluginCall call) {
-        strictKill = call.getBoolean("enabled", false);
+        boolean enabled = call.getBoolean("enabled", false);
+        // Escritura bajo PROCESS_LOCK: un markDisconnected() concurrente lee
+        // strictKill para decidir hold vs clear — toggle ON a mitad de
+        // muerte declarada dejaba el clear aterrizar DESPUÉS del flag →
+        // fail-open bajo strict.
+        boolean needsClear;
+        boolean needsHold;
+        synchronized (PROCESS_LOCK) {
+            strictKill = enabled;
+            // Reconciliar: al DESactivar con un proxy muerto retenido hay
+            // que liberarlo — si no, el usuario pedía explícitamente abrir
+            // la red y se quedaba bloqueado hasta el próximo connect/
+            // disconnect.
+            needsClear = !strictKill && !connected && !connecting && proxyHeld;
+            // Y al ACTIVARlo desconectado sin proxy retenido hay que ARMAR
+            // el fail-closed ya: si no, el usuario ponía strict=ON y la app
+            // seguía saliendo en claro hasta el próximo connect — la
+            // ventana más peligrosa de todas (el toggle es "modo paranoid").
+            needsHold = strictKill && !connected && !connecting && !proxyHeld;
+        }
         try {
             getContext().getSharedPreferences(PREFS_WARP, 0).edit()
                     .putBoolean("strictKill", strictKill).apply();
         } catch (Exception ignored) {}
-        Log.i(TAG, "strict kill-switch: " + strictKill);
-        // Reconciliar: al DESactivar con un proxy muerto retenido hay que
-        // liberarlo — si no, el usuario pedía explícitamente abrir la red y
-        // se quedaba bloqueado hasta el próximo connect/disconnect.
-        // La lectura va bajo lock: un holdDeadProxy() concurrente podía
-        // escribir proxyHeld=true después de nuestro check → el clear no
-        // corría NUNCA y la red quedaba wedged con strict=false.
-        boolean needsClear;
+        OctoLog.i("WARP", "kill-switch estricto | activo=" + strictKill);
+        // La decisión se tomó bajo lock pero se aplica fuera — entre medio un
+        // connect/disconnect pudo cambiar connected/connecting/proxyHeld.
+        // Re-validar justo antes de tocar el plano o un needsClear stale
+        // desmontaría el routing de una sesión recién conectada.
         synchronized (PROCESS_LOCK) {
-            needsClear = !strictKill && !connected && !connecting && proxyHeld;
+            needsClear = needsClear && !connected && !connecting && proxyHeld;
+            needsHold = needsHold && !connected && !connecting && !proxyHeld;
         }
         if (needsClear) clearAppProxy();
+        else if (needsHold) holdDeadProxy();
         call.resolve(new JSObject().put("enabled", strictKill));
     }
 
@@ -1241,26 +1638,50 @@ public class CloudProxyPlugin extends Plugin {
     // el hueco vería su plano proxy desmontado sobre un túnel sano
     // (fail-open real). gen<0 = sin guardia (ExoPlayer flaps, task-removed).
     private static void markDisconnected(long gen) {
+        boolean emitEarly = false;
+        boolean strict;
         synchronized (PROCESS_LOCK) {
             if (gen >= 0 && gen != connectionGeneration) return;
             connected = false;
             statusMisses = 0;
             currentProtocol = null;
+            // Estado de sesión muerta: sin esto getStatus reportaba el
+            // exitIp/exitCountry/exitColo de la sesión caída con
+            // connected=false (mismo criterio que disconnect()).
+            sessionExitIp = "";
+            sessionExitCountry = "";
+            sessionExitColo = "";
+            connectedSince = 0;
+            // La caché de sonda deja de ser válida en cuanto la sesión se
+            // declara muerta — sin esto isLocalProxyUp() devolvía el "up"
+            // cacheado hasta 5s tras el teardown.
+            probeCacheAt = 0;
+            // strictKill se lee bajo el mismo lock que lo escribe
+            // setStrictMode — fuera podía verse un valor a mitad de toggle.
+            strict = strictKill;
             if (connecting) {
                 // Un connect en vuelo es dueño del estado del proxy: limpiar
                 // props/override ahora pisa la sesión que está levantando
                 // (su propio camino de fallo ya reconcilia el plano proxy).
                 // El flag connected ya quedó abajo — eso sí es información
                 // válida para el caller (sonda de ExoPlayer).
-                return;
+                emitEarly = true;
             }
         }
-        if (strictKill) {
+        if (emitEarly) {
+            // Emitir FUERA del lock: notifyListeners cruza el bridge y puede
+            // bloquear — retener PROCESS_LOCK mientras tanto congela el
+            // fast-path de connect() y las sondas de ExoPlayer.
+            emitStatusChanged();
+            return;
+        }
+        if (strict) {
             // Fail-closed: el proxy sigue apuntando al puerto muerto â€” las
             // peticiones FALLAN en vez de salir por la IP real hasta que
             // el tÃºnel reconecte.
             holdDeadProxy();
-            Log.i(TAG, "markDisconnected: kill-switch estricto â€” proxy muerto conservado");
+            OctoLog.w("WARP", "túnel caído — proxy muerto retenido (fail-closed, kill-switch estricto)");
+            emitStatusChanged();
             return;
         }
         // CRÃTICO: tambiÃ©n limpiar el proxy del sistema. Si solo se cambia el
@@ -1274,6 +1695,7 @@ public class CloudProxyPlugin extends Plugin {
         // dejaba estado rasgado (http sí + https no = half fail-open).
         synchronized (PROCESS_LOCK) {
             setProxyHeld(false);
+            proxyPlaneArmed = false;
             System.clearProperty("http.proxyHost");
             System.clearProperty("http.proxyPort");
             System.clearProperty("https.proxyHost");
@@ -1310,6 +1732,26 @@ public class CloudProxyPlugin extends Plugin {
                 antiLeakWebView = null;
             } catch (Exception ignored) {}
         });
+        emitStatusChanged();
+    }
+
+    /** Notifica a JS (listener "warpStatus") el cambio connected/connecting
+     * — el poller de warpStatus.js tarda hasta 60s en ver un flap; con el
+     * push el estado JS no diverge del nativo. */
+    private static void emitStatusChanged() {
+        try {
+            CloudProxyPlugin self = instance;
+            if (self == null) return;
+            JSObject r = new JSObject();
+            synchronized (PROCESS_LOCK) {
+                r.put("connected", connected);
+                r.put("connecting", connecting);
+                r.put("held", proxyHeld || proxyPlaneArmed);
+                r.put("protocol", currentProtocol != null ? currentProtocol : "");
+                r.put("tunnelFails", tunnelFailStreak);
+            }
+            self.notifyListeners("warpStatus", r);
+        } catch (Throwable ignored) {}
     }
 
     /** @deprecated usar {@link #getHttpProxy()} â€” nunca devolviÃ³ el puerto SOCKS. */
@@ -1348,6 +1790,9 @@ public class CloudProxyPlugin extends Plugin {
                     + "|172.24.*|172.25.*|172.26.*|172.27.*|172.28.*|172.29.*|172.30.*|172.31.*";
             System.setProperty("http.nonProxyHosts", directHosts);
             System.setProperty("https.nonProxyHosts", directHosts);
+            // Tras las escrituras: si una setProperty lanza, no queda el
+            // plano "armado" con props parciales (getHttpProxy mentiría).
+            proxyPlaneArmed = true;
         }
     }
 
@@ -1405,7 +1850,7 @@ public class CloudProxyPlugin extends Plugin {
             // These affect all HTTP/HTTPS requests via HttpURLConnection
             applySystemProxyProps();
         }
-        Log.i(TAG, "System proxy set: " + httpProxyAddr());
+        OctoLog.i("WARP", "plano proxy armado (sistema) | http=" + httpProxyAddr());
 
         // 2. WebView proxy via ProxyController (API 29+)
         // This routes fetch/XHR/img requests through the WARP HTTP proxy
@@ -1455,7 +1900,20 @@ public class CloudProxyPlugin extends Plugin {
                         webViewProxyFailed = true;
                     }
                     Log.e(TAG, "setProxyOverride callback never arrived — treating as failed");
-                    new Thread(() -> stopAether(generation), "aether-stop").start();
+                    // La llamada puede seguir EN VUELO dentro del provider
+                    // del WebView y aterrizar DESPUÉS de este timeout —
+                    // aplicando el override sobre una sesión declarada
+                    // muerta. Un clear explícito se adelanta a ese aterrizaje.
+                    try {
+                        ProxyController.getInstance().clearProxyOverride(DIRECT_EXECUTOR, () -> {});
+                    } catch (Exception clearErr) {
+                        Log.w(TAG, "watchdog clearProxyOverride failed: " + clearErr.getMessage());
+                    }
+                    try {
+                        new Thread(() -> stopAether(generation), "aether-stop").start();
+                    } catch (Throwable t) {
+                        Log.e(TAG, "aether-stop spawn failed: " + t);
+                    }
                     if (onReady != null) onReady.run();
                 }
             }, 15_000L);
@@ -1464,7 +1922,7 @@ public class CloudProxyPlugin extends Plugin {
                         androidx.webkit.WebViewFeature.PROXY_OVERRIDE)) {
                     ProxyConfig proxyConfig = buildProxyConfig();
                     ProxyController.getInstance().setProxyOverride(proxyConfig, DIRECT_EXECUTOR, () -> {
-                        Log.i(TAG, "WebView proxy set: " + httpProxyAddr());
+                        OctoLog.i("WARP", "plano proxy armado (WebView) | http=" + httpProxyAddr());
                         // onReady SOLO cuando el override ya está aplicado —
                         // resolver antes dejaba un hueco en que JS creía WARP
                         // arriba y el WebView seguía sin proxy.
@@ -1473,18 +1931,30 @@ public class CloudProxyPlugin extends Plugin {
                 } else {
                     lastError = "WebView proxy override is not supported on this device";
                     Log.e(TAG, lastError);
-                    webViewProxyFailed = true;
+                    synchronized (PROCESS_LOCK) {
+                        if (generation == connectionGeneration) webViewProxyFailed = true;
+                    }
                     // waitFor(5s) en main thread = ANR — teardown en background.
                     // Con la generación propia: stopAether(-1) mataría el
                     // proceso de un connect posterior que sí tuvo éxito.
-                    new Thread(() -> stopAether(generation), "aether-stop").start();
+                    try {
+                        new Thread(() -> stopAether(generation), "aether-stop").start();
+                    } catch (Throwable t) {
+                        Log.e(TAG, "aether-stop spawn failed: " + t);
+                    }
                     fireReady.run();
                 }
             } catch (Exception e) {
                 lastError = "Failed to set WebView proxy: " + e.getMessage();
                 Log.e(TAG, lastError);
-                webViewProxyFailed = true;
-                new Thread(() -> stopAether(generation), "aether-stop").start();
+                synchronized (PROCESS_LOCK) {
+                    if (generation == connectionGeneration) webViewProxyFailed = true;
+                }
+                try {
+                    new Thread(() -> stopAether(generation), "aether-stop").start();
+                } catch (Throwable t) {
+                    Log.e(TAG, "aether-stop spawn failed: " + t);
+                }
                 fireReady.run();
             }
             // onReady NO va aquí: en la rama soportada corre dentro del
@@ -1563,6 +2033,11 @@ public class CloudProxyPlugin extends Plugin {
         // unidad atómica frente a applySystemProxyProps de otros paths.
         synchronized (PROCESS_LOCK) {
             setProxyHeld(false);
+            proxyPlaneArmed = false;
+            // La caché de sonda también muere con el plano: el "up" cacheado
+            // sobrevivía al clear y los consumidores atacaban el puerto
+            // muerto hasta 5s más.
+            probeCacheAt = 0;
             System.clearProperty("http.proxyHost");
             System.clearProperty("http.proxyPort");
             System.clearProperty("https.proxyHost");
@@ -1570,7 +2045,7 @@ public class CloudProxyPlugin extends Plugin {
             System.clearProperty("http.nonProxyHosts");
             System.clearProperty("https.nonProxyHosts");
         }
-        Log.i(TAG, "System proxy cleared");
+        OctoLog.i("WARP", "plano proxy desarmado (sistema)");
 
         // 2. Clear WebView proxy (must run on main thread)
         new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
@@ -1584,7 +2059,7 @@ public class CloudProxyPlugin extends Plugin {
                 if (androidx.webkit.WebViewFeature.isFeatureSupported(
                         androidx.webkit.WebViewFeature.PROXY_OVERRIDE)) {
                     ProxyController.getInstance().clearProxyOverride(DIRECT_EXECUTOR, () -> {
-                        Log.i(TAG, "WebView proxy cleared");
+                        OctoLog.i("WARP", "plano proxy desarmado (WebView)");
                     });
                 }
             } catch (Exception e) {
@@ -1622,11 +2097,27 @@ public class CloudProxyPlugin extends Plugin {
             "188.114.97.1:443",    // rango 188.114.x — suele sobrevivir cuando 162.159.x cae
             "162.159.193.1:443",   // otra /24 distinta dentro de 162.159
     };
-    private volatile String masquePeerOverride = null;
+    private static volatile String masquePeerOverride = null;
 
     private String masquePeer() {
         String p = masquePeerOverride;
         return p != null ? p : MASQUE_PEERS[0];
+    }
+
+    // Borra el estado persistido de aether (aether.toml + *gool*.toml del
+    // sticky peer). Pierde el endpoint memorizado — aceptable frente a un
+    // archivo corrupto que impedía arrancar.
+    private void wipeAetherConfig() {
+        try {
+            File dir = getContext().getFilesDir();
+            File[] files = dir.listFiles((d, n) -> n != null && n.endsWith(".toml"));
+            if (files == null) return;
+            for (File f : files) {
+                if (f.delete()) OctoLog.w("WARP", "config de aether purgada (TOML corrupto o cambio de protocolo) | file=" + f.getName());
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "wipeAetherConfig failed: " + e.getMessage());
+        }
     }
 
     private Process startAether(String protocol, long generation, long deadlineElapsed) throws Exception {
@@ -1642,8 +2133,14 @@ public class CloudProxyPlugin extends Plugin {
         // `psiphonProcess == null` también: un psiphon registrado y VIVO
         // sosteniendo los puertos era volado por el killall de libpsiphon
         // aunque perteneciera a la sesión actual.
-        if (aetherProcess == null && psiphonProcess == null && isSocksProxyUp()) {
-            Log.w(TAG, "Stale Aether holding proxy ports â€” killing orphan");
+        // killall INCONDICIONAL (cuesta ms): el gate anterior exigía los
+        // puertos ya ocupados — un huérfano aún en fase de arranque sin
+        // listeners sobrevivía y bindeaba después, compitiendo con el
+        // proceso nuevo por 1819/1820.
+        if (aetherProcess == null && psiphonProcess == null) {
+            if (isSocksProxyUp()) {
+                OctoLog.w("WARP", "proceso aether huérfano ocupando los puertos — eliminado");
+            }
             try {
                 new ProcessBuilder("killall", "-9", "libaether.so").start()
                     .waitFor(3, java.util.concurrent.TimeUnit.SECONDS);
@@ -1690,12 +2187,19 @@ public class CloudProxyPlugin extends Plugin {
             if (!spec.isEmpty()) env.put("AETHER_EXIT_LOC", spec);
             // Exit pegajoso: reutilizar el edge interior que funcionÃ³ la
             // Ãºltima vez â†’ mismo colo/pool de salida entre sesiones.
+            // SOLO gool: el inner aprendido es un endpoint WireGuard del
+            // *gool*.toml; en mim (MASQUE-en-MASQUE) es invÃ¡lido — un inner
+            // muerto le quemaba los 55s de presupuesto enteros. Electron
+            // hace el mismo gate (main.cjs: solo protocolo 'gool').
             String inner = wiwInner();
-            if (!inner.isEmpty()) env.put("AETHER_WIW_INNER_PEER", inner);
+            if ("gool".equals(protocol) && !inner.isEmpty()) env.put("AETHER_WIW_INNER_PEER", inner);
         }
         // ironclad: full tunnel + real HTTP request per candidate (most secure scan)
         env.put("AETHER_SCAN", "ironclad");
-        env.put("AETHER_IP", "v4");
+        // Redes IPv6-only/NAT64 (T-Mobile, Jio, algunos DSL): sin ruta v4
+        // los 4 protocolos morían por timeout y solo psiphon rescataba.
+        // "both" deja que aether use AAAA/DNS64 cuando no hay v4 global.
+        env.put("AETHER_IP", hasGlobalIpv4() ? "v4" : "both");
         // aggressive: pads/reshapes handshake to defeat fingerprinting
         env.put("AETHER_NOIZE", "aggressive");
         // Reduce log level to warn (less CPU on log processing)
@@ -1742,7 +2246,16 @@ public class CloudProxyPlugin extends Plugin {
                 // los protocolos — un masque tras un gool reportaba la
                 // salida vieja del gool.
                 currentProtocol = protocol;
-                tunnelFailStreak = 0;
+                // NO resetear tunnelFailStreak aquí: el streak es por
+                // SESIÓN+protocolo (onTunnelDied lo conmuta al cambiar
+                // currentProtocol). Con reset por spawn, la vía de sondas
+                // reiniciaba aether cada ~30-40s antes de acumular 5
+                // "tunnel ended" del mismo proceso y la escalada
+                // masque→h2→mim→gool era inalcanzable.
+                // NO sembrar probeCacheResult aquí: aún no hay listener ni
+                // data-plane — un "up" cacheado durante el arranque mandaba
+                // a los consumidores contra un puerto muerto (conn refused)
+                // en vez de dejar que la sonda real dijera la verdad.
                 sessionExitIp = "";
                 sessionExitCountry = "";
                 sessionExitColo = "";
@@ -1756,11 +2269,11 @@ public class CloudProxyPlugin extends Plugin {
             try {
                 if (!spawned.waitFor(2, java.util.concurrent.TimeUnit.SECONDS)
                         && spawned.isAlive()) {
-                    spawned.destroyForcibly();
+                    forciblyKill(spawned);
                 }
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
-                spawned.destroyForcibly();
+                forciblyKill(spawned);
             }
             throw new InterruptedException("connect cancelled");
         }
@@ -1769,21 +2282,32 @@ public class CloudProxyPlugin extends Plugin {
         // no el campo â€” si un connect posterior lo reemplaza, este hilo debe
         // seguir drenando ESTE proceso; si nadie drena su stdout el pipe de
         // 64KB se llena y el hijo se congela escribiendo (zombie colgado).
-        new Thread(() -> readAetherLogs(spawned), "aether-logs").start();
+        try {
+            new Thread(() -> readAetherLogs(spawned), "aether-logs").start();
+        } catch (Throwable t) {
+            // Sin drainer el pipe de 64KB se llena y el hijo se congela —
+            // mejor fallar el spawn que dejar un zombie sordo.
+            Log.e(TAG, "aether-logs spawn failed: " + t);
+            throw new RuntimeException("cannot drain aether stdout", t);
+        }
 
         // CÃ³digo de salida al morir: 137=SIGKILL (phantom killer de Android
         // mata los hijos que queman CPU con la app en segundo plano),
         // 143=SIGTERM (nuestro destroy), 0/otro = saliÃ³ solo. El phantom
         // kill es invisible en logcat si no â€” el proceso desaparece sin
         // log y sin tombstone.
-        new Thread(() -> {
-            try {
-                int code = spawned.waitFor();
-                Log.w(TAG, "Aether process exited, code=" + code);
-            } catch (InterruptedException ie) {
-                Thread.currentThread().interrupt();
-            }
-        }, "aether-exit-watch").start();
+        try {
+            new Thread(() -> {
+                try {
+                    int code = spawned.waitFor();
+                    OctoLog.w("WARP", "proceso aether terminó | codigo=" + code + (code == 137 ? " (SIGKILL — phantom killer de Android)" : code == 143 ? " (SIGTERM — parada nuestra)" : " (salida propia)"));
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+            }, "aether-exit-watch").start();
+        } catch (Throwable t) {
+            Log.e(TAG, "aether-exit-watch spawn failed: " + t);
+        }
 
         try {
         // Wait only within the remaining total WARP connection budget.
@@ -1828,7 +2352,12 @@ public class CloudProxyPlugin extends Plugin {
             }
             throw new RuntimeException("Aether tunnel not passing traffic through SOCKS " + socksAddr());
         }
-        Log.i(TAG, "Aether proxies up: SOCKS " + socksAddr() + ", HTTP " + httpProxyAddr());
+        // Gracia para la sonda e2e cacheada: el data-plane YA se validó —
+        // devolver "up" 5s evita misses de la ventana post-arranque que
+        // antes escalaban a markDisconnected en el primer play.
+        probeCacheResult = true;
+        probeCacheAt = android.os.SystemClock.elapsedRealtime();
+        OctoLog.i("WARP", "proxies locales operativos | socks=" + socksAddr() + " http=" + httpProxyAddr());
         return spawned;
         } catch (Exception e) {
             // Cualquier error post-registro (cancel por generación stale,
@@ -1849,11 +2378,11 @@ public class CloudProxyPlugin extends Plugin {
                 try {
                     if (!spawned.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)
                             && spawned.isAlive()) {
-                        spawned.destroyForcibly();
+                        forciblyKill(spawned);
                     }
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
-                    spawned.destroyForcibly();
+                    forciblyKill(spawned);
                 }
             }
             throw e;
@@ -1865,12 +2394,22 @@ public class CloudProxyPlugin extends Plugin {
      * cachea para getStatus.
      */
     private void refreshExitInfo() {
+        // Generación capturada: el trace tarda hasta ~16s — un trace del
+        // connect A que aterriza tras disconnect()/connect B pisaba los
+        // sessionExit* de la sesión nueva (o los rellenaba desconectado).
+        final long gen;
+        synchronized (PROCESS_LOCK) { gen = connectionGeneration; }
+        try {
         new Thread(() -> {
             java.net.HttpURLConnection c = null;
             try {
                 java.net.Proxy p = new java.net.Proxy(java.net.Proxy.Type.SOCKS,
                         new java.net.InetSocketAddress("127.0.0.1", SOCKS_PORT));
-                String traceUrl = "https://cloudflare.com/cdn-cgi/trace";
+                // IP literal: con hostname Java lo resolvería por el DNS del
+                // ISP antes de meterlo en el túnel — consulta local que
+                // delata "el usuario consulta cloudflare" fuera de WARP.
+                // 1.1.1.1 sirve /cdn-cgi/trace con el mismo cert válido.
+                String traceUrl = "https://1.1.1.1/cdn-cgi/trace";
                 c = (java.net.HttpURLConnection)
                         new java.net.URL(traceUrl).openConnection(p);
                 c.setConnectTimeout(8000);
@@ -1887,21 +2426,29 @@ public class CloudProxyPlugin extends Plugin {
                         bos.write(buf, 0, n);
                     body = bos.toString("UTF-8");
                 }
-                {
-                    for (String line : body.split("\n")) {
-                        if (line.startsWith("ip=")) sessionExitIp = line.substring(3).trim();
-                        else if (line.startsWith("loc=")) sessionExitCountry = line.substring(4).trim();
-                        else if (line.startsWith("colo=")) sessionExitColo = line.substring(5).trim();
-                    }
+                String ip = "", loc = "", colo = "";
+                for (String line : body.split("\n")) {
+                    if (line.startsWith("ip=")) ip = line.substring(3).trim();
+                    else if (line.startsWith("loc=")) loc = line.substring(4).trim();
+                    else if (line.startsWith("colo=")) colo = line.substring(5).trim();
                 }
-                Log.i(TAG, "WARP exit: ip=" + sessionExitIp + " loc=" + sessionExitCountry
+                synchronized (PROCESS_LOCK) {
+                    if (gen != connectionGeneration) return;
+                    sessionExitIp = ip;
+                    sessionExitCountry = loc;
+                    sessionExitColo = colo;
+                }
+                OctoLog.i("WARP", "salida verificada | ip=" + sessionExitIp + " pais=" + sessionExitCountry
                         + " colo=" + sessionExitColo);
             } catch (Throwable t) {
-                Log.w(TAG, "exit trace failed: " + t.getMessage());
+                OctoLog.w("WARP", "no se pudo verificar la IP de salida | error=" + t.getMessage());
             } finally {
                 if (c != null) c.disconnect();
             }
         }, "aether-exit-trace").start();
+        } catch (Throwable t) {
+            Log.w(TAG, "aether-exit-trace spawn failed: " + t);
+        }
     }
 
     /** Sube el guardiÃ¡n foreground â€” inmune a phantom-kill de aether. */
@@ -2005,8 +2552,18 @@ public class CloudProxyPlugin extends Plugin {
                     getContext().getAssets().openFd("psi-servers.txt")) {
                 assetLen = afd.getLength();
             } catch (Exception ignored) {}
+            // Re-copiar solo si el fichero es NUESTRO (marcador .bundled con
+            // la longitud del asset copiado) o está vacío/ausente. Comparar
+            // por longitud pisaba la server_list que la descarga remota de
+            // psiphon actualizó en background con entradas más frescas.
+            File marker = new File(getContext().getFilesDir(), "psi-servers.bundled");
+            boolean ours = false;
+            try (java.io.BufferedReader mr =
+                    new java.io.BufferedReader(new java.io.FileReader(marker))) {
+                ours = Long.parseLong(mr.readLine().trim()) == serversFile.length();
+            } catch (Exception ignored) {}
             if (serversFile.length() <= 0
-                    || (assetLen > 0 && serversFile.length() != assetLen)) {
+                    || (assetLen > 0 && ours && serversFile.length() != assetLen)) {
                 File tmp = new File(getContext().getFilesDir(), "psi-servers.tmp");
                 try (java.io.InputStream in = getContext().getAssets().open("psi-servers.txt");
                      java.io.FileOutputStream out = new java.io.FileOutputStream(tmp)) {
@@ -2022,6 +2579,13 @@ public class CloudProxyPlugin extends Plugin {
                         while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
                     }
                     tmp.delete();
+                }
+                // Marcador "la copia es nuestra": si la descarga remota de
+                // psiphon re-escribe el fichero, la longitud ya no casa y
+                // no lo pisamos en el próximo connect.
+                try (java.io.FileOutputStream m =
+                        new java.io.FileOutputStream(marker)) {
+                    m.write(String.valueOf(serversFile.length()).getBytes(StandardCharsets.UTF_8));
                 }
             }
         } catch (Exception e) {
@@ -2054,11 +2618,11 @@ public class CloudProxyPlugin extends Plugin {
             try {
                 if (!spawned.waitFor(2, java.util.concurrent.TimeUnit.SECONDS)
                         && spawned.isAlive()) {
-                    spawned.destroyForcibly();
+                    forciblyKill(spawned);
                 }
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
-                spawned.destroyForcibly();
+                forciblyKill(spawned);
             }
             throw new InterruptedException("connect cancelled");
         }
@@ -2068,6 +2632,7 @@ public class CloudProxyPlugin extends Plugin {
         // instante pero el data-plane solo vive tras "Tunnels count >= 1"
         // (iteracion de servidores: 30-120s la primera vez, menos con el
         // cache de psi-state ya poblado).
+        try {
         new Thread(() -> {
             try (BufferedReader reader = new BufferedReader(
                     new InputStreamReader(spawned.getInputStream()))) {
@@ -2103,18 +2668,31 @@ public class CloudProxyPlugin extends Plugin {
                 Log.e(TAG, "psiphon log reader error: " + e.getMessage());
             }
         }, "psiphon-logs").start();
+        } catch (Throwable t) {
+            Log.e(TAG, "psiphon-logs spawn failed: " + t);
+            throw new RuntimeException("cannot drain psiphon stdout", t);
+        }
 
+        try {
         new Thread(() -> {
             try {
                 int code = spawned.waitFor();
                 Log.w(TAG, "psiphon process exited, code=" + code);
                 // Solo limpiar si sigue siendo nuestro proceso — un watch
                 // tardío de un psiphon sustituido apagaba el flag del nuevo.
-                if (psiphonProcess == spawned) psiphonTunnelUp = false;
+                // Check+write bajo lock: entre ambos un psiphon NUEVO podía
+                // registrarse y levantar túnel → este watch apagaba el flag
+                // del proceso nuevo (los demás writers sí van bajo lock).
+                synchronized (PROCESS_LOCK) {
+                    if (psiphonProcess == spawned) psiphonTunnelUp = false;
+                }
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
             }
         }, "psiphon-exit-watch").start();
+        } catch (Throwable t) {
+            Log.e(TAG, "psiphon-exit-watch spawn failed: " + t);
+        }
 
         // Presupuesto heredado del caller (el de la cadena o una cola
         // acotada de 90s) — antes siempre eran 150s frescos y un connect
@@ -2144,9 +2722,14 @@ public class CloudProxyPlugin extends Plugin {
                 throw new InterruptedException("connect cancelled");
             }
             psiphonActive = true;
+            // currentProtocol bajo el mismo lock — escribirlo suelto lo
+            // publicaba rasgado frente a psiphonActive.
+            currentProtocol = "psiphon";
+            // Misma gracia de sonda que startAether: el túnel acaba de
+            // validarse (psiphonTunnelUp + puertos).
+            probeCacheResult = true;
+            probeCacheAt = android.os.SystemClock.elapsedRealtime();
         }
-        currentProtocol = "psiphon";
-        tunnelFailStreak = 0;
         Log.i(TAG, "psiphon fallback plane ACTIVE on " + socksAddr() + " / " + httpProxyAddr());
         return spawned;
         } catch (Exception e) {
@@ -2166,47 +2749,54 @@ public class CloudProxyPlugin extends Plugin {
                 try {
                     if (!spawned.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)
                             && spawned.isAlive()) {
-                        spawned.destroyForcibly();
+                        forciblyKill(spawned);
                     }
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
-                    spawned.destroyForcibly();
+                    forciblyKill(spawned);
                 }
             }
             throw e;
         }
     }
 
+    // Start/stop del guardián serializados: un requestStop aterrizando
+    // entre el clearStopRequest y el startForegroundService de otro hilo
+    // dejaba el servicio auto-parado al subir (sesión sin guardián).
     private void startAetherGuard() {
-        try {
-            android.content.Context ctx = getContext();
-            android.content.Intent i = new android.content.Intent(ctx, AetherGuardService.class);
-            // Un start tras un requestStop consume la parada pendiente —
-            // si no, el servicio recién pedido se auto-pararía al subir.
-            AetherGuardService.clearStopRequest();
-            if (android.os.Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i);
-            else ctx.startService(i);
-        } catch (Exception e) {
-            // Sin el guardiÃ¡n aether funciona igual â€” solo vuelve a ser
-            // vulnerable al phantom killer en segundo plano. No es fatal.
-            Log.w(TAG, "aether guard no pudo arrancar: " + e.getMessage());
+        synchronized (PROCESS_LOCK) {
+            try {
+                android.content.Context ctx = getContext();
+                android.content.Intent i = new android.content.Intent(ctx, AetherGuardService.class);
+                // Un start tras un requestStop consume la parada pendiente —
+                // si no, el servicio recién pedido se auto-pararía al subir.
+                AetherGuardService.clearStopRequest();
+                if (android.os.Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i);
+                else ctx.startService(i);
+            } catch (Exception e) {
+                // Sin el guardiÃ¡n aether funciona igual â€” solo vuelve a ser
+                // vulnerable al phantom killer en segundo plano. No es fatal.
+                Log.w(TAG, "aether guard no pudo arrancar: " + e.getMessage());
+            }
         }
     }
 
     private void stopAetherGuard() {
-        try {
-            android.content.Context ctx = getContext();
-            // Si el servicio aún no llegó a startForeground (start→stop en
-            // <5s, carrera pause/resume), stopService() dispara
-            // ForegroundServiceDidNotStartInTimeException y mata el
-            // proceso. En su lugar se marca requestStop y el servicio se
-            // auto-para tras cumplir el startForeground obligatorio.
-            if (AetherGuardService.isRunning()) {
-                ctx.stopService(new android.content.Intent(ctx, AetherGuardService.class));
-            } else {
-                AetherGuardService.requestStop();
-            }
-        } catch (Exception ignored) {}
+        synchronized (PROCESS_LOCK) {
+            try {
+                android.content.Context ctx = getContext();
+                // Si el servicio aún no llegó a startForeground (start→stop en
+                // <5s, carrera pause/resume), stopService() dispara
+                // ForegroundServiceDidNotStartInTimeException y mata el
+                // proceso. En su lugar se marca requestStop y el servicio se
+                // auto-para tras cumplir el startForeground obligatorio.
+                if (AetherGuardService.isRunning()) {
+                    ctx.stopService(new android.content.Intent(ctx, AetherGuardService.class));
+                } else {
+                    AetherGuardService.requestStop();
+                }
+            } catch (Exception ignored) {}
+        }
     }
 
     /** Mata al proceso aether desde fuera del plugin (AetherGuardService
@@ -2214,6 +2804,7 @@ public class CloudProxyPlugin extends Plugin {
     public static void killAetherProcess() {
         Process p;
         Process psi;
+        long killGen;
         synchronized (PROCESS_LOCK) {
             p = aetherProcess;
             psi = psiphonProcess;
@@ -2222,38 +2813,74 @@ public class CloudProxyPlugin extends Plugin {
             psiphonActive = false;
             psiphonTunnelUp = false;
             connectionGeneration++;
+            killGen = connectionGeneration;
             connected = false;
             connecting = false;
             statusMisses = 0;
+            tunnelFailStreak = 0;
+            tunnelFailProtocol = null;
+            protocolSwitching = false;
+            protocolSwitchGen = -1;
+            lastError = null;
         }
+        // Tras onTaskRemoved el sistema puede reaper el proceso antes de
+        // los ~6s de destroy+waitFor — kill rápido (forcibly tras 800ms) +
+        // killall defensivo para no dejar libaether huérfano reteniendo los
+        // puertos si el reaper llega primero.
         if (p != null) {
             p.destroy();
             try {
-                if (!p.waitFor(3, java.util.concurrent.TimeUnit.SECONDS) && p.isAlive()) {
-                    p.destroyForcibly();
+                if (!p.waitFor(800, java.util.concurrent.TimeUnit.MILLISECONDS) && p.isAlive()) {
+                    forciblyKill(p);
                 }
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
-                p.destroyForcibly();
+                forciblyKill(p);
             }
         }
         if (psi != null) {
             psi.destroy();
             try {
-                if (!psi.waitFor(3, java.util.concurrent.TimeUnit.SECONDS) && psi.isAlive()) {
-                    psi.destroyForcibly();
+                if (!psi.waitFor(800, java.util.concurrent.TimeUnit.MILLISECONDS) && psi.isAlive()) {
+                    forciblyKill(psi);
                 }
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
-                psi.destroyForcibly();
+                forciblyKill(psi);
             }
+        }
+        // Los waitFor de arriba tardan ~1.6s: en ese hueco un connect()
+        // nuevo pudo spawnear OTRO libaether — el killall indiscriminado lo
+        // mataría (sesión nueva decapitada). Solo si seguimos siendo la
+        // generación viva — y el markDisconnected con gen por el mismo motivo.
+        boolean stillOwn;
+        synchronized (PROCESS_LOCK) { stillOwn = killGen == connectionGeneration; }
+        if (stillOwn) {
+            try {
+                new ProcessBuilder("killall", "-9", "libaether.so").start()
+                    .waitFor(1, java.util.concurrent.TimeUnit.SECONDS);
+                new ProcessBuilder("killall", "-9", "libpsiphon.so").start()
+                    .waitFor(1, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (Exception ignored) {}
         }
         // Matar el proceso sin reconciliar el plano proxy dejaba las props
         // del sistema y el override persistido del WebView apuntando a un
         // puerto muerto — relanzar la app daba "sin internet" con
         // getStatus reportando disconnected. markDisconnected aplica la
         // semántica correcta: clear si no strict, retener (proxyHeld) si sí.
-        markDisconnected();
+        markDisconnected(killGen);
+    }
+
+    /** SIGKILL + espera activa: destroyForcibly() también es asíncrono — el
+     * proceso puede retener los sockets 1819/1820 decenas/cientos de ms tras
+     * retornar, y el siguiente startAether bindeaba contra EADDRINUSE. */
+    private static void forciblyKill(Process p) {
+        try {
+            p.destroyForcibly();
+            p.waitFor(1500, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        } catch (Exception ignored) {}
     }
 
     /** Stops the Aether binary. */
@@ -2269,6 +2896,10 @@ public class CloudProxyPlugin extends Plugin {
             psiphonActive = false;
             psiphonTunnelUp = false;
             connected = false;
+            // Marcar ANTES del destroy: las líneas "tunnel ended" que el
+            // proceso emite al morir no son muertes del data-plane — sin
+            // esto podían inflar tunnelFailStreak contra la sesión nueva.
+            stoppingProcess = process != null ? process : psiProcess;
         }
         if (psiProcess != null) {
             Log.i(TAG, "Stopping psiphon process");
@@ -2279,11 +2910,11 @@ public class CloudProxyPlugin extends Plugin {
             process.destroy();
             try {
                 if (!process.waitFor(5, java.util.concurrent.TimeUnit.SECONDS) && process.isAlive()) {
-                    process.destroyForcibly();
+                    forciblyKill(process);
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                process.destroyForcibly();
+                forciblyKill(process);
             }
         }
         // Psiphon merece el mismo waitFor que aether: destroy() es async y en
@@ -2292,11 +2923,16 @@ public class CloudProxyPlugin extends Plugin {
         if (psiProcess != null) {
             try {
                 if (!psiProcess.waitFor(5, java.util.concurrent.TimeUnit.SECONDS) && psiProcess.isAlive()) {
-                    psiProcess.destroyForcibly();
+                    forciblyKill(psiProcess);
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                psiProcess.destroyForcibly();
+                forciblyKill(psiProcess);
+            }
+        }
+        synchronized (PROCESS_LOCK) {
+            if (stoppingProcess == process || stoppingProcess == psiProcess) {
+                stoppingProcess = null;
             }
         }
         return true;
@@ -2324,14 +2960,54 @@ public class CloudProxyPlugin extends Plugin {
                 // TÃºnel muerto a mitad de sesiÃ³n: los puertos del proxy
                 // siguen aceptando aunque el data-plane estÃ© caÃ­do â€” es el
                 // caso que corrompÃ­a los streams "directos" y el que nunca
-                // disparaba la escalada de protocolo.
-                if (line.contains("tunnel ended") || line.contains("tunnel failed")) {
+                // disparaba la escalada de protocolo. Case-insensitive +
+                // sinónimos: una build de aether que loguee "Tunnel Ended"
+                // o "tunnel closed" dejaba la escalada ciega.
+                String low = line.toLowerCase(java.util.Locale.ROOT);
+                // Política de salida rechazada por el edge ("exit location
+                // ES rejected"/"does not satisfy the requested policy"): es
+                // DETERMINISTA para esta red — mim/gool reintentan en bucle
+                // interno cada ~2.7s quemando el presupuesto entero de cada
+                // protocolo (~57s × mim + gool observado en vivo en el
+                // Pixel) antes de caer al fallback 'auto'. Bail rápido.
+                if (!line.contains("listening")) OctoLog.d("WARP", "aether: " + line);
+                if (low.contains("does not satisfy the requested policy")
+                        || (low.contains("exit location") && low.contains("rejected"))) {
+                    onExitPolicyRejected(process);
+                } else if (low.contains("tunnel ended") || low.contains("tunnel failed")
+                        || low.contains("tunnel closed") || low.contains("tunnel died")) {
                     onTunnelDied(process);
                 }
             }
         } catch (Exception e) {
-            Log.e(TAG, "Aether log reader error: " + e.getMessage());
+            // "Stream closed" al morir el proceso es el cierre esperado del
+            // pipe (lo matamos nosotros) — no es un error, es el final del log.
+            if (process.isAlive()) {
+                OctoLog.e("WARP", "error leyendo logs de aether | error=" + e.getMessage());
+            }
         }
+    }
+
+    /**
+     * Salida fija rechazada por el edge de Cloudflare (masque-in-masque no
+     * puede cumplir la política de país desde esta red — p.ej. exit 'de'
+     * cuando el colo es MAD). Es un fallo determinista, no una racha:
+     * resetea el exitLoc EN MEMORIA (no se persiste — en otra red/colo la
+     * política puede ser alcanzable y la rotación JS lo volverá a pedir)
+     * y mata el proceso para que la cadena de connect avance ya al resto
+     * de protocolos/fallback 'auto' en vez de quemar el presupuesto de
+     * validación entero en un bucle de reconexión interno sin salida.
+     */
+    private void onExitPolicyRejected(Process process) {
+        synchronized (PROCESS_LOCK) {
+            if (aetherProcess != process || process == stoppingProcess) return;
+            OctoLog.w("WARP", "salida fija rechazada por Cloudflare — pasando a auto para esta sesión (fast-fail, sin bucle de reconexión)");
+            exitLoc = "auto";
+            // stoppingProcess: las líneas "tunnel ended" del destroy que
+            // sigue son cierre deliberado, no muertes orgánicas de racha.
+            stoppingProcess = process;
+        }
+        process.destroy();
     }
 
     /**
@@ -2348,21 +3024,28 @@ public class CloudProxyPlugin extends Plugin {
         final String next;
         synchronized (PROCESS_LOCK) {
             // Solo cuenta el proceso actual: logs de un proceso ya
-            // sustituido o un connect() en vuelo no deben disparar nada.
-            // NO exigir connected: la sonda de puertos marca
-            // markDisconnected() en cuanto el tÃºnel se atraganta, y era
-            // justo ese el caso que debe escalar â€” si la marca bloquea la
-            // escalada, el estado queda "caÃ­do" con el tÃºnel zombi.
-            if (aetherProcess != process || connecting) return;
+            // sustituido no deben disparar nada. stoppingProcess cubre la
+            // ventana entre "nuestro stopAether aún no anuló el campo" y el
+            // destroy: sus "tunnel ended" de cierre no son muertes reales.
+            if (aetherProcess != process || process == stoppingProcess) return;
             generation = connectionGeneration;
-            // Bookkeeping del streak dentro del lock: el ++ suelto sobre
-            // volatile perdía updates contra el reset del worker en finally.
-            long now = System.currentTimeMillis();
-            if (now - lastTunnelFailAt > 60000) tunnelFailStreak = 0;
+            // Streak por SESIÓN+protocolo (sobrevive a respawns): la vía de
+            // sondas declara muerto y JS reconecta cada ~30-40s — con reset
+            // por spawn y ventana de 60s el umbral de 5 era inalcanzable y
+            // la escalada masque→h2→mim→gool jamás se disparaba (streak
+            // real observado: 1). Ventana deslizante de 5 min.
+            long now = android.os.SystemClock.elapsedRealtime();
+            if (currentProtocol != null && !currentProtocol.equals(tunnelFailProtocol)) {
+                tunnelFailStreak = 0;
+                tunnelFailProtocol = currentProtocol;
+            }
+            if (now - lastTunnelFailAt > 300_000L) tunnelFailStreak = 0;
             lastTunnelFailAt = now;
             tunnelFailStreak++;
-            // ~5 muertes (~10s de tÃºnel invÃ¡lido) bastan para rendirse.
-            if (tunnelFailStreak < 5 || protocolSwitching) return;
+            // Contar también durante connecting (incluida la sonda del
+            // fast-path): una muerte en esa ventana sigue siendo evidencia
+            // del protocolo — solo se difiere la ACCIÓN, no el contador.
+            if (connecting || tunnelFailStreak < 5 || protocolSwitching) return;
             // Escalate through the same order as initial connection:
             // masque -> masque-h2 -> mim -> gool.
             next = "masque".equals(currentProtocol) ? "masque-h2"
@@ -2370,14 +3053,35 @@ public class CloudProxyPlugin extends Plugin {
                     : "mim".equals(currentProtocol) ? "gool" : null;
             if (next == null) return;
             protocolSwitching = true;
+            protocolSwitchGen = generation;
         }
-        // preferredProtocol se fija DENTRO del worker tras el éxito —
-        // declararlo aquí hacía preferir el protocolo escalado aunque el
-        // switch fallara, contradiciendo la última escalada.
-        Log.w(TAG, currentProtocol + " tunnel can't hold (" + tunnelFailStreak
-                + " deaths) â€” restarting aether with " + next);
+        try {
         new Thread(() -> {
             try {
+                // aether loguea "tunnel ended/failed" también en re-handshakes
+                // internos que él mismo resuelve (rebinds de ruta UDP,
+                // keepalives — churn MASQUE normal): contar esas líneas
+                // fabricaba escaladas sobre un túnel sano — kill+respawn y
+                // un protocolo peor fijado 24h por puro ruido de log. Antes
+                // del switch, confirmar que el data-plane SIGUE caído (sonda
+                // e2e): si se curó solo, la racha eran muertes fantasma y se
+                // resetea sin tocar el túnel. La sonda corre EN ESTE HILO —
+                // en el drainer de stdout, ~12s de sonda durante una
+                // tormenta de logs llenaba el pipe de 64KB y congelaba al
+                // hijo escribiendo (el finally ya libera flag+streak).
+                if (process.isAlive() && isTunnelAlive()) {
+                    OctoLog.i("WARP", "racha de muertes era ruido — aether se autocuró, túnel intacto | proto=" + currentProtocol);
+                    return;
+                }
+                // Persistir el escalado ANTES del swap: la reconexión
+                // dominante la conduce JS (watchdog/waitForWarp/onResume) y
+                // puede adelantarse a este worker matando el proceso — sin
+                // el pref, su connect() volvía a arrancar en el protocolo
+                // que está tormenteando y la cadena nunca avanzaba. Si el
+                // switch falla, la cadena del próximo connect igualmente
+                // cae al resto de protocolos tras él.
+                rememberWarpProtocol(next);
+                OctoLog.w("WARP", "túnel inestable — escalando protocolo | de=" + currentProtocol + " a=" + next + " muertes=" + tunnelFailStreak);
                 synchronized (PROCESS_LOCK) {
                     if (generation != connectionGeneration || aetherProcess != process) return;
                     // startAether aborta si connecting=false (connect
@@ -2385,6 +3089,10 @@ public class CloudProxyPlugin extends Plugin {
                     // getStatus informe "connecting", no "down".
                     connecting = true;
                     connectingSince = android.os.SystemClock.elapsedRealtime();
+                    // El switch es una reconexión sobre sesión viva que
+                    // no pasa por connect() — sin esto el contador de
+                    // getStatus infra-reportaba la churn real del túnel.
+                    sessionReconnects++;
                 }
                 if (!stopAether(generation)) {
                     // Generación ya stale: el disconnect/connect posterior
@@ -2402,26 +3110,48 @@ public class CloudProxyPlugin extends Plugin {
                 }
                 startAether(next, generation,
                         android.os.SystemClock.elapsedRealtime() + CONNECT_PROTOCOL_BUDGET_MS);
-                rememberWarpProtocol(next);
-                boolean own;
-                synchronized (PROCESS_LOCK) {
-                    own = generation == connectionGeneration;
-                    if (own) {
-                        connected = psiphonActive ? (psiphonProcess != null && psiphonProcess.isAlive()) : (aetherProcess != null && aetherProcess.isAlive());
-                        connecting = false;
+                // setAppProxy OBLIGATORIO tras el swap: si la muerte previa
+                // pasó por markDisconnected (declaredDead de las sondas),
+                // las props del sistema y el override del WebView quedaron
+                // DESMONTADOS — declarar connected sin reinstalarlos dejaba
+                // HttpURLConnection/WebView saliendo EN CLARO con la UI
+                // mostrando WARP activo (fuga de IP silenciosa, el mismo
+                // bug que webViewProxyFailed evita en el connect inicial).
+                setAppProxy(() -> {
+                    boolean own;
+                    synchronized (PROCESS_LOCK) {
+                        own = generation == connectionGeneration;
+                        if (own) {
+                            connected = !webViewProxyFailed
+                                    && aetherProcess != null && aetherProcess.isAlive();
+                            connecting = false;
+                            if (connected) connectedSince = System.currentTimeMillis();
+                        }
                     }
-                }
-                if (!own) return; // el nuevo connect es dueño del estado
-                if (connected) {
-                    preferredProtocol = next;
-                    connectedSince = System.currentTimeMillis();
-                    sessionReconnects++;
-                    refreshExitInfo();
-                    if ("gool".equals(next)) learnInnerPeer();
-                    Log.i(TAG, "Aether restarted with " + next + " after tunnel storm");
-                } else {
-                    markDisconnected(generation);
-                }
+                    if (!own) return; // el nuevo connect es dueño del estado
+                    if (connected) {
+                        OctoLog.i("WARP", "túnel recuperado tras escalada | proto=" + next + " proxy=" + httpProxyAddr());
+                        // sessionReconnects ya se contó al iniciar el swap
+                        // (bajo PROCESS_LOCK, arriba) — contarlo aquí otra
+                        // vez inflaba el doble el contador de getStatus.
+                        emitStatusChanged();
+                        refreshExitInfo();
+                        // learnInnerPeer hace I/O de disco (listFiles +
+                        // FileReader) — el callback de setAppProxy corre en
+                        // el hilo main y el ANR anterior era real.
+                        if ("gool".equals(next)) {
+                            try {
+                                new Thread(this::learnInnerPeer, "aether-learn-inner").start();
+                            } catch (Throwable t) {
+                                Log.w(TAG, "learnInnerPeer spawn failed: " + t.getMessage());
+                            }
+                        }
+                        startAetherGuard();
+                        Log.i(TAG, "Aether restarted with " + next + " after tunnel storm");
+                    } else {
+                        markDisconnected(generation);
+                    }
+                }, generation);
             // Throwable, no Exception (mismo criterio que el connect
             // worker): un Error dejaba connecting clavado ~480s y el plano
             // proxy sin reconciliar, y además era invisible en log.
@@ -2438,16 +3168,28 @@ public class CloudProxyPlugin extends Plugin {
                 if (ownFail) markDisconnected(generation);
             } finally {
                 synchronized (PROCESS_LOCK) {
-                    // protocolSwitching siempre se libera (un solo switch
-                    // worker puede existir a la vez — el flag lo garantiza);
-                    // el streak solo se resetea si seguimos siendo la
-                    // generación viva — un worker stale borraba el streak
-                    // que la sesión nueva acababa de acumular.
-                    protocolSwitching = false;
-                    if (generation == connectionGeneration) tunnelFailStreak = 0;
+                    // protocolSwitching solo lo libera el worker que lo armó
+                    // — por GENERACIÓN DEL ARMADO, no por la gen viva: antes
+                    // se exigía generation == connectionGeneration y un bump
+                    // a mitad de switch dejaba el flag clavado true para
+                    // siempre (escalada masque→h2→mim→gool muerta y muda).
+                    if (protocolSwitchGen == generation) {
+                        protocolSwitching = false;
+                        protocolSwitchGen = -1;
+                    }
+                    if (generation == connectionGeneration) {
+                        tunnelFailStreak = 0;
+                        tunnelFailProtocol = null;
+                    }
                 }
             }
         }, "aether-protocol-switch").start();
+        } catch (Throwable spawnErr) {
+            // start() lanzando dejaba protocolSwitching=true PARA SIEMPRE:
+            // la escalada masque→h2→mim→gool quedaba desactivada y muda.
+            Log.e(TAG, "protocol-switch spawn failed: " + spawnErr.getMessage());
+            synchronized (PROCESS_LOCK) { protocolSwitching = false; protocolSwitchGen = -1; }
+        }
     }
 
     /**
@@ -2472,6 +3214,10 @@ public class CloudProxyPlugin extends Plugin {
             // divergían en autoridades con userinfo/@ raros y el allowlist
             // validaba un host distinto del que se conectaba.
             String host = new java.net.URL(url).getHost();
+            // FQDN con punto final ("rtve.es.") es legal y getHost() lo
+            // conserva — sin el strip el patrón anclado no casaba y el
+            // tráfico geo se mandaba por WARP (bot-check).
+            if (host != null && host.endsWith(".")) host = host.substring(0, host.length() - 1);
             return host != null && GEO_HOST.matcher(host).find();
         } catch (Exception e) { return false; }
     }
@@ -2533,15 +3279,28 @@ public class CloudProxyPlugin extends Plugin {
                         && b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0
                         && b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0
                         && isPrivateV4(b[12] & 0xff, b[13] & 0xff)) return false;
-                // NAT64 de uso local 64:ff9b:1::/48 (RFC 8215): la IPv4 va
-                // embebida en bytes 6-9 según RFC 6052.
+                // NAT64 de uso local 64:ff9b:1::/48 (RFC 8215): RFC 6052
+                // parte la v4 en bytes 6-7 + 9-10 alrededor del octeto 'u'
+                // (byte 8, debe ser 0). 'u' != 0 = forma inválida → cerrar.
                 if (b.length == 16 && b[0] == 0x00 && b[1] == 0x64
                         && (b[2] & 0xff) == 0xff && (b[3] & 0xff) == 0x9b
                         && b[4] == 0x00 && b[5] == 0x01
-                        && isPrivateV4(b[6] & 0xff, b[7] & 0xff)) return false;
+                        && (b[8] != 0 || isPrivateV4(b[6] & 0xff, b[7] & 0xff))) return false;
                 // 6to4 2002::/16: la IPv4 del gateway va en bytes 2-5.
                 if (b.length == 16 && b[0] == 0x20 && b[1] == 0x02
                         && isPrivateV4(b[2] & 0xff, b[3] & 0xff)) return false;
+                // IPv4-compatible ::/96 (deprecado pero parseable): bytes
+                // 0-11 cero y la IPv4 en 12-15 — ::1/:: ya los pillan
+                // isLoopback/isAnyLocal antes.
+                if (b.length == 16 && b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 0
+                        && b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0
+                        && b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0
+                        && isPrivateV4(b[12] & 0xff, b[13] & 0xff)) return false;
+                // Teredo 2001::/32: la IPv4 del cliente va en bytes 12-15
+                // INVERTIDA (XOR 0xffffffff, RFC 4380).
+                if (b.length == 16 && b[0] == 0x20 && b[1] == 0x01
+                        && b[2] == 0 && b[3] == 0
+                        && isPrivateV4((~b[12]) & 0xff, (~b[13]) & 0xff)) return false;
             }
             return true;
         } catch (Exception e) { return false; }
@@ -2575,6 +3334,24 @@ public class CloudProxyPlugin extends Plugin {
         return n == null ? null : n.getSocketFactory();
     }
 
+    /** ¿La red física activa tiene una dirección IPv4? Desconocido → true. */
+    private boolean hasGlobalIpv4() {
+        try {
+            android.net.ConnectivityManager cm = (android.net.ConnectivityManager)
+                getContext().getSystemService(android.content.Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return true;
+            android.net.Network net = physicalNetwork(getContext());
+            if (net == null) return true;
+            android.net.LinkProperties lp = cm.getLinkProperties(net);
+            if (lp == null) return true;
+            for (android.net.LinkAddress la : lp.getLinkAddresses()) {
+                if (la.getAddress() instanceof java.net.Inet4Address
+                        && !la.getAddress().isLinkLocalAddress()) return true;
+            }
+            return false;
+        } catch (Throwable t) { return true; }
+    }
+
     /**
      * Fetch fora do tÃºnel: para hosts com geobloqueio a ligaÃ§Ã£o Ã© aberta
      * na rede fÃ­sica (requer allowBypass no VpnService.Builder).
@@ -2598,6 +3375,7 @@ public class CloudProxyPlugin extends Plugin {
         // el geo-allowlist es por sufijo de dominio y un host permitido con
         // DNS split-horizon/wildcard →127.0.0.1 pasaba sin ningún check IP.
         // Se re-valida además en cada salto del redirect loop.
+        try {
         new Thread(() -> {
             java.net.HttpURLConnection c = null;
             try {
@@ -2741,7 +3519,9 @@ public class CloudProxyPlugin extends Plugin {
                     // HEAD/OPTIONS convertía la request y algunos edge la
                     // rechazaban.
                     boolean bodyMethod = "POST".equalsIgnoreCase(curMethod) || "PUT".equalsIgnoreCase(curMethod)
-                            || "PATCH".equalsIgnoreCase(curMethod) || "DELETE".equalsIgnoreCase(curMethod);
+                            || "DELETE".equalsIgnoreCase(curMethod);
+                    // PATCH no va: HttpURLConnection.setRequestMethod("PATCH")
+                    // lanza ProtocolException — nunca llega aquí con ese valor.
                     // El body también se gatea al mismo origen: un POST que
                     // 302→host ajeno reenviaba las credenciales del cuerpo.
                     if (curData != null && bodyMethod && (hops == 0 || sameOrigin)) {
@@ -2813,6 +3593,13 @@ public class CloudProxyPlugin extends Plugin {
                         // Tope de 8 MB: una respuesta gigante inflaba el
                         // buffer sin lÃ­mite (OOM) y `in` nunca se cerraba.
                         while ((n = in.read(buf)) > 0) {
+                            // Deadline GLOBAL: readTimeout es por-read — un
+                            // server goteando 1 byte por ciclo sostenía el
+                            // hilo (y el PluginCall) indefinidamente.
+                            if (android.os.SystemClock.elapsedRealtime() > fetchDeadline) {
+                                truncated = true;
+                                break;
+                            }
                             if (bos.size() + n > 8 * 1024 * 1024) {
                                 bos.write(buf, 0, 8 * 1024 * 1024 - bos.size());
                                 truncated = true;
@@ -2849,6 +3636,9 @@ public class CloudProxyPlugin extends Plugin {
                 if (c != null) c.disconnect();
             }
         }, "direct-fetch").start();
+        } catch (Throwable spawnErr) {
+            call.reject("directFetch: " + spawnErr.getMessage());
+        }
     }
 
     private boolean isSocksProxyUp() {

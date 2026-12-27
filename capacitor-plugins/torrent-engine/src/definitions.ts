@@ -86,6 +86,16 @@ export interface HttpDownloadOptions {
   headers?: Record<string, string>
   /** Mantener la salida VPS/WARP del enlace AllDebrid al descargarlo. */
   vps?: boolean
+  /**
+   * URL del stream de audio acompañante (YouTube video-only + audio-only):
+   * ambos se bajan a .part y se muxean a mp4 con MediaMuxer (Android).
+   */
+  audioUrl?: string
+  /**
+   * true = red física, ignorando el proxy WARP — lo exigen las URLs firmadas
+   * de googlevideo (la resolución ya salió por la IP física).
+   */
+  direct?: boolean
 }
 
 export interface HttpDownloadResult {
@@ -125,8 +135,22 @@ export interface DownloadVolume {
   writable: boolean
 }
 
+export interface TorrentScrapeResult {
+  /** Seeders según el tracker (-1 si ninguno respondió) */
+  seeds: number
+  /** Leechers/peers según el tracker (-1 si ninguno respondió) */
+  peers: number
+  infoHash?: string
+}
+
 export interface TorrentEnginePlugin {
   start(options: TorrentStartOptions): Promise<TorrentStartResult>
+  /**
+   * Scrape de trackers: seeds/peers del swarm para mostrar en la lista de
+   * fuentes. Anuncia el torrent con todas las piezas en IGNORE (sin tráfico
+   * de descarga); tarda ~2-14s según el tracker.
+   */
+  scrape(options: { url: string }): Promise<TorrentScrapeResult>
   /** Lista los archivos de vídeo del torrent (solo metadatos) para picker UI */
   listFiles(options: { url: string }): Promise<TorrentListResult>
   /**

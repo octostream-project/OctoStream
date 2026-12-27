@@ -870,6 +870,7 @@ export async function getSeriesUpcoming(id, signal) {
     return {
       nextEpisode: ended ? null : next,
       lastEpisode: mapEp(data.last_episode_to_air),
+      ended,
       seasonsList: (data.seasons || [])
         .filter(s => s.season_number > 0)
         .map(s => ({

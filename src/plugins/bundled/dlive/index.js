@@ -23,19 +23,21 @@ import { enrichLogos } from '../../../utils/sofascore.js'
 
 // Candidate domains — the service rotates often; first one answering with
 // schedule markup wins and is cached. Fuente de verdad: el directorio oficial
-// https://daddylive.pk/ (DaddyLive Mirror Domains). Sonda 2026-12-02 vía WARP:
-// thedaddy.li es el canónico (200 directo); dlhd.pk/thedaddy.pk/dlhd.st son
-// 301 hacia él (dlhd.pk encadena DOS saltos — el peor candidato posible por
-// latencia aunque el directorio lo liste primero); dlive.sx/dlstreams.st sin
-// DNS (se mantienen al final por si rotan de vuelta). OJO: estos servidores
-// rechazan HEAD — la sonda debe ser siempre GET.
+// https://daddylive.pk/ (DaddyLive Mirror Domains). Sonda 2026-12-27 vía WARP:
+// dlstreams.pk es el canónico (200 directo); TODOS los demás son cadenas de
+// 301 hacia él: thedaddy.li 301→dlstreams.pk, thedaddy.pk 301→thedaddy.li,
+// dlhd.st/dlhd.pk 301→thedaddy.pk (¡TRES saltos!), dlstreams.st 301→
+// dlstreams.pk; dlive.sx sin DNS (NXDOMAIN — se mantiene al final por si
+// rota de vuelta). OJO: estos servidores rechazan HEAD — la sonda debe ser
+// siempre GET.
 const BASE_CANDIDATES = [
+  'https://dlstreams.pk',
   'https://thedaddy.li',
   'https://thedaddy.pk',
+  'https://dlstreams.st',
   'https://dlhd.st',
   'https://dlhd.pk',
   'https://dlive.sx',
-  'https://dlstreams.st',
 ]
 const EXTRA_SOURCES = [
   'extra_sports', 'extra_backup', 'extra_sd',

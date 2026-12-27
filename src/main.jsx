@@ -5,8 +5,20 @@ import ReactDOM from 'react-dom/client'
 import { HashRouter } from 'react-router-dom'
 import './index.css'
 import { initStorageMirror } from './utils/storage.js'
+import { installConsoleHook } from './utils/nativeLog.js'
 
 applyUiScale()
+installConsoleHook()
+
+// Desactivar el logging del bridge Capacitor: con loggingBehavior=production
+// CADA llamada a plugin nativo imprime "LOG TO/FROM NATIVE" en la consola del
+// WebView — cada console.log cruza a logcat por el hilo principal
+// (BridgeWebChromeClient.onConsoleMessage). Con tráfico intenso (EPG, HLS,
+// catálogos) la tormenta de logs congela la UI → ANR. El console.log propio
+// de la app sigue llegando a logcat igual.
+if (typeof window !== 'undefined' && window.Capacitor) {
+  window.Capacitor.isLoggingEnabled = false
+}
 
 // Hidratar el espejo IndexedDB ANTES de evaluar App.jsx: useStore se crea
 // en tiempo de módulo y lee favoritos/historial con getItemSync — con el

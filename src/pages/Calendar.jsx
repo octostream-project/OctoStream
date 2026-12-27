@@ -80,6 +80,7 @@ export default function Calendar() {
                 poster: s.poster,
                 nextEpisode: data.nextEpisode,
                 lastEpisode: data.lastEpisode,
+                ended: !!data.ended,
               }
             } catch {
               return null
@@ -119,8 +120,12 @@ export default function Calendar() {
     return items
   }, [items, filter, favorites, watchHistory])
 
-  // Group: upcoming (future or today), recently aired (past)
+  // Group: upcoming (future or today), recently aired (past).
+  // "Reciente" tiene ventana: sin ella una serie cancelada hace años
+  // quedaba fija en "Emitados recientemente" para siempre — series que
+  // jamás tendrán más capítulos ensuciaban el calendario.
   const { upcoming, recent } = useMemo(() => {
+    const RECENT_DAYS = 30
     const upcoming = []
     const recent = []
     for (const item of filteredItems) {
@@ -129,11 +134,14 @@ export default function Calendar() {
         const d = daysUntil(ep.airDate)
         if (d !== null && d >= 0) {
           upcoming.push({ ...item, episode: ep, daysUntil: d, status: 'upcoming' })
-        } else {
+        } else if (d !== null && d >= -RECENT_DAYS) {
           recent.push({ ...item, episode: ep, daysUntil: d, status: 'recent' })
         }
       } else if (item.lastEpisode?.airDate) {
-        recent.push({ ...item, episode: item.lastEpisode, daysUntil: daysUntil(item.lastEpisode.airDate), status: 'recent' })
+        const d = daysUntil(item.lastEpisode.airDate)
+        if (d !== null && d >= -RECENT_DAYS) {
+          recent.push({ ...item, episode: item.lastEpisode, daysUntil: d, status: 'recent' })
+        }
       }
     }
     return { upcoming, recent }
@@ -177,8 +185,8 @@ export default function Calendar() {
         <div className="flex items-center justify-center min-h-[40vh]">
           <OctoLoader size={48} />
         </div>
-      ) : filteredItems.length === 0 ? (
-        <EmptyState icon={AlertCircle}>No hay episodios programados</EmptyState>
+      ) : upcoming.length + recent.length === 0 ? (
+        <EmptyState icon={AlertCircle}>No hay episodios programados ni emisiones recientes</EmptyState>
       ) : (
         <>
           {/* Upcoming episodes */}
@@ -256,7 +264,10 @@ function CalendarCard({ item, navigate }) {
           T{ep.season} · E{ep.episode}
         </p>
         {ep.name && <p className="text-xs text-dark-300 truncate">{ep.name}</p>}
-        <p className="text-xs text-dark-500 mt-auto">{formatDate(ep.airDate)}</p>
+        <p className="text-xs text-dark-500 mt-auto">
+          {formatDate(ep.airDate)}
+          {item.ended && <span className="text-dark-400"> · Finalizada</span>}
+        </p>
       </div>
     </div>
   )

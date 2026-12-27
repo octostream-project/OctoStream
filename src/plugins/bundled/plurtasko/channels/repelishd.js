@@ -12,18 +12,29 @@
 //              tv:    tv.seasons[].episodes[]{episode_number,title,sources[]}
 
 import { CONTENT_TYPES } from '../../../base.js'
-import { fetchHtml, postJson, decodeEntities, absoluteUrl } from '../http.js'
+import { fetchHtml, postJson, decodeEntities, absoluteUrl, makeHostRotator, makeHtmlFetcher } from '../http.js'
 import { findSingleMatch, findMultipleMatches, normalizeServer, detectServerFromUrl, matchesQueryLoose } from '../scraper.js'
 
-const HOST = 'https://cinehdplus.stream/'
+// El dominio rota: .stream quedó obsoleto, .org/.work confirmados (dic/2026).
+const HOSTS = [
+  'https://cinehdplus.org/',
+  'https://cinehdplus.work/',
+  'https://cinehdplus.stream/',
+]
+const rotator = makeHostRotator(HOSTS, 'octostream_host_repelishd')
+const fetchHost = makeHtmlFetcher(rotator, fetchHtml)
+// Un id persistido lleva el host que estaba vivo al listarlo — si rotó,
+// re-escribir el origen al host vivo actual antes de fetchear.
+const toLiveHost = (url) => String(url || '').replace(
+  /^https?:\/\/[^/]+/, rotator.working.replace(/\/+$/, ''))
 const PLAYER = 'https://playlatinsrc.co'
 
 const VERSION_LANG = { castellano: 'ESP', latino: 'LAT', subtitulado: 'VOSE' }
 
-function parseCards(html, typeFilter) {
+function parseCards(html, typeFilter, host = rotator.working) {
   const items = []
   for (const m of findMultipleMatches(html, '<a[^>]*class="cv[^"]*"[^>]*href="(/(?:film|serie)/[^"]+)"[^>]*>([\\s\\S]*?)</a>')) {
-    const itemUrl = absoluteUrl(m[1], HOST)
+    const itemUrl = absoluteUrl(m[1], host)
     const inner = m[2]
     const tag = m[0].slice(0, m[0].indexOf('>'))
     const title = decodeEntities(
@@ -40,7 +51,7 @@ function parseCards(html, typeFilter) {
       name: title,
       title,
       year: year ? parseInt(year, 10) : null,
-      poster: poster ? absoluteUrl(poster, HOST) : null,
+      poster: poster ? absoluteUrl(poster, host) : null,
       url: itemUrl,
       pluginId: 'plurtasko',
     })
@@ -105,7 +116,7 @@ export const repelishd = {
   name: 'CineHDPlus',
   defaultLang: 'Esp',
   types: [CONTENT_TYPES.MOVIE, CONTENT_TYPES.SERIES],
-  host: HOST,
+  host: HOSTS[0],
 
   catalogs: [
     { id: 'repelishd-movies', name: 'CineHDPlus: Películas', type: CONTENT_TYPES.MOVIE },
@@ -116,13 +127,13 @@ export const repelishd = {
     const path = id === 'repelishd-movies' ? 'film' : id === 'repelishd-series' ? 'series' : null
     if (!path) return []
     const page = Math.floor(skip / 48) + 1
-    const html = await fetchHtml(`${HOST}${path}${page > 1 ? `?page=${page}` : ''}`, signal)
+    const { html, host } = await fetchHost(`${path}${page > 1 ? `?page=${page}` : ''}`, signal)
     const type = id === 'repelishd-series' ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE
-    return parseCards(html, type).slice(skip % 48, skip % 48 + top)
+    return parseCards(html, type, host).slice(skip % 48, skip % 48 + top)
   },
 
   async getMeta({ id, signal }) {
-    const url = id.replace(/^repelishd:/, '').split('?')[0]
+    const url = toLiveHost(id.replace(/^repelishd:/, '').split('?')[0])
     const html = await fetchHtml(url, signal)
     if (!html) return null
     const { imdb, isSerial } = pageIds(html)
@@ -145,8 +156,8 @@ export const repelishd = {
       type: isSerial ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE,
       name: title,
       title,
-      poster: poster ? absoluteUrl(poster, HOST) : null,
-      backdrop: backdrop ? absoluteUrl(backdrop, HOST) : null,
+      poster: poster ? absoluteUrl(poster, rotator.working) : null,
+      backdrop: backdrop ? absoluteUrl(backdrop, rotator.working) : null,
       description,
       year: year ? parseInt(year, 10) : null,
       url,
@@ -181,7 +192,7 @@ export const repelishd = {
     // sin honrarlos se servían siempre los streams de S1E1.
     const se = parseInt((full.match(/[?&]se=(\d+)/) || [])[1] || season || '1', 10)
     const ep = parseInt((full.match(/[?&]ep=(\d+)/) || [])[1] || episode || '1', 10)
-    const url = full.split('?')[0]
+    const url = toLiveHost(full.split('?')[0])
     const html = await fetchHtml(url, signal)
     if (!html) return []
     const { imdb, isSerial } = pageIds(html)
@@ -198,9 +209,9 @@ export const repelishd = {
   },
 
   async search({ query, type, signal }) {
-    const html = await fetchHtml(`${HOST}buscar?q=${encodeURIComponent(query)}`, signal)
+    const { html, host } = await fetchHost(`buscar?q=${encodeURIComponent(query)}`, signal)
     // Las tarjetas ya distinguen /film/ de /serie/ — filtrar por el tipo pedido.
-    const cards = parseCards(html, type || null)
+    const cards = parseCards(html, type || null, host)
     return cards.filter(it => (matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title)))
   },
 }

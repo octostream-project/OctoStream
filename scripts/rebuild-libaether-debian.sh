@@ -6,7 +6,7 @@
 #
 # Uso:
 #   chmod +x rebuild-libaether-debian.sh
-#   ./rebuild-libaether-debian.sh                # build v2.4.0 (la que shippea OctoStream)
+#   ./rebuild-libaether-debian.sh                # build v2.5.0 (la que shippea OctoStream)
 #   AETHER_TAG=v2.5.0 ./rebuild-libaether-debian.sh   # otra versión de upstream
 #
 # Qué hace (idempotente — se puede relanzar y retoma donde quedó):
@@ -27,7 +27,7 @@
 # ============================================================================
 set -euo pipefail
 
-AETHER_TAG="${AETHER_TAG:-v2.4.0}"
+AETHER_TAG="${AETHER_TAG:-v2.5.0}"
 NDK_VER="r26d"
 NDK_DIR="$HOME/android-ndk/ndk"
 SRC_DIR="$HOME/aether-src"

@@ -18,6 +18,7 @@ const PERSISTED_KEYS = {
   watchedEpisodes: 'octostream_watched_episodes',
   youtubeSearchHistory: 'octostream_youtube_search_history',
   youtubeLiveSearchHistory: 'octostream_youtube_live_search_history',
+  youtubePlaylists: 'octostream_youtube_playlists',
 }
 
 function loadPersisted(key, fallback) {
@@ -101,6 +102,7 @@ export const useStore = create((set, get) => ({
       watchedEpisodes: obj(PERSISTED_KEYS.watchedEpisodes),
       youtubeSearchHistory: [],
       youtubeLiveSearchHistory: [],
+      youtubePlaylists: [],
       _ytHistoryHydrated: false,
     })
     return true
@@ -134,14 +136,20 @@ export const useStore = create((set, get) => ({
   // YouTube (lazy route), así que no hay que pagar su localStorage en arranque.
   youtubeSearchHistory: [],
   youtubeLiveSearchHistory: [],
+  // Playlists locales de vídeos YouTube: [{id, name, items:[{url,name,
+  // thumbnailUrl,duration,uploader}], createdAt}] — se hidratan con el
+  // mismo flag lazy que las historias de búsqueda.
+  youtubePlaylists: [],
   _ytHistoryHydrated: false,
 
   ensureYoutubeHistory: () => {
     if (get()._ytHistoryHydrated) return
+    const pls = loadPersisted(PERSISTED_KEYS.youtubePlaylists, [])
     set({
       _ytHistoryHydrated: true,
       youtubeSearchHistory: loadPersisted(PERSISTED_KEYS.youtubeSearchHistory, []),
       youtubeLiveSearchHistory: loadPersisted(PERSISTED_KEYS.youtubeLiveSearchHistory, []),
+      youtubePlaylists: Array.isArray(pls) ? pls : [],
     })
   },
 
@@ -460,5 +468,61 @@ export const useStore = create((set, get) => ({
   clearYoutubeLiveSearchHistory: () => {
     persist(PERSISTED_KEYS.youtubeLiveSearchHistory, [])
     set({ youtubeLiveSearchHistory: [] })
+  },
+
+  // --- Playlists YouTube (locales, por perfil) ---
+  _saveYoutubePlaylists: (pls) => {
+    persist(PERSISTED_KEYS.youtubePlaylists, pls)
+    set({ youtubePlaylists: pls })
+  },
+
+  createYoutubePlaylist: (name) => {
+    get().ensureYoutubeHistory()
+    const n = (name || '').trim().slice(0, 80)
+    if (!n) return null
+    const pl = {
+      id: `ytpl:${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
+      name: n,
+      items: [],
+      createdAt: Date.now(),
+    }
+    get()._saveYoutubePlaylists([pl, ...get().youtubePlaylists].slice(0, 50))
+    return pl
+  },
+
+  renameYoutubePlaylist: (id, name) => {
+    get().ensureYoutubeHistory()
+    const n = (name || '').trim().slice(0, 80)
+    if (!n) return
+    get()._saveYoutubePlaylists(get().youtubePlaylists.map(p => p.id === id ? { ...p, name: n } : p))
+  },
+
+  deleteYoutubePlaylist: (id) => {
+    get().ensureYoutubeHistory()
+    get()._saveYoutubePlaylists(get().youtubePlaylists.filter(p => p.id !== id))
+  },
+
+  addToYoutubePlaylist: (id, item) => {
+    get().ensureYoutubeHistory()
+    if (!item?.url) return
+    const entry = {
+      url: item.url,
+      name: item.name || 'Vídeo',
+      thumbnailUrl: item.thumbnailUrl || '',
+      duration: item.duration || 0,
+      uploader: item.uploader || '',
+      uploaderUrl: item.uploaderUrl || '',
+    }
+    get()._saveYoutubePlaylists(get().youtubePlaylists.map(p => p.id !== id ? p : {
+      // Dedupe por url: re-añadir mueve el vídeo al final de la lista.
+      ...p, items: [...p.items.filter(i => i.url !== entry.url), entry].slice(0, 500),
+    }))
+  },
+
+  removeFromYoutubePlaylist: (id, url) => {
+    get().ensureYoutubeHistory()
+    get()._saveYoutubePlaylists(get().youtubePlaylists.map(p => p.id !== id ? p : {
+      ...p, items: p.items.filter(i => i.url !== url),
+    }))
   },
 }))

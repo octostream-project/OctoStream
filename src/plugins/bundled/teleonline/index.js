@@ -19,6 +19,8 @@ import { logWarn } from '../../../utils/logger.js'
 import { httpGetJson, httpGetText } from '../../../utils/httpClient.js'
 import { isAndroidNative } from '../../../utils/platform.js'
 import { resolveYouTubeStream } from '../../../utils/youtube.js'
+import { getChannels as getTdtChannels } from '../tdtSpain/data.js'
+import { resolveLiveStream } from '../tdtSpain/resolve.js'
 
 const HOST = 'https://teleonline.org'
 const TV_JSON = 'https://teleonline.github.io/listas/tv.json'
@@ -70,7 +72,7 @@ function flatten(data) {
 
 async function getChannelList(signal) {
   if (channelsCache.list && Date.now() - channelsCache.ts < CHANNELS_TTL) return channelsCache.list
-  const data = await httpGetJson(TV_JSON, {}, signal, true)
+  const data = await httpGetJson(TV_JSON, {}, signal)
   const list = flatten(data)
   if (list.length) channelsCache = { list, ts: Date.now() }
   return channelsCache.list || []
@@ -80,7 +82,7 @@ async function getChannelList(signal) {
 // en web/Electron hay que pasar el stream por DecompressionStream.
 async function fetchGzJson(url, signal) {
   try {
-    return await httpGetJson(url, { 'Accept-Encoding': 'gzip' }, signal, true)
+    return await httpGetJson(url, { 'Accept-Encoding': 'gzip' }, signal)
   } catch (e) {
     if (typeof DecompressionStream === 'undefined' || isAndroidNative()) throw e
     const res = await fetch(url, { signal })
@@ -250,7 +252,7 @@ async function resolveSiteEmissions(ch, signal) {
   if (hit && Date.now() - hit.ts < CHANNELS_TTL) return hit.out
   let html
   try {
-    html = await httpGetText(`${HOST}/canal/${slug}/`, {}, signal, true)
+    html = await httpGetText(`${HOST}/canal/${slug}/`, {}, signal)
   } catch { return null }
   if (!html || signal?.aborted) return null
 
@@ -333,6 +335,44 @@ async function emissionToStream(ch, url, keys, signal) {
     pluginName: 'Teleonline',
     pluginId: 'teleonline',
   }
+}
+
+// Los MPD de tvup son cbcs (AES-CBC pattern): el ClearKey CDM de Android
+// solo soporta AES-CTR (cenc) y aborta con "selected encryption mode is
+// not supported by the ClearKey DRM Plugin" / ERROR_DRM_CANNOT_HANDLE —
+// ningún canal muxeado por tvup reproduce en Android. Fallback: casar el
+// canal con TDTChannels (tdtSpain) y anteponer su fuente nativa
+// (Atresplayer/Mediaset/RTVE → HLS sin DRM).
+let tdtCache = null
+const compactName = s => String(s || '')
+  .normalize('NFD').replace(/[̀-ͯ]/g, '')
+  .toLowerCase().replace(/[^a-z0-9]+/g, '')
+
+async function resolveTdtFallback(name, signal) {
+  try {
+    if (!tdtCache) tdtCache = {}
+    const cache = await getTdtChannels(tdtCache, signal)
+    const key = compactName(name)
+    const ch = (cache.channels || []).find(c => compactName(c.name) === key)
+    if (!ch) return null
+    const s = await resolveLiveStream(ch, cache, signal)
+    if (!s?.url) return null
+    return {
+      name: `${name} (HLS)`,
+      url: s.url,
+      streamType: s.streamType || 'hls',
+      quality: 'LIVE',
+      lang: 'Esp',
+      headers: s.headers,
+      // La resolución salió por la red física (bypassVpn) — el token va
+      // ligado a esa IP; reproducir por WARP lo rompe con HTTP 492. Los
+      // streams de tdtSpain juegan directos por la misma razón.
+      direct: true,
+      bypassVpn: true,
+      pluginName: 'Teleonline',
+      pluginId: 'teleonline',
+    }
+  } catch { return null }
 }
 
 const TEMATICOS = 'Temáticos'
@@ -458,6 +498,14 @@ export const teleonlineFactory = (config) => {
             pluginName: 'Teleonline',
             pluginId: 'teleonline',
           })
+        }
+        // El stream tvup (DASH+clearkey cbcs) no reproduce en Android
+        // (ClearKey CDM solo soporta AES-CTR) — anteponer la fuente nativa
+        // de TDTChannels si el canal casa; es más fiable en todas partes.
+        if (streams[0]?.streamType === 'dash' && streams[0]?.drm?.type === 'clearkey'
+          && entry.country === '🇪🇸 España') {
+          const alt = await resolveTdtFallback(entry.raw.name, signal)
+          if (alt) streams.unshift(alt)
         }
         return streams
       } catch (e) {

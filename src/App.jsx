@@ -16,7 +16,7 @@ import { isAndroidNative, isElectron } from './utils/platform.js'
 import { getNavLayout } from './utils/appearance.js'
 import { initTvNavigation, refocusAfterPageChange, isPlayerOpen, getPlayerClosedAt } from './utils/tvNavigation.js'
 import { CloudProxy } from './utils/cloudProxy.js'
-import { refreshWarpStatus, resetWarpReady, subscribeWarpStatus, startNetWatchdog } from './utils/warpStatus.js'
+import { refreshWarpStatus, resetWarpReady, subscribeWarpStatus, startNetWatchdog, ensureWarpConnected, resetWarpBackoff } from './utils/warpStatus.js'
 import { startLoadPlan } from './utils/loadPlan.js'
 import { AppUpdater } from './utils/appUpdater.js'
 import { getTorrentEngine } from './utils/torrentEngine.js'
@@ -149,15 +149,14 @@ export default function App() {
           // un solo fallo dejaba el overlay "Conectando WARP" para siempre.
           const connectWithRetry = async () => {
             for (let attempt = 1; attempt <= 3; attempt++) {
-              try {
-                const r = await CloudProxy.connect()
-                await refreshWarpStatus()
-                console.log('[App] WARP auto-connect:', r.status)
+              // ensureWarpConnected: single-flight global + respeta
+              // "Continuar sin WARP" del usuario.
+              if (await ensureWarpConnected({ force: true })) {
+                console.log('[App] WARP auto-connect: connected')
                 return
-              } catch (e) {
-                console.warn(`[App] WARP auto-connect attempt ${attempt} failed:`, e?.message)
-                if (attempt < 3) await new Promise(r => setTimeout(r, 4000))
               }
+              console.warn(`[App] WARP auto-connect attempt ${attempt} failed`)
+              if (attempt < 3) await new Promise(r => setTimeout(r, 4000))
             }
             await refreshWarpStatus()
           }
@@ -265,14 +264,12 @@ export default function App() {
         // overlay would stay up forever after a single failed connect.
         for (let attempt = 1; attempt <= 4; attempt++) {
           if (token !== lifecycleToken || paused) return
-          try {
-            await CloudProxy.connect()
-            break
-          } catch (e) {
-            console.warn(`[App] WARP reconnect attempt ${attempt} failed:`, e?.message)
-            if (attempt === 4) throw e
-            await new Promise(r => setTimeout(r, 4000))
-          }
+          // force solo en el primer intento: los siguientes los pauta el
+          // backoff global — el retryTimer de 15s deja de golpear el túnel.
+          if (await ensureWarpConnected({ force: attempt === 1 })) break
+          console.warn(`[App] WARP reconnect attempt ${attempt} failed`)
+          if (attempt === 4) throw new Error('WARP reconnect failed')
+          await new Promise(r => setTimeout(r, 4000))
         }
         if (token !== lifecycleToken || paused) return
         await refreshWarpStatus()
@@ -466,8 +463,11 @@ export default function App() {
     setWarpRetrying(true)
     setWarpError('')
     try {
-      await CloudProxy.connect()
-      await refreshWarpStatus()
+      // Acción explícita del usuario: resetea el backoff y fuerza.
+      resetWarpBackoff()
+      if (!(await ensureWarpConnected({ force: true }))) {
+        throw new Error('WARP reconnect failed')
+      }
     } catch (e) {
       setWarpError(warpErrText(e?.message || String(e)))
       setWarpStuck(true)

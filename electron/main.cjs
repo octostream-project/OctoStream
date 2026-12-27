@@ -61,7 +61,7 @@ function isAetherBypassHost(host) {
 const LAN_HOST = /^(localhost|127\.|0\.0\.0\.0|\[?::1\]?|192\.168\.|10\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.)/i
 function isLanHost(host) { return LAN_HOST.test(host || '') }
 
-const aetherState = { proc: null, connected: false, connecting: false, error: '', protocol: '', tunnelFails: 0, lastTunnelFailAt: 0, switching: false, exitLoc: '' }
+const aetherState = { proc: null, connected: false, connecting: false, error: '', protocol: '', tunnelFails: 0, lastTunnelFailAt: 0, switching: false, exitLoc: '', routingHeld: false }
 
 // Ubicación de salida WARP ("auto"|"random"|ISO code) — paridad con el
 // pref warp_exit_loc del plugin Android: persiste en userData para que
@@ -225,12 +225,19 @@ async function applyAetherRouting() {
     proxyBypassRules: AETHER_BYPASS_CHROMIUM,
   })
   aetherState.connected = true
+  // routingHeld: el session proxy quedó armado — si aether muere después,
+  // connected pasa a false pero el flag se retiene para que las fetches
+  // Node (agentFor) sigan yendo al puerto muerto (fail-closed paritario
+  // con Chromium) en vez de fugarse con la IP real. Solo se limpia en un
+  // disconnect limpio/intencional (clearAetherRouting).
+  aetherState.routingHeld = true
   Embed.applySessionRouting()
   console.log('[Aether] routing via WARP — renderer SOCKS5 + proxy local')
 }
 
 async function clearAetherRouting() {
   aetherState.connected = false
+  aetherState.routingHeld = false
   try { await session.defaultSession.setProxy({ mode: 'direct' }) } catch {}
   Embed.applySessionRouting()
 }
@@ -297,6 +304,10 @@ async function aetherConnect(preferred, exitLoc) {
   }
   aetherState.connecting = true
   aetherState.error = ''
+  // Si ya había un plano proxy retenido (routingHeld), un connect que
+  // falla NO debe liberarlo: el clear abría la red justo donde el
+  // kill-switch prometía fail-closed — Chromium+Node salían en claro.
+  const hadRouting = aetherState.routingHeld
   try {
     // MODO REMOTO: usar un proxy WARP externo — sin aether local.
     if (warpRemote()) {
@@ -375,6 +386,8 @@ async function aetherConnect(preferred, exitLoc) {
           aetherState.connected = false
           // El session proxy queda apuntando al puerto muerto → fail-closed,
           // las requests fallan en vez de filtrar la IP real (como Android).
+          // routingHeld se mantiene → agentFor enruta las fetches Node al
+          // mismo puerto muerto (paridad, no fuga).
         }
       })
       let stderrTail = ''
@@ -442,7 +455,8 @@ async function aetherConnect(preferred, exitLoc) {
   } catch (e) {
     aetherState.error = e.message
     if (aetherState.proc) { try { aetherState.proc.kill('SIGKILL') } catch {} aetherState.proc = null }
-    await clearAetherRouting()
+    if (!hadRouting) await clearAetherRouting()
+    else aetherState.connected = false // plano previo sigue retenido (fail-closed)
     throw e
   } finally {
     aetherState.connecting = false
@@ -463,6 +477,7 @@ async function aetherDisconnect(keepProxy) {
   if (keepProxy) {
     // Desconexión en background: el proxy queda apuntando al puerto muerto →
     // las requests fallan en vez de filtrar la IP real durante el repose.
+    // routingHeld se mantiene → agentFor también fail-closed en Node.
     aetherState.connected = false
   } else {
     await clearAetherRouting()
@@ -503,8 +518,17 @@ warpHttpsAgent.createConnection = (opts, cb) => {
 }
 
 // Agente para fetches Node: WARP cuando está conectado salvo hosts bypass.
+// routingHeld cubre la caída de aether y disconnectBackground(keepProxy):
+// el session proxy del renderer sigue apuntando al puerto muerto y las
+// fetches Node hacen lo mismo — conn refused, no fuga con la IP real.
 function agentFor(target, isHttps) {
-  if (!aetherState.connected || isLanHost(target.hostname) || isAetherBypassHost(target.hostname)) {
+  if (isLanHost(target.hostname) || isAetherBypassHost(target.hostname)) {
+    return isHttps ? secureHttpsAgent : undefined
+  }
+  // `connecting` también cuenta: durante el handshake (hasta ~3min en
+  // gool) las fetches Node salían DIRECTAS con la IP real — el usuario ya
+  // pidió WARP, así que la ventana debe fallar cerrada igual que el resto.
+  if (!aetherState.connected && !aetherState.routingHeld && !aetherState.connecting) {
     return isHttps ? secureHttpsAgent : undefined
   }
   return isHttps ? warpHttpsAgent : warpHttpAgent
@@ -1023,8 +1047,20 @@ function findExe(candidates) {
   return null
 }
 
-function openExternalPlayer({ player, url, headers, title }) {
+function openExternalPlayer({ player, url, headers, title, direct }) {
   if (!/^https?:\/\//.test(url || '')) return { ok: false, error: 'URL no válida' }
+  // El player externo (mpv/VLC) resuelve con SU stack: sin proxy env el
+  // stream salía por la IP física — fuga y, en URLs ligadas al túnel
+  // (firma "expected ip"), un 403 seguro. Mismo criterio que agentFor:
+  // salvo `direct` explícito, el plano decide.
+  let proxyEnv = null
+  try {
+    const u = new URL(url)
+    const agent = direct === true ? undefined : agentFor(u, u.protocol === 'https:')
+    if (agent === warpHttpAgent || agent === warpHttpsAgent) {
+      proxyEnv = `http://${proxyHost()}:${AETHER_HTTP_PORT}`
+    }
+  } catch {}
   const progs = {
     mpv: {
       names: process.platform === 'win32'
@@ -1058,9 +1094,14 @@ function openExternalPlayer({ player, url, headers, title }) {
   const exe = findExe(p.names)
   if (!exe) return { ok: false, error: `${player} no está instalado` }
   try {
-    const child = spawn(exe, p.args(exe, url), { detached: true, stdio: 'ignore' })
+    // mpv (vía ffmpeg) y VLC honran http_proxy/https_proxy — sin ellas el
+    // fetiche salía directo aunque el plano WARP estuviera armado.
+    const env = proxyEnv
+      ? { ...process.env, http_proxy: proxyEnv, https_proxy: proxyEnv, HTTP_PROXY: proxyEnv, HTTPS_PROXY: proxyEnv }
+      : process.env
+    const child = spawn(exe, p.args(exe, url), { detached: true, stdio: 'ignore', env })
     child.unref()
-    console.log('[External]', player, '→', hostOf(url))
+    console.log('[External]', player, '→', hostOf(url), proxyEnv ? '(vía WARP)' : '')
     return { ok: true, exe }
   } catch (e) {
     return { ok: false, error: e.message }
@@ -1384,6 +1425,9 @@ async function getTorrentEngine() {
       socksAddr: () => ({ host: proxyHost(), port: AETHER_SOCKS_PORT }),
       httpAgent: warpHttpAgent,
       httpsAgent: warpHttpsAgent,
+      // Mismo selector que warpFetch: bypass LAN/hosts permitidos, fail-closed
+      // mientras el plano esté retenido/conectando — downloadHttp lo usa por hop.
+      agentFor: (u) => agentFor(u, u && u.protocol === 'https:'),
       // Anti-SSRF del motor: downloadHttp/fetchTorrentFile reciben URLs de
       // plugins (no confiables) — targets LAN/loopback y DNS-rebinding fuera.
       isSafeTarget: (u) => !!validProxyTarget(u),
@@ -1516,7 +1560,9 @@ for (const [channel, fn] of Object.entries(SYNC_IPC)) {
 Embed.init({
   getProxyBase: () => `http://127.0.0.1:${PROXY_PORT}`,
   getProxyToken: () => PROXY_TOKEN,
-  getRouting: () => aetherState.connected
+  // routingHeld incluido: un embed abierto tras la caída de aether hereda
+  // el fail-closed del renderer (conn refused al puerto muerto, no directo).
+  getRouting: () => (aetherState.connected || aetherState.routingHeld)
     ? { proxyRules: `socks5://${proxyHost()}:${AETHER_SOCKS_PORT}`, proxyBypassRules: AETHER_BYPASS_CHROMIUM }
     : null,
   sendState: (payload) => {
@@ -1914,6 +1960,13 @@ if (process.env.APPIMAGE) {
 }
 
 app.whenReady().then(async () => {
+  startProxyServer()
+
+  // Route renderer traffic through Aether/WARP SOCKS5 if present (anti-leak).
+  // ANTES del check de Widevine: la descarga/telemetría del CDM contra
+  // Google salía en claro con la IP real en cada arranque.
+  await configureAetherProxy()
+
   if (components?.whenReady) {
     try {
       await components.whenReady([components.WIDEVINE_CDM_ID])
@@ -1925,11 +1978,6 @@ app.whenReady().then(async () => {
   } else {
     console.error('[Widevine] Castlabs ECS components API is unavailable')
   }
-
-  startProxyServer()
-
-  // Route renderer traffic through Aether/WARP SOCKS5 if present (anti-leak)
-  await configureAetherProxy()
 
   // Denegar permisos sensibles a cualquier documento (incl. iframes de
   // embed): conceder 'media' permitía a un hoster pedir cámara/micrófono.

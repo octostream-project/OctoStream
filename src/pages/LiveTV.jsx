@@ -1,6 +1,7 @@
 import { useEffect, useState, useRef, useCallback } from 'react'
-import { pluginManager } from '../plugins/manager.js'
-import { switchChannel } from '../utils/exoPlayer.js'
+import { useNavigate } from 'react-router-dom'
+import { pluginManager, PluginManager } from '../plugins/manager.js'
+import { switchChannel, resolveEmbed } from '../utils/exoPlayer.js'
 import { useWindowedList } from '../hooks/useWindowedList.js'
 import { useStore } from '../store/useStore.js'
 import { CONTENT_TYPES } from '../plugins/base.js'
@@ -27,6 +28,7 @@ function normalizeChannelName(name) {
 
 export default function LiveTV() {
   const { t } = useTranslation()
+  const navigate = useNavigate()
   const addToHistory = useStore(s => s.addToHistory)
   // Restore state from sessionStorage so navigating back from details preserves view
   const savedState = (() => {
@@ -328,6 +330,10 @@ export default function LiveTV() {
       const ch = currentChannelRef.current
       if (!ch) return null
       try {
+        // La URL que acaba de fallar (p.ej. HTTP 492 de atresmedia por
+        // cambio de IP) puede venir de la caché de streams — sin invalidarla
+        // la re-resolución devolvería exactamente la misma URL podrida.
+        PluginManager.invalidateStreamCache(ch.type, ch.id)
         const fresh = await pluginManager.getStreams(ch.type, ch.id, ch.name)
         return fresh?.[0]?.url || null
       } catch { return null }
@@ -427,7 +433,30 @@ export default function LiveTV() {
           console.log('[LiveTV] Resolving stream for channel:', target.name, 'type:', target.type, 'id:', target.id)
           const streams = await pluginManager.getStreams(target.type, target.id, target.name, ctrl.signal)
           if (ctrl.signal.aborted) continue
-          const stream = streams?.[0]
+          let stream = streams?.[0]
+          if (stream && (stream.streamType === 'embed' || stream.streamType === 'iframe')) {
+            // El nativo no puede parsear una página embed como media — un zap
+            // con streamType:'embed' moría en ERROR_CODE_PARSING_MANIFEST_
+            // MALFORMED (3002). Se prefiere la primera fuente directa; si no
+            // hay, el embed se resuelve headless como hace VideoPlayer.
+            stream = streams.find(s =>
+              s.streamType !== 'embed' && s.streamType !== 'iframe' &&
+              /^https?:/i.test(s.url || ''))
+            if (!stream && streams?.[0]?.url && isAndroidNative()) {
+              const src = streams[0]
+              const referer = src.referer || src.headers?.Referer || ''
+              try {
+                const res = await resolveEmbed(src.url, 15000, referer)
+                if (ctrl.signal.aborted) continue
+                if (res?.status === 'resolved' && res.url) {
+                  const headers = { ...(res.requestHeaders || {}), ...(src.headers || {}) }
+                  if (res.referer && !headers.Referer) headers.Referer = res.referer
+                  if (res.cookies && !headers.Cookie) headers.Cookie = res.cookies
+                  stream = { ...src, url: res.url, streamType: res.streamType || 'hls', headers }
+                }
+              } catch { /* zap fallido — no switch */ }
+            }
+          }
           if (stream?.url) {
             if (isAndroidNative()) {
               // channelIndex en el array JS actual — tras un desfase de
@@ -439,6 +468,8 @@ export default function LiveTV() {
                 streamType: stream.streamType || 'hls',
                 direct: stream.direct === true,
                 bypassVpn: stream.bypassVpn === true,
+                // Sello de resolve-time del plugin manager (IP-bound).
+                warpBound: stream.warpBound,
                 headers: stream.headers || {},
                 title: target.name,
                 channelIndex: resolvedIdx >= 0 ? resolvedIdx : index,

@@ -10,28 +10,46 @@
 //               base64×3 + ROT13 → .torrent o magnet:.
 
 import { CONTENT_TYPES } from '../../../base.js'
-import { fetchHtml, cleanHtml, decodeEntities, absoluteUrl } from '../http.js'
+import { fetchHtml, cleanHtml, decodeEntities, absoluteUrl, makeHostRotator, makeHtmlFetcher } from '../http.js'
 import { findSingleMatch, findMultipleMatches, baseTitle, makeTorrentStream, matchesQueryLoose } from '../scraper.js'
 import { extractQualityFromText } from '../meta.js'
 
-const HOST = 'https://www.elitetorrent.com/'
+// Rotación (dic/2026): .io volvió a caer y .com recuperó el catálogo
+// completo (WordPress "EliteTorrent", "Estrenos 2026"). .net no responde;
+// .org está aparcado en Linode (no es el sitio).
+const HOSTS = [
+  'https://www.elitetorrent.com/',
+  'https://www.elitetorrent.io/',
+]
+const rotator = makeHostRotator(HOSTS, 'octostream_host_elitetorrent')
+const fetchHost = makeHtmlFetcher(rotator, fetchHtml)
+const toLiveHost = (url) => String(url || '').replace(
+  /^https?:\/\/[^/]+/, rotator.working.replace(/\/+$/, ''))
 
 const rot13 = (s) => s.replace(/[a-zA-Z]/g, c =>
   String.fromCharCode(c.charCodeAt(0) + (c.toLowerCase() < 'n' ? 13 : -13)))
 
 // acortame-esto.com/s.php?i={b64}: la payload va envuelta en N capas de
-// base64 y el resultado final lleva ROT13 (uggc:// → https://).
+// base64 (alfabeto url-safe) y el resultado final puede venir en claro
+// (https?://…, magnet:…) o con ROT13 (uggcf:// → https://, zntarg: →
+// magnet:). atob, no Buffer — Buffer no existe en WebView/renderer.
 function decodeAcortame(url) {
   const i = url.match(/[?&]i=([A-Za-z0-9+/=_-]+)/)?.[1]
   if (!i) return null
   let s = i
-  for (let n = 0; n < 6; n++) {
-    if (/magnet:|uggc|http/i.test(s)) break
-    if (!/^[A-Za-z0-9+/=_-]+$/.test(s) || s.length < 20) return null
-    try { s = Buffer.from(s, 'base64').toString('utf8') } catch { return null }
+  for (let n = 0; n < 8; n++) {
+    if (/^(magnet:|https?:)/i.test(s)) return s
+    if (/^(zntarg:|uggcf?:)/i.test(s)) {
+      const out = rot13(s)
+      return /^(magnet:|https?:)/i.test(out) ? out : null
+    }
+    if (!/^[A-Za-z0-9+/=_-]+$/.test(s) || s.length < 8) return null
+    try {
+      const norm = s.replace(/-/g, '+').replace(/_/g, '/')
+      s = atob(norm + '='.repeat((4 - (norm.length % 4)) % 4))
+    } catch { return null }
   }
-  const out = rot13(s)
-  return /^(magnet:\?|https?:\/\/)/i.test(out) ? out : null
+  return null
 }
 
 // Cards: <li>…<a href="{ficha}" title="{title}"><img data-src="{poster}">
@@ -41,9 +59,9 @@ function parseCards(html, typeFilter) {
   const items = []
   const seen = new Set()
   const cards = findMultipleMatches(html,
-    /<a href="(https?:\/\/www\.elitetorrent\.com\/(peliculas|series)\/[a-z0-9-]+\/)"[^>]*title="([^"]+)"[^>]*>[\s\S]{0,500}?<img[^>]*data-src="([^"]+)"/)
+    /<a href="(https?:\/\/(?:www\d*\.)?elitetorrent\.[a-z]+\/(peliculas|series)\/[a-z0-9-]+\/)"[^>]*title="([^"]+)"[^>]*>[\s\S]{0,500}?<img[^>]*data-src="([^"]+)"/)
   for (const m of cards) {
-    const url = m[1]
+    const url = toLiveHost(m[1])
     if (seen.has(url)) continue
     seen.add(url)
     const isSeries = m[2] === 'series'
@@ -57,7 +75,7 @@ function parseCards(html, typeFilter) {
       type: isSeries ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE,
       name: full,
       title: base || full,
-      poster: absoluteUrl(m[4], HOST),
+      poster: absoluteUrl(m[4], rotator.working),
       url,
       quality,
       pluginId: 'plurtasko',
@@ -93,7 +111,7 @@ export const elitetorrent = {
   name: 'EliteTorrent',
   defaultLang: 'Esp',
   types: [CONTENT_TYPES.MOVIE, CONTENT_TYPES.SERIES],
-  host: HOST,
+  host: HOSTS[0],
 
   catalogs: [
     { id: 'elitetorrent-movies', name: 'EliteTorrent: Películas', type: CONTENT_TYPES.MOVIE },
@@ -103,18 +121,18 @@ export const elitetorrent = {
   async getCatalog({ id, skip = 0, top = 50, signal }) {
     const base = id === 'elitetorrent-series' ? 'series-20-1' : 'peliculas-16-1'
     const page = Math.floor(skip / 60) + 1
-    const html = await fetchHtml(`${HOST}${base}/${page > 1 ? `page/${page}/` : ''}`, signal)
+    const { html } = await fetchHost(`${base}/${page > 1 ? `page/${page}/` : ''}`, signal)
     const typeFilter = id === 'elitetorrent-series' ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE
     return parseCards(html, typeFilter).slice(skip % 60, skip % 60 + top)
   },
 
   async search({ query, type, signal }) {
-    const html = await fetchHtml(`${HOST}?s=${encodeURIComponent(query.trim()).replace(/%20/g, '+')}`, signal)
+    const { html } = await fetchHost(`?s=${encodeURIComponent(query.trim()).replace(/%20/g, '+')}`, signal)
     return parseCards(html, type).filter(it => matchesQueryLoose(query, it.name))
   },
 
   async getMeta({ id, signal }) {
-    const url = String(id).replace(/^elitetorrent:/, '')
+    const url = toLiveHost(String(id).replace(/^elitetorrent:/, ''))
     const html = cleanHtml(await fetchHtml(url, signal))
     if (!html) return null
     const isSeries = /\/series\//.test(url)
@@ -151,7 +169,7 @@ export const elitetorrent = {
   },
 
   async getStreams({ id, signal }) {
-    const url = String(id).replace(/^elitetorrent:/, '').split('#')[0]
+    const url = toLiveHost(String(id).replace(/^elitetorrent:/, '').split('#')[0])
     return fichStreams(url, signal)
   },
 }
