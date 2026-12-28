@@ -1,4 +1,4 @@
-// kissasian.com.gr — rebuild WordPress del clasico kissasian (kdrama/cdrama/
+// kissasian.com.ci — rebuild WordPress del clasico kissasian (kdrama/cdrama/
 // jdrama sub ingles). Server-rendered sin Cloudflare challenge — verificado
 // live dic/2026. Estructura:
 //
@@ -19,10 +19,10 @@
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml } from '../http.js'
 
-const HOST = 'https://kissasian.com.gr'
+const HOST = 'https://kissasian.com.ci'
 const EMBED_HOST = 'https://catalog.dramavibe.cfd'
 
-const SERIES_CARD_RE = /<a[^>]*href="(https:\/\/kissasian\.com\.gr\/series\/([a-z0-9-]+)\/?)"[^>]*title="([^"]+)"[\s\S]{0,500}?(?:background-image:\s*url\('([^']+)'\)|<img[^>]*(?:src|data-original)="([^"]+)")/g
+const SERIES_CARD_RE = /<a[^>]*href="(https:\/\/kissasian\.com\.ci\/series\/([a-z0-9-]+)\/?)"[^>]*title="([^"]+)"[\s\S]{0,500}?(?:background-image:\s*url\('([^']+)'\)|<img[^>]*(?:src|data-original)="([^"]+)")/g
 
 function cleanTitle(raw) {
   return (raw || '')
@@ -117,11 +117,11 @@ export const kissasian = {
     if (!html) return null
     const titleM = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/) || html.match(/<title>([^<|]+)/)
     const title = cleanTitle((titleM?.[1] || slug.replace(/-/g, ' ')).replace(/<[^>]+>/g, ''))
-    const posterM = html.match(/<img[^>]*(?:src|data-original)="(https:\/\/kissasian\.com\.gr\/wp-content\/uploads\/[^"]+)"[^>]*class="[^"]*(?:poster|cover|thumb)/)
+    const posterM = html.match(/<img[^>]*(?:src|data-original)="(https:\/\/kissasian\.com\.ci\/wp-content\/uploads\/[^"]+)"[^>]*class="[^"]*(?:poster|cover|thumb)/)
       || html.match(/class="(?:poster|cover|thumb)"[\s\S]{0,300}?<img[^>]*(?:src|data-original)="([^"]+)"/)
     const descM = html.match(/<div class="(?:description|synopsis|summary|plot)[^"]*"[^>]*>([\s\S]*?)<\/div>/)
     // episodios: posts raiz /{slug-extendido}-episode-{N}/
-    const epRe = /href="https:\/\/kissasian\.com\.gr\/([a-z0-9-]*-episode-(\d+))\/?"/g
+    const epRe = /href="https:\/\/kissasian\.com\.ci\/([a-z0-9-]*-episode-(\d+))\/?"/g
     const epMap = new Map()
     for (const m of html.matchAll(epRe)) {
       const [, epSlug, numStr] = m

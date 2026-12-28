@@ -52,7 +52,10 @@ const ITEM_FIELDS = '_id name name_es slug languages isTVShow first_air_date pos
 
 function itemFromGql(match, kind) {
   const isMovie = kind === 'movie' || match.__typename === 'Movie'
-  const title = decodeEntities(match.name_es || match.name || '').trim()
+  // Título original en name — name_es lo pisaba y las búsquedas en inglés
+  // devolvían []; el filtro de search casa la query contra ambos.
+  const nameEs = decodeEntities(match.name_es || '').trim()
+  const title = decodeEntities(match.name || '').trim() || nameEs
   if (!title) return null
   const img = match.poster_path || match.poster || match.backdrop_path || match.backdrop
   const poster = img && img.startsWith('/') ? `${TMDB_IMG}${img}` : img || null
@@ -65,6 +68,7 @@ function itemFromGql(match, kind) {
     type: isMovie ? CONTENT_TYPES.MOVIE : (match.isTVShow === false ? CONTENT_TYPES.DORAMA : CONTENT_TYPES.SERIES),
     name: langs ? `${title} (${langs})` : title,
     title,
+    name_es: nameEs || undefined,
     poster,
     url: isMovie ? `${HOST}movies/${match.slug}/` : `${HOST}tvshows/${match.slug}/`,
     year: (match.release_date || match.first_air_date || '').slice(0, 4) || undefined,
@@ -116,7 +120,8 @@ export const doramasflix = {
     const movies = (data?.data?.searchFullMovies?.items || []).map(it => itemFromGql(it, 'movie'))
     return [...series, ...movies].filter(Boolean)
       .filter(it => !type || it.type === type)
-      .filter(it => (matchesQueryLoose(q, it.name) || matchesQueryLoose(q, it.title)))
+      .filter(it => (matchesQueryLoose(q, it.name) || matchesQueryLoose(q, it.title)
+        || (it.name_es && matchesQueryLoose(q, it.name_es))))
   },
 
   async getMeta({ id, signal }) {
@@ -179,16 +184,28 @@ export const doramasflix = {
       seasonNums.filter(n => n !== 1).map(s => gql(query, { slug, season_number: s }, signal))
     )
     const seasonData = [first, ...extraSeasons]
+    // La API devuelve una entrada de episodio POR IDIOMA (mismo SxE con
+    // distinto _id) — deduplicar por número quedándose con el mejor idioma
+    // (Latino > Castellano > VOSE > resto) o la lista salía duplicada x2/x3.
+    const LANG_SCORE = { '38': 4, '37': 3, '192': 2 } // Latino, Castellano, Subtitulado
+    const epLangScore = (ep) => Math.max(0, ...(ep.languages || []).map(l => LANG_SCORE[String(l)] || 1))
+    const bestByKey = new Map()
     for (const sd of seasonData) {
       for (const ep of sd?.data?.listEpisodes || []) {
-        episodes.push({
-          id: `doramasflix:e:${ep._id}:${slug}`,
-          name: `${ep.season_number}x${ep.episode_number} ${decodeEntities(ep.name || '').trim()}`,
-          season: ep.season_number || 1,
-          episode: ep.episode_number || episodes.length + 1,
-          url: `${HOST}tvshows/${slug}/`,
-        })
+        const key = `${ep.season_number || 1}x${ep.episode_number || 0}`
+        const score = epLangScore(ep)
+        const prev = bestByKey.get(key)
+        if (!prev || score > prev.score) bestByKey.set(key, { ep, score })
       }
+    }
+    for (const { ep } of bestByKey.values()) {
+      episodes.push({
+        id: `doramasflix:e:${ep._id}:${slug}`,
+        name: `${ep.season_number}x${ep.episode_number} ${decodeEntities(ep.name || '').trim()}`,
+        season: ep.season_number || 1,
+        episode: ep.episode_number || episodes.length + 1,
+        url: `${HOST}tvshows/${slug}/`,
+      })
     }
     episodes.sort((a, b) => a.season - b.season || a.episode - b.episode)
     return {

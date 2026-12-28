@@ -155,6 +155,15 @@ export const dramahood = {
     const [, seriesSlug, epNum] = m
     const html = await fetchHtml(`${HOST}/${seriesSlug}-episode-${epNum}/`, signal)
     if (!html) return []
+    // El índice redirige episodios inexistentes al último publicado (pedir
+    // el ep1 puede aterrizar en el ep10) — la página servida es la del
+    // episodio EQUIVOCADO y su vidnest también. Detectarlo por el canonical
+    // /og:url y descartar: mejor sin stream que el capítulo que no es.
+    const finalUrl = html.match(/<link[^>]+rel="canonical"[^>]+href="([^"]+)"/i)?.[1]
+      || html.match(/<meta[^>]+property="og:url"[^>]+content="([^"]+)"/i)?.[1]
+      || ''
+    const finalEp = finalUrl.match(/-episode-(\d+)(?:-\d+)?\/?$/i)?.[1]
+    if (finalEp && parseInt(finalEp, 10) !== parseInt(epNum, 10)) return []
     const vidnest = html.match(/(https:\/\/vidnest\.fun\/(?:tv|movie)\/\d+(?:\/\d+\/\d+)?)/i)?.[1]
     if (!vidnest) return []
     return [{

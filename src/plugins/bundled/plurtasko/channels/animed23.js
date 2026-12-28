@@ -172,26 +172,54 @@ export const animed23 = {
         url: loc,
       })
     }
+    // Bases de slug aceptadas: el del anime y — cuando difiere — el de los
+    // posts de episodio, derivado de los hrefs /capitulo/ del listado de la
+    // ficha (li.asan-episodio-item, que es de ESTE anime por construcción).
+    // Sin esto un post slug distinto ("ao-haruka" vs ficha "/anime/ao-haruka-2024/")
+    // dejaba el sitemap entero fuera y la ficha salía con 0 episodios.
+    const slugBases = new Set([slug])
+    if (fichaHtml) {
+      for (const m of findMultipleMatches(fichaHtml, 'asan-episodio-item[\\s\\S]{0,500}?href="[^"]*\\/capitulo\\/([a-z0-9-]+?)\\/?"')) {
+        const base = m[1].replace(/-ep-\d+$/i, '')
+        if (base) slugBases.add(base)
+      }
+    }
     for (const loc of locs) {
       const rest = (loc.split('/capitulo/')[1] || '').replace(/\/+$/, '')
       if (!rest) continue
       // {slug}-ep-N normal; {slug}-YYYY película/especial; {slug} exacto.
       // Sufijos distintos ({slug}-otra-cosa-ep-2) son OTRA serie — excluir.
-      if (rest === slug) { pushEp(loc, 1); continue }
-      if (!rest.startsWith(`${slug}-`)) continue
-      const suffix = rest.slice(slug.length + 1)
-      if (/^ep-\d+$/i.test(suffix)) pushEp(loc, parseInt(suffix.slice(3), 10))
-      else if (/^\d{4}$/.test(suffix)) pushEp(loc, 1)
+      for (const base of slugBases) {
+        if (rest === base) { pushEp(loc, 1); break }
+        if (!rest.startsWith(`${base}-`)) continue
+        const suffix = rest.slice(base.length + 1)
+        if (/^ep-\d+$/i.test(suffix)) { pushEp(loc, parseInt(suffix.slice(3), 10)); break }
+        if (/^\d{4}$/.test(suffix)) { pushEp(loc, 1); break }
+      }
     }
     // Complemento: la ficha lista los últimos episodios como
     // li.asan-episodio-item — cubre posts que el sitemap aún no indexa.
+    // Matcher por data-episodio-id/numero: cuando el slug del post difiere
+    // del slug del anime el filtro de prefijo los descartaba TODOS y la
+    // ficha salía con 0 episodios — los li del listado son de ESTE anime
+    // por construcción, no hace falta casar el slug.
     if (fichaHtml) {
-      for (const m of findMultipleMatches(fichaHtml, 'asan-episodio-item[^>]*>[\\s\\S]*?href="([^"]*\\/capitulo\\/[^"]+)"')) {
-        const loc = absoluteUrl(decodeEntities(m[1]), HOST)
-        const rest = (loc.split('/capitulo/')[1] || '').replace(/\/+$/, '')
-        if (rest !== slug && !rest.startsWith(slug + '-')) continue
-        const num = parseInt((loc.match(/-ep-(\d+)\//) || [])[1] || '', 10) || 1
+      let any = false
+      for (const m of findMultipleMatches(fichaHtml, 'asan-episodio-item[^"]*"[^>]*data-episodio-numero="(\\d+)"[^>]*>[\\s\\S]{0,400}?href="([^"]*\\/capitulo\\/[^"]+)"')) {
+        const num = parseInt(m[1], 10) || 1
+        const loc = absoluteUrl(decodeEntities(m[2]), HOST)
         pushEp(loc, num)
+        any = true
+      }
+      if (!any) {
+        // Markup antiguo sin data-episodio-numero: filtrar por slug.
+        for (const m of findMultipleMatches(fichaHtml, 'asan-episodio-item[^>]*>[\\s\\S]*?href="([^"]*\\/capitulo\\/[^"]+)"')) {
+          const loc = absoluteUrl(decodeEntities(m[1]), HOST)
+          const rest = (loc.split('/capitulo/')[1] || '').replace(/\/+$/, '')
+          if (rest !== slug && !rest.startsWith(slug + '-')) continue
+          const num = parseInt((loc.match(/-ep-(\d+)\//) || [])[1] || '', 10) || 1
+          pushEp(loc, num)
+        }
       }
     }
     episodes.sort((a, b) => a.episode - b.episode)

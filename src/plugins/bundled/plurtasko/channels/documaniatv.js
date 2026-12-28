@@ -145,7 +145,9 @@ export const documaniatv = {
   catalogs: [
     { id: 'documaniatv-nuevos', name: 'DocumaniaTV: Nuevos', type: CONTENT_TYPES.MOVIE },
     { id: 'documaniatv-top', name: 'DocumaniaTV: Los mejores', type: CONTENT_TYPES.MOVIE },
-    { id: 'documaniatv-series', name: 'DocumaniaTV: Series documentales', type: CONTENT_TYPES.MOVIE },
+    // 'documaniatv-series' eliminado (sonda dic/2026): top-series-documentales
+    // carga (200) pero no lleva tarjetas schema.org/Movie ni enlaces -video_
+    // — el catálogo no producía ningún item.
     ...CATEGORIES.map(([slug, name]) => ({
       id: `documaniatv-${slug}`, name: `DocumaniaTV: ${name}`, type: CONTENT_TYPES.MOVIE,
     })),
@@ -184,6 +186,9 @@ export const documaniatv = {
   },
 
   async search({ query, signal }) {
+    // search.php responde 403 siempre (verificado dic/2026 — ni con Referer
+    // ni con botón de formulario). Se conserva por si el sitio lo revive:
+    // el fetch devuelve ''/sin tarjetas y la búsqueda sale vacía.
     const html = await fetchHtml(`${HOST}/search.php?keywords=${encodeURIComponent(query)}`, signal)
     const items = parseCards(html)
     const filtered = items.filter(it => (matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title)))

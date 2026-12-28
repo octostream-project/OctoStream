@@ -431,12 +431,15 @@ export class PluginManager {
     const compatible = this.plugins.filter(p =>
       !p.manifest?.types || p.manifest.types.includes(type)
     )
-    const explicitId = typeof id === 'string'
+    const rawExplicitId = typeof id === 'string'
       ? (id.match(/^([a-z0-9-]+):/i)?.[1]
         // Prefijos de items sin ':': sin ellos el id caía a TODOS los
         // plugins compatibles (un 'fctv-x' lo intentaba resolver tdtspain).
-        || id.match(/^(tdtspain|tmdb|anilist|fctv|dlive|offside|matchora|trakt|plurtasko)-/i)?.[1])
+        || id.match(/^(tdtspain|tmdb|anilist|fctv|dlive|offside|matchora|sxhd|streamxhd|trakt|plurtasko)-/i)?.[1])
       : null
+    // Los ids de StreamXHD son sxhd:<...>; su plugin registrado es streamxhd.
+    const normalizedExplicitId = rawExplicitId?.toLowerCase()
+    const explicitId = normalizedExplicitId === 'sxhd' ? 'streamxhd' : normalizedExplicitId
     if (!explicitId) return compatible
     const owner = compatible.find(plugin => plugin.id === explicitId)
     return owner ? [owner] : compatible

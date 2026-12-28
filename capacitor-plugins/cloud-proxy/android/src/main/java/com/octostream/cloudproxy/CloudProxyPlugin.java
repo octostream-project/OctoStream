@@ -497,6 +497,17 @@ public class CloudProxyPlugin extends Plugin {
             android.webkit.WebView wv = getBridge() != null ? getBridge().getWebView() : null;
             if (connected && wv != null && (antiLeakWebView == null
                     || antiLeakWebView.get() != wv)) installAntiLeak(wv);
+            // El provider puede haber perdido el setProxyOverride (update
+            // del WebView, datos borrados) con la sesión viva — sin
+            // re-assert todo el WebView salía en claro con la IP real.
+            if (connected) reassertWebViewProxy();
+            // Las props del sistema (plano HttpURLConnection/OkHttp) pueden
+            // perderse igual que el override del WebView — markDisconnected
+            // o un proceso recreado con sesión viva dejaba connected=true
+            // pero proxyPlaneArmed=false: getHttpProxy() devolvía la addr
+            // por `connected` mientras las props en realidad no estaban
+            // escritas y el tráfico directo salía con la IP real.
+            if (connected && !proxyPlaneArmed) applySystemProxyProps();
         } catch (Throwable ignored) {}
         super.handleOnResume();
     }
@@ -678,8 +689,15 @@ public class CloudProxyPlugin extends Plugin {
                             call.reject("WARP connection cancelled");
                             return;
                         }
+                        // Reafirmar connected: la sonda acaba de validar el
+                        // túnel — un markDisconnected(-1) externo durante el
+                        // fast-path dejaba connected=false permanente con
+                        // el túnel sano (las sondas, gateadas por connected,
+                        // nunca volvían a correr: muerte indetectable).
+                        connected = true;
                         connecting = false;
                     }
+                    emitStatusChanged();
                     // Si el WebView se recreó con la sesión viva (foldable,
                     // reload sin pause), el fast-path resolvía sin tocar el
                     // plano WebView → el nuevo quedaba sin anti-leak
@@ -697,6 +715,10 @@ public class CloudProxyPlugin extends Plugin {
                                     || antiLeakWebView.get() != wv)) {
                                 installAntiLeak(wv);
                             }
+                            // Mismo re-assert del override: el provider lo
+                            // pierde silenciosamente (update/datos borrados)
+                            // y el fast-path nunca lo volvía a aplicar.
+                            reassertWebViewProxy();
                         } catch (Throwable ignored) {}
                     });
                     // Mismo payload que el camino normal — result.socks/
@@ -1831,6 +1853,25 @@ public class CloudProxyPlugin extends Plugin {
             .addBypassRule("172.30.*")
             .addBypassRule("172.31.*")
             .build();
+    }
+
+    /**
+     * Re-assert del override del WebView con el plano vivo: el provider
+     * puede perderlo (update del WebView provider, borrado de datos,
+     * toggle strict) y NADA lo reinstalaba — todos los WebViews de la app
+     * salían en claro con la IP real aunque connected=true y las sondas
+     * e2e verdes. Idempotente y barato; solo corre con sesión viva.
+     */
+    private static void reassertWebViewProxy() {
+        try {
+            if (!connected || webViewProxyFailed) return;
+            if (!androidx.webkit.WebViewFeature.isFeatureSupported(
+                    androidx.webkit.WebViewFeature.PROXY_OVERRIDE)) return;
+            ProxyController.getInstance().setProxyOverride(
+                    buildProxyConfig(), DIRECT_EXECUTOR, () -> {});
+        } catch (Throwable t) {
+            Log.w(TAG, "reassertWebViewProxy failed: " + t.getMessage());
+        }
     }
 
     private void setAppProxy(Runnable onReady, long generation) {

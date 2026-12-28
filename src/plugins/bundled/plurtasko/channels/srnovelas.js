@@ -15,7 +15,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, decodeEntities, absoluteUrl } from '../http.js'
-import { findSingleMatch, findMultipleMatches, normalizeServer } from '../scraper.js'
+import { findSingleMatch, findMultipleMatches, normalizeServer, matchesQueryLoose } from '../scraper.js'
 
 const HOST = 'https://srnovelas.com/'
 
@@ -95,7 +95,10 @@ export const srnovelas = {
     if (type && type !== CONTENT_TYPES.SERIES) return []
     const html = await fetchHtml(`${HOST}?s=${encodeURIComponent(query)}`, signal)
     if (!html) return []
+    // Sin contenedor reconocible listFromPage cae al documento entero y el
+    // ?s= de WP trae relleno sin relación — filtrar por relevancia.
     return listFromPage(html)
+      .filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
   },
 
   async getMeta({ id, signal }) {

@@ -11,7 +11,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, decodeEntities, absoluteUrl } from '../http.js'
-import { findSingleMatch, findMultipleMatches, normalizeServer } from '../scraper.js'
+import { findSingleMatch, findMultipleMatches, normalizeServer, matchesQueryLoose } from '../scraper.js'
 
 const HOST = 'https://mirandogratis.com/'
 
@@ -62,7 +62,9 @@ export const mirandogratis = {
     if (type && type !== CONTENT_TYPES.MOVIE) return []
     const html = await fetchHtml(`${HOST}?s=${encodeURIComponent(query)}`, signal)
     if (!html) return []
+    // El ?s= de WP devuelve entradas sin relación (30-50% ruido) — filtrar.
     return listFromPage(html)
+      .filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
   },
 
   async getMeta({ id, signal }) {

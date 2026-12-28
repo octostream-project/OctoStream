@@ -93,7 +93,8 @@ export const lamovie = {
   },
 
   async search({ query, type, signal }) {
-    const data = await apiGet(`/search?q=${encodeURIComponent(query)}`, signal)
+    // Sin postsPerPage la API devuelve 1 solo resultado de los ~29 que casa.
+    const data = await apiGet(`/search?q=${encodeURIComponent(query)}&postsPerPage=20`, signal)
     const posts = Array.isArray(data?.posts) ? data.posts : []
     return posts
       .filter(p => !type || typeOf(p.type) === type ||

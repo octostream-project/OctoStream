@@ -194,10 +194,11 @@ export const jkanime = {
       })
     }
 
-    // Fetch more pages if needed
+    // Fetch more pages if needed — cap 100 páginas AJAX: con 20 las series
+    // largas quedaban truncadas (One Piece: 320 de 1130 episodios).
     let loaded = matches.length
     let pageNum = 1
-    while (loaded < parseInt(total, 10) && pageNum < 20) {
+    while (loaded < parseInt(total, 10) && pageNum < 100) {
       pageNum++
       const nextUrl = `${HOST}ajax/episodes/${idSerie}/${pageNum}/`
       const nextResult = await postHtml(nextUrl, `_token=${token}`, signal, {

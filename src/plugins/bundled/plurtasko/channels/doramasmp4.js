@@ -117,7 +117,11 @@ const MOVIE_FIELDS = `slug name name_es poster_path release_date`
 
 function gqlItem(entry, kind) {
   if (!entry?.slug) return null
-  const title = (entry.name_es || entry.name || '').trim() || entry.slug.replace(/-/g, ' ')
+  // El título original (romanizado/coreano) va en name — name_es lo pisaba
+  // y las búsquedas en inglés/original nunca casaban. El filtro de search
+  // casa la query contra AMBOS (name y name_es).
+  const nameEs = (entry.name_es || '').trim()
+  const title = (entry.name || '').trim() || nameEs || entry.slug.replace(/-/g, ' ')
   const poster = entry.poster_path
     ? (/^https?:/i.test(entry.poster_path) ? entry.poster_path : `${TMDB_IMG}${entry.poster_path}`)
     : null
@@ -130,6 +134,7 @@ function gqlItem(entry, kind) {
     type: isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.DORAMA,
     name: title,
     title,
+    name_es: nameEs || undefined,
     year: parseInt(String(entry.first_air_date || entry.release_date || '').slice(0, 4), 10) || null,
     poster,
     url: `${(rotator.working || HOSTS[0])}${isMovie ? 'peliculas' : 'doramas'}/${entry.slug}`,
@@ -204,9 +209,12 @@ export const doramasmp4 = {
       `query ($q: String!) { searchFullMovies(input: $q, page: 1, perPage: 30) { items { ${MOVIE_FIELDS} } } }`,
       { q: query }, signal).then(d => (d?.searchFullMovies?.items || []).map(e => gqlItem(e, 'movie'))))
     const items = (await Promise.all(jobs)).flat().filter(Boolean)
-    // name_es/name ya vienen matcheados por la API (fuzzy incluido) — el
-    // filtro loose es por si la API devuelve relleno sin relación.
-    return items.filter(it => (matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title)))
+    // name/name_es ya vienen matcheados por la API (fuzzy incluido) — el
+    // filtro loose es por si la API devuelve relleno sin relación. Se casa
+    // contra el título original Y el español (una query en inglés solo
+    // encontraba el original; una en español solo el name_es).
+    return items.filter(it => (matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title)
+      || (it.name_es && matchesQueryLoose(query, it.name_es))))
   },
 
   async getMeta({ id, signal }) {
@@ -255,6 +263,37 @@ export const doramasmp4 = {
           url: `${base}capitulos/${capSlug}`,
         })
       }
+      // El SSR solo incrusta los ~8 últimos episodios — la lista completa
+      // sale del mismo backend GraphQL que usa doramasflix (listSeasons +
+      // listEpisodes por temporada), fusionado con lo parseado del HTML.
+      try {
+        const sData = await gql(
+          `query ($slug: String!) { listSeasons(sort: NUMBER_ASC, filter: {serie_slug: $slug}) { season_number } }`,
+          { slug }, signal)
+        const seasonNums = [...new Set((sData?.listSeasons || []).map(s => s.season_number).filter(n => n != null))]
+        if (seasonNums.length) {
+          const epDatas = await Promise.all(seasonNums.slice(0, 20).map(sn => gql(
+            `query ($slug: String!, $sn: Int!) { listEpisodes(sort: NUMBER_ASC, filter: {serie_slug: $slug, season_number: $sn}) { season_number episode_number } }`,
+            { slug, sn }, signal)))
+          for (const ed of epDatas) {
+            for (const ep of ed?.listEpisodes || []) {
+              const s = parseInt(ep.season_number, 10) || 1
+              const e = parseInt(ep.episode_number, 10)
+              if (!e) continue
+              const capSlug = `${slug}-${s}x${e}`
+              if (seen.has(capSlug)) continue
+              seen.add(capSlug)
+              episodes.push({
+                id: `doramasmp4:ep:${capSlug}`,
+                name: `${s}x${e}`,
+                season: s,
+                episode: e,
+                url: `${base}capitulos/${capSlug}`,
+              })
+            }
+          }
+        }
+      } catch { /* el SSR ya dio lo que tenía */ }
       episodes.sort((a, b) => a.season - b.season || a.episode - b.episode)
     }
 

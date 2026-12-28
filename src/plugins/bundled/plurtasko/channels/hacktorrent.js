@@ -18,6 +18,7 @@
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, decodeEntities } from '../http.js'
 import { extractQualityFromText, detectLangFromText } from '../meta.js'
+import { matchesQueryLoose } from '../scraper.js'
 
 const HOST = 'https://hacktorrent.cc'
 const API = `${HOST}/wp-json/wpreact/v1`
@@ -95,12 +96,14 @@ export const hacktorrent = {
   id: 'hacktorrent',
   name: 'HackTorrent',
   defaultLang: 'Esp',
-  types: [CONTENT_TYPES.MOVIE, CONTENT_TYPES.SERIES, CONTENT_TYPES.ANIME],
+  // SERIES eliminado del tipo declarado (sonda dic/2026): la API de ficha
+  // de series devuelve SIEMPRE downloads:[] — 0 episodios y 0 streams en
+  // todo el catálogo. Las fichas de película y anime sí traen magnets.
+  types: [CONTENT_TYPES.MOVIE, CONTENT_TYPES.ANIME],
   host: HOST,
 
   catalogs: [
     { id: 'hacktorrent-movies', name: 'HackTorrent: Películas', type: CONTENT_TYPES.MOVIE },
-    { id: 'hacktorrent-series', name: 'HackTorrent: Series', type: CONTENT_TYPES.SERIES },
     { id: 'hacktorrent-animes', name: 'HackTorrent: Anime', type: CONTENT_TYPES.ANIME },
   ],
 
@@ -121,9 +124,13 @@ export const hacktorrent = {
     return data.results.map(r => {
       const section = SEARCH_TYPE_MAP[String(r.type || '').toLowerCase()]
       if (!section) return null
+      // Fichas de serie sin downloads nunca — no emitirlas en búsqueda.
+      if (section === 'serie') return null
       if (type && SECTIONS[section].type !== type) return null
       return toItem(section, r)
     }).filter(Boolean)
+      // La búsqueda WP casa por palabra suelta — podar el ruido.
+      .filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
   },
 
   async getMeta({ id, signal }) {

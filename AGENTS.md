@@ -54,6 +54,93 @@ OctoStream: media center multiplataforma (web, Electron, Android) con sistema de
 
 ## Mejoras aplicadas recientemente
 
+- Auditoría reproductor embed 2ª tanda (dic/2026, 4 agentes) — aplicado:
+  - **SSRF relay nativo**: los filtros isLanUrl/isLoopbackUrl solo miraban
+    literales — hosts DNS que resuelven a loopback/LAN (127.0.0.1.nip.io,
+    lvh.me, rebinding) pasaban el gate de handleRelaySocket. Nuevo
+    `resolvesToPrivateIp()` (InetAddress.getAllByName + clasificación,
+    fail-closed si DNS falla) en el gate y en los candidatos CSL — el
+    host espejo de `_ctump` lo controla el CDN remoto y minteaba
+    peticiones HTTPS a la LAN con el Referer del embed. Trailing dot
+    ("127.0.0.1.") neutralizaba parseInetAton — se normaliza en
+    hostIpClass. OJO: los redirects de serveNative/serveDembed siguen
+    sin revalidación por hop (pendiente).
+  - **pixelsTs OOM→crash**: IHDR w=h=20000 asignaba >1GB por segmento
+    (OutOfMemoryError es Error, no capturable). Cap 2048x2048 + tamaño
+    mínimo de raw verificado antes de reservar el bitmap.
+  - Playlists con `URI="data:..."`/`skd:` (claves inline, FairPlay):
+    java.net.URL lanzaba y el catch descartaba la playlist ENTERA — ahora
+    los esquemas no-http pasan sin reescribir (servePlaylistRewritten y
+    serveTokenPlaylist). serveCslTarget con cap de 16MB (buffer infinito
+    = OOM).
+  - `embedReferer` se limpia en cleanupResolver (un embed que intercepta
+    media en su primera navegación firmaba ExoPlayer con el Referer del
+    embed ANTERIOR → 403). `onVideoFound` filtra LAN/loopback/bait como
+    onPlaylistFound (el bridge es visible para iframes de ads).
+  - relayWebView: onPageFinished se dispara también tras error del main
+    frame → relayReady=true con origen null y 502 eterno; relayMainFrameFailed
+    lo evita + originUrl sin esquema rechazada antes de bindear (pantalla
+    negra eterna). proxyEmbedGet usa pickHeader case-insensitive (casing
+    variable de Chromium perdía UA/Referer → WAF 403).
+  - **Electron**: waitUntil (cuenta atrás pre-partido FCTV) ya se propaga
+    por toda la cadena resolveEmbed/playRelay (exoPlayer.js + wrapper
+    VideoPlayer) — era código muerto en embed.cjs, los embeds FCTV caían
+    a ventana interactiva. relay() re-chequea la sesión tras el await de
+    carga (closeAll en la ventana devolvía 'playing' con URL muerta);
+    AUTOPLAY_JS también en la ventana del relay (sin él entry.headers
+    quedaba null → CDN rechazaba); TTL vod 45min→3h (una pausa larga de
+    mpv mataba el relay → 410 eterno sin recuperación); streamType del
+    medio real en la URL del relay (no hardcoded hls); cookiesFor solo
+    del host del medio (las del embed se filtraban al CDN).
+  - **resolver.js (plurtasko)**: embed69 decrypt loop con cap 40 + chequeo
+    de abort (dataLink hostil = miles de crypto.subtle.decrypt en
+    background); token doodstream con charset base64url ([a-zA-Z0-9]+
+    casaba prefijo truncado); upstream filtra el primer <a href> por
+    extensión de vídeo (podía ser navegación/logo).
+  - Pendientes de esta ronda (no aplicados): redirects por hop en
+    serveNative/serveDembed; respuestas duplicadas si write falla tras
+    headers; petición upstream duplicada/triplicada por segmento; playlist
+    cruda cuando dembed falla pero native da 200; writes del JS-bridge
+    serializan el relay entero; MPD/DASH sin reescritura en relay nativo;
+    window.open legit roto (propuesta: onCreateWindow con delegación al
+    filtro); playEmbed sin mutex; mediaStarted invisible en iframes MSE
+    opacos; cursor D-pad tras rotación; warpWebViewClient proxy stale;
+    DEAD_LINK no detecta 404 HTTP reales; sonda liveM3u8 de vidhide
+    consume tokens firmados; dedupe/caché de resolveEmbed inexistente.
+
+- Auditoría reproductor embed (dic/2026) — aplicado:
+  - **VideoPlayer**: los fallos fatales de embed (timeout/error/deleted en
+    WebView visible, fallo de playEmbed/relay/torrent, ventana Electron)
+    llaman ahora `tryAlternativeOrFail` — antes cerraban el player sin
+    probar la siguiente fuente. El cierre deliberado del usuario (Back en
+    el WebView) sigue cerrando sin buscar alternativa.
+  - **Stall watchdog de 30s exento para embeds** (streamType embed/iframe):
+    mataba cualquier espera pre-partido FCTV (waitUntil kickoff+90min) o
+    captcha interactivo a los 30s — el flujo nativo tiene sus deadlines.
+  - **'closed' espurio consumido por ventana** (suppressClosedUntil): el
+    stopPlayback() intencional de las transiciones de fallback emitía un
+    closed tardío (>1s, fuera del guard de tiempo) que cerraba el player
+    con el relay recién arrancado.
+  - **Electron**: el path embed registra setPlaybackStateListener —
+    embed_webview_playing limpia resolvingEmbed/playerStalledRef (el
+    overlay "Resolviendo vídeo…" quedaba pegado todo el playback porque
+    play() solo resuelve al cerrar la ventana).
+  - **electron/embed.cjs**: Range del player reenviado al CDN (el mp4
+    progresivo bajaba entero por cada seek; el Range de la página se
+    excluye de pickRelayHeaders — offsets incompatibles); redirects del
+    relay con loop manual ≤5 hops revalidando IP privada por hop
+    (ses.fetch seguía 302 a LAN a ciegas — SSRF); content-type dash+xml
+    correcto para .mpd; handleRelayRequest(parsed, req, res).
+  - **Android**: autoplay del embed desmutea en el tick siguiente una vez
+    suena (flag __om — solo si lo muteamos nosotros; antes el vídeo del
+    embed quedaba muteado para siempre); promoHeaders/probePlaylist con
+    snapshot por request (dos media concurrentes pisaban el mapa antes de
+    que el runnable del primero lo leyera → promoción con Referer/Origin
+    cruzados → 403 del CDN).
+  - OJO: la reescritura de playlists del relay Electron es por líneas —
+    sirve HLS pero un MPD DASH saldría corrupto (limitación conocida, los
+    embeds DASH son raros en la práctica).
+
 - Descargas YouTube (vídeo/audio, dic/2026):
   - **YouTube ya no sirve progresivos muxed** a NewPipe (0 en 3 vídeos
     probados): `getVideoStreams()` vacío, solo `getVideoOnlyStreams()`.
@@ -2402,6 +2489,80 @@ alfaresolver*.py estan ofuscados en base64, usar los .py individuales).
     `::ffff:` IPv4-mapped exige bytes 0-9 cero (IPv6 pública legítima
     acabada en :ffff:c0a8:1 era falsamente rechazada).
   - Compila `:octostream-cloud-proxy` — BUILD SUCCESSFUL.
+- Sexta auditoría CloudProxy (dic/2026, 4 agentes cross-plane
+  Android+JS+Electron, ~40 hallazgos — 8 fixes aplicados + deuda menor
+  documentada abajo):
+  - **Fuga Electron durante `connecting`**: `session.defaultSession` solo
+    se proxeaba tras el handshake (hasta 180s en gool/mim) — el renderer
+    salía EN CLARO con IP real mientras `agentFor` sí cubría Node. Ahora
+    `aetherConnect` arma el session proxy al puerto SOCKS muerto justo al
+    entrar `connecting` (conn refused = fail-closed); el catch restaura
+    directo si no había routing previo. `Embed.getRouting` incluye
+    `connecting` por la misma razón.
+  - **Fuga WebView Android por override perdido**: el provider puede
+    perder `setProxyOverride` (update, datos borrados) con sesión viva y
+    NADA lo reinstalaba — el fast-path de `connect()` solo reinstalaba el
+    anti-leak. Nuevo `reassertWebViewProxy()` (idempotente, solo con
+    `connected && !webViewProxyFailed`) llamado desde el fast-path y
+    `handleOnResume`.
+  - **`connected=false` permanente**: un `markDisconnected(-1)` externo
+    durante el fast-path dejaba el flag caído con túnel sano — y las
+    sondas gateadas por `connected` nunca volvían a correr (muerte
+    indetectable, `held` stuck). El fast-path reafirma `connected=true`
+    (la sonda acaba de validar) y ahora emite `emitStatusChanged()`
+    también (antes JS dependía del poller de 60s).
+  - **JS `_reconnecting` zombie**: `CloudProxy.connect()` era el único
+    await a plugin sin límite — un hang nativo dejaba el slot ocupado
+    para siempre. Promise.race con 60s + invalidación por `netIntentOn()`:
+    un connect obsoleto (disconnect/skip a mitad) que levanta el túnel lo
+    tumba y devuelve false en vez de rearmar WARP contra el usuario.
+    `resetWarpReady()` limpia también `_planeHeld`/`_connecting` (un
+    planeHeld stale sellaba warpBound a proxy muerto).
+  - **`playerNetworkOptions` (Electron)**: parsea `arg.url` — LAN/loopback
+    y hosts bypass (geo ligado a IP física) van directos SIN llamar a
+    `ensureAetherHttpProxy` (un play a 127.0.0.1/LAN auto-conectaba WARP
+    ~3min bloqueando el IPC, y mpv hacía CONNECT a IPs privadas
+    inalcanzables). Con `routingHeld`/`connecting` (fail-closed) el
+    bypass/direct se CLAMPA al puerto muerto salvo LAN — paridad con el
+    clamp de Android. Mismo clamp aplicado en `openExternalPlayer`.
+  - **DLNA gateado**: `cast:dlna` devuelve `{sent:false,reason:'warp_bound'}`
+    si el stream está tunnel-bound (la TV descargaría la URL
+    firmada-al-túnel con su red → 403 + tokens por la LAN) — paridad con
+    `isRemotePlaybackBlocked()`. LAN/bypass hosts exentos.
+  - **`cloud:status` Electron**: expone `held: routingHeld` (paridad con
+    el campo nativo) y ya NO pone `connected=false` cuando
+    `proc===null` (aether adoptado — un fallo transitorio de sonda lo
+    dejaba irreversiblemente false). `warpStatus.refresh()` Electron
+    puebla `_planeHeld = held || connecting` (antes nunca se poblaba →
+    sello warpBound falso-negativo → 492 por IP-mismatch).
+  - **`refresh()` conservador**: el catch ya NO fuerza `connected=false`
+    — un error de IPC transitorio (bridge ocupado durante kill/respawn)
+    hacía `fetchFallbackAllowed` devolver true = fetch plano (fail-open).
+    Conserva el último estado conocido en ambas ramas.
+  - **SSRF residual cerrado**: `resolveVoeUrl` y `httpPostText`
+    (ExoPlayerPlugin) pasan de `setInstanceFollowRedirects(true)`/default
+    a loop manual ≤5 hops con `isLanUrl/isLoopbackUrl` por salto — un
+    Location a LAN/metadata se seguía ciego (y en POST 307/308 reenviaba
+    el body al host arbitrario).
+  - **`warpBoundRef` (VideoPlayer)**: usa el sello `playArgs.warpBound`
+    (mismo criterio que exoPlayer.js) en vez de `isWarpConnected()`
+    fresco — divergía del criterio que gobierna el nativo.
+  - `rotateWarpExit` gatea `netIntentOn()` (reconectar tras "sin WARP"
+    iba contra la elección; `connect()` re-arma net_intent).
+  - Deuda conocida (menores, no aplicados): `aetherCfgWiped` una vez por
+    proceso (2ª corrupción de toml irrecuperable); override tardío >15s
+    del watchdog puede aterrizar tras el clear (WebView wedged); fallback
+    exit→auto persiste el pref del usuario; `disconnect(false)` ignora
+    strictKill (cualquier JS puede abrir la red); `onReady` dentro de
+    PROCESS_LOCK en 3 paths de setAppProxy; stopAetherGuard TOCTOU vs
+    connect nuevo; `safeLookup` Electron sin ::ffff:/::/96/Teredo/NAT64;
+    `isLanHost` Electron sin literal IPv4 (192.168.evil.com casa);
+    sync-server.cjs server asignado antes de listen() exitoso; aether.exe
+    huérfano tras crash de Electron; `__OCTO_SOCKS__` stale tras
+    set-remote; connects crudos de Settings/rotateWarpExit fuera del
+    single-flight; backoff global anula reintentos manuales de App.jsx.
+  - Verificado: `npm test` 432 verdes, `vite build` OK,
+    `:app:assembleDebug` BUILD SUCCESSFUL.
 - Auditoría dedicada del plugin plurtasko dic/2026 (6 agentes sobre
   ~746KB: index.js/resolver.js/http.js/scraper.js + 64 canales;
   ~45 fixes tras revisión manual caso a caso):
@@ -3180,3 +3341,110 @@ URL que acaba de fallar. La resolución tdtspain siempre va por la red física
 mismatch; el 492 solo aparece cuando la IP pública cambia entre resolver y
 reproducir. No hay forma de evitar el flap en sí — la cura es la
 re-resolución rápida.
+
+## Auditoría masiva multi-agente (dic/2026, 8ª tanda — embed/TDT492/teleonline/deportes/plurtasko/núcleo)
+
+Tanda enorme aplicada tras auditar con varios agentes en paralelo por dominio.
+Verificado: `npm test` 432/432, `npm run build`, gradle de los 3 plugins nativos.
+
+### Causa raíz del 492 recurrente (contradice la nota anterior — CORREGIDA)
+
+La resolución tdtspain iba por física (bypassVpn) pero la reproducción iba por
+WARP en sesiones normales: `ExoPlayerPlugin` clampea `direct/bypassVpn` cuando
+`isFailClosed()` y éste incluye `proxyPlaneArmed` — true siempre que WARP está
+conectado. Token ligado a IP física + playback por túnel = 492 determinista
+en cualquier sesión WARP. Fix: la lista geo-bypass (atresmedia, mediaset,
+mdstrm, rtve…) se respeta en `shouldUseWarpProxy`/playerNetworkOptions — los
+streams de esos hosts no se fuerzan por el túnel ni en plano armado (bajo
+strict REAL sigue ganando la seguridad). Electron alineado con la misma lista.
+
+### ExoPlayerPlugin (núcleo)
+
+- `pendingSeekMs` ahora se guarda/restaura en el patrón save/restore de
+  openPlayer — el resume de posición estaba roto siempre.
+- `switchChannel` (zap) transporta DRM: el bloque de construcción de
+  DRM se extrajo a `buildDrmSessionManager` y el zap lo usa — zapear a un
+  canal dash+clearkey ya no falla. exoPlayer.js/LiveTV/Details pasan
+  licenseUrl/clearKeys/drmHeaders. `playRequestId` se bumpea en el zap.
+- `isPrivateHost` exige literal IPv4 (mismo prefix-squat que isLanHost).
+- `DefaultLoadErrorHandlingPolicy` sustituida: 492 (y otros 4xx
+  deterministas) no-reintentables — antes Media3 re-fetchaba el token
+  muerto 3-6 veces con backoff (~10-15s de pantalla negra).
+- PiP secundario con Player.Listener — un error en el mini-player emite
+  error y dispara la recuperación (antes pantalla negra eterna).
+- scrub/zap debounce runnables limpiados en closePlayer.
+
+### `_refreshUrl` devuelve stream completo
+
+Antes solo intercambiaba URL: si la fuente ganadora cambiaba de tipo, los
+clearKeys/headers/direct viejos se aplicaban al stream nuevo. VideoPlayer
+acepta objeto completo (url+headers+drm+flags) o string legacy; LiveTV y
+Details devuelven el stream fresco entero con `invalidateStreamCache` previo.
+Details por fin tiene `_refreshUrl` en la rama live (el 492 no se autocuraba
+para canales abiertos vía búsqueda/continuar viendo).
+
+### Cloud-proxy / Electron main
+
+- `isLanHost` Electron exige literal IPv4 octeto a octeto; `safeLookup`
+  ampliado; gen-counter en connect/disconnect.
+- Orphan connect en warpStatus: disconnect honrado si netIntentOff tras el
+  handshake, con CloudProxy.disconnect en la vía Electron.
+- TorrentEngine.downloadHttp valida SSRF/LAN antes de bajar.
+- Fast-path de handleOnResume usa la sonda cacheada (no probe bloqueante).
+- YouTube tdtspain en Electron: etiqueta `direct` corregida (yt-dlp mintía
+  por el túnel pero el playback salía por física → 403 determinista).
+- mpv.cjs propaga el status HTTP real (file_error genérico no casaba
+  isHttpError → sin re-resolve en Electron).
+
+### Teleonline (14 fixes, agente)
+
+- Caché channels/EPG con stale-on-failure + in-flight guard (patrón tdtSpain).
+- `isFetchableUrl` en todas las ramas de emisión; placeholder `"url":"1"`
+  descartado; `normEpgKey` con orden corregido (+12 canales de guía) y alias
+  FDF/mtmad; una sola descarga del gzip EPG; tdtFallback proactivo para
+  cualquier match España; slugs 404-retry sin guiones (be-mad→bemad);
+  geturl detecta JSON API y extrae el m3u8; regex YouTube con boundary +
+  entities; caché de fichas claveada por país+slug con negative-TTL 2min.
+
+### Deportes (17 fixes, agente)
+
+- Sports.jsx interpreta la TZ Europe/Madrid correctamente; trackFinished con
+  twin-live check; `_isLive` sin mutar el snapshot compartido; triedStreamsRef
+  con Map TTL 30min; teamMatch leagueKey normalizado; manager.js alias
+  sxhd/streamxhd; streamxhd sin señales de fetch acopladas + dedupe HLS;
+  dlive con validación de schedule + ids hex; fctv caché de sitemap vacío
+  5min; tdtSpain proxied() cubre .mpd + hosts API.
+
+### Plurtasko (21 fixes, agente)
+
+Dominios rotos rotados, filtros de idioma, fallbacks de búsqueda por palabra
+común, y la tanda completa de la re-auditoría de canales.
+
+### TDT/492 resolvers
+
+- Mediaset marcada `_noCache` (hdnea expira a ~5min, verificado en vivo:
+  master 403 en t+330s mientras el variant hdntl vive ~24h).
+- Rama youtube con `_refreshUrl` propio que re-resuelve con force.
+- U7D: ids deterministas (Math.random eliminado — rompían historial);
+  ventana de listing feed ±1 día para el startTs; RTVE idAsset estricto;
+  manejo de stream10/u7dtype desconocido.
+- Rama hls directo lleva los headers del canal; .mpd etiquetados como dash.
+- LiveTV: preferencia de streams directos sobre embeds + TODAS las fuentes
+  conservadas como alternativas (`onRequestAlternative` prueba el siguiente
+  mirror en vez de cerrar el directo).
+
+### Embed player (2ª tanda, ya documentada arriba pero sin commit hasta hoy)
+
+SSRF por DNS/trailing-dot/_ctump/onVideoFound en el relay nativo; pixelsTs
+OOM cap; reescritura de playlists tolerante a data:/skd:; embedReferer
+stale; waitUntil propagado en Electron; relay VOD TTL 3h; AUTOPLAY_JS en
+relay; relayWebView con validación de esquema + páginas de error;
+proxyEmbedGet case-insensitive; resolver.js con caps de decrypt/regex
+doodstream corregida.
+
+### Pendiente documentado no aplicado (invasivo o de bajo valor)
+
+Redirects por hop en serveNative/serveDembed; DASH sin reescritura en relay
+nativo; window.open legit roto en embeds; playEmbed sin mutex; dedupe de
+resolveEmbed; cursor D-pad tras rotación; detección MSE opaca en iframes
+cross-origin; reResolveRef consumido en zap A no repuesto para zap B.

@@ -194,8 +194,8 @@ describe('channelIdFromUrl / playerPageUrl', () => {
   it('extrae id de watch.php?id=N', () => {
     expect(channelIdFromUrl('https://thedaddy.li/watch.php?id=123')).toBe(123)
   })
-  it('null con ids hex de watchlivelive', () => {
-    expect(channelIdFromUrl('https://thedaddy.li/watchlivelive.php?id=abc123def')).toBeNull()
+  it('acepta ids hex de watchlivelive', () => {
+    expect(channelIdFromUrl('https://thedaddy.li/watchlivelive.php?id=abc123def')).toBe('abc123def')
   })
   it('playerPageUrl construye la ruta', () => {
     expect(playerPageUrl('https://thedaddy.li', 'cast', 61)).toBe('https://thedaddy.li/cast/stream-61.php')

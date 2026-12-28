@@ -1314,11 +1314,25 @@ public class TorrentEnginePlugin extends Plugin {
         // direct=true: red física, ignorando el proxy WARP. YouTube lo exige:
         // la resolución NewPipe ya sale directa y googlevideo rechaza el
         // egress de Cloudflare (403 / cortes de stream).
-        final boolean direct = call.getBoolean("direct") == Boolean.TRUE;
+        // direct clampeado bajo kill-switch: un `direct` durante fail-closed
+        // salía con la IP real justo donde el usuario prometió bloquear.
+        final boolean direct = call.getBoolean("direct") == Boolean.TRUE
+                && !CloudProxyPlugin.isFailClosed();
         if (url == null || (!url.startsWith("http://") && !url.startsWith("https://"))) {
             call.reject("url http(s) requerida");
             return;
         }
+        // Anti-SSRF: la URL puede venir de contenido remoto (debrid, página
+        // scrapeada) — loopback/link-local nunca es una descarga legítima
+        // (alcanzaría el sync-server :8765 o el propio servidor torrent).
+        try {
+            String dlHost = new java.net.URL(url).getHost().toLowerCase(java.util.Locale.ROOT).replaceAll("\\.$", "");
+            if (dlHost.equals("localhost") || dlHost.equals("::1") || dlHost.equals("[::1]")
+                    || dlHost.matches("^(127\\.|0\\.|169\\.254\\.).*")) {
+                call.reject("url local no permitida");
+                return;
+            }
+        } catch (Exception ignored) {}
         if (audioUrl != null && !audioUrl.startsWith("https://") && !audioUrl.startsWith("http://")) {
             call.reject("audioUrl http(s) requerida");
             return;

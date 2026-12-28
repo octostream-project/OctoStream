@@ -335,7 +335,9 @@ export default function LiveTV() {
         // la re-resolución devolvería exactamente la misma URL podrida.
         PluginManager.invalidateStreamCache(ch.type, ch.id)
         const fresh = await pluginManager.getStreams(ch.type, ch.id, ch.name)
-        return fresh?.[0]?.url || null
+        // Stream completo, no solo la URL: si el ganador cambia de tipo,
+        // los headers/DRM/flags del stream nuevo deben acompañarlo.
+        return fresh?.[0] || null
       } catch { return null }
     }
     return stream
@@ -371,11 +373,17 @@ export default function LiveTV() {
     try {
       const streams = await pluginManager.getStreams(channel.type, channel.id, channel.name, ctrl.signal)
       if (requestId !== playRequestRef.current || ctrl.signal.aborted) return
-      const stream = streams?.[0]
+      // Preferir streams directos sobre embeds: un twitch/iframe delante
+      // del m3u8 abría el flujo embed teniendo HLS directo disponible.
+      const usable = (streams || []).filter(s => s?.url)
+      const stream = usable.find(s => s.streamType !== 'embed' && s.streamType !== 'iframe') || usable[0]
       if (stream) {
         // No guardar en historial aquí — solo se guarda al cerrar el player.
         console.log('[LiveTV] setPlaying called for:', channel.name)
-        setPlaying({ stream: attachStreamRefresh(stream), channel, isU7d: channel.id?.startsWith('u7d-') || !!channel.isU7d })
+        // Guardar TODAS las fuentes: si la elegida muere (token caducado,
+        // mirror caído), onRequestAlternative prueba la siguiente en vez de
+        // cerrar el directo — antes streams[1..] se descartaban.
+        setPlaying({ stream: attachStreamRefresh(stream), alternatives: usable.filter(s => s !== stream), channel, isU7d: channel.id?.startsWith('u7d-') || !!channel.isU7d })
         currentChannelRef.current = channel
       } else {
         setError(t('live.load_error') + ': sin stream')
@@ -471,6 +479,9 @@ export default function LiveTV() {
                 // Sello de resolve-time del plugin manager (IP-bound).
                 warpBound: stream.warpBound,
                 headers: stream.headers || {},
+                licenseUrl: stream.licenseUrl || null,
+                clearKeys: stream.drm?.clearKeys || stream.clearKeys || null,
+                drmHeaders: stream.drm?.headers || stream.drmHeaders || null,
                 title: target.name,
                 channelIndex: resolvedIdx >= 0 ? resolvedIdx : index,
                 epgNow: target.nowPlaying || '',
@@ -578,6 +589,20 @@ export default function LiveTV() {
           channels={playing.isU7d ? null : channels}
           channelIndex={playing.isU7d ? -1 : channels.findIndex(c => c.id === (currentChannelRef.current?.id || playing.channel.id))}
           onZapChannel={playing.isU7d ? null : handleZapChannel}
+          onRequestAlternative={async (failed) => {
+            // Probar la siguiente fuente del canal actual (mirrors/emisiones
+            // alternativas) en vez de cerrar el directo al primer fallo.
+            const pool = (playing.alternatives || []).filter(s => s?.url && s.url !== failed?.url)
+            if (!pool.length) return false
+            const next = pool.find(s => s.streamType !== 'embed' && s.streamType !== 'iframe') || pool[0]
+            console.log('[LiveTV] alternativa tras fallo:', urlHost(next.url))
+            setPlaying(prev => prev ? {
+              ...prev,
+              stream: attachStreamRefresh(next),
+              alternatives: pool.filter(s => s !== next),
+            } : prev)
+            return true
+          }}
           onClose={() => {
             // Save last channel to "Continuar viendo" on close — this is
             // the ONLY place live channels are added to history, so zapping

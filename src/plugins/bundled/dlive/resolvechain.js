@@ -411,8 +411,11 @@ export function playerPageUrl(base, server, channelId) {
 }
 
 export function channelIdFromUrl(url) {
-  const m = String(url).match(/stream-(\d+)\.php/) || String(url).match(/[?&]id=(\d+)\b/)
-  return m ? Number(m[1]) : null
+  // Los ids modernos de watchlivelive son hex alfanuméricos; limitarlo a \d+
+  // hacía caer esos enlaces al embed genérico sin la cadena multi-player.
+  const m = String(url).match(/stream-([a-z0-9]+)\.php/i) || String(url).match(/[?&]id=([a-z0-9]+)\b/i)
+  if (!m) return null
+  return /^\d+$/.test(m[1]) ? Number(m[1]) : m[1].toLowerCase()
 }
 
 // Resuelve UNA ruta de servidor para un canal. Devuelve

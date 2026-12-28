@@ -19,6 +19,17 @@ const isHidden = channel => ['1', 'true', 'yes'].includes(String(channel?.oculta
   // emitir", p.ej. DMAX): no tiene sentido listarlo si no va a reproducir.
   || (channel?.solomostrar && !!channel?.msgerror)
 
+
+// Fallback estable para el id cuando el timestamp no se parsea: hash del
+// contenido (guid/idAsset/nombre) en vez de Math.random — los ids aleatorios
+// rompían historial y "seguir viendo" al cambiar en cada refresco.
+function stableU7dNum(...parts) {
+  const s = parts.map(p => String(p || '')).join('|')
+  let h = 0
+  for (let i = 0; i < s.length; i++) h = ((h * 31 + s.charCodeAt(i)) >>> 0)
+  return h || 1
+}
+
 export const tdtSpainFactory = (config) => {
   const manifest = new PluginManifest({
     id: 'tdtspain',
@@ -91,6 +102,10 @@ export const tdtSpainFactory = (config) => {
           const items = []
           for (const [chKey, chData] of Object.entries(u7dConf)) {
             if (chData.u7dtype === 'stream10' && !supportsProductionWidevine()) continue
+            // resolveU7dStream solo implementa stream1/stream11/stream10 —
+            // stream3/stream9 (3Cat, ETB) eran 11 carpetas permanentemente
+            // vacías en la vista U7D.
+            if (!['stream1', 'stream11', 'stream10'].includes(String(chData.u7dtype || ''))) continue
             const chName = chData.idchannel || chKey
             const u7dUrl = chData.u7ddata || ''
             if (u7dUrl && /^https?:\/\//.test(u7dUrl)) {
@@ -370,7 +385,7 @@ async function getU7dPrograms(id, cache, skip, top, signal) {
               const thumbs = prog.thumbnails || {}
               const poster = thumbs['image_keyframe_poster']?.url || thumbs['image_horizontal_cover']?.url || ''
               items.push({
-                id: `u7d-${chKey}-${startTs || Math.random()}-${guid || 'NOGUID'}`,
+                id: `u7d-${chKey}-${startTs || stableU7dNum(guid, chKey)}-${guid || 'NOGUID'}`,
                 type: CONTENT_TYPES.LIVE,
                 name: listing['mediasetlisting$epgTitle'] || listing.title || 'Sin título',
                 title: listing['mediasetlisting$epgTitle'] || listing.title || 'Sin título',
@@ -399,7 +414,7 @@ async function getU7dPrograms(id, cache, skip, top, signal) {
           const startMs = prog.startTime || 0
           const startTs = Math.floor(startMs / 1000)
           items.push({
-            id: `u7d-${chKey}-${startTs || Math.random()}`,
+            id: `u7d-${chKey}-${startTs || stableU7dNum(prog.idAsset || prog.guid || prog.name || prog.title || prog.t || '')}`,
             type: CONTENT_TYPES.LIVE,
             name: prog.title || 'Sin título',
             title: prog.title || 'Sin título',
@@ -415,7 +430,9 @@ async function getU7dPrograms(id, cache, skip, top, signal) {
       } else if (isRtve) {
         const progs = progData.items || progData.programs || progData.events || (Array.isArray(progData) ? progData : [])
         for (const prog of progs) {
-          const idAsset = prog.idAsset || prog.idPrograma || ''
+          // idPrograma sin idAsset no es reproducible (ztnr/<idPrograma>
+          // da 404) — antes colaba como item que nunca resolvía.
+          const idAsset = prog.idAsset || ''
           if (!idAsset) continue
           let startTs = 0, startStr = ''
           const bt = prog.begintime || prog.start || prog.begin || prog.startTime
@@ -426,7 +443,7 @@ async function getU7dPrograms(id, cache, skip, top, signal) {
             startTs = dt.getTime() / 1000; startStr = dt.toISOString()
           }
           items.push({
-            id: `u7d-${chKey}-${startTs || Math.random()}`,
+            id: `u7d-${chKey}-${startTs || stableU7dNum(prog.idAsset || prog.guid || prog.name || prog.title || prog.t || '')}`,
             type: CONTENT_TYPES.LIVE,
             name: prog.name || prog.title || 'Sin título',
             title: prog.name || prog.title || 'Sin título',
@@ -456,7 +473,7 @@ async function getU7dPrograms(id, cache, skip, top, signal) {
             startTs = Math.floor(bt / 1000); startStr = new Date(bt).toISOString()
           }
           items.push({
-            id: `u7d-${chKey}-${startTs || Math.random()}`,
+            id: `u7d-${chKey}-${startTs || stableU7dNum(prog.idAsset || prog.guid || prog.name || prog.title || prog.t || '')}`,
             type: CONTENT_TYPES.LIVE,
             name: prog.name || prog.title || prog.t || 'Sin título',
             title: prog.name || prog.title || prog.t || 'Sin título',

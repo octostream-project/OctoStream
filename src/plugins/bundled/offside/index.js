@@ -273,7 +273,10 @@ export function offsideFactory(config = {}) {
           seen.add(src.url)
           // Las fuentes son iframes a hosters pirata encadenados — el
           // resolver headless/WebView de la app los abre y extrae el HLS.
-          const label = [...new Set([src.name, src.ppvLabel].filter(Boolean))].join(' · ')
+          // Cada familia publica el canal en su propio campo: sin echo/tim
+          // dos fuentes del mismo partido salían ambas como "Offside Echo".
+          const sourceLabel = src.echoLabel || src.timLabel || src.ppvLabel
+          const label = [...new Set([src.name, sourceLabel].filter(Boolean))].join(' · ')
           const url = src.url.startsWith('//') ? 'https:' + src.url
             : src.url.startsWith('http') ? src.url : `${HOST}${src.url}`
           // La API es contenido remoto no confiable: sin el gate un embed

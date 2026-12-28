@@ -74,8 +74,18 @@ export function proxied(url) {
   ) {
     if (/mediaset|dai\.google\.com|doubleclick\.net/i.test(url)) return url
     const isHls = /\.m3u8/i.test(url) || /\.ts(\?|$)/i.test(url)
+    const isDash = /\.mpd(?:\?|$)/i.test(url)
     const isGz = /\.gz$/i.test(url)
-    if (isHls || isGz) {
+    // APIs JSON de resolución que devuelven manifests/tokens (Atresplayer,
+    // stream2/Enhanced y Mediastream). En web/Electron necesitan el mismo
+    // salto anti-CORS que las playlists; no es un proxy genérico para
+    // cualquier .json remoto.
+    let resolverApi = false
+    try {
+      resolverApi = /(?:^|\.)(api\.atresplayer\.com|enhanced\.live|mediastream\.co)$/i
+        .test(new URL(url).hostname)
+    } catch { /* isFetchableUrl ya validó la URL */ }
+    if (isHls || isDash || isGz || resolverApi) {
       return window.octostream.proxyUrl + encodeURIComponent(url)
     }
   }

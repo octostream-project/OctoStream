@@ -148,7 +148,9 @@ async function resolveMediasetLive(ch, streamTypes, signal) {
 
   const manifest = daiRes?.stream_manifest
   if (!manifest) return null
-  return { url: manifest, streamType: 'hls', quality: 'LIVE', headers: hdr }
+  // _noCache: el hdnea del master expira a los ~5 min de emitirse — la
+  // caché de streams (4min mem / 60min disco) servía tokens muertos.
+  return { url: manifest, streamType: 'hls', quality: 'LIVE', headers: hdr, _noCache: true }
 }
 
 async function resolveGetUrl(ch, signal) {
@@ -251,14 +253,26 @@ async function resolveMediastream(ch, streamTypes, signal) {
   }
 }
 
-async function resolvePostUrl(url, signal) {
+async function resolvePostUrl(ch, signal) {
+  const url = String(ch.url || '')
   try {
+    // El feed puede traer postdata/patron/headers propios (Telefe Rosario):
+    // el body hardcodeado de DAI daba 405 en esos endpoints.
+    const body = ch.postdata ? decodeURIComponent(String(ch.postdata)) : 'ppid=' + Date.now() + '&vpa=auto&wta=1&vpmute=0'
     const text = await httpPostText(
       url,
-      'ppid=' + Date.now() + '&vpa=auto&wta=1&vpmute=0',
-      { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': UA },
+      body,
+      { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': UA, ...(ch.headers || {}) },
       signal,
     )
+    if (ch.patron) {
+      const re = safeRemoteRegex(ch.patron)
+      const pm = re && text.match(re)
+      const pu = pm?.[1] || pm?.[0]
+      if (pu && /^https?:\/\//.test(pu)) {
+        return { url: pu, streamType: /\.mpd(?:[?#]|$)/i.test(pu) ? 'dash' : 'hls', quality: 'LIVE', headers: ch.headers }
+      }
+    }
     const data = JSON.parse(text)
     const manifest = data?.stream_manifest
     if (manifest) return { url: manifest, streamType: 'hls', quality: 'LIVE' }
@@ -317,7 +331,16 @@ export async function resolveLiveStream(ch, cache, signal) {
         if (vid) r = await resolveYouTubeStream(`https://www.youtube.com/watch?v=${vid}`, { signal })
       }
       if (r?.url) {
-        return { url: r.url, streamType: r.streamType || 'hls', quality: r.quality || 'LIVE', subtitles: r.subtitles }
+        // _refreshUrl con force: la streamCache interna de youtube.js
+        // (15min) servia la misma URL googlevideo al re-resolver.
+        const refresh = async () => {
+          try {
+            const f = await resolveYouTubeStream(url, { force: true })
+            if (!f?.url) return null
+            return { url: f.url, streamType: f.streamType || 'hls', quality: f.quality || 'LIVE', subtitles: f.subtitles }
+          } catch { return null }
+        }
+        return { url: r.url, streamType: r.streamType || 'hls', quality: r.quality || 'LIVE', subtitles: r.subtitles, _refreshUrl: refresh }
       }
     } catch (e) {
       logWarn('TDT Spain YouTube resolve failed', String(e?.message || e))
@@ -330,7 +353,11 @@ export async function resolveLiveStream(ch, cache, signal) {
       if (ch.radio && !/\.m3u8?\b/i.test(url)) {
         return { url, streamType: 'mp4', quality: 'LIVE', headers: ch.headers }
       }
-      return { url: unproxied(url), streamType: 'hls', quality: 'LIVE' }
+      // .mpd no es HLS (ETB, Vaya Semanita): etiquetarlo hls mataba el
+      // parser. Y sin ch.headers los hosts con WAF (iblups) daban 403.
+      const u2 = unproxied(url)
+      const isMpd = /\.mpd(?:[?#]|$)/i.test(u2)
+      return { url: u2, streamType: isMpd ? 'dash' : 'hls', quality: 'LIVE', headers: ch.headers }
     }
   }
   if (st === 'stream12') {
@@ -346,10 +373,11 @@ export async function resolveLiveStream(ch, cache, signal) {
     if (/^https?:\/\//.test(url)) return await resolveGetUrl(ch, signal)
   }
   if (st === 'posturl') {
-    if (/^https?:\/\//.test(url)) return await resolvePostUrl(url, signal)
+    if (/^https?:\/\//.test(url)) return await resolvePostUrl(ch, signal)
   }
   if (/^https?:\/\//.test(url) && (/\.m3u8/.test(url) || /\/hls/.test(url))) {
-    return { url: unproxied(url), streamType: 'hls', quality: 'LIVE' }
+    const u3 = unproxied(url)
+    return { url: u3, streamType: /\.mpd(?:[?#]|$)/i.test(u3) ? 'dash' : 'hls', quality: 'LIVE', headers: ch.headers }
   }
   return null
 }
@@ -477,7 +505,9 @@ async function resolveU7dMediaset(chKey, startTs, chData, cache, embeddedGuid, s
     } else {
       const targetMs = startTs * 1000
       // byListingTime requiere formato ISO 8601 (no epoch)
-      const dayUrl = `https://services-ott-prod-fe.mediaset.net/esp/feed/v3.0/allListingFeedEpg?byCallSign=${callSign}&byListingTime=${new Date(targetMs - ONE_DAY).toISOString()}~${new Date(targetMs + ONE_DAY).toISOString()}`
+      // La ventana ±24h devolvía MXnull en la API — con ≤±12h responde.
+    const HALF_DAY = ONE_DAY / 2
+    const dayUrl = `https://services-ott-prod-fe.mediaset.net/esp/feed/v3.0/allListingFeedEpg?byCallSign=${callSign}&byListingTime=${new Date(targetMs - HALF_DAY).toISOString()}~${new Date(targetMs + HALF_DAY).toISOString()}`
       const dayData = await fetchJson(dayUrl, {}, signal).catch(() => null)
       if (!dayData) return null
       const entries = dayData.response?.entries || []

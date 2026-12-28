@@ -7,7 +7,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml } from '../http.js'
-import { findSingleMatch, findMultipleMatches } from '../scraper.js'
+import { findSingleMatch, findMultipleMatches, matchesQueryLoose } from '../scraper.js'
 
 const HOST = 'https://www.cinecalidad.am'
 
@@ -87,7 +87,10 @@ export const cinecalidad = {
     if (type && type !== CONTENT_TYPES.MOVIE && type !== CONTENT_TYPES.SERIES) return []
     const html = await fetchHtml(`${HOST}/?s=${encodeURIComponent(query)}`, signal)
     if (!html) return []
+    // El ?s= del tema incrusta "destacadas" fijas aunque no casen con la
+    // query — filtrar por relevancia o entran como ruido en todo resultado.
     const items = parseItems(html)
+      .filter(i => matchesQueryLoose(query, i.name) || matchesQueryLoose(query, i.title))
     if (!type) return items
     return items.filter(i => i.type === type)
   },

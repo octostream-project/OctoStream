@@ -18,6 +18,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml } from '../http.js'
+import { matchesQueryLoose, normTitleLoose } from '../scraper.js'
 
 const HOST = 'https://kisskh.co'
 const API = `${HOST}/api/DramaList`
@@ -83,9 +84,19 @@ export const kisskh = {
     if (!Array.isArray(data)) return []
     // typeOf() puede devolver MOVIE en entradas sueltas — una búsqueda
     // explícita de series/doramas admitía esos resultados.
+    // La API devuelve ~48 entradas sin filtrar (relleno sin relación) ni
+    // ordenar — podar por relevancia y poner primero los que empiezan por
+    // la query ("bleach" antes que "bleach: thousand-year…" del montón).
+    const q = normTitleLoose(query)
     return data.filter(e => e && e.id && e.title)
       .map(toItem)
       .filter(it => !type || it.type === type)
+      .filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
+      .sort((a, b) => {
+        const ap = normTitleLoose(a.name).startsWith(q) ? 0 : 1
+        const bp = normTitleLoose(b.name).startsWith(q) ? 0 : 1
+        return ap - bp
+      })
   },
 
   async getMeta({ id, signal }) {

@@ -34,6 +34,7 @@ const finishedMatches = new Map() // id → { at, catId, item }
 // while-revalidate). Los items ya llegan enriquecidos con escudos.
 const catalogSnapshot = new Map() // catId → { items, ts }
 const SNAPSHOT_TTL = 10 * 60 * 1000
+const TRIED_STREAM_TTL_MS = 30 * 60 * 1000
 
 // Marcador pegajoso por partido (pareja de equipos normalizada): el
 // proveedor a veces devuelve el score en una pasada y lo omite en la
@@ -172,6 +173,11 @@ function trackFinished(merged, catId) {
       // Si la API sigue listándolo (ya no live), conservar el objeto actual:
       // lleva el marcador final fresco.
       const cur = merged.find(i => i.id === id)
+      // Si el catálogo primario falló en este refresco pero otro proveedor
+      // sigue teniendo el mismo partido EN DIRECTO, no es un finalizado:
+      // marcarlo inyectaba un ghost FINALIZADO sobre un partido en juego.
+      const twinLive = merged.some(i => i.id !== id && i._isLive && sameMatch(i, prev.item))
+      if (twinLive) continue
       // Un partido que aún no ha empezado no puede haber finalizado: el
       // proveedor lo marcó live antes de tiempo (FCTV lo lista ~5 min
       // antes del saque) y luego lo retiró. Vuelve a render normal con
@@ -248,6 +254,24 @@ const MARCA_TO_FCTV = {
 
 // Comparación de nombres de equipo (Marca ↔ FCTV) en utils/teamMatch.js.
 
+// Marca publica la hora en horario de España. Convertir ese wall-time a
+// UTC con el offset de Europe/Madrid de la fecha — construirlo con
+// `new Date(y,m,d,hh,mi)` lo interpretaba en la zona del dispositivo y en
+// LATAM el partido quedaba desplazado 5-8h (bloqueado como "no empezado").
+function madridDateTimeToUtc(year, month, day, hour, minute) {
+  const guess = Date.UTC(year, month - 1, day, hour, minute)
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Europe/Madrid', year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+    }).formatToParts(new Date(guess))
+    const p = Object.fromEntries(parts.filter(x => x.type !== 'literal').map(x => [x.type, +x.value]))
+    return guess - (Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second) - guess)
+  } catch {
+    return guess
+  }
+}
+
 // Normaliza un partido del calendario de Marca al formato de tarjeta.
 // date="DD/MM" time="HH:MM" sin año: se deduce del año de temporada.
 function normalizeMarcaMatch(m, round, leagueSlug, idx) {
@@ -259,7 +283,7 @@ function normalizeMarcaMatch(m, round, leagueSlug, idx) {
     const seasonYear = now.getMonth() >= 6 ? now.getFullYear() : now.getFullYear() - 1
     const year = mm >= 7 ? seasonYear : seasonYear + 1
     const [hh, mi] = (m.time || '00:00').split(':').map(Number)
-    matchDate = new Date(year, mm - 1, dd, hh, mi).getTime()
+    matchDate = madridDateTimeToUtc(year, mm, dd, hh, mi)
   }
   let score = null
   if (m.result) {
@@ -930,12 +954,15 @@ export default function Sports() {
     const groups = new Map()
     const deadCdn = (u) => /\/logos\d*\.[a-z0-9-]+\.(cfd|ru)\//i.test(u || '')
     const catId = activeCat?.id
-    for (const item of items) {
+    for (const sourceItem of items) {
       // Si acaba de finalizar (<5 min) pero la API aún lo lista, se marca
       // FINALIZADO; al expirar sale del mapa y vuelve a render normal.
+      // Copia: mutar el item compartido envenenaba el snapshot — al volver al
+      // catálogo el objeto seguía con _isLive=false aunque el partido siguiese
+      // en juego en otra fuente/refresco.
+      let item = sourceItem
       if (finishedMatches.has(item.id) && finishedMatches.get(item.id).catId === catId) {
-        item._isLive = false
-        item._justFinished = true
+        item = { ...sourceItem, _isLive: false, _justFinished: true }
       }
       const lname = item._league?.name || item.genre || t('sports.other')
       // leagueKey une "EGY Premier League" (DLive) con "Egyptian Premier
@@ -1067,8 +1094,28 @@ export default function Sports() {
 
   // Streams ya probados por partido: al volver a pulsar tras un fallo, el
   // autoplay salta al siguiente canal sin obligar al usuario a abrir la
-  // lista — zapping autocurativo.
-  const triedStreamsRef = useRef(new Map()) // itemId → Set de urls
+  // lista — zapping autocurativo. Caducan: un canal caído al mediodía no
+  // puede quedar vetado para toda la sesión (el edge suele volver).
+  const triedStreamsRef = useRef(new Map()) // itemId → Map(url → ts)
+  const triedUrlsFor = (itemId, create = false) => {
+    const now = Date.now()
+    let urls = triedStreamsRef.current.get(itemId)
+    if (urls) {
+      for (const [url, ts] of urls) if (now - ts > TRIED_STREAM_TTL_MS) urls.delete(url)
+      if (!urls.size) {
+        triedStreamsRef.current.delete(itemId)
+        urls = null
+      }
+    }
+    if (!urls && create) {
+      urls = new Map()
+      triedStreamsRef.current.set(itemId, urls)
+    }
+    return urls || null
+  }
+  const markStreamTried = (itemId, url) => {
+    triedUrlsFor(itemId, true)?.set(url, Date.now())
+  }
 
   // Enlaces resueltos del partido en reproducción: alimentan el panel de
   // canales del player (zapping nativo) y la lista simplificada.
@@ -1115,8 +1162,7 @@ export default function Sports() {
     }
     if (!target) return
     const item = cl.item
-    if (!triedStreamsRef.current.has(item.id)) triedStreamsRef.current.set(item.id, new Set())
-    triedStreamsRef.current.get(item.id).add(target.url)
+    markStreamTried(item.id, target.url)
     setPlaying({ stream: target, item: target._fctvItem || item, startedAt: Date.now() })
   }
 
@@ -1134,11 +1180,10 @@ export default function Sports() {
       channelBaseName(s.name) === base && provOf(s) === prov))
     if (!variants.length) return false
     const id = cl.item.id
-    if (!triedStreamsRef.current.has(id)) triedStreamsRef.current.set(id, new Set())
-    const tried = triedStreamsRef.current.get(id)
-    const next = variants.find(s => !tried.has(s.url))
+    const tried = triedUrlsFor(id)
+    const next = variants.find(s => !tried?.has(s.url))
     if (!next) return false
-    tried.add(next.url)
+    markStreamTried(id, next.url)
     setPlaying({ stream: next, item: next._fctvItem || cl.item, startedAt: Date.now() })
     return true
   }
@@ -1166,13 +1211,16 @@ export default function Sports() {
     const requestId = ++playRequestRef.current
 
     const srcs = sourcesOf(item)
-    const expectPrimary = srcs.some(s => s.pluginId === MATCHORA_PLUGIN)
+    // Esperar solo a las fuentes primarias que SIGUEN pendientes. Si Matchora
+    // resuelve vacío, el autoplay no debe quedarse rehén del resto de plugins
+    // (~45s) cuando FCTV ya tiene hls vivo en el acumulado.
+    let pendingPrimary = srcs.filter(s => s.pluginId === MATCHORA_PLUGIN).length
+    const expectPrimary = () => pendingPrimary > 0
     const acc = []
     let started = false
     const startPlayback = (stream) => {
       started = true
-      if (!triedStreamsRef.current.has(item.id)) triedStreamsRef.current.set(item.id, new Set())
-      triedStreamsRef.current.get(item.id).add(stream.url)
+      markStreamTried(item.id, stream.url)
       // Marca items resuelven el partido FCTV equivalente: reproducir con
       // los metadatos del item real para que el historial quede consistente.
       setPlaying({ stream, item: stream._fctvItem || item, startedAt: Date.now() })
@@ -1185,8 +1233,8 @@ export default function Sports() {
       if (started || requestId !== playRequestRef.current || ctrl.signal.aborted) return
       const ordered = orderStreams(acc)
       if (!ordered.length) return
-      if (!allDone && expectPrimary && !ordered.some(isMatchoraSrc)) return
-      const tried = triedStreamsRef.current.get(item.id)
+      if (!allDone && expectPrimary() && !ordered.some(isMatchoraSrc)) return
+      const tried = triedUrlsFor(item.id)
       const pick = (tried && ordered.find(s => !tried.has(s.url))) || ordered[0]
       startPlayback(pick)
     }
@@ -1200,6 +1248,7 @@ export default function Sports() {
         pluginManager.getStreams(src.type, src.id, src.name, ctrl.signal)
           .catch(() => [])
           .then(streams => {
+            if (src.pluginId === MATCHORA_PLUGIN) pendingPrimary = Math.max(0, pendingPrimary - 1)
             let list = streams || []
             // Si la resolución falla (dominio rotado, timeout) pero la tarjeta
             // ya traía sus enlaces del schedule, ofrecerlos como embed — la
@@ -1248,8 +1297,7 @@ export default function Sports() {
     // Click residual del OK que abrió el picker (keyup tras refocus).
     if (Date.now() - pickerOpenedAtRef.current < 400) return
     setStreamPicker(null)
-    if (!triedStreamsRef.current.has(item.id)) triedStreamsRef.current.set(item.id, new Set())
-    triedStreamsRef.current.get(item.id).add(stream.url)
+    markStreamTried(item.id, stream.url)
     setPlaying({ stream, item: stream._fctvItem || item, startedAt: Date.now() })
   }
 
@@ -1819,7 +1867,7 @@ export default function Sports() {
                 const baseName = channelBaseName
                 return channelRowsOf(streamPicker.streams).map((s, i) => {
                   const current = playing?.stream?.url === s.url
-                  const provider = isDliveSrc(s) ? 'DLive' : 'FCTV'
+                  const provider = provOf(s)
                   const quality = s.quality && !/^(auto|live)$/i.test(s.quality) ? s.quality : null
                   return (
                     <button

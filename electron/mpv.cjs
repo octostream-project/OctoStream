@@ -283,7 +283,15 @@ class MpvSession {
     }
     if (ev === 'file-loaded') {
       this.ended = false
+      this._lastHttpStatus = 0
       this._emit({ state: 'ready' })
+      return
+    }
+    if (ev === 'log-message') {
+      // ffmpeg loguea "HTTP error 492" / "Server returned 403 Forbidden"
+      // a nivel error — último status visto para sellar el end-file.
+      const m = /HTTP error (\d{3})|returned (\d{3})|error (\d{3})/i.exec(msg.text || '')
+      if (m) this._lastHttpStatus = Number(m[1] || m[2] || m[3]) || 0
       return
     }
     if (ev === 'end-file') {
@@ -291,7 +299,16 @@ class MpvSession {
         this.ended = true
         this._emit({ state: 'ended', position: this.duration * 1000, duration: this.duration * 1000 })
       } else if (msg.reason === 'error') {
-        this._emit({ state: 'error', message: msg.file_error || 'error de reproducción' })
+        // Propagar el status HTTP capturado del log de ffmpeg: el renderer
+        // usa errorCode 2001 (mismo contrato que ExoPlayer BAD_HTTP_STATUS)
+        // para disparar el re-resolve del enlace caducado.
+        const httpStatus = this._lastHttpStatus || 0
+        const isHttp = httpStatus >= 400 && httpStatus < 600
+        this._emit({
+          state: 'error',
+          message: (msg.file_error || 'error de reproducción') + (isHttp ? ` (HTTP ${httpStatus})` : ''),
+          ...(isHttp ? { errorCode: 2001, httpStatus } : {}),
+        })
       }
       return
     }
@@ -370,6 +387,12 @@ class MpvSession {
     // encolan hasta la marca (los eventos de una sesión moribunda también
     // pueden llegar tarde; la cola solo sale por la sesión que la pidió).
     await this._cmd('observe_property', 9, 'user-data/octo-osc-ready').catch(() => {})
+    // Log de errores de ffmpeg por IPC: sin él un end-file reason=error
+    // llegaba con file_error genérico y el renderer no detectaba el fallo
+    // HTTP (403/492 token caducado) → no re-resolvía. Los mensajes
+    // "HTTP error 492" se capturan abajo y sellan el evento de error.
+    this._lastHttpStatus = 0
+    await this._cmd('request_log_messages', 'error').catch(() => {})
     // Posición para la reanudación, en el intervalo del 'position' de Android.
     this.posTimer = setInterval(() => {
       if (this.lastPos > 0) {

@@ -83,15 +83,20 @@ async function refresh() {
     // Electron: estado real del proceso aether vía IPC (connecting incluido);
     // fallback al probe cloudflare.com/trace si no hay bridge (web).
     const bridge = window.octostream?.cloudProxy
-    _refreshing = (bridge ? bridge.getStatus().then(s => ({ up: !!s.connected, connecting: !!s.connecting })) : probeDesktopWarp().then(up => ({ up, connecting: false })))
-      .then(({ up, connecting }) => {
+    _refreshing = (bridge ? bridge.getStatus().then(s => ({ up: !!s.connected, connecting: !!s.connecting, held: !!s.held })) : probeDesktopWarp().then(up => ({ up, connecting: false, held: false })))
+      .then(({ up, connecting, held }) => {
         _connecting = connecting
+        // routingHeld del main; `connecting` implica plano armado al
+        // puerto muerto (fail-closed durante el handshake).
+        _planeHeld = held || connecting
         setConnected(up)
         return _connected
       })
       .catch(() => {
-        setConnected(false)
-        return false
+        // Fallo de IPC ≠ confirmado desconectado: conservar el último
+        // estado conocido — forzar false dejaba fetchFallbackAllowed
+        // fail-open ante un getStatus transitoriamente roto.
+        return _connected
       })
       .finally(() => { _refreshing = null })
     return _refreshing
@@ -108,8 +113,10 @@ async function refresh() {
       return _connected
     })
     .catch(() => {
-      setConnected(false)
-      return false
+      // Igual que en Electron: error de IPC conserva el último estado —
+      // false forzado era fail-open en fetchFallbackAllowed y congelaba
+      // _planeHeld=true tras errores persistentes.
+      return _connected
     })
     .finally(() => { _refreshing = null })
   return _refreshing
@@ -172,8 +179,32 @@ export function ensureWarpConnected({ force = false } = {}) {
   const now = Date.now()
   if (!force && now < _nextReconnectAt) return Promise.resolve(false)
   _nextReconnectAt = now + _reconnectBackoffMs
-  _reconnecting = (bridge ? bridge.connect() : CloudProxy.connect())
+  const connectP = bridge ? bridge.connect() : CloudProxy.connect()
+  let timedOut = false
+  // Si el timeout de 60s gana la carrera, el connect nativo puede seguir
+  // en marcha y aterrizar minutos después: un túnel huérfano conectado
+  // sin que nadie lo pidiera ni lo reflejara en el estado. Cuando ese
+  // connect tardío resuelva tras el timeout, se desconecta.
+  connectP.then(() => {
+    if (timedOut && netIntentOn() && !_connected) {
+      ;(bridge ? bridge.disconnect() : CloudProxy.disconnect()).catch(() => {})
+    }
+  }).catch(() => {})
+  _reconnecting = Promise.race([
+    connectP,
+    // Timeout interno: era el único await a plugin nativo sin límite del
+    // archivo — un connect colgado en handshake dejaba _reconnecting
+    // zombie para siempre y NADIE podía reconectar hasta reiniciar la app.
+    new Promise((_, rej) => setTimeout(() => { timedOut = true; rej(new Error('connect timeout')) }, 60_000)),
+  ])
     .then(() => {
+      // Disconnect/skip a mitad del handshake (netIntent→false): este
+      // connect quedó obsoleto — si aun así levantó el túnel lo tumbamos
+      // para honrar la elección del usuario, sin rearmar WARP por detrás.
+      if (!netIntentOn()) {
+        CloudProxy.disconnect().catch(() => {})
+        return false
+      }
       _reconnectBackoffMs = 5_000
       _nextReconnectAt = 0
       return refresh()
@@ -238,6 +269,11 @@ export function waitForWarp(timeoutMs = 15000) {
 
 export function resetWarpReady() {
   setConnected(false)
+  // El skip también limpia el plano: un _planeHeld/_connecting stale
+  // sellaba warpBound en streams nuevos y el nativo los pinaba a un
+  // proxy muerto.
+  _planeHeld = false
+  _connecting = false
 }
 
 // Push del plugin: 'warpStatus' se emite en markDisconnected/connect —
@@ -305,7 +341,9 @@ export async function rotateWarpExit() {
   // un túnel muerto quemaba una rotación (disconnectBackground + connect)
   // para nada. Refrescar antes de gatear por _connected.
   await refresh()
-  if (!_connected) return false
+  // netIntentOn: connect() re-arma net_intent — rotar tras "Continuar sin
+  // WARP" reconectaba contra la elección del usuario.
+  if (!_connected || !netIntentOn()) return false
   if (_rotating) return _rotating
   const now = Date.now()
   if (now < _futileUntil) return false // solo masque conecta — ninguna salida fija puede validar

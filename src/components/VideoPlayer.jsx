@@ -28,7 +28,7 @@ import { X, ExternalLink, Captions, Bookmark } from 'lucide-react'
 import CastIcon from './CastIcon.jsx'
 import CastMenu from './CastMenu.jsx'
 import { sendStop, sendWatchPartyState } from '../utils/remotePlay.js'
-import { isWarpConnected, waitForWarp } from '../utils/warpStatus.js'
+import { isWarpConnected, isWarpPlaneHeld, waitForWarp } from '../utils/warpStatus.js'
 import LogoLoader from './LogoLoader.jsx'
 import { getItemSync } from '../utils/storage.js'
 
@@ -447,15 +447,21 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
       endedRef.current = false
       openedAtRef.current = Date.now()
       if (stallWatchdogRef.current) clearTimeout(stallWatchdogRef.current)
-      stallWatchdogRef.current = setTimeout(() => {
-        stallWatchdogRef.current = null
-        if (cancelled || closedRef.current || !playerStalledRef.current) return
-        console.warn('[Player] stall watchdog: el enlace no respondió en ' + STALL_WATCHDOG_MS / 1000 + 's')
-        restoreAppDom()
-        setPlayerOpen(false)
-        tryAlternativeOrFail('El enlace no responde — prueba con otro servidor')
-        stopPlayback().catch(() => {})
-      }, STALL_WATCHDOG_MS)
+      // Embeds exentos del watchdog de 30s: el flujo nativo tiene sus propios
+      // deadlines (waitUntil de pre-partido FCTV = kickoff+90min, captchas
+      // interactivos…) — aquí no llegan estados de playback durante la espera
+      // y el watchdog mataba el embed en uso a los 30s.
+      if (stream.streamType !== 'embed' && stream.streamType !== 'iframe') {
+        stallWatchdogRef.current = setTimeout(() => {
+          stallWatchdogRef.current = null
+          if (cancelled || closedRef.current || !playerStalledRef.current) return
+          console.warn('[Player] stall watchdog: el enlace no respondió en ' + STALL_WATCHDOG_MS / 1000 + 's')
+          restoreAppDom()
+          setPlayerOpen(false)
+          tryAlternativeOrFail('El enlace no responde — prueba con otro servidor')
+          stopPlayback().catch(() => {})
+        }, STALL_WATCHDOG_MS)
+      }
       // currentMetaRef solo se actualiza con stream nuevo (no cuando
       // onPlayNext adelanta meta del siguiente episodio).
       lastStreamForMetaRef.current = stream
@@ -484,6 +490,10 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
         let relayTried = false
         let relayCtx = null
         let lastPlayAt = 0
+        // El stopPlayback() intencional de las transiciones de fallback emite
+        // un 'closed' espurio que puede llegar tardío (>1s) — se consume una
+        // vez dentro de una ventana en vez de adivinar por tiempo.
+        let suppressClosedUntil = 0
         const embedReferer = stream.referer || stream.headers?.Referer || ''
         // Embeds de deportes con cuenta atrás pre-emisión (FCTV): el nativo
         // mantiene el embed abierto esperando el vídeo hasta kickoff+90min.
@@ -512,12 +522,13 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
             }
             const msg = result?.status === 'timeout' ? 'Tiempo de espera agotado'
               : 'El vídeo no se pudo cargar'
-            setError(msg)
-            if (!closedRef.current) { closedRef.current = true; onClose?.() }
+            // Último eslabón de la cadena embed agotado → ofrecer otra fuente
+            // antes de rendirse (antes el player se cerraba directamente).
+            tryAlternativeOrFail(msg)
           }).catch(e => {
             if (embedCancelled) return
             setResolvingEmbed(false)
-            setError(e?.message || 'No se pudo abrir el reproductor web')
+            tryAlternativeOrFail(e?.message || 'No se pudo abrir el reproductor web')
           })
         }
 
@@ -555,6 +566,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
             // primero relay local a ExoPlayer; si el relay tampoco puede,
             // reproducir dentro del propio WebView del embed.
             if (!webPlaybackTried) {
+              suppressClosedUntil = Date.now() + 5000
               stopPlayback().catch(() => {})
               if (!relayTried && relayCtx?.referer) {
                 console.log('[Player] Embed-resolved URL failed (code ' + (state.errorCode ?? '?') + ') — relay to ExoPlayer')
@@ -572,6 +584,10 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
             // Tras el fallback a WebView el 'closed' de ExoPlayer es espurio —
             // el diálogo del embed se gestiona con su propio resultado.
             if (webPlaybackTried) return
+            if (Date.now() < suppressClosedUntil) {
+              suppressClosedUntil = 0 // closed espurio del stop intencional, consumido
+              return
+            }
             if (Date.now() - lastPlayAt < 1000) return // closed espurio post-open
             if (!closedRef.current) {
               closedRef.current = true
@@ -667,7 +683,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
             if (embedCancelled) return
             console.warn('[Player] embed torrent failed:', e?.message)
             setResolvingEmbed(false)
-            setError(e?.message || 'No se pudo iniciar el torrent')
+            tryAlternativeOrFail(e?.message || 'No se pudo iniciar el torrent')
           }
         }
 
@@ -683,22 +699,27 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
             // Video URL was found and ExoPlayer started automatically
             console.log('[Player] Embed resolved to ExoPlayer:', urlHost(result.url || ''))
             setPlayerOpen(true)
+          } else if (!result || result.status === 'closed') {
+            // Salida deliberada del usuario (Back/cerrar el WebView) — cerrar
+            // el player, sin buscar fuente alternativa.
+            console.log('[Player] Embed closed by user without resolving')
+            if (!closedRef.current) { closedRef.current = true; onClose?.() }
           } else {
-            // User closed the WebView without resolving, timeout, or error
+            // timeout/error/deleted = la fuente está muerta → probar la
+            // siguiente en vez de cerrar el player.
             const msg = result?.status === 'timeout' ? 'Tiempo de espera agotado'
               : result?.status === 'error' ? 'Error: ' + (result.message || 'desconocido')
               : result?.status === 'deleted' ? 'El archivo ya no está disponible'
-              : 'Cerrado sin resolver'
-            console.log('[Player] Embed closed:', result?.status, msg)
-            setError(msg)
-            if (!closedRef.current) { closedRef.current = true; onClose?.() }
+              : 'El vídeo no se pudo cargar'
+            console.log('[Player] Embed failed:', result?.status, msg)
+            tryAlternativeOrFail(msg)
           }
           }).catch(e => {
             if (embedCancelled) return
             console.warn('[Player] playEmbed failed:', e?.message)
             setResolvingEmbed(false)
             setLoading(false)
-            setError('No se pudo abrir el embed')
+            tryAlternativeOrFail('No se pudo abrir el embed')
           })
         }
 
@@ -771,6 +792,17 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
         const embedReferer = stream.referer || stream.headers?.Referer || ''
         const kickoff = stream._fctvItem?._matchDate || 0
         const embedWaitUntil = kickoff > Date.now() ? kickoff + 90 * 60 * 1000 : 0
+        // La ventana es el reproductor y su promesa solo resuelve al cerrarla:
+        // sin este listener el overlay "Resolviendo vídeo…" quedaba pegado
+        // durante toda la reproducción (embed.cjs emite embed_webview_playing
+        // por el mismo canal que los estados de playback).
+        setPlaybackStateListener((state) => {
+          if (embedCancelled || !state) return
+          if (state.state === 'embed_webview_playing' || state.state === 'ready' || state.state === 'playing') {
+            playerStalledRef.current = false
+            setResolvingEmbed(false)
+          }
+        })
         playEmbed(stream.url, title || '', embedReferer, true, embedWaitUntil).then(result => {
           if (embedCancelled) return
           setResolvingEmbed(false)
@@ -782,14 +814,15 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
           // dentro — no es error (antes pintaba overlay de fallo sobre una
           // ventana que sí estaba reproduciendo).
           if (result?.status === 'resolved' || result?.status === 'playing') return
-          setError('El vídeo no se pudo cargar')
+          tryAlternativeOrFail('El vídeo no se pudo cargar')
         }).catch(e => {
           if (embedCancelled) return
           setResolvingEmbed(false)
-          setError(e?.message || 'No se pudo abrir el embed')
+          tryAlternativeOrFail(e?.message || 'No se pudo abrir el embed')
         })
         return () => {
           embedCancelled = true
+          setPlaybackStateListener(null)
           setPlayerOpen(false)
           // La BrowserWindow del embed queda huérfana reproduciendo si el
           // desmontaje ocurre con ella abierta — cerrarla igual que el path
@@ -819,8 +852,16 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
       // caché de resoluciones) → forzar re-resolución con NewPipe.
       if (stream._refreshUrl) {
         try {
-          const u = await stream._refreshUrl()
-          if (u && u !== stream.url && /^https?:/i.test(u)) return sanitizeUrl(u)
+          const r = await stream._refreshUrl()
+          // Contrato amplio: el hook puede devolver la URL (legacy) o el
+          // stream completo — si el ganador cambia de tipo (HLS+clearKeys
+          // ↔ dash), headers/drm/flags viejos sobre la URL nueva rompen la
+          // reproducción (drm error o 492 por ruta equivocada).
+          if (r && typeof r === 'object' && /^https?:/i.test(r.url || '')) {
+            if (r.url === stream.url) return null
+            return { ...r, url: sanitizeUrl(r.url), _full: true }
+          }
+          if (r && r !== stream.url && /^https?:/i.test(r)) return sanitizeUrl(r)
         } catch { /* noop */ }
         return null
       }
@@ -1144,11 +1185,13 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
           }
         },
       }
-      // ¿Salía este enlace por el túnel? playStream lo decide con
-      // isWarpConnected() internamente — se duplica aquí para el watchdog.
-      // direct/bypassVpn nunca van por WARP aunque esté activo.
-      warpBoundRef.current = isWarpConnected()
-        && playArgs.direct !== true && playArgs.bypassVpn !== true
+      // ¿Salía este enlace por el túnel? Mismo criterio que el sello que
+      // gobierna el play (exoPlayer.js): stream.warpBound resuelto en
+      // RESOLUCIÓN, fallback a isWarpPlaneHeld() — isWarpConnected()
+      // fresco divergía del sello real (falso +/- en el watchdog).
+      warpBoundRef.current = typeof playArgs.warpBound === 'boolean'
+        ? playArgs.warpBound
+        : (isWarpPlaneHeld() && playArgs.direct !== true && playArgs.bypassVpn !== true)
       const syncPartyState = (state) => {
         const peers = partyPeersRef.current
         if (!peers.length || Date.now() < partyRemoteActionUntilRef.current) return
@@ -1258,9 +1301,22 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
               if (cancelled || closedRef.current) return
               setResolvingEmbed(false)
               if (fresh) {
-                console.log('[Player] Re-resolved URL, retrying:', urlHost(fresh))
-                playArgs.url = fresh
-                playArgs.streamType = inferStreamType(fresh, playArgs.streamType)
+                const freshObj = typeof fresh === 'object' ? fresh : null
+                const freshUrl = freshObj ? freshObj.url : fresh
+                console.log('[Player] Re-resolved URL, retrying:', urlHost(freshUrl))
+                playArgs.url = freshUrl
+                playArgs.streamType = inferStreamType(freshUrl, freshObj?.streamType || playArgs.streamType)
+                // Swap completo cuando el hook devuelve el stream nuevo:
+                // headers/DRM/flags de la fuente ganadora actual.
+                if (freshObj?._full) {
+                  if (freshObj.headers) playArgs.headers = freshObj.headers
+                  playArgs.licenseUrl = freshObj.licenseUrl || null
+                  playArgs.clearKeys = freshObj.clearKeys || freshObj.drm?.clearKeys || null
+                  playArgs.drmHeaders = freshObj.drmHeaders || freshObj.drm?.headers || null
+                  playArgs.direct = freshObj.direct === true
+                  playArgs.bypassVpn = freshObj.bypassVpn === true
+                  if (typeof freshObj.warpBound === 'boolean') playArgs.warpBound = freshObj.warpBound
+                }
                 // La URL vieja caducó: reanudar en la posición actual, no
                 // en el startTime original (que volvería al inicio).
                 if (currentTimeRef.current > 0) playArgs.startTime = currentTimeRef.current
@@ -2201,7 +2257,7 @@ export default function VideoPlayer(props) {
       }
       // 1) Resolver headless — el equivalente del resolveEmbed de Android.
       let res = null
-      try { res = await resolveEmbed(url, 15000, referer) } catch { /* fallthrough */ }
+      try { res = await resolveEmbed(url, 15000, referer, waitUntil) } catch { /* fallthrough */ }
       if (cancelled) return
       // .torrent/magnet capturado en headless → stream torrent normal.
       if (res?.status === 'torrent' && res.url) {
@@ -2225,7 +2281,7 @@ export default function VideoPlayer(props) {
       // 2) Relay de origen — el m3u8 solo se sirve al documento del embed
       // (TLS/cookies del navegador). Solo con media URL ya resuelta.
       if (res?.status === 'resolved' && res.url) try {
-        const r = await playRelay(res.url, res.referer || referer || url, titleRef.current || '', mode === 'live' ? 'live' : 'vod')
+        const r = await playRelay(res.url, res.referer || referer || url, titleRef.current || '', mode === 'live' ? 'live' : 'vod', waitUntil)
         if (cancelled) {
           if (r?.id) window.octostream?.embed?.relayStop?.({ id: r.id })?.catch?.(() => {})
           return
@@ -2233,7 +2289,9 @@ export default function VideoPlayer(props) {
         if (r?.status === 'playing' && r.url) {
           relayIdRef.current = r.id
           // URL loopback servida por el proxy local con la sesión del embed.
-          setResolution({ for: stream, stream: { ...stream, url: r.url, streamType: 'hls', headers: {} } })
+          // streamType del medio real, no hardcoded a hls — un mp4/mpd por
+          // relay etiquetado hls rompía el player web si mpv no estaba.
+          setResolution({ for: stream, stream: { ...stream, url: r.url, streamType: res.streamType || inferStreamType(res.url) || 'hls', headers: {} } })
           return
         }
       } catch { /* fallthrough */ }

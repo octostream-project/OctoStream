@@ -213,7 +213,13 @@ async function fetchAllEventsUncached(signal) {
           if (!h || !h.includes('schedule__')) throw new Error('wv schedule empty')
           return h
         })
-      : httpGetText(`${base}/`, UA, signal),
+      : httpGetText(`${base}/`, UA, signal).then(h => {
+          // El dominio cacheado puede degradar a un interstitial de CF entre
+          // sonda y refresco: sin esta validación (la rama WebView ya la tenía)
+          // scheduleCache guardaba la agenda vacía durante 5 min.
+          if (!h || !h.includes('schedule__')) throw new Error('native schedule empty')
+          return h
+        }),
     ...liveExtras.map(src =>
       httpGetJson(`${base}/schedule-api.php?source=${src}`, UA, signal)
         .then(j => {
@@ -426,7 +432,7 @@ async function resolveEventStreams(item, signal) {
     if (/watchlivelive\.php/.test(link.url)) {
       try {
         const html = await httpGetText(link.url, UA, shortSignal(signal, 8000))
-        const r = extractLiveLiveUrl(html)
+        const r = extractLiveLiveUrl(html, link.url)
         if (r) {
           const quality = await probeHlsQuality(r.url,
             r.referer ? { Referer: r.referer } : UA, signal)

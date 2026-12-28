@@ -883,8 +883,10 @@ addResolver('doodstream', [
   // las viejas lo traï¿½an como ?token=xxx en el JS.
   // Preferir el JSON (dcplaytoken): un `token=` page-global puede ser de
   // analytics u otro player — generaba URLs firmadas muertas.
-  const token = re1(html, /["']token["']\s*:\s*["']([a-zA-Z0-9]+)["']/)
-    || re1(html, /token=([a-zA-Z0-9]+)/)
+  // Token con charset amplio: [a-zA-Z0-9]+ casaba un PREFIJO si el token
+  // llevaba -/_ (base64url) → URL firmada truncada y muerta sin diagnóstico.
+  const token = re1(html, /["']token["']\s*:\s*["']([a-zA-Z0-9_-]+)["']/)
+    || re1(html, /token=([a-zA-Z0-9_-]+)/)
   if (!token) {
     const sources = scrapeSources(html)
     if (sources.length) return pickSource(sources)
@@ -1355,8 +1357,12 @@ addResolver('upstream', [
     const directPage = re1(html, /href="([^"]+)">Direct/)
     if (directPage) {
       const dhtml = await fetchPage(absUrl(directPage, url), url, {}, signal)
-      const directUrl = re1(dhtml, /<a\s+href="([^"]+)"/)
-      if (directUrl) return directUrl
+      // El primer <a href> del documento puede ser navegación/logo — filtrar
+      // por extensión de vídeo o host de media conocido.
+      for (const m of dhtml.matchAll(/<a\s+href="([^"]+)"/g)) {
+        const href = m[1]
+        if (/\.(mp4|mkv|m3u8|webm|avi|mov)([?#]|$)/i.test(href)) return href
+      }
     }
   }
   const sources = scrapeSources(html)
@@ -2566,10 +2572,14 @@ addResolver('embed69', ['embed69.org', 'cuevanapro.org'], async (url, signal) =>
   }
 
   // Decrypt all links and collect resolved URLs
+  // Cap + chequeo de abort: un dataLink hostil con miles de sortedEmbeds
+  // encadenaba miles de crypto.subtle.decrypt en background aunque el
+  // caller ya hubiera abandonado por timeout (mismo cap que resolveEmbed69All).
   const resolved = []
   for (const file of dataLink) {
     if (!file.sortedEmbeds) continue
     for (const embed of file.sortedEmbeds) {
+      if (resolved.length >= 40 || signal?.aborted) break
       if (embed.link && typeof embed.link === 'string') {
         const decrypted = await decryptAES(embed.link)
         if (decrypted) {

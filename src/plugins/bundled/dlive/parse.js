@@ -66,11 +66,15 @@ export function parseSchedule(html, base = 'https://dlive.sx') {
 
 // watchlivelive.php?id=HEX → iframe src with ?url=<m3u8>. Returns
 // { url, referer } or null when the page doesn't expose a direct playlist.
-export function extractLiveLiveUrl(pageHtml) {
+export function extractLiveLiveUrl(pageHtml, pageUrl) {
   const m = String(pageHtml || '').match(/playerFrame[^>]*src="([^"]+)"/) ||
             String(pageHtml || '').match(/<iframe[^>]*src="([^"]+)"/)
   if (!m) return null
-  const src = m[1].replace(/&amp;/g, '&')
+  const rawSrc = m[1].replace(/&amp;/g, '&')
+  // El iframe puede venir relativo ("//host/…" o "/player.php?…"): sin
+  // resolverlo contra la página el referer quedaba vacío/mal formado.
+  let src = rawSrc
+  try { src = new URL(rawSrc, pageUrl || 'https://dlive.invalid/').href } catch { /* crudo */ }
   // url= es el último parámetro y su valor contiene los suyos propios
   // (?txSecret=…&txTime=…): coger TODO hasta el final del src, no parar en '&'.
   const u = src.match(/[?&]url=(.+)$/)

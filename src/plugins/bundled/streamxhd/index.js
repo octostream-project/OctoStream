@@ -98,6 +98,14 @@ const eventKickoff = (e) =>
 const eventEnd = (e, kickoff) =>
   kickoff ? kickoff + ((e.duration || 120) + (e.extraTime || 0) + LIVE_GRACE_MIN) * 60000 : null
 
+// La agenda conserva eventos del día anterior; sus servers reusan slugs vivos
+// (stream=nbaN), así que abrir el partido viejo reproducía el de hoy. Todo lo
+// pasado de su ventana (o marcado terminado por el feed) queda fuera.
+const FINISHED_STATUS_RE = /final|finished|ended|complete|full.?time|\bft\b/i
+const eventFinished = (e, kickoff = eventKickoff(e)) =>
+  FINISHED_STATUS_RE.test(String(e.status || '')) ||
+  !!(kickoff && eventEnd(e, kickoff) && Date.now() > eventEnd(e, kickoff))
+
 const slugify = (s) => String(s || '').toLowerCase()
   .normalize('NFD').replace(/[̀-ͯ]/g, '')
   .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'x'
@@ -247,10 +255,20 @@ function rewritePlayerHost(url) {
 async function fetchAllEvents(signal) {
   const now = Date.now()
   if (eventsCache && now - eventsCache.ts < EVENTS_TTL) return eventsCache.events
-  if (eventsInflight) return eventsInflight
+  // El fetch compartido NO hereda el signal del primer caller: si ese caller
+  // aborta (cambio de pestaña/zap), el AbortError no debe caer sobre todos
+  // los consumidores concurrentes. Ellos sí cancelan su espera con la carrera.
+  const wait = () => signal
+    ? Promise.race([eventsInflight, new Promise((_, rej) => {
+        if (signal.aborted) return rej(signal.reason || new Error('aborted'))
+        signal.addEventListener('abort',
+          () => rej(signal.reason || new Error('aborted')), { once: true })
+      })])
+    : eventsInflight
+  if (eventsInflight) return wait()
   eventsInflight = (async () => {
     try {
-      const json = await fetchEventsJson(signal)
+      const json = await fetchEventsJson(null)
       const events = flattenEvents(json)
       eventsCache = { ts: Date.now(), events }
       return events
@@ -258,16 +276,41 @@ async function fetchAllEvents(signal) {
       eventsInflight = null
     }
   })()
-  return eventsInflight
+  return wait()
 }
 
 const catalogFor = (sportId) => SPORT_CAT[sportId] || 'sxhd-others'
+
+// live1/live2 descifran al mismo master cambiando solo el token de la query:
+// la variante duplicada aparecía como otro "mirror" y el autoplay quemaba un
+// reintento en una URL idéntica. Dedupe del HLS por URL base normalizada.
+const hlsBaseKey = (url) => {
+  try {
+    const u = new URL(url)
+    u.search = ''
+    u.hash = ''
+    return u.href.toLowerCase()
+  } catch {
+    return String(url || '').split(/[?#]/)[0].toLowerCase()
+  }
+}
+const dedupeDirectStreams = (streams) => {
+  const seenHls = new Set()
+  return streams.filter(s => {
+    if (s.streamType !== 'hls') return true
+    const key = hlsBaseKey(s.url)
+    if (seenHls.has(key)) return false
+    seenHls.add(key)
+    return true
+  })
+}
 
 function toItem(e) {
   const kickoff = eventKickoff(e)
   const end = eventEnd(e, kickoff)
   const now = Date.now()
-  const isLive = e.status === 'live' || (kickoff && now >= kickoff && (!end || now <= end))
+  const finished = eventFinished(e, kickoff)
+  const isLive = !finished && (e.status === 'live' || (kickoff && now >= kickoff && (!end || now <= end)))
   const localTime = kickoff
     ? new Date(kickoff).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' })
     : ''
@@ -285,6 +328,7 @@ function toItem(e) {
     _league: { name: e._leagueName, logo: e._leagueLogo },
     _matchDate: kickoff,
     _isLive: !!isLive,
+    _isFinished: finished,
     _sofaSport: SOFA_SLUG[e._sport] || undefined,
     genre: sportLabel(e._sport),
     poster: e.image || e._leagueLogo || null,
@@ -326,6 +370,7 @@ export function streamxhdFactory(config = {}) {
         const items = events
           .filter(e => id === 'sxhd-live' || id === 'sxhd-all' || catalogFor(e._sport) === id)
           .map(toItem)
+          .filter(it => !it._isFinished)
           .filter(it => id !== 'sxhd-live' || it._isLive)
           .sort((a, b) => (b._isLive ? 1 : 0) - (a._isLive ? 1 : 0) || (a._matchDate || 0) - (b._matchDate || 0))
         return items.slice(skip, skip + top)
@@ -341,7 +386,7 @@ export function streamxhdFactory(config = {}) {
       try {
         const events = await fetchAllEvents(signal)
         const e = events.find(ev => eventId(ev) === id)
-        if (!e) return []
+        if (!e || eventFinished(e)) return []
         const seen = new Set()
         const embeds = []
         for (const srv of e.servers || []) {
@@ -397,7 +442,7 @@ export function streamxhdFactory(config = {}) {
             _noCache: true,
           }
         })
-        return streams
+        return dedupeDirectStreams(streams)
       } catch (e) {
         if (e?.name === 'AbortError') throw e
         logWarn('[StreamXHD] getStreams failed:', String(e?.message || e))

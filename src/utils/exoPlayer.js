@@ -353,6 +353,11 @@ export async function switchChannel(options) {
       ? options.warpBound
       : (isWarpPlaneHeld() && options.direct !== true && options.bypassVpn !== true),
     headers: options.headers || {},
+    // DRM del stream zapeado — sin esto un canal dash+clearkey/widevine
+    // fallaba siempre al zapear (el nativo construía el source sin licencia).
+    licenseUrl: options.licenseUrl || null,
+    clearKeys: options.clearKeys || null,
+    drmHeaders: options.drmHeaders || null,
     title: options.title || '',
     channelIndex: options.channelIndex ?? -1,
     epgNow: options.epgNow || null,
@@ -592,7 +597,7 @@ export function setZapListener(cb) {
  * @param {number} [timeout] - Timeout in ms (min 5000, default 20000)
  * @returns {Promise<{status: 'resolved'|'failed'|'busy', url?: string, streamType?: string, referer?: string, cookies?: string}>}
  */
-export async function resolveEmbed(url, timeout = 20000, referer = '') {
+export async function resolveEmbed(url, timeout = 20000, referer = '', waitUntil = 0) {
   if (!isAndroidNative()) {
     // Electron: resolver headless con BrowserWindow oculta (electron/embed.cjs)
     // — ejecuta el challenge JS, auto-reproduce y captura la media URL por red.
@@ -601,7 +606,9 @@ export async function resolveEmbed(url, timeout = 20000, referer = '') {
       if (!safeUrl) return { status: 'failed' }
       const safeRef = referer ? sanitizeHttpUrl(referer) : null
       try {
-        return await window.octostream.embed.resolve({ url: safeUrl, timeout, referer: safeRef || undefined })
+        // waitUntil: cuenta atrás pre-partido — sin él el deadline quedaba
+        // en 15s y los embeds FCTV caían directos a la ventana interactiva.
+        return await window.octostream.embed.resolve({ url: safeUrl, timeout, referer: safeRef || undefined, waitUntil: waitUntil || undefined })
       } catch {
         return { status: 'failed' }
       }
@@ -629,7 +636,7 @@ export async function resolveEmbed(url, timeout = 20000, referer = '') {
  * @param {string} mode - 'live' | 'vod'
  * @returns {Promise<{status: 'playing'|'failed'}>}
  */
-export async function playRelay(url, referer = '', title = '', mode = 'live') {
+export async function playRelay(url, referer = '', title = '', mode = 'live', waitUntil = 0) {
   if (!isAndroidNative()) {
     // Electron: relay de origen (electron/embed.cjs) — devuelve la URL
     // loopback /embed-relay que el player web reproduce directamente
@@ -639,7 +646,9 @@ export async function playRelay(url, referer = '', title = '', mode = 'live') {
       if (!safeUrl) return { status: 'failed' }
       const safeRef = referer ? sanitizeHttpUrl(referer) : null
       try {
-        return await window.octostream.embed.relay({ url: safeUrl, referer: safeRef || undefined, mode })
+        // waitUntil estira el TTL del relay hasta kickoff+5min — antes era
+        // código muerto en embed.cjs porque nadie lo enviaba.
+        return await window.octostream.embed.relay({ url: safeUrl, referer: safeRef || undefined, mode, waitUntil: waitUntil || undefined })
       } catch {
         return { status: 'failed' }
       }

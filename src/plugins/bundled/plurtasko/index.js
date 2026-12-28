@@ -18,6 +18,7 @@ import { resolveEmbedWithMeta, resolveEmbed69All, probeM3u8Quality, DEAD_LINK, i
 import { fetchHtml } from './http.js'
 import { subscribeWarpStatus } from '../../../utils/warpStatus.js'
 import { detectLangFromText, normalizeLang, extractQualityFromUrl, extractQualityFromText } from './meta.js'
+import { matchesQueryLoose } from './scraper.js'
 import { inferStreamType } from '../../../utils/streamType.js'
 import { animeflvone } from './channels/animeflvone.js'
 import { animeyt } from './channels/animeyt.js'
@@ -521,8 +522,11 @@ function significantWords(s) {
 // "(2019)"/"2019" extraído del nombre/título del resultado.
 function yearOfItem(it) {
   if (Number.isInteger(it?.year)) return it.year
+  // Solo años explícitos "(2019)" en el título — un año pelado dentro del
+  // nombre confunde títulos con número ("Blade Runner 2049" → year 2049 y
+  // la verificación anti-homónimos rechazaba la película correcta).
   const s = `${it?.name || ''} ${it?.title || ''}`
-  const m = s.match(/\b(19\d{2}|20\d{2})\b/)
+  const m = s.match(/\((19\d{2}|20\d{2})\)/)
   return m ? parseInt(m[1], 10) : null
 }
 
@@ -1306,9 +1310,12 @@ export const plurtaskoFactory = (config) => {
           candidates = [...animeChannels, ...fallbackChannels]
           console.log(`[Plurtasko] Anime search → ${animeChannels.length} anime channels + ${fallbackChannels.length} fallback channels`)
         } else if (effectiveType === CONTENT_TYPES.DORAMA) {
-          // Dorama: buscar en canales de series (los dorama son series)
+          // Dorama: buscar en canales de series (los dorama son series) Y
+          // en los que declaran DORAMA aunque no declaren SERIES —
+          // doramasmp4 (types [MOVIE, DORAMA]) nunca participaba.
           candidates = activeChannels().filter(ch =>
-            ch.types.includes(CONTENT_TYPES.SERIES) && !ch.types.includes(CONTENT_TYPES.ANIME)
+            (ch.types.includes(CONTENT_TYPES.SERIES) || ch.types.includes(CONTENT_TYPES.DORAMA))
+            && !ch.types.includes(CONTENT_TYPES.ANIME)
           )
           console.log(`[Plurtasko] Dorama search → ${candidates.length} series channels`)
         } else {
@@ -1447,8 +1454,11 @@ export const plurtaskoFactory = (config) => {
               // tiene prioridad; it.season solo sirve de fallback.
               const wantedSeason = wantedMarker ?? (Number(season) > 0 ? Number(season) : null)
               if (wantedSeason != null && titleMatches.length > 1) {
+                // Flag episódico explícito — sin él el bare=true por defecto
+                // trataba el dígito final de películas ("Distrito 9") como
+                // marcador de temporada y el find nunca casaba wantedSeason.
                 const markerOf = it =>
-                  titleSeasonMarker(it.name) ?? titleSeasonMarker(it.title) ?? it.season
+                  titleSeasonMarker(it.name, isEpisodicType(type)) ?? titleSeasonMarker(it.title, isEpisodicType(type)) ?? it.season
                 match = titleMatches.find(it => markerOf(it) === wantedSeason) || match
               }
               if (match) {
@@ -1483,14 +1493,24 @@ export const plurtaskoFactory = (config) => {
             if (!match && markerItems.length > 0) {
               const first = markerItems[0]
               const nameWords = significantWords(first.name || first.title)
-              const hasCommonWord = significantWords(name).some(w => nameWords.includes(w))
-              const hasCommonWordOrig = significantWords(originalName).some(w => nameWords.includes(w))
-              const hasCommonWordEn = significantWords(englishName).some(w => nameWords.includes(w))
-              if (hasCommonWord || hasCommonWordOrig || hasCommonWordEn) {
+              const sharedCount = (q) => significantWords(q).filter(w => nameWords.includes(w)).length
+              // looseOk exige además 1 palabra significativa compartida —
+              // matchesQueryLoose cuenta tokens genéricos ("2nd"/"season")
+              // y "Edens Zero 2nd Season" pasaba por "Ao no Hako 2nd Season".
+              const sharedMin = Math.max(sharedCount(name), sharedCount(originalName), sharedCount(englishName))
+              const looseOk = sharedMin >= 1 && [name, originalName, englishName].some(q => q &&
+                (matchesQueryLoose(q, first.name) || matchesQueryLoose(q, first.title)))
+              // Una sola palabra compartida es demasiado débil con varios
+              // candidatos ("Dune Warriors" ganaba para "Dune") — hacen
+              // falta 2+ palabras significativas o que el loose valide.
+              if (looseOk || sharedCount(name) >= 2 || sharedCount(originalName) >= 2 || sharedCount(englishName) >= 2) {
                 match = first
-              } else if (markerItems.length === 1 && wantedMarker == null) {
+              } else if (markerItems.length === 1 && wantedMarker == null &&
+                (looseOk || sharedCount(name) >= 1 || sharedCount(originalName) >= 1 || sharedCount(englishName) >= 1)) {
                 // Single result from a specific search - likely the right movie
-                // with a different regional title (e.g. "Cadena perpetua" vs "Sueño de fuga")
+                // with a different regional title — pero con relevancia mínima:
+                // antes se aceptaba CUALQUIER item único aunque no compartiera
+                // ni una palabra con la query (relleno del sitio).
                 console.log(`[Plurtasko] Channel ${ch.id}: accepting single result "${first.name}" for "${name}" (regional title mismatch)`)
                 match = first
               } else {

@@ -1,7 +1,7 @@
 import { useEffect, useState, useRef, useMemo, useCallback } from 'react'
 import { createPortal } from 'react-dom'
 import { useLocation, useParams, useNavigate } from 'react-router-dom'
-import { pluginManager } from '../plugins/manager.js'
+import { pluginManager, PluginManager } from '../plugins/manager.js'
 import { getItemSync } from '../utils/storage.js'
 import { nlog } from '../utils/nativeLog.js'
 import { matchEpisodeEntry } from '../utils/torrentPick.js'
@@ -422,6 +422,18 @@ export default function Details() {
           if (cancelled) return
           const stream = streams?.[0]
           if (stream) {
+            // Los enlaces de directo caducan a mitad de sesion (492
+            // atresmedia / 403 hdnea) — mismo hook que LiveTV: re-resolver
+            // con la cache invalidada siguiendo el canal actual tras zaps.
+            stream._refreshUrl = async () => {
+              const ch = currentChannelRef.current
+              if (!ch?.id) return null
+              try {
+                PluginManager.invalidateStreamCache(ch.type || type, ch.id)
+                const fresh = await pluginManager.getStreams(ch.type || type, ch.id, ch.name)
+                return fresh?.[0] || null
+              } catch { return null }
+            }
             // Meta mínimo si getMeta falló — VideoPlayer usa meta.name/type/id.
             if (!m) setMeta({ id, type, name: 'Canal en directo', poster: '', isU7d })
             // U7D sí reanuda: es VOD grabado, su progreso se guarda.
@@ -1144,7 +1156,13 @@ export default function Details() {
               streamType: stream.streamType || 'hls',
               direct: stream.direct === true,
               bypassVpn: stream.bypassVpn === true,
+              // Mismo sello IP-bound que LiveTV — sin él el zap desde la
+              // ficha perdía la ruta del túnel en streams firmados por IP.
+              warpBound: stream.warpBound,
               headers: stream.headers || {},
+              licenseUrl: stream.licenseUrl || null,
+              clearKeys: stream.drm?.clearKeys || stream.clearKeys || null,
+              drmHeaders: stream.drm?.headers || stream.drmHeaders || null,
               title: target.name,
               channelIndex: index,
               epgNow: target.nowPlaying || '',

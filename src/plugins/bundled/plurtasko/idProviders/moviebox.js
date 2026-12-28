@@ -190,6 +190,9 @@ function elegir(candidatos, titulo, anio, tipo) {
     if (c.subjectType !== tipoBuscado) continue
     const nombre = normalizar(c.title)
     const suAnio = String(c.year || c.releaseDate || '').slice(0, 4)
+    // Veto por año: el match exacto de título (+50) ganaba aunque fuera
+    // otra película homónima de distinto año — ±1 de tolerancia.
+    if (anio && suAnio && Math.abs(parseInt(suAnio, 10) - parseInt(anio, 10)) > 1) continue
     let p = 0
     if (nombre === objetivo) p += 50
     else if (nombre.includes(objetivo) || objetivo.includes(nombre)) p += 15

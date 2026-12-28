@@ -153,9 +153,17 @@ const normName = (s) => String(s || '')
   .trim()
 
 export const leagueKey = (name) => {
-  const n = normName(name)
+  let n = normName(name)
   if (!n) return ''
   const parts = n.split(' ')
   parts[0] = COUNTRY_ALIAS[parts[0]] || parts[0]
-  return parts.join(' ')
+  n = parts.join(' ')
+  // Misma competición con/sin prefijo de país y sponsor comercial:
+  // "ESP LaLiga", "Spain LaLiga" y "LaLiga EA Sports" deben colapsar a la
+  // misma key. Solo se recorta el prefijo español — los códigos del resto
+  // de países siguen separando "EGY Premier League" de "Premier League".
+  n = n.replace(/\bea sports\b|\bsantander\b|\bbetsson\b|\bbetplay\b/g, ' ')
+  n = n.replace(/\bla liga\b/g, 'laliga')
+  n = n.replace(/^(?:esp|es|spain|spanish)\s+(?=laliga\b|copa del rey\b|supercopa\b)/, '')
+  return n.replace(/\s+/g, ' ').trim()
 }

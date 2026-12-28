@@ -42,13 +42,14 @@ const AETHER_HTTP_PORT = 1820
 
 // Geo-restricted TV hosts and LAN stay outside WARP; YouTube and other app
 // traffic use Aether/WARP.
-const AETHER_BYPASS_SUFFIX = /(^|\.)(tdtspain\.com|tdtchannels\.com|rtve\.es|mediaset\.net|mediasetinfinity\.es|atresplayer\.com|atresmedia\.com|doubleclick\.net)$/i
+const AETHER_BYPASS_SUFFIX = /(^|\.)(tdtspain\.com|tdtchannels\.com|rtve\.es|mediaset\.net|mediasetinfinity\.es|atresplayer\.com|atresmedia\.com|doubleclick\.net|mdstrm\.com|flumotion\.cloud|interactvty\.com|enhanced\.live|mediastream\.co)$/i
 const AETHER_BYPASS_CHROMIUM = [
   '<local>', 'localhost', '127.0.0.1', '*.local',
   '192.168.0.0/16', '10.0.0.0/8', '172.16.0.0/12', '169.254.0.0/16',
   '*.tdtspain.com', '*.tdtchannels.com', '*.rtve.es', '*.mediaset.net',
   '*.mediasetinfinity.es', '*.atresplayer.com', '*.atresmedia.com',
-  'dai.google.com', '*.doubleclick.net',
+  'dai.google.com', '*.doubleclick.net', '*.mdstrm.com', '*.flumotion.cloud',
+  '*.interactvty.com', '*.enhanced.live', '*.mediastream.co',
 ].join(';')
 function isAetherBypassHost(host) {
   return AETHER_BYPASS_SUFFIX.test(host || '') || /^dai\.google\.com$/i.test(host || '')
@@ -58,9 +59,33 @@ function isAetherBypassHost(host) {
 // servidor torrent, otro OctoStream en la LAN) por el túnel harían CONNECT
 // a una IP privada que el extremo remoto no puede alcanzar → fallo total.
 // Misma lista que el bypass de Chromium/Android.
-const LAN_HOST = /^(localhost|127\.|0\.0\.0\.0|\[?::1\]?|192\.168\.|10\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.)/i
-function isLanHost(host) { return LAN_HOST.test(host || '') }
+// Las comprobaciones de rangos exigen literal IPv4 estricto — un prefijo
+// sobre el hostname crudo clasificaba "127.0.0.1.evil.com"/"192.168.evil.com"
+// como LAN y las sacaba del túnel con la IP real (fail-open selectivo).
+function ipv4Parts(host) {
+  const h = String(host || '').replace(/\.$/, '')
+  if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) return null
+  const parts = h.split('.').map(Number)
+  return parts.every(p => p <= 255) ? parts : null
+}
+function isPrivateIpv4Parts(p) {
+  return p[0] === 127 || p[0] === 10 || (p[0] === 192 && p[1] === 168)
+    || p[0] === 0 || (p[0] === 169 && p[1] === 254)
+    || (p[0] === 172 && p[1] >= 16 && p[1] <= 31)
+    || (p[0] === 100 && p[1] >= 64 && p[1] <= 127) // CGNAT 100.64/10
+}
+function isLanHost(host) {
+  const h = String(host || '').replace(/\.$/, '').toLowerCase()
+  if (/^(localhost|0\.0\.0\.0|\[?::1\]?)$/.test(h)) return true
+  const p = ipv4Parts(h)
+  if (p) return isPrivateIpv4Parts(p)
+  return false
+}
 
+// Generación de sesión: aetherDisconnect la baja — un connect en vuelo
+// que resuelva tarde NO debe armar routing ni declarar connected (túnel
+// huérfano que el usuario acababa de desconectar).
+let aetherGen = 0
 const aetherState = { proc: null, connected: false, connecting: false, error: '', protocol: '', tunnelFails: 0, lastTunnelFailAt: 0, switching: false, exitLoc: '', routingHeld: false }
 
 // Ubicación de salida WARP ("auto"|"random"|ISO code) — paridad con el
@@ -304,10 +329,26 @@ async function aetherConnect(preferred, exitLoc) {
   }
   aetherState.connecting = true
   aetherState.error = ''
+  const connectGen = aetherGen
   // Si ya había un plano proxy retenido (routingHeld), un connect que
   // falla NO debe liberarlo: el clear abría la red justo donde el
   // kill-switch prometía fail-closed — Chromium+Node salían en claro.
   const hadRouting = aetherState.routingHeld
+  // Fail-closed de Chromium DURANTE el handshake (hasta ~3min en
+  // gool/mim): el session proxy se arma ya al puerto SOCKS aún muerto —
+  // las requests del renderer mueren por conn refused en vez de salir en
+  // claro con la IP real (agentFor ya cubría el plano Node en
+  // `connecting`; esto lo iguala en Chromium). Si el connect falla y no
+  // había routing previo, el catch restaura directo.
+  if (!hadRouting) {
+    try {
+      await session.defaultSession.setProxy({
+        proxyRules: `socks5://${proxyHost()}:${AETHER_SOCKS_PORT}`,
+        proxyBypassRules: AETHER_BYPASS_CHROMIUM,
+      })
+      Embed.applySessionRouting()
+    } catch {}
+  }
   try {
     // MODO REMOTO: usar un proxy WARP externo — sin aether local.
     if (warpRemote()) {
@@ -411,8 +452,14 @@ async function aetherConnect(preferred, exitLoc) {
       while (Date.now() < deadline) {
         if (proc.exitCode !== null) break
         if (await isAetherProxyUp() && await probeTunnel()) {
+          if (connectGen !== aetherGen) return { error: 'connect superseded by disconnect' }
           aetherState.protocol = protocol
           await applyAetherRouting()
+          if (connectGen !== aetherGen) {
+            // El routing quedó armado antes de notarlo — desarmar y fallar.
+            await clearAetherRouting().catch(() => {})
+            return { error: 'connect superseded by disconnect' }
+          }
           return { status: 'connected', socks: `${proxyHost()}:${AETHER_SOCKS_PORT}`, http: `${proxyHost()}:${AETHER_HTTP_PORT}` }
         }
         await new Promise(r => setTimeout(r, 500))
@@ -448,6 +495,7 @@ async function aetherConnect(preferred, exitLoc) {
         if (proto === 'gool') learnInnerPeer()
         return r
       }
+      if (connectGen !== aetherGen) throw new Error('connect superseded by disconnect')
       lastErr = r
       console.warn(`[Aether] ${proto} falló — probando siguiente`)
     }
@@ -464,6 +512,7 @@ async function aetherConnect(preferred, exitLoc) {
 }
 
 async function aetherDisconnect(keepProxy) {
+  aetherGen++
   aetherState.connecting = false
   const proc = aetherState.proc
   aetherState.proc = null
@@ -683,10 +732,20 @@ function safeLookup(hostname, options, cb) {
   dns.lookup(hostname, { ...options, all: true }, (err, addrs) => {
     if (err) return cb(err)
     const bad = addrs.find(a => {
-      const ip = a.address
-      return ip.startsWith('127.') || ip === '0.0.0.0' || ip === '::1'
-        || ip.startsWith('10.') || ip.startsWith('192.168.') || /^169\.254\./.test(ip)
-        || /^172\.(1[6-9]|2\d|3[01])\./.test(ip) || /^f[cd]|^fe80:/i.test(ip)
+      let ip = String(a.address || '').toLowerCase()
+      // IPv4 embebida en IPv6: ::ffff:a.b.c.d (mapped), 64:ff9b::a.b.c.d
+      // (NAT64), 6to4 2002:XX:XX:: y Teredo 2001:0:... llevan la IPv4 real
+      // dentro — sin desenvolverlas un DNS maligno esquivaba el filtro.
+      const v6 = ip.replace(/^\[|\]$/g, '')
+      const mapped = v6.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/) || v6.match(/^64:ff9b::(\d+\.\d+\.\d+\.\d+)$/)
+      if (mapped) ip = mapped[1]
+      else if (/^2002:/.test(v6) || /^2001:0{0,3}:/.test(v6) || /^::(?:ffff:)?0{0,4}:/.test(v6)) return true
+      else if (/^(f[cd]|fe80:)/.test(v6)) return true
+      if (/^::1?$/.test(v6)) return true
+      const p = ipv4Parts(ip)
+      if (p) return isPrivateIpv4Parts(p)
+      // Cualquier IPv6 no global unicast restante (ula/link-local/multicast)
+      return v6.includes(':') && !/^[23]/.test(v6) ? true : false
     })
     if (bad) return cb(new Error('Blocked private IP: ' + hostname))
     cb(null, options && options.all ? addrs : addrs[0].address, options && options.all ? undefined : addrs[0].family)
@@ -1056,7 +1115,13 @@ function openExternalPlayer({ player, url, headers, title, direct }) {
   let proxyEnv = null
   try {
     const u = new URL(url)
-    const agent = direct === true ? undefined : agentFor(u, u.protocol === 'https:')
+    // Fail-closed (paridad con el clamp de Android): `direct` se ignora si
+    // el plano está retenido/conectando y el destino no es LAN — saldría
+    // con la IP real. agentFor ya devuelve el agente WARP (puerto muerto
+    // → conn refused) en ese caso.
+    const clampDirect = direct === true && !isLanHost(u.hostname)
+      && (aetherState.routingHeld || aetherState.connecting)
+    const agent = (direct === true && !clampDirect) ? undefined : agentFor(u, u.protocol === 'https:')
     if (agent === warpHttpAgent || agent === warpHttpsAgent) {
       proxyEnv = `http://${proxyHost()}:${AETHER_HTTP_PORT}`
     }
@@ -1231,7 +1296,7 @@ function startProxyServer() {
       dns.promises.lookup(new URL(relayTarget).hostname, { all: true }).then((addrs) => {
         const bad = addrs.some(a => /^127\.|0\.0\.0\.0|::1|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|f[cd]|fe80:/i.test(a.address))
         if (bad) { res.writeHead(403); res.end('Blocked private IP'); return }
-        Embed.handleRelayRequest(parsed, res)
+        Embed.handleRelayRequest(parsed, req, res)
       }).catch(() => { res.writeHead(403); res.end('DNS lookup failed') })
       return
     }
@@ -1360,10 +1425,19 @@ ipcMain.handle('cloud:disconnect-background', () => aetherDisconnect(true))
 ipcMain.handle('cloud:status', async () => {
   const alive = aetherState.proc ? aetherState.proc.exitCode === null : false
   const up = aetherState.connected && await isAetherTunnelAlive()
-  if (aetherState.connected && !up && !alive) aetherState.connected = false
+  // Solo se muta `connected` si el proceso es NUESTRO: con un aether
+  // adoptado/externo (proc===null) alive es siempre false y un solo fallo
+  // transitorio de sonda dejaba connected=false irreversible (nada lo
+  // restauraba aunque el túnel volviera) — con proc propio la muerte sí
+  // la observa el handler de exit, no la sonda.
+  if (aetherState.connected && !up && !alive && aetherState.proc) aetherState.connected = false
   return {
     connected: up,
     connecting: aetherState.connecting,
+    // Paridad con `held` del plugin Android: el plano proxy retenido —
+    // el renderer lo usa para sellar warpBound con la ruta REAL, no con
+    // la creencia del flag connected.
+    held: aetherState.routingHeld,
     socks: up ? `${proxyHost()}:${AETHER_SOCKS_PORT}` : '',
     http: up ? `${proxyHost()}:${AETHER_HTTP_PORT}` : '',
     error: aetherState.error,
@@ -1562,7 +1636,9 @@ Embed.init({
   getProxyToken: () => PROXY_TOKEN,
   // routingHeld incluido: un embed abierto tras la caída de aether hereda
   // el fail-closed del renderer (conn refused al puerto muerto, no directo).
-  getRouting: () => (aetherState.connected || aetherState.routingHeld)
+  // connecting también: el handshake puede tardar ~3min y el renderer ya
+  // está apuntando al puerto muerto — misma política para los embeds.
+  getRouting: () => (aetherState.connected || aetherState.routingHeld || aetherState.connecting)
     ? { proxyRules: `socks5://${proxyHost()}:${AETHER_SOCKS_PORT}`, proxyBypassRules: AETHER_BYPASS_CHROMIUM }
     : null,
   sendState: (payload) => {
@@ -1579,7 +1655,17 @@ ipcMain.handle('embed:close-all', () => Embed.closeAll())
 
 // ─── DLNA "Enviar a TV" (paridad con openDlna de Android) ────────────────────
 ipcMain.handle('cast:dlna-scan', (_e, arg) => Dlna.scan(arg?.timeout || 3500))
-ipcMain.handle('cast:dlna', (_e, arg) => Dlna.scanAndPlay(arg || {}))
+ipcMain.handle('cast:dlna', (_e, arg = {}) => {
+  // Paridad con isRemotePlaybackBlocked() de Android: un stream
+  // tunnel-bound lo descarga la TV con su propia red → 403 (firma ligada
+  // a la IP del túnel) y la URL con tokens viaja en claro por la LAN.
+  let host = ''
+  try { host = new URL(arg.url || '').hostname } catch {}
+  const bound = (aetherState.connected || aetherState.routingHeld || aetherState.connecting)
+    && !isLanHost(host) && !isAetherBypassHost(host)
+  if (bound) return { sent: false, reason: 'warp_bound' }
+  return Dlna.scanAndPlay(arg || {})
+})
 
 // ─── Reproductor nativo mpv (paridad con el plugin ExoPlayer de Android) ────
 // Ventana propia controlada por JSON IPC (--input-ipc-server): la app manda
@@ -1623,8 +1709,22 @@ ipcMain.handle('player:status', () => ({
 }))
 
 async function playerNetworkOptions(arg = {}) {
-  if (arg.direct === true || arg.bypassVpn === true) {
-    return { ...arg, httpProxy: '' }
+  // Host del recurso: LAN/loopback y hosts bypass (geo ligado a la IP
+  // física — rtve/atresmedia/… → 403/492 por el túnel) van directos y,
+  // sobre todo, SIN auto-conectar WARP: un player:open de una URL local
+  // disparaba un handshake gool de ~3min bloqueando el IPC.
+  let host = ''
+  try { host = new URL(arg.url || '').hostname } catch {}
+  const lan = isLanHost(host)
+  const wantsDirect = lan || isAetherBypassHost(host)
+    || arg.direct === true || arg.bypassVpn === true
+  // Fail-closed (paridad con el clamp de Android): con el plano retenido
+  // (routingHeld) o durante un connect, un bypass/direct saldría con la
+  // IP real — se clampa al puerto muerto. La LAN es excepción real: el
+  // tráfico local no expone la IP pública y CONNECT a privada moriría.
+  const failClosed = (aetherState.routingHeld || aetherState.connecting) && !lan
+  if (wantsDirect) {
+    return { ...arg, httpProxy: failClosed ? aetherHttpProxyUrl() : '' }
   }
   return { ...arg, httpProxy: await ensureAetherHttpProxy() }
 }

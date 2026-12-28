@@ -12,6 +12,41 @@
 
 const { BrowserWindow, session } = require('electron')
 const { Readable } = require('stream')
+const dns = require('dns')
+
+// Misma lista que main.cjs validProxyTarget/lookup (+ ::ffff: mapeado):
+// los redirects de ses.fetch no pasan por el gate de main.cjs — se
+// revalidan por hop en fetchRelayChecked.
+const PRIVATE_IP_RE = /^127\.|0\.0\.0\.0|::1|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|f[cd]|fe80:|::ffff:(127\.|10\.|192\.168\.|169\.254\.|172\.)/i
+
+async function isPrivateHost(hostname) {
+  try {
+    const addrs = await dns.promises.lookup(hostname, { all: true })
+    return addrs.some(a => PRIVATE_IP_RE.test(a.address))
+  } catch {
+    return true // DNS fallido → tratar como privado (fail-closed)
+  }
+}
+
+// ses.fetch sigue redirects a ciegas (Chromium interno, sin gate de
+// main.cjs) — un 302 a 127.0.0.1/LAN era SSRF a través de la sesión del
+// embed. Loop manual de ≤5 hops revalidando cada Location.
+async function fetchRelayChecked(ses, target, headers) {
+  let url = target
+  for (let hop = 0; hop <= 5; hop++) {
+    const resp = await ses.fetch(url, { headers, credentials: 'include', redirect: 'manual' })
+    if (resp.status < 300 || resp.status >= 400) return resp
+    const loc = resp.headers.get('location')
+    if (!loc) return resp
+    let next
+    try { next = new URL(loc, url).href } catch { return resp }
+    if (!/^https?:\/\//i.test(next)) throw new Error('redirect a esquema no-http')
+    if (await isPrivateHost(new URL(next).hostname)) throw new Error('redirect a IP privada')
+    resp.body?.cancel?.().catch(() => {})
+    url = next
+  }
+  throw new Error('demasiados redirects')
+}
 
 const PARTITION = 'persist:octo-embed'
 const CHROME_UA =
@@ -243,7 +278,7 @@ async function resolve({ url, referer = '', timeout = 20000, waitUntil = 0 } = {
         // tick para que los headers de ESTA petición ya estén capturados.
         await new Promise(r => setTimeout(r, 0))
         const headers = sentHeaders.get(win.webContents.id + '\n' + mediaUrl) || {}
-        const cookies = await cookiesFor([mediaUrl, url])
+        const cookies = await cookiesFor([mediaUrl])
         finish({
           status: 'resolved',
           url: mediaUrl,
@@ -313,15 +348,9 @@ async function play({ url, title = '', referer = '', playback = false, timeout =
         }
         await new Promise(r => setTimeout(r, 0))
         const headers = sentHeaders.get(win.webContents.id + '\n' + mediaUrl) || {}
-        const cookies = await cookiesFor([mediaUrl, url])
+        const cookies = await cookiesFor([mediaUrl])
         finish({ status: 'resolved', url: mediaUrl, referer: url, requestHeaders: headers, cookies, streamType: streamTypeFor(mediaUrl) })
       }, (u) => finish({ status: 'torrent', url: u, referer: url }))
-      win.webContents.on('did-finish-load', () => {
-        await new Promise(r => setTimeout(r, 0))
-        const headers = sentHeaders.get(win.webContents.id + '\n' + mediaUrl) || {}
-        const cookies = await cookiesFor([mediaUrl, url])
-        finish({ status: 'resolved', url: mediaUrl, referer: url, requestHeaders: headers, cookies, streamType: streamTypeFor(mediaUrl) })
-      })
       win.webContents.on('did-finish-load', () => {
         win.webContents.executeJavaScript(AUTOPLAY_JS).catch(() => {})
         if (playback) {
@@ -375,9 +404,24 @@ async function relay({ url, referer = '', mode = 'live', waitUntil = 0 } = {}) {
       new Promise((r) => setTimeout(r, 10000)),
     ])
   } catch { /* doc colgado/WAF: la sesión ya tiene cookies parciales */ }
-  // TTL por defecto: los directos deportivos no duran más de 3 h; los VOD,
-  // 45 min desde la última petición servida (se renueva en cada fetch).
-  entry.ttlMs = entry.ttlMs || (mode === 'live' ? 3 * 60 * 60 * 1000 : 45 * 60 * 1000)
+  // Carrera: si durante el load llegó closeAll()/stopRelay o la ventana
+  // murió, la entry ya no existe — devolver 'playing' con una URL muerta
+  // dejaba a mpv en errores 404 sin fallback.
+  if (!relaySessions.has(id) || win.isDestroyed()) return { status: 'failed', message: 'relay cerrado durante carga' }
+  // Autoplay como en resolve()/play(): sin él la página no pedía el medio
+  // por red y entry.headers quedaba null → relay con headers sintéticos
+  // que los CDNs ligados a sesión rechazan (403 opaco).
+  win.webContents.executeJavaScript(AUTOPLAY_JS).catch(() => {})
+  const autoplayTimer = setInterval(() => {
+    if (win.isDestroyed()) { clearInterval(autoplayTimer); return }
+    win.webContents.executeJavaScript(AUTOPLAY_JS).catch(() => {})
+  }, 3000)
+  win.on('closed', () => clearInterval(autoplayTimer))
+  // TTL por defecto: 3 h desde la última petición servida (se renueva en
+  // cada fetch). El VOD necesita tanto como el live: una pausa larga de
+  // mpv no genera tráfico y con 45 min el relay expiraba en pausa → 410
+  // eterno al reanudar, sin path de recuperación.
+  entry.ttlMs = entry.ttlMs || (3 * 60 * 60 * 1000)
   entry.expiresAt = Date.now() + entry.ttlMs
   const base = getProxyBase()
   const token = getProxyToken()
@@ -391,7 +435,7 @@ async function relay({ url, referer = '', mode = 'live', waitUntil = 0 } = {}) {
 function pickRelayHeaders(requestHeaders) {
   const out = {}
   for (const [k, v] of Object.entries(requestHeaders || {})) {
-    if (/^(referer|origin|user-agent|accept|accept-language|sec-[a-z-]+|range)$/i.test(k) && typeof v === 'string') {
+    if (/^(referer|origin|user-agent|accept|accept-language|sec-[a-z-]+)$/i.test(k) && typeof v === 'string') {
       out[k] = v
     }
   }
@@ -420,7 +464,10 @@ function closeAll() {
 
 // Sirve GET /embed-relay?id=&u= — fetch con la sesión del embed y reescritura
 // de playlists para que segmentos/subplaylists/claves sigan por el relay.
-async function handleRelayRequest(parsed, res) {
+// req es la petición entrante del player: su Range se reenvía al CDN (el
+// Range original de la página se excluye en pickRelayHeaders — los offsets
+// del player no coinciden con los de la página).
+async function handleRelayRequest(parsed, req, res) {
   const id = parsed.searchParams.get('id')
   const u = parsed.searchParams.get('u')
   const entry = id && relaySessions.get(id)
@@ -440,9 +487,13 @@ async function handleRelayRequest(parsed, res) {
     } catch {}
   }
   if (!headers['User-Agent'] && !headers['user-agent']) headers['User-Agent'] = CHROME_UA
+  // Range del player (mpv/ExoPlayer) — sin él el mp4 progresivo bajaba el
+  // archivo entero por cada seek.
+  const range = req?.headers?.range
+  if (range && /^bytes=\d*-\d*$/i.test(range)) headers['Range'] = range
   let resp
   try {
-    resp = await entry.ses.fetch(target, { headers, credentials: 'include' })
+    resp = await fetchRelayChecked(entry.ses, target, headers)
   } catch (e) {
     res.writeHead(502)
     res.end('Relay fetch failed: ' + String(e?.message || e))
@@ -482,8 +533,9 @@ async function handleRelayRequest(parsed, res) {
       }
       return wrap(t)
     }).join('\n')
+    const isDash = /\.mpd([?/#]|$)/i.test(target) || /dash\+xml/i.test(ct)
     res.writeHead(resp.status, {
-      'Content-Type': 'application/vnd.apple.mpegurl',
+      'Content-Type': isDash ? 'application/dash+xml' : 'application/vnd.apple.mpegurl',
       'Access-Control-Allow-Origin': '*',
       'Cache-Control': 'no-store',
     })

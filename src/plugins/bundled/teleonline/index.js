@@ -19,6 +19,9 @@ import { logWarn } from '../../../utils/logger.js'
 import { httpGetJson, httpGetText } from '../../../utils/httpClient.js'
 import { isAndroidNative } from '../../../utils/platform.js'
 import { resolveYouTubeStream } from '../../../utils/youtube.js'
+import { withTimeout } from '../../../utils/timeout.js'
+import { langFromChannelLabel } from '../../../utils/streamMeta.js'
+import { isFetchableUrl } from '../../netguard.js'
 import { getChannels as getTdtChannels } from '../tdtSpain/data.js'
 import { resolveLiveStream } from '../tdtSpain/resolve.js'
 
@@ -27,11 +30,25 @@ const TV_JSON = 'https://teleonline.github.io/listas/tv.json'
 const EPG_JSON = 'https://teleonline.github.io/epg/epg.json.gz'
 const CHANNELS_TTL = 30 * 60 * 1000
 const EPG_TTL = 6 * 60 * 60 * 1000
+const SITE_FAIL_TTL = 2 * 60 * 1000
+const RESOLVE_TIMEOUT_MS = 8 * 1000
 
 // ── Datos: lista plana {ch, country, group} ──────────────────────────────────
 
 let channelsCache = { list: null, ts: 0 }
 let epgCache = { map: null, ts: 0 }
+let _channelsPromise = null
+let _epgPromise = null
+
+// El fetch compartido va sin señal — si se atara al primer caller, su aborto
+// mataría la descarga para todos. El caller cancela solo su ESPERA.
+const withAbortWait = (p, signal) => signal
+  ? Promise.race([p, new Promise((_, rej) => {
+      if (signal.aborted) return rej(signal.reason || new Error('aborted'))
+      signal.addEventListener('abort',
+        () => rej(signal.reason || new Error('aborted')), { once: true })
+    })])
+  : p
 
 const slugify = s => String(s || '')
   .normalize('NFD').replace(/[̀-ͯ]/g, '')
@@ -72,27 +89,44 @@ function flatten(data) {
 
 async function getChannelList(signal) {
   if (channelsCache.list && Date.now() - channelsCache.ts < CHANNELS_TTL) return channelsCache.list
-  const data = await httpGetJson(TV_JSON, {}, signal)
-  const list = flatten(data)
-  if (list.length) channelsCache = { list, ts: Date.now() }
-  return channelsCache.list || []
+  if (_channelsPromise) return withAbortWait(_channelsPromise, signal)
+  _channelsPromise = (async () => {
+    try {
+      const data = await httpGetJson(TV_JSON, {}, null)
+      const list = flatten(data)
+      if (list.length) channelsCache = { list, ts: Date.now() }
+      return channelsCache.list || []
+    } catch (e) {
+      logWarn('Teleonline channels fetch failed', String(e?.message || e))
+      // Stale beats empty: con una lista vieja se sirve esa; sin ningún
+      // cache sí se propaga el fallo.
+      if (channelsCache.list?.length) return channelsCache.list
+      throw e
+    }
+  })().finally(() => { _channelsPromise = null })
+  return withAbortWait(_channelsPromise, signal)
 }
 
 // epg.json.gz: en Android httpGetJson detecta el .gz y descomprime el blob;
-// en web/Electron hay que pasar el stream por DecompressionStream.
+// en web/Electron se hace UN solo fetch del blob y se descomprime aquí (antes
+// httpGetJson descargaba los ~5MB, fallaba .json() y el fallback los bajaba
+// otra vez).
 async function fetchGzJson(url, signal) {
-  try {
-    return await httpGetJson(url, { 'Accept-Encoding': 'gzip' }, signal)
-  } catch (e) {
-    if (typeof DecompressionStream === 'undefined' || isAndroidNative()) throw e
+  const isGz = (() => { try { return new URL(url).pathname.endsWith('.gz') } catch { return /\.gz([?#]|$)/.test(url) } })()
+  if (isGz && !isAndroidNative() && typeof DecompressionStream !== 'undefined') {
     const res = await fetch(url, { signal })
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
-    const buf = await res.arrayBuffer()
-    const text = await new Response(
-      new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'))
-    ).text()
+    const bytes = new Uint8Array(await res.arrayBuffer())
+    // GitHub Pages sirve el fichero gzip como blob; si algún entorno ya lo
+    // descomprimió por content-encoding, no hay magic bytes y se parsea tal cual.
+    const text = bytes[0] === 0x1f && bytes[1] === 0x8b
+      ? await new Response(
+          new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))
+        ).text()
+      : new TextDecoder().decode(bytes)
     return JSON.parse(text)
   }
+  return httpGetJson(url, {}, signal)
 }
 
 // Nombre normalizado para casar canales de tv.json con el EPG: el epg_id
@@ -101,33 +135,57 @@ async function fetchGzJson(url, signal) {
 // calidad HD/SD/TV/720/1080).
 const normEpgKey = (s) => String(s || '')
   .normalize('NFD').replace(/[̀-ͯ]/g, '')
-  .replace(/([a-z0-9])\.(?=[a-z0-9])/gi, '$1 ')   // La.1 → La 1
+  // Primero el sufijo de país (.es/.tv…): si se convierten antes los puntos
+  // internos a espacios, ya no queda ningún ".es" que reconocer y La.1.es
+  // normalizaba a "la 1 es" en vez de "la 1".
   .replace(/\.(es|fr|it|de|pt|mx|ar|co|cl|pe|ve|us|uk|br|int|tv)$/i, '')
+  .replace(/([a-z0-9])\.(?=[a-z0-9])/gi, '$1 ')   // La.1 → La 1
   .toLowerCase().replace(/[^a-z0-9]+/g, ' ')
   .replace(/(\s+(hd|sd|fhd|uhd|tv|720|1080|h265|hevc|plus))+\s*$/i, '')
   .trim()
 
+// Algunos canales usan el nombre corto comercial en tv.json y el nombre
+// editorial largo en el EPG.
+const EPG_NAME_ALIASES = {
+  [normEpgKey('FDF')]: normEpgKey('Factoría de Ficción'),
+  [normEpgKey('mtmad 24h')]: normEpgKey('Infinity mtmad'),
+}
+
 // nombre normalizado → [programmes]. Se casa por id, name y display_names.
 async function getEpgMap(signal) {
   if (epgCache.map && Date.now() - epgCache.ts < EPG_TTL) return epgCache.map
-  const data = await fetchGzJson(EPG_JSON, signal)
-  const map = {}
-  for (const ch of data?.channels || []) {
-    const progs = ch.programmes || []
-    if (!progs.length) continue
-    for (const key of [ch.id, ch.name, ...(ch.display_names || [])]) {
-      const nk = normEpgKey(key)
-      if (nk && !map[nk]) map[nk] = progs
+  if (_epgPromise) return withAbortWait(_epgPromise, signal)
+  _epgPromise = (async () => {
+    try {
+      const data = await fetchGzJson(EPG_JSON, null)
+      const map = {}
+      for (const ch of data?.channels || []) {
+        const progs = ch.programmes || []
+        if (!progs.length) continue
+        for (const key of [ch.id, ch.name, ...(ch.display_names || [])]) {
+          const nk = normEpgKey(key)
+          if (nk && !map[nk]) map[nk] = progs
+        }
+      }
+      if (Object.keys(map).length) epgCache = { map, ts: Date.now() }
+      return epgCache.map || map
+    } catch (e) {
+      logWarn('Teleonline EPG fetch failed', String(e?.message || e))
+      // Como en canales: una guía vieja es mejor que dejar el catálogo sin
+      // now/next por un fallo transitorio; solo se lanza si no había nada.
+      if (epgCache.map && Object.keys(epgCache.map).length) return epgCache.map
+      throw e
     }
-  }
-  if (Object.keys(map).length) epgCache = { map, ts: Date.now() }
-  return epgCache.map || {}
+  })().finally(() => { _epgPromise = null })
+  return withAbortWait(_epgPromise, signal)
 }
 
 // Programación del canal: primero por su nombre, luego por epg_id.
 function epgProgsOf(entry, epgMap) {
   if (!epgMap) return null
-  return epgMap[normEpgKey(entry.raw.name)]
+  const nameKey = normEpgKey(entry.raw.name)
+  return epgMap[EPG_NAME_ALIASES[nameKey]]
+    || epgMap[nameKey]
     || epgMap[normEpgKey(entry.raw.epg_id)]
     || null
 }
@@ -172,64 +230,192 @@ function toItem(entry, epgMap) {
   }
 }
 
+// Idioma aproximado por país del canal. streamMeta cubre las banderas más
+// habituales, pero Teleonline trae muchas más (toda LatAm, Europa del este,
+// África y Asia); sin mapa propio esas fuentes volvían a salir sin idioma.
+const TELEONLINE_ISO_LANG = {
+  ES: 'Esp', AD: 'Cat', DE: 'Ale', FR: 'Fra', IT: 'Ita', US: 'Eng', GB: 'Eng',
+  PT: 'Por', BE: 'Dual', RO: 'Rum', PL: 'Pol', IE: 'Eng', MT: 'Eng', TR: 'Tur',
+  ME: 'Mne', IS: 'Isl', SM: 'Ita', HR: 'Cro', AL: 'Alb', UA: 'Ucr',
+  MX: 'Lat', CO: 'Lat', AR: 'Lat', PE: 'Lat', VE: 'Lat', GT: 'Lat', CL: 'Lat',
+  EC: 'Lat', BO: 'Lat', CU: 'Lat', DO: 'Lat', HN: 'Lat', PY: 'Lat', NI: 'Lat',
+  CR: 'Lat', TT: 'Eng', BR: 'Por',
+  CN: 'Chi', QA: 'Ara', JP: 'Jap', KR: 'Cor', AE: 'Ara', PK: 'Urd', IN: 'Hin',
+  IR: 'Per', SG: 'Eng', TW: 'Chi', PH: 'Eng', KH: 'Khm', HK: 'Chi', MO: 'Chi',
+  MA: 'Ara', GH: 'Eng', NG: 'Eng', GQ: 'Esp', EH: 'Ara', SN: 'Fra',
+}
+const TELEONLINE_COUNTRY_NAME_LANG = { oman: 'Ara', estonia: 'Est' }
+const flagIso = (country) => {
+  const flag = String(country || '').match(/[\u{1F1E6}-\u{1F1FF}]{2}/u)?.[0]
+  if (!flag) return ''
+  return [...flag].map(r => String.fromCharCode(r.codePointAt(0) - 0x1F1E6 + 65)).join('')
+}
+const plainCountryKey = (country) => String(country || '')
+  .normalize('NFD').replace(/[̀-ͯ]/g, '')
+  .toLowerCase().replace(/[^a-z]+/g, '')
+const langFor = (country, ch) => TELEONLINE_ISO_LANG[flagIso(country)]
+  || langFromChannelLabel(country)
+  || TELEONLINE_COUNTRY_NAME_LANG[plainCountryKey(country)]
+  || langFromChannelLabel(ch?.name)
+  || ''
+const fetchableStream = (s) => s?.url && isFetchableUrl(s.url) ? s : null
+
+// YouTube: /videos NO es una URL reproducible — el tipo de segmento debe
+// terminar ahí o ir seguido de otro segmento/query. youtu.be/ID ya identifica
+// un vídeo y no debe convertirse en youtu.be/ID/live.
+const YT_PLAYABLE_PATH_RE = /\/(?:live|watch|shorts|video)(?:\/|\?|#|$)/i
+const YOUTU_BE_VIDEO_RE = /^https?:\/\/(?:www\.)?youtu\.be\/[\w-]{6,}(?:[/?#]|$)/i
+function normalizeYouTubeLiveUrl(url) {
+  const u = String(url || '').trim()
+  if (YT_PLAYABLE_PATH_RE.test(u) || YOUTU_BE_VIDEO_RE.test(u)) return u
+  // Una pestaña de canal (/@canal/videos, /streams…) tampoco es el directo:
+  // se recorta antes de apuntar al /live del canal.
+  const base = u.replace(/\/(?:videos|streams|shorts|featured|playlists|community|channels|about)\/?$/i, '')
+  return `${base.replace(/\/+$/, '')}/live`
+}
+
+const looksManifestUrl = (s) => typeof s === 'string'
+  && /^(?:https?:)?\/\//.test(s.trim())
+  && /\.(?:m3u8|mpd)/i.test(s.trim())
+
+function deepFindManifest(value, depth = 0) {
+  if (depth > 8 || value == null) return null
+  if (typeof value === 'string') return looksManifestUrl(value) ? value.trim() : null
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const hit = deepFindManifest(item, depth + 1)
+      if (hit) return hit
+    }
+    return null
+  }
+  if (typeof value === 'object') {
+    for (const item of Object.values(value)) {
+      const hit = deepFindManifest(item, depth + 1)
+      if (hit) return hit
+    }
+  }
+  return null
+}
+
+function extractApiManifest(data) {
+  // Ruta conocida de cdnapi.codev8.net/apicloud: contentMedias[0].media.m3u8.
+  const medias = Array.isArray(data?.contentMedias) ? data.contentMedias : []
+  const known = [
+    ...medias.map(cm => cm?.media?.m3u8),
+    ...medias.map(cm => cm?.media?.mpd),
+    data?.media?.m3u8,
+    data?.media?.mpd,
+  ]
+  return known.find(looksManifestUrl) || deepFindManifest(data)
+}
+
+function absoluteFetchableUrl(raw, base) {
+  try {
+    const abs = new URL(String(raw || '').trim(), base).toString()
+    return isFetchableUrl(abs) ? abs : null
+  } catch { return null }
+}
+
+// Algunas opciones geturl no apuntan a un player HTML sino a una API JSON
+// con el manifest dentro (Televisión Canaria → cdnapi.codev8.net). Se extrae
+// el primer m3u8/mpd; solo si no hay ninguno se emite el embed.
+async function resolveGeturlManifest(url, signal) {
+  try {
+    const data = await withTimeout(
+      httpGetJson(url, {}, signal),
+      RESOLVE_TIMEOUT_MS,
+      'teleonline geturl timeout'
+    )
+    const raw = extractApiManifest(data)
+    return raw ? absoluteFetchableUrl(raw, url) : null
+  } catch { return null }
+}
+
 // Opción del JSON → stream emitible. Devuelve null si es placeholder/inútil.
-async function optionToStream(ch, opt, signal) {
-  const url = String(opt?.url || '')
+async function optionToStream(ch, opt, signal, country = '') {
+  const url = String(opt?.url || '').trim()
   const fmt = String(opt?.format || '')
+  const lang = langFor(country, ch)
+  // "url":"1" es un placeholder; y cualquier URL no pública queda descartada
+  // (SSRF a LAN/loopback) en vez de emitirse como stream/embed.
+  if (!/^https?:\/\//i.test(url) || !isFetchableUrl(url)) return null
   if (fmt === 'm3u8' || fmt === 'hls' || /\.m3u8(\?|$)/.test(url)) {
-    return {
+    return fetchableStream({
       name: `${ch.name} (HLS)`,
       url,
       streamType: 'hls',
       quality: 'LIVE',
-      lang: 'Esp',
+      lang,
       pluginName: 'Teleonline',
       pluginId: 'teleonline',
-    }
+    })
   }
   if (fmt === 'youtube') {
     // El resolver exige URL de vídeo o /live: un @handle o channel/UC…
     // pelado se normaliza a su /live (el directo del canal).
-    const ytUrl = /\/(live|watch|shorts|video)/.test(url) ? url : url.replace(/\/?$/, '/live')
+    const ytUrl = normalizeYouTubeLiveUrl(url)
     try {
-      const resolved = await resolveYouTubeStream(ytUrl)
-      if (resolved?.url) {
+      const resolved = await withTimeout(
+        resolveYouTubeStream(ytUrl),
+        RESOLVE_TIMEOUT_MS,
+        'teleonline youtube timeout'
+      )
+      if (resolved?.url && isFetchableUrl(resolved.url)) {
         return {
           ...resolved,
           name: `${ch.name} (YouTube)`,
           quality: resolved.quality || 'LIVE',
-          lang: 'Esp',
+          lang,
           pluginName: 'Teleonline',
           pluginId: 'teleonline',
         }
       }
     } catch { /* cae al embed */ }
     if (signal?.aborted) return null
-    return {
+    return fetchableStream({
       name: `${ch.name} (YouTube)`,
       url: ytUrl,
       streamType: 'embed',
       referer: HOST,
       quality: 'LIVE',
-      lang: 'Esp',
+      lang,
       server: 'youtube',
       pluginName: 'Teleonline',
       pluginId: 'teleonline',
-    }
+    })
   }
-  // stream/iframe/geturl: players web de terceros → embed. "url":"1" es un
-  // placeholder del sitio, no una URL.
-  if ((fmt === 'stream' || fmt === 'iframe' || fmt === 'geturl') && /^https?:\/\//.test(url)) {
-    return {
+  // stream/iframe/geturl: players web de terceros → embed, salvo endpoints
+  // que realmente son APIs JSON con un manifest directo dentro. No solo
+  // geturl: algún format=stream apunta a un .json (Dailymotion/Bolivia TV).
+  if (fmt === 'stream' || fmt === 'iframe' || fmt === 'geturl') {
+    const isJsonEndpoint = (() => {
+      try { return new URL(url).pathname.toLowerCase().endsWith('.json') } catch { return /\.json(?:[?#]|$)/i.test(url) }
+    })()
+    if (fmt === 'geturl' || isJsonEndpoint) {
+      const direct = await resolveGeturlManifest(url, signal)
+      if (direct && !signal?.aborted) {
+        const type = /\.mpd(?:[?#]|$)/i.test(direct) ? 'dash' : 'hls'
+        return {
+          name: `${ch.name} (${type === 'dash' ? 'DASH' : 'HLS'})`,
+          url: direct,
+          streamType: type,
+          quality: 'LIVE',
+          lang,
+          pluginName: 'Teleonline',
+          pluginId: 'teleonline',
+        }
+      }
+    }
+    return fetchableStream({
       name: `${ch.name} (${fmt})`,
       url,
       streamType: 'embed',
       referer: HOST,
       quality: 'LIVE',
-      lang: 'Esp',
+      lang,
       pluginName: 'Teleonline',
       pluginId: 'teleonline',
-    }
+    })
   }
   return null
 }
@@ -246,15 +432,50 @@ function decodeXortArray(arr, key) {
   return arr.map(n => String.fromCharCode(n ^ key)).join('')
 }
 
-async function resolveSiteEmissions(ch, signal) {
+const decodeHtmlUrlEntities = (u) => String(u || '')
+  .replace(/&#0*38;/gi, '&')
+  .replace(/&amp;/gi, '&')
+
+const isHttp404 = (e) => e?.httpStatus === 404 || /^HTTP 404\b/.test(String(e?.message || ''))
+
+// /canal/be-mad/ es 404 pero /canal/bemad/ existe; mtmad-24h además vive en
+// /canal/mtmad/. Antes de rendirse se prueban esas variantes del slug.
+async function fetchSiteChannelHtml(slug, signal) {
+  const variants = [...new Set([
+    slug,
+    slug.replace(/-/g, ''),
+    slug.replace(/-?24h$/i, ''),
+  ].filter(Boolean))]
+  let lastErr = null
+  for (const candidate of variants) {
+    try {
+      return await httpGetText(`${HOST}/canal/${candidate}/`, {}, signal)
+    } catch (e) {
+      lastErr = e
+      if (!isHttp404(e)) throw e
+    }
+  }
+  throw lastErr || new Error('HTTP 404')
+}
+
+async function resolveSiteEmissions(ch, signal, country = '') {
   const slug = slugify(ch.name)
-  const hit = siteStreamsCache.get(slug)
-  if (hit && Date.now() - hit.ts < CHANNELS_TTL) return hit.out
-  let html
+  // El slug no es único globalmente ("Mega", "Canal 13"): emissions y
+  // ClearKeys son por país+canal.
+  const cacheKey = `${slugify(country) || 'sin-pais'}:${slug}`
+  const hit = siteStreamsCache.get(cacheKey)
+  if (hit) {
+    const ttl = hit.out ? CHANNELS_TTL : SITE_FAIL_TTL
+    if (Date.now() - hit.ts < ttl) return hit.out
+  }
+  let html = null
   try {
-    html = await httpGetText(`${HOST}/canal/${slug}/`, {}, signal)
-  } catch { return null }
-  if (!html || signal?.aborted) return null
+    html = await fetchSiteChannelHtml(slug, signal)
+  } catch { /* html null → cache corta de fallo */ }
+  if (!html || signal?.aborted) {
+    if (!signal?.aborted) siteStreamsCache.set(cacheKey, { out: null, ts: Date.now() })
+    return null
+  }
 
   let out = null
   const ref = html.match(/data-ref="(\d+)"/)
@@ -278,18 +499,31 @@ async function resolveSiteEmissions(ch, signal) {
           }
         } catch { /* sin keys */ }
       }
-      out = { emissions: emissions.filter(u => /^https?:\/\//.test(u)), keys }
+      out = {
+        emissions: emissions
+          .map(decodeHtmlUrlEntities)
+          .filter(u => /^https?:\/\//i.test(u) && isFetchableUrl(u)),
+        keys,
+      }
     } catch { /* parse roto → iframe fallback */ }
   }
   if (!out?.emissions?.length) {
     const fr = html.match(/<iframe[^>]+(?:data-src|src)="(https?:[^"]+)"/)
-    if (fr) out = { emissions: [fr[1].replace(/&amp;/g, '&')], keys: null }
+    const iframeUrl = fr ? decodeHtmlUrlEntities(fr[1]) : ''
+    if (iframeUrl && isFetchableUrl(iframeUrl)) {
+      out = { emissions: [iframeUrl], keys: null }
+    }
   }
-  siteStreamsCache.set(slug, { out, ts: Date.now() })
-  return out
+  // Un parseo sin ninguna URL válida cuenta como fallo (TTL corto), no como
+  // resultado cacheable durante media hora.
+  const finalOut = out?.emissions?.length ? out : null
+  siteStreamsCache.set(cacheKey, { out: finalOut, ts: Date.now() })
+  return finalOut
 }
 
-async function emissionToStream(ch, url, keys, signal) {
+async function emissionToStream(ch, url, keys, signal, country = '') {
+  if (!/^https?:\/\//i.test(url) || !isFetchableUrl(url)) return null
+  const lang = langFor(country, ch)
   if (/\.mpd(\?|$)/i.test(url)) {
     // Los MPD de tvup rechazan referer de teleonline (403) — sin headers.
     return {
@@ -297,7 +531,7 @@ async function emissionToStream(ch, url, keys, signal) {
       url,
       streamType: 'dash',
       quality: 'LIVE',
-      lang: 'Esp',
+      lang,
       drm: keys ? { type: 'clearkey', keys } : undefined,
       pluginName: 'Teleonline',
       pluginId: 'teleonline',
@@ -309,7 +543,7 @@ async function emissionToStream(ch, url, keys, signal) {
       url,
       streamType: 'hls',
       quality: 'LIVE',
-      lang: 'Esp',
+      lang,
       pluginName: 'Teleonline',
       pluginId: 'teleonline',
     }
@@ -318,20 +552,26 @@ async function emissionToStream(ch, url, keys, signal) {
   if (ytEmb) {
     const ytUrl = `https://www.youtube.com/watch?v=${ytEmb[1]}`
     try {
-      const resolved = await resolveYouTubeStream(ytUrl)
-      if (resolved?.url) {
-        return { ...resolved, name: `${ch.name} (YouTube)`, quality: resolved.quality || 'LIVE', lang: 'Esp', pluginName: 'Teleonline', pluginId: 'teleonline' }
+      const resolved = await withTimeout(
+        resolveYouTubeStream(ytUrl),
+        RESOLVE_TIMEOUT_MS,
+        'teleonline youtube timeout'
+      )
+      if (resolved?.url && isFetchableUrl(resolved.url)) {
+        return { ...resolved, name: `${ch.name} (YouTube)`, quality: resolved.quality || 'LIVE', lang, pluginName: 'Teleonline', pluginId: 'teleonline' }
       }
     } catch { /* cae al embed */ }
-    return { name: `${ch.name} (YouTube)`, url: ytUrl, streamType: 'embed', referer: HOST, quality: 'LIVE', lang: 'Esp', server: 'youtube', pluginName: 'Teleonline', pluginId: 'teleonline' }
+    if (signal?.aborted) return null
+    return { name: `${ch.name} (YouTube)`, url: ytUrl, streamType: 'embed', referer: HOST, quality: 'LIVE', lang, server: 'youtube', pluginName: 'Teleonline', pluginId: 'teleonline' }
   }
+  if (signal?.aborted) return null
   return {
     name: `${ch.name} (embed)`,
     url,
     streamType: 'embed',
     referer: HOST,
     quality: 'LIVE',
-    lang: 'Esp',
+    lang,
     pluginName: 'Teleonline',
     pluginId: 'teleonline',
   }
@@ -356,13 +596,13 @@ async function resolveTdtFallback(name, signal) {
     const ch = (cache.channels || []).find(c => compactName(c.name) === key)
     if (!ch) return null
     const s = await resolveLiveStream(ch, cache, signal)
-    if (!s?.url) return null
+    if (!s?.url || !isFetchableUrl(s.url)) return null
     return {
       name: `${name} (HLS)`,
       url: s.url,
       streamType: s.streamType || 'hls',
       quality: 'LIVE',
-      lang: 'Esp',
+      lang: langFor('🇪🇸 España', ch),
       headers: s.headers,
       // La resolución salió por la red física (bypassVpn) — el token va
       // ligado a esa IP; reproducir por WARP lo rompe con HTTP 492. Los
@@ -467,10 +707,17 @@ export const teleonlineFactory = (config) => {
         const entry = list.find(e => e.id === id)
         if (!entry) return []
         const streams = []
+        let hasDirectJsonHls = false
         for (const opt of entry.raw.options || []) {
           if (signal?.aborted) break
-          const s = await optionToStream(entry.raw, opt, signal)
-          if (s) streams.push(s)
+          const s = await optionToStream(entry.raw, opt, signal, entry.country)
+          if (s) {
+            streams.push(s)
+            const fmt = String(opt?.format || '')
+            const optUrl = String(opt?.url || '')
+            if ((fmt === 'm3u8' || fmt === 'hls' || /\.m3u8(\?|$)/.test(optUrl))
+              && s.streamType === 'hls') hasDirectJsonHls = true
+          }
           // El primer playable basta si es m3u8 (las siguientes opciones son
           // mirrors del mismo canal); para youtube/embed seguimos para
           // tener una alternativa directa si la hay.
@@ -479,31 +726,36 @@ export const teleonlineFactory = (config) => {
         // Respaldo 1: sin options[] → la ficha del sitio lleva las emisiones
         // (XOR) o un iframe del player oficial.
         if (!streams.length) {
-          const site = await resolveSiteEmissions(entry.raw, signal)
+          const site = await withTimeout(
+            resolveSiteEmissions(entry.raw, signal, entry.country),
+            RESOLVE_TIMEOUT_MS,
+            'teleonline site emissions timeout'
+          ).catch(() => null)
           for (const u of site?.emissions || []) {
             if (signal?.aborted) break
-            const s = await emissionToStream(entry.raw, u, site.keys, signal)
+            const s = await emissionToStream(entry.raw, u, site.keys, signal, entry.country)
             if (s) streams.push(s)
           }
         }
         // Respaldo 2: embed de la web oficial.
-        if (!streams.length && /^https?:\/\//.test(entry.raw.web || '')) {
+        const webUrl = String(entry.raw.web || '')
+        if (!streams.length && /^https?:\/\//i.test(webUrl) && isFetchableUrl(webUrl)) {
           streams.push({
             name: entry.raw.name,
-            url: entry.raw.web,
+            url: webUrl,
             streamType: 'embed',
             referer: HOST,
             quality: 'LIVE',
-            lang: 'Esp',
+            lang: langFor(entry.country, entry.raw),
             pluginName: 'Teleonline',
             pluginId: 'teleonline',
           })
         }
-        // El stream tvup (DASH+clearkey cbcs) no reproduce en Android
-        // (ClearKey CDM solo soporta AES-CTR) — anteponer la fuente nativa
-        // de TDTChannels si el canal casa; es más fiable en todas partes.
-        if (streams[0]?.streamType === 'dash' && streams[0]?.drm?.type === 'clearkey'
-          && entry.country === '🇪🇸 España') {
+        // El stream tvup (DASH+clearkey cbcs) no reproduce en Android y los
+        // canales autonómicos/temáticos sin options caían al embed oficial aun
+        // teniendo fuente nativa exacta en TDTChannels. Para España se antepone
+        // siempre esa fuente salvo que la propia option del JSON ya fuese HLS.
+        if (entry.country === '🇪🇸 España' && !hasDirectJsonHls) {
           const alt = await resolveTdtFallback(entry.raw.name, signal)
           if (alt) streams.unshift(alt)
         }
@@ -544,7 +796,11 @@ export const teleonlineFactory = (config) => {
         let entries = list
         if (channelId) {
           const raw = String(channelId).replace(/^teleonline-/, '')
-          entries = entries.filter(e => e.id === channelId || e.id.endsWith(raw))
+          // 'teleonline-' pelado dejaba raw='' y endsWith('') casaba TODA la
+          // lista; una id vacía no representa a ningún canal.
+          entries = raw
+            ? entries.filter(e => e.id === channelId || e.id.endsWith(raw))
+            : []
         }
         const programs = []
         for (const e of entries) {

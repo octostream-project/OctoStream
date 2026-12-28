@@ -361,6 +361,7 @@ export function fctvEmbedFallbacks(item) {
 // y /api/stream/detail responden sin challenge, así que la resolución de
 // streams funciona igual; lo único perdido es la lista "en vivo".
 const SITEMAP_TTL = 6 * 60 * 60 * 1000
+const SITEMAP_EMPTY_TTL = 5 * 60 * 1000
 const SITEMAP_PAGE_RE = /<loc>(https?:\/\/[^<]+)<\/loc>\s*<lastmod>([^<]+)<\/lastmod>/g
 const SITEMAP_MATCH_RE = /\/(football|basketball|tennis|motorsport|american-football|hockey|volleyball|fighting|baseball|others)\/([a-z0-9-]+?)-match-(\d+)\/([a-z0-9-]+?)-\d{2}-\d{4}\.html$/
 
@@ -368,7 +369,12 @@ let sitemapIdx = null      // { ts, entries: [{matchId, sportType, leagueSlug, s
 let sitemapPromise = null
 
 async function loadSitemapIndex(signal) {
-  if (sitemapIdx && Date.now() - sitemapIdx.ts < SITEMAP_TTL) return sitemapIdx.entries
+  if (sitemapIdx) {
+    // Un índice vacío suele ser caída transitoria de la red/regex roto en un
+    // batch — no puede quedar congelado las 6h del TTL normal.
+    const ttl = sitemapIdx.entries.length ? SITEMAP_TTL : SITEMAP_EMPTY_TTL
+    if (Date.now() - sitemapIdx.ts < ttl) return sitemapIdx.entries
+  }
   if (sitemapPromise) return sitemapPromise
   sitemapPromise = (async () => {
     let cfg
@@ -511,34 +517,52 @@ export function fctvLookupItem(item) {
   const qth = qch.split(' ').filter(Boolean), qta = qca.split(' ').filter(Boolean)
   const qths = new Set(qth), qtas = new Set(qta)
   let best = null
-  let bestPartial = null
+  const partials = []
+  // Tokens demasiado genéricos no prueban compatibilidad del "otro" equipo:
+  // sin este filtro "Al Ahly vs Al Ittihad" se fundía con "Al Magd vs Al
+  // Ittihad Misrata" solo porque compartían el token vacío «al».
+  const GENERIC_TEAM_TOKENS = new Set(['real', 'united', 'city', 'town', 'wanderers', 'rovers', 'athletic', 'atletico', 'sporting', 'olympic', 'club'])
+  const meaningful = (tokens) => tokens.filter(t => t.length > 2 && !GENERIC_TEAM_TOKENS.has(t))
+  const tokenOverlap = (a, b) => {
+    const as = new Set(meaningful(a))
+    return meaningful(b).some(t => as.has(t))
+  }
   for (const e of sitemapIdx.entries) {
     if (qd && e.dateMs && Math.abs(e.dateMs - qd) > 48 * 3600e3) continue
     if (!qd && e.dateMs && Math.abs(e.dateMs - Date.now()) > 72 * 3600e3) continue
     if (e._w !== qf.w || e._b !== qf.b) continue
-    const direct = smTeamishPre(qch, qsh, qth, qths, e._ch, e._sh, e._th, e._ths)
-      && smTeamishPre(qca, qsa, qta, qtas, e._ca, e._sa, e._ta, e._tas)
-    const swapped = !direct
-      && smTeamishPre(qch, qsh, qth, qths, e._ca, e._sa, e._ta, e._tas)
-      && smTeamishPre(qca, qsa, qta, qtas, e._ch, e._sh, e._th, e._ths)
+    const qhEh = smTeamishPre(qch, qsh, qth, qths, e._ch, e._sh, e._th, e._ths)
+    const qhEa = smTeamishPre(qch, qsh, qth, qths, e._ca, e._sa, e._ta, e._tas)
+    const qaEh = smTeamishPre(qca, qsa, qta, qtas, e._ch, e._sh, e._th, e._ths)
+    const qaEa = smTeamishPre(qca, qsa, qta, qtas, e._ca, e._sa, e._ta, e._tas)
+    const direct = qhEh && qaEa
+    const swapped = !direct && qhEa && qaEh
     if (!direct && !swapped) {
       // Rescate: las fuentes transliteran distinto al mismo club
       // ("Abou Qir Fertilizers SC" FCTV vs "Abu Qair Semad" DLive). Un
-      // equipo que case en la ventana de fecha es el mismo partido — un
-      // club no juega dos veces en 48h. Menor prioridad que el full-match.
-      const oneTeam = smTeamishPre(qch, qsh, qth, qths, e._ch, e._sh, e._th, e._ths)
-        || smTeamishPre(qch, qsh, qth, qths, e._ca, e._sa, e._ta, e._tas)
-        || smTeamishPre(qca, qsa, qta, qtas, e._ca, e._sa, e._ta, e._tas)
-        || smTeamishPre(qca, qsa, qta, qtas, e._ch, e._sh, e._th, e._ths)
-      if (oneTeam && (!bestPartial
-        || Math.abs(e.dateMs - (qd || Date.now())) < Math.abs(bestPartial.dateMs - (qd || Date.now())))) {
-        bestPartial = e
+      // equipo que case en la ventana de fecha puede ser el mismo partido —
+      // menor prioridad que el full-match. Si hay varios candidatos en esa
+      // ventana, el equipo NO casado debe tener al menos un token significativo
+      // compatible; si no, el rescate es ambiguo y no se fusiona.
+      if (qhEh || qhEa || qaEh || qaEa) {
+        const compatible = (qhEh && tokenOverlap(qta, e._ta))
+          || (qaEa && tokenOverlap(qth, e._th))
+          || (qhEa && tokenOverlap(qta, e._th))
+          || (qaEh && tokenOverlap(qth, e._ta))
+        partials.push({ e, compatible })
       }
       continue
     }
     if (!best || Math.abs(e.dateMs - (qd || Date.now())) < Math.abs(best.dateMs - (qd || Date.now()))) best = e
   }
-  if (!best) best = bestPartial
+  if (!best && partials.length) {
+    // Con un único candidato se conserva el rescate histórico. Con varios,
+    // solo compiten los que no contradicen claramente al otro equipo.
+    const pool = partials.length === 1 ? partials : partials.filter(p => p.compatible)
+    for (const p of pool) {
+      if (!best || Math.abs(p.e.dateMs - (qd || Date.now())) < Math.abs(best.dateMs - (qd || Date.now()))) best = p.e
+    }
+  }
   if (!best) { lookupCache.set(cacheKey, null); return null }
   // dateMs del sitemap es el <lastmod> de la página (lotes de partidos
   // comparten el mismo instante de regeneración — NO es el saque). La

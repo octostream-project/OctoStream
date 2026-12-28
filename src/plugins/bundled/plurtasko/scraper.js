@@ -17,14 +17,30 @@ export function normTitleLoose(s) {
     .replace(/[^a-z0-9\s]/g, '').replace(/\s+/g, ' ').trim()
 }
 
+// ¿Los tokens de `needle` aparecen como palabras completas y contiguas
+// dentro de los tokens de `hay`? El includes() de substring casaba dentro
+// de palabras ("alien" con "vALIENte") — el matching es por token entero.
+function tokensContain(hayTokens, needleTokens) {
+  if (!needleTokens.length || needleTokens.length > hayTokens.length) return false
+  outer: for (let i = 0; i + needleTokens.length <= hayTokens.length; i++) {
+    for (let j = 0; j < needleTokens.length; j++) {
+      if (hayTokens[i + j] !== needleTokens[j]) continue outer
+    }
+    return true
+  }
+  return false
+}
+
 export function matchesQueryLoose(query, title) {
   const q = normTitleLoose(query)
   const t = normTitleLoose(title)
   if (!q || !t) return false
-  if (t.includes(q) || q.includes(t)) return true
-  const qTok = new Set(q.split(' ').filter(w => w.length >= 3))
-  const tTok = new Set(t.split(' ').filter(w => w.length >= 3))
-  if (!qTok.size) return t.includes(q)
+  const qTokAll = q.split(' ')
+  const tTokAll = t.split(' ')
+  if (tokensContain(tTokAll, qTokAll) || tokensContain(qTokAll, tTokAll)) return true
+  const qTok = new Set(qTokAll.filter(w => w.length >= 3))
+  const tTok = new Set(tTokAll.filter(w => w.length >= 3))
+  if (!qTok.size) return tokensContain(tTokAll, qTokAll)
   let shared = 0
   for (const w of qTok) if (tTok.has(w)) shared++
   return shared / qTok.size >= 0.5
