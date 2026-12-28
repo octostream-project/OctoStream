@@ -1,4 +1,10 @@
-// HTTP helpers for TDT Spain (platform-aware).
+﻿// HTTP helpers for TDT Spain (platform-aware).
+//
+// EXPERIMENTO TDT-via-WARP: bypassVpn=false en todo â€” la resolucion sale
+// por el plano WARP (CapacitorHttp honra las props del sistema / Chromium
+// sigue AETHER_BYPASS, ya sin exencion geo). El token IP-bound se mintea
+// con la misma IP de salida que reproduce el player. Antes la resolucion
+// iba por la red fisica y el playback por el tunel: 492 determinista.
 
 import {
   httpGetJson,
@@ -13,7 +19,7 @@ import { proxied } from './constants.js'
 export async function fetchGzJson(url, signal) {
   const fetchUrl = proxied(url)
   try {
-    return await httpGetJson(fetchUrl, { 'Accept-Encoding': 'gzip' }, signal, true)
+    return await httpGetJson(fetchUrl, { 'Accept-Encoding': 'gzip' }, signal, false)
   } catch (e) {
     if (typeof DecompressionStream !== 'undefined' && !isAndroidNative()) {
       try {
@@ -34,17 +40,17 @@ export async function fetchGzJson(url, signal) {
 }
 
 export async function fetchJson(url, headers = {}, signal) {
-  return httpGetJson(proxied(url), headers, signal, true)
+  return httpGetJson(proxied(url), headers, signal, false)
 }
 
 export async function fetchText(url, headers = {}, signal) {
-  return httpGetText(proxied(url), headers, signal, true)
+  return httpGetText(proxied(url), headers, signal, false)
 }
 
 export function httpPostJson(url, body, headers = {}, form = false, signal) {
-  return httpPostJsonImpl(url, body, headers, form, signal, true)
+  return httpPostJsonImpl(url, body, headers, form, signal, false)
 }
 
 export function httpPostText(url, body, headers = {}, signal) {
-  return httpPostTextImpl(url, body, headers, signal, true)
+  return httpPostTextImpl(url, body, headers, signal, false)
 }

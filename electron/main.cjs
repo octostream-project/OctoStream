@@ -42,17 +42,22 @@ const AETHER_HTTP_PORT = 1820
 
 // Geo-restricted TV hosts and LAN stay outside WARP; YouTube and other app
 // traffic use Aether/WARP.
-const AETHER_BYPASS_SUFFIX = /(^|\.)(tdtspain\.com|tdtchannels\.com|rtve\.es|mediaset\.net|mediasetinfinity\.es|atresplayer\.com|atresmedia\.com|doubleclick\.net|mdstrm\.com|flumotion\.cloud|interactvty\.com|enhanced\.live|mediastream\.co)$/i
+// EXPERIMENTO TDT-via-WARP: los hosts de TV geo/IP-bound (rtve, mediaset,
+// atresmedia, mdstrm, flumotion, interactvty, tdtspain, tdtchannels,
+// dai.google.com) ya NO bypassan WARP — resolucion y playback salen por el
+// tunel de forma consistente (el token IP-bound se mintea y se reproduce
+// con la misma IP de salida WARP). Al conectar desde España la salida WARP
+// tambien es española y el geo-bloqueo sigue pasando. Quedan fuera solo los
+// hosts de deportes IP-bound (enhanced.live/mediastream.co), cuya
+// resolucion sigue siendo fisica — pareja autoconsistente.
+const AETHER_BYPASS_SUFFIX = /(^|\.)(enhanced\.live|mediastream\.co)$/i
 const AETHER_BYPASS_CHROMIUM = [
   '<local>', 'localhost', '127.0.0.1', '*.local',
   '192.168.0.0/16', '10.0.0.0/8', '172.16.0.0/12', '169.254.0.0/16',
-  '*.tdtspain.com', '*.tdtchannels.com', '*.rtve.es', '*.mediaset.net',
-  '*.mediasetinfinity.es', '*.atresplayer.com', '*.atresmedia.com',
-  'dai.google.com', '*.doubleclick.net', '*.mdstrm.com', '*.flumotion.cloud',
-  '*.interactvty.com', '*.enhanced.live', '*.mediastream.co',
+  '*.enhanced.live', '*.mediastream.co',
 ].join(';')
 function isAetherBypassHost(host) {
-  return AETHER_BYPASS_SUFFIX.test(host || '') || /^dai\.google\.com$/i.test(host || '')
+  return AETHER_BYPASS_SUFFIX.test(host || '')
 }
 
 // Loopback y LAN privada — las fetches Node a hosts locales (remux del

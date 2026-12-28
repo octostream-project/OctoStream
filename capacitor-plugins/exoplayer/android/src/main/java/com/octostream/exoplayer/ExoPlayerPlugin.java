@@ -10053,7 +10053,12 @@ public class ExoPlayerPlugin extends Plugin {
 
     private boolean shouldUseWarpProxy(String url, boolean direct, boolean forceBypassProxy) {
         if (forceBypassProxy || direct) return false;
-        if (isTdtSpainDomain(url) || isYouTubeDomain(url) || isGeoBypassDomain(url) || isLoopbackUrl(url) || isLanUrl(url)) return false;
+        // EXPERIMENTO TDT-via-WARP: los hosts geo/IP-bound de TV ya NO estan
+        // exentos — la resolucion tambien sale por el tunel (ver http.js de
+        // tdtspain), asi que el token IP-bound se mintea y reproduce con la
+        // misma IP de salida WARP. YouTube sigue exento: NewPipe resuelve
+        // con direct:true (fisica) y esa pareja es autoconsistente.
+        if (isYouTubeDomain(url) || isLoopbackUrl(url) || isLanUrl(url)) return false;
         // La única salida física permitida para streams externos es la marcada
         // explícitamente como TDT/direct arriba. Si WARP cae, conservar la ruta
         // del proxy hace que el stream falle y active la reconexión, en vez de

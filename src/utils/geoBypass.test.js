@@ -25,11 +25,16 @@ describe('geoBypass — lista canónica sin drift', () => {
     }
   })
 
-  it('todos los hosts están en los bypass de Electron', () => {
+  it('los hosts geo ya NO bypassan WARP en Electron (experimento TDT-via-WARP)', () => {
+    // EXPERIMENTO: resolución y playback de la TV geo/IP-bound salen por el
+    // túnel de forma consistente (token minteado y reproducido con la misma
+    // IP de salida WARP). Los hosts NO deben estar en las listas bypass —
+    // si alguien los re-añade en una copia, el mismatch resolve-física/
+    // play-túnel reintroduce el 492 determinista.
     const src = readFileSync(ELECTRON, 'utf8')
     const aetherBlock = src.slice(0, src.indexOf('aetherState'))
     for (const h of GEO_BYPASS_HOSTS) {
-      expect(aetherBlock, `falta ${h} en AETHER_BYPASS_* de main.cjs`).toContain(esc(h))
+      expect(aetherBlock, `${h} sigue en AETHER_BYPASS_* de main.cjs — rompe la consistencia del túnel`).not.toContain(esc(h))
     }
   })
 
