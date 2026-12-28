@@ -402,7 +402,19 @@ export default function LiveTV() {
   // IMPORTANTE: no hacer setPlaying — re-dispararía el efecto de VideoPlayer
   // y reabriría el player completo.
   const channelsRef = useRef([])
-  channelsRef.current = channels
+  // Universo de zapping: la lista que REALMENTE contiene al canal en
+  // reproduccion. Si se abrio desde la parrilla EPG (allChannels combinada)
+  // y no esta en el catalogo activo, zapear dentro de `channels` arrancaba
+  // en -1 -> indice 0 o fallback por nombre: saltos a canales sin relacion.
+  const zapList = (() => {
+    if (!playing || playing.isU7d) return channels
+    const id = playing.channel?.id
+    if (!id) return channels
+    if (channels.some(c => c.id === id)) return channels
+    if (allChannels.some(c => c.id === id)) return allChannels
+    return channels
+  })()
+  channelsRef.current = zapList
   // Zapping "último gana": si llega un zap mientras se resuelve otro, la
   // resolución anterior se aborta y solo se aplica el último canal pedido.
   // El bucle serializa los switchChannel para no solapar cambios de stream.
@@ -586,8 +598,8 @@ export default function LiveTV() {
           stream={playing.stream}
           title={playing.channel.name}
           meta={{ id: playing.channel.id, type: 'live', name: playing.channel.name, poster: playing.channel.logo, epgNow: playing.channel.nowPlaying || '', epgNext: playing.channel.nextPlaying || '', epgStart: playing.channel.nowPlayingStart || 0, epgEnd: playing.channel.nowPlayingEnd || 0 }}
-          channels={playing.isU7d ? null : channels}
-          channelIndex={playing.isU7d ? -1 : channels.findIndex(c => c.id === (currentChannelRef.current?.id || playing.channel.id))}
+          channels={playing.isU7d ? null : zapList}
+          channelIndex={playing.isU7d ? -1 : zapList.findIndex(c => c.id === (currentChannelRef.current?.id || playing.channel.id))}
           onZapChannel={playing.isU7d ? null : handleZapChannel}
           onRequestAlternative={async (failed) => {
             // Probar la siguiente fuente del canal actual (mirrors/emisiones
