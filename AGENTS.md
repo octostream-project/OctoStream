@@ -1735,9 +1735,15 @@ controles ya existentes:
 ## Secretos y endurecimiento (dic/2026)
 
 - Los `aether*.toml` de la raiz eran restos de ejecuciones de desarrollo con
-  `wg_private_key`/`access_token` reales de WARP y estuvieron publicados. Las 4
+  `wg_private_key`/`access_token` reales de WARP y estuvieron publicados. Las 2
   cuentas se revocaron con `DELETE api.cloudflareclient.com/v0a2158/reg/<device_id>`
-  (204; GET posterior 404) y el historial se reescribio sin esos ficheros.
+  (verificado: GET devuelve 404) y el historial se reescribio SIN esos ficheros
+  con `git filter-repo` + force-push de main, feature/dooplay-channels y los
+  122 tags (dic/2026, segunda pasada: la primera reescritura se perdio con un
+  `git reset --hard origin/main` anterior — el remoto seguia exponiendolos).
+  En la misma limpieza se eliminaron de la historia `dist-release/*.apk`,
+  `release/*.apk`, `_logcat_live.txt` (54MB) y `_logcat.txt` (11MB): pack
+  ~104 MiB. Backup pre-rewrite en `.tmpcache/octostream-backup.git` (mirror).
   Ningun build los usa: aether genera su config en runtime (`userData`/`filesDir`
   `aether.toml`), una cuenta por instalacion. `aether*.toml` esta en `.gitignore`.
 - `search()` de los 37 canales de plurtasko recibe y propaga `signal`.
