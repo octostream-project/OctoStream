@@ -9683,17 +9683,51 @@ public class ExoPlayerPlugin extends Plugin {
             // Un zap debounced capturó el índice sobre la lista VIEJA — si
             // dispara ahora, el channelZap apunta al canal equivocado de la
             // lista nueva.
+            String pendingZapName = null;
+            if (zapDebounceRunnable != null && pendingZapIndex >= 0
+                    && liveChannels != null && pendingZapIndex < liveChannels.length()) {
+                pendingZapName = channelNameAt(pendingZapIndex);
+            }
             if (zapDebounceRunnable != null) {
                 mainHandler.removeCallbacks(zapDebounceRunnable);
                 zapDebounceRunnable = null;
             }
             pendingZapIndex = -1;
+            // Capturar el nombre en la posicion actual ANTES de reemplazar
+            // la lista: el idx numerico que empuja JS va siempre por detras
+            // del zapping rapido (debounce 400ms + resolucion lenta) — sin
+            // esto, el refresco de EPG de cada minuto reseteaba channelIndex
+            // a la posicion vieja y el siguiente zap arrancaba desde ahi:
+            // saltos "aleatorios" de muchos canales.
+            String curNameAtPos = null;
+            if (liveChannels != null && channelIndex >= 0 && channelIndex < liveChannels.length()) {
+                curNameAtPos = channelNameAt(channelIndex);
+            }
             liveChannels = channels;
             if (channels != null && channels.length() > 1 && !"youtube".equals(playerMode)) {
                 playerMode = "live";
                 Log.i(TAG, "setChannels: inferred live mode for " + channels.length() + " channels");
             }
-            if (idx >= 0) {
+            int reResolved = -1;
+            if (curNameAtPos != null && !curNameAtPos.isEmpty() && channels != null) {
+                // Mismo indice primero: con nombres duplicados en la lista
+                // (variantes regionales/HD), el scan encuentra la primera
+                // copia y la posicion saltaria aunque el canal no se movio.
+                if (channelIndex >= 0 && channelIndex < channels.length()
+                        && curNameAtPos.equals(channelNameAt(channelIndex))) {
+                    reResolved = channelIndex;
+                } else {
+                    for (int i = 0; i < channels.length(); i++) {
+                        if (curNameAtPos.equals(channelNameAt(i))) { reResolved = i; break; }
+                    }
+                }
+            }
+            if (reResolved >= 0) {
+                if (reResolved != idx) {
+                    Log.i(TAG, "setChannels: posicion conservada por nombre '" + curNameAtPos + "' en " + reResolved + " (idx JS desfasado: " + idx + ")");
+                }
+                channelIndex = reResolved;
+            } else if (idx >= 0) {
                 channelIndex = idx;
             } else if (channelIndex < 0 && channels != null && currentChannelName != null && !currentChannelName.isEmpty()) {
                 // Fallback: buscar el canal actual por nombre si channelIndex es -1
@@ -9716,6 +9750,16 @@ public class ExoPlayerPlugin extends Plugin {
                 if (!next.isEmpty()) epgNext = next;
                 if (start > 0) epgNowStart = start;
                 if (end > 0) epgNowEnd = end;
+            }
+            // Rearmar el zap que el reemplazo cancelo: el usuario estaba
+            // zapeando cuando llego el refresco — sin esto el zap se comia
+            // en silencio. zapToIndex re-debounca el evento channelZap en la
+            // posicion ya re-resuelta por nombre (channelIndex).
+            if (pendingZapName != null && channelIndex >= 0 && liveChannels != null
+                    && channelIndex < liveChannels.length()
+                    && pendingZapName.equals(channelNameAt(channelIndex))) {
+                Log.i(TAG, "setChannels: rearmando zap pendiente a '" + pendingZapName + "' idx=" + channelIndex);
+                zapToIndex(channelIndex);
             }
             // Si el panel de canales no existía (llegó channels: null al abrir)
             // y ahora hay lista, crearlo y añadirlo al root. Si ya existía,
