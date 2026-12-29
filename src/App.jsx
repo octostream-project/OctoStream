@@ -495,6 +495,28 @@ export default function App() {
   const [routesMounted, setRoutesMounted] = useState(() => !warpBlocking)
   if (!routesMounted && !warpBlocking) setRoutesMounted(true)
 
+  // Foco TV del overlay WARP: es una capa MODAL (data-tv-modal) pero hay
+  // que llevar el foco dentro — sin esto el D-pad seguía navegando el menú
+  // de canales de detrás (el overlay solo tapaba visualmente) y los
+  // botones Reintentar/Continuar eran inalcanzables con el mando.
+  const warpRetryBtnRef = useRef(null)
+  useEffect(() => {
+    if (!warpBlocking) return
+    const prev = document.activeElement
+    // Soltar el foco del contenido de detrás: mientras el overlay no
+    // muestra botones (primeros 25s) un Enter del mando activaba la tarjeta
+    // enfocada de fondo — el overlay tapaba la vista pero no la acción.
+    try { document.activeElement?.blur?.() } catch { /* sin foco previo */ }
+    return () => { try { prev?.focus?.({ preventScroll: true }) } catch { /* elemento desmontado */ } }
+  }, [warpBlocking])
+  useEffect(() => {
+    if (warpBlocking && warpStuck) {
+      // Pequeño delay: el botón acaba de montarse en este mismo render.
+      const t = setTimeout(() => warpRetryBtnRef.current?.focus?.({ preventScroll: true }), 50)
+      return () => clearTimeout(t)
+    }
+  }, [warpBlocking, warpStuck])
+
   return (
     <ErrorBoundary>
       <div className={android ? 'flex flex-col h-screen' : 'flex min-h-screen'}>
@@ -504,7 +526,7 @@ export default function App() {
         <AppBackground />
         {/* WARP connecting overlay: blocks ALL interaction while WARP is down */}
         {warpBlocking && android && (
-          <div className="fixed inset-0 z-[100] bg-black/95 flex flex-col items-center justify-center px-8" data-warp-overlay>
+          <div className="fixed inset-0 z-[100] bg-black/95 flex flex-col items-center justify-center px-8" data-warp-overlay data-tv-modal>
             <img
               src="/logo-symbol.png"
               alt="OctoStream"
@@ -519,6 +541,7 @@ export default function App() {
                 <p className="text-white/50 text-xs">La conexión está tardando más de lo normal.</p>
                 <div className="flex gap-3 mt-1">
                   <button
+                    ref={warpRetryBtnRef}
                     onClick={retryWarp}
                     disabled={warpRetrying}
                     className="px-5 py-2.5 rounded-xl bg-primary-600 text-white text-sm font-semibold disabled:opacity-50"
