@@ -451,7 +451,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
       // deadlines (waitUntil de pre-partido FCTV = kickoff+90min, captchas
       // interactivos…) — aquí no llegan estados de playback durante la espera
       // y el watchdog mataba el embed en uso a los 30s.
-      if (stream.streamType !== 'embed' && stream.streamType !== 'iframe') {
+      if (!['embed', 'iframe', 'torrent'].includes(stream.streamType)) {
         stallWatchdogRef.current = setTimeout(() => {
           stallWatchdogRef.current = null
           if (cancelled || closedRef.current || !playerStalledRef.current) return

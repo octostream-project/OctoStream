@@ -19,6 +19,19 @@ vi.mock('./channels/megaplay.js', () => ({ megaplayStreams: vi.fn(async () => []
 // contra APIs externas — stub: ningún test debe tocar la red.
 vi.mock('./idProviders/index.js', () => ({ idProviderStreams: vi.fn(async () => []) }))
 
+vi.mock('./resolver.js', async () => {
+  const { isFetchableUrl } = await import('../../netguard.js')
+  return {
+    isFetchableUrl,
+    DEAD_LINK: 'dead-link',
+    resolveEmbedWithMeta: vi.fn(async () => ({ url: '', meta: {} })),
+    resolveEmbed69All: vi.fn(async () => []),
+    probeM3u8Quality: vi.fn(async () => ''),
+    hasResolver: vi.fn(() => false),
+  }
+})
+import { resolveEmbedWithMeta, resolveEmbed69All } from './resolver.js'
+
 const channel = CHANNELS.find(item => item.id === 'animeflvone')
 const originalGetMeta = channel.getMeta
 const originalGetStreams = channel.getStreams
@@ -44,9 +57,126 @@ afterEach(() => {
   channel.getStreams = originalGetStreams
   channel.search = originalSearch
   vi.restoreAllMocks()
+  resolveEmbedWithMeta.mockReset().mockResolvedValue({ url: '', meta: {} })
+  resolveEmbed69All.mockReset().mockResolvedValue([])
 })
 
 describe('Plurtasko hierarchy', () => {
+  it('only exposes direct movie results after resolution, including progressive batches', async () => {
+    channel.getStreams = vi.fn().mockResolvedValue([
+      { url: 'https://cdn.example/direct.mp4', streamType: 'embed', server: 'Direct' },
+      { url: 'https://player.example/resolved', streamType: 'iframe', server: 'Resolved' },
+      { url: 'https://player.example/unresolved', streamType: 'embed', server: 'Unresolved' },
+      { url: 'https://embed69.org/empty', streamType: 'embed', server: 'Wrapper' },
+    ])
+    resolveEmbedWithMeta.mockImplementation(async url => ({
+      url: url.endsWith('/resolved') ? 'https://cdn.example/resolved.mp4' : '', meta: {},
+    }))
+    const onBatch = vi.fn()
+    const streams = await plurtaskoFactory({ manifest: {} }).getStreams({
+      type: CONTENT_TYPES.MOVIE, id: 'animeflvone:https://provider.example/movie', onBatch,
+    })
+    expect(streams.map(s => s.url)).toEqual(['https://cdn.example/direct.mp4', 'https://cdn.example/resolved.mp4'])
+    expect(resolveEmbedWithMeta).toHaveBeenCalledWith('https://player.example/unresolved', expect.any(AbortSignal))
+    expect(resolveEmbed69All).toHaveBeenCalled()
+    expect(onBatch).toHaveBeenCalled()
+    for (const [batch] of onBatch.mock.calls) {
+      expect(batch.every(s => s.streamType === 'mp4')).toBe(true)
+    }
+  })
+
+  it('propagates playback headers returned by the resolver', async () => {
+    channel.getStreams = vi.fn().mockResolvedValue([
+      { url: 'https://videoapp.zip/e/movie/1', streamType: 'embed', server: 'Mi Player' },
+    ])
+    resolveEmbedWithMeta.mockResolvedValue({
+      url: 'https://s10.vimeos.net/hls2/master.m3u8?pg=token',
+      meta: { mediaHeaders: { 'X-XVS-Playback': 'credential' } },
+    })
+    const streams = await plurtaskoFactory({ manifest: {} }).getStreams({
+      type: CONTENT_TYPES.MOVIE, id: 'animeflvone:https://provider.example/movie',
+    })
+    expect(streams).toHaveLength(1)
+    expect(streams[0].headers['X-XVS-Playback']).toBe('credential')
+  })
+
+  it.each([CONTENT_TYPES.MOVIE, CONTENT_TYPES.SERIES, CONTENT_TYPES.ANIME, CONTENT_TYPES.DORAMA])('drops unresolved-only batches for strict VOD type %s', async type => {
+    resolveEmbedWithMeta.mockResolvedValue({ url: '', meta: {} })
+    channel.getStreams = vi.fn().mockResolvedValue([
+      { url: 'https://player.example/unresolved', streamType: 'iframe', server: 'Test' },
+    ])
+    channel.getMeta = vi.fn().mockResolvedValue({ episodes: [
+      { id: 'animeflvone:https://provider.example/episode', season: 1, episode: 1 },
+    ] })
+    const plugin = plurtaskoFactory({ manifest: {} })
+    const onBatch = vi.fn()
+    const episodic = type !== CONTENT_TYPES.MOVIE
+    const streams = await plugin.getStreams({
+      type,
+      id: `animeflvone:https://provider.example/${episodic ? 'series' : 'movie'}`,
+      season: episodic ? 1 : undefined,
+      episode: episodic ? 1 : undefined,
+      onBatch,
+    })
+    expect(streams).toEqual([])
+    expect(onBatch).not.toHaveBeenCalled()
+  })
+
+  it('does not promote directo labels, query media hints or HTML resolver targets to movie media', async () => {
+    const misleading = [
+      'https://player.example/watch?file=movie.mp4',
+      'https://player.example/hls/watch',
+      'https://player.example/master',
+      'https://player.example/videoplayback',
+      'https://player.example/c1.php',
+    ]
+    channel.getStreams = vi.fn().mockResolvedValue([
+      ...misleading.map(url => ({ url, streamType: 'embed', server: 'directo' })),
+      { url: 'https://player.example/source', streamType: 'iframe', server: 'Test' },
+      { url: 'https://cdn.example/movie.mpd?next=movie.mp4', streamType: 'embed', server: 'Test' },
+    ])
+    resolveEmbedWithMeta.mockImplementation(async url => ({
+      url: url.endsWith('/source') ? 'https://player.example/other.html?file=movie.m3u8' : url,
+      meta: {},
+    }))
+    const onBatch = vi.fn()
+    const streams = await plurtaskoFactory({ manifest: {} }).getStreams({
+      type: CONTENT_TYPES.MOVIE, id: 'animeflvone:https://provider.example/movie', onBatch,
+    })
+    expect(streams).toEqual([expect.objectContaining({
+      url: 'https://cdn.example/movie.mpd?next=movie.mp4', streamType: 'dash',
+    })])
+    expect(resolveEmbedWithMeta).toHaveBeenCalledTimes(misleading.length + 1)
+    for (const [batch] of onBatch.mock.calls) expect(batch.every(s => s.streamType === 'dash')).toBe(true)
+  })
+
+  it('keeps external movie search batches and cached results free of unresolved embeds', async () => {
+    const movieChannel = CHANNELS.find(ch => ch.id === 'poseidonhd2')
+    const original = movieChannel.getStreams
+    const searchStub = stubAllSearches({ poseidonhd2: [
+      { id: 'result:strict', url: 'https://provider.example/movie', name: 'Strict Boundary Movie' },
+    ] })
+    movieChannel.getStreams = vi.fn().mockResolvedValue([
+      { url: 'https://cdn.example/strict.mp4', streamType: 'mp4', server: 'Direct' },
+      { url: 'https://player.example/unresolved', streamType: 'embed', server: 'Unresolved' },
+    ])
+    const onBatch = vi.fn()
+    try {
+      const plugin = plurtaskoFactory({ manifest: {} })
+      const request = { type: CONTENT_TYPES.MOVIE, id: 'external-strict-movie', name: 'Strict Boundary Movie', onBatch }
+      const first = await plugin.getStreams(request)
+      const cached = await plugin.getStreams(request)
+      expect(first).toEqual([expect.objectContaining({ url: 'https://cdn.example/strict.mp4' })])
+      expect(cached).toEqual(first)
+      expect(movieChannel.getStreams).toHaveBeenCalledTimes(1)
+      expect(onBatch).toHaveBeenCalled()
+      for (const [batch] of onBatch.mock.calls) expect(batch.every(s => s.streamType === 'mp4')).toBe(true)
+    } finally {
+      movieChannel.getStreams = original
+      searchStub.restore()
+    }
+  })
+
   it('does not touch the network just while resolving a torrent stream list', async () => {
     const originalFetch = global.fetch
     global.fetch = vi.fn()

@@ -126,7 +126,7 @@ public class TorrentEnginePlugin extends Plugin {
     private String cachedTiUrl;
     private long cachedTiAt;
 
-    private TorrentInfo fetchTorrentInfo(String url, SessionManager sm) throws Exception {
+    private synchronized TorrentInfo fetchTorrentInfo(String url, SessionManager sm) throws Exception {
         if (cachedTi != null && url.equals(cachedTiUrl)
                 && System.currentTimeMillis() - cachedTiAt < TI_CACHE_MS) {
             return cachedTi;
@@ -237,8 +237,10 @@ public class TorrentEnginePlugin extends Plugin {
             // (dhtNodes=0) y los trackers udp:// ni siquiera emiten el
             // announce — fetchMagnet expiraba siempre a los 90s.
             sp.listenInterfaces("0.0.0.0:6881,[::]:6881");
-            sp.setBoolean(settings_pack.bool_types.enable_dht.swigValue(), true);
-            sp.setBoolean(settings_pack.bool_types.enable_lsd.swigValue(), true);
+            sp.setBoolean(settings_pack.bool_types.enable_dht.swigValue(), false);
+            sp.setBoolean(settings_pack.bool_types.enable_lsd.swigValue(), false);
+            sp.setBoolean(settings_pack.bool_types.enable_incoming_utp.swigValue(), false);
+            sp.setBoolean(settings_pack.bool_types.enable_outgoing_utp.swigValue(), false);
             sp.setBoolean(settings_pack.bool_types.enable_upnp.swigValue(), false);
             sp.setBoolean(settings_pack.bool_types.enable_natpmp.swigValue(), false);
             // Anti-fuga IP: todo el tráfico P2P por el SOCKS5 de aether
@@ -356,6 +358,8 @@ public class TorrentEnginePlugin extends Plugin {
                     throw new Exception("ruta de archivo fuera del directorio de descarga");
                 }
                 Log.i(TAG, "streaming file " + fs.filePath(idx) + " (" + fileSize + " bytes, pieceLen " + pieceLength + ")");
+
+                updateWindow(th, (int) (fileOffset / pieceLength));
 
                 // 4. Local HTTP server
                 startHttpServer();
@@ -981,6 +985,7 @@ public class TorrentEnginePlugin extends Plugin {
                 requireWarpTunnel();
                 SessionManager sm = ensureSession();
                 stopTorrentInternal();
+                httpDlCancel = false;
                 startProgressPoll();
 
                 TorrentInfo ti = fetchTorrentInfo(torrentUrl, sm);
@@ -1849,7 +1854,7 @@ public class TorrentEnginePlugin extends Plugin {
         new Thread(() -> {
             try {
                 TorrentHandle handle = th;
-                if (handle != null && handle.isValid()) handle.pause();
+                if (running && handle != null && handle.isValid()) handle.pause();
             } catch (Throwable ignored) {}
         }, "torrent-pause").start();
         super.handleOnPause();
@@ -2062,24 +2067,27 @@ public class TorrentEnginePlugin extends Plugin {
     // Piece scheduling
     // ------------------------------------------------------------------
 
-    private void updateWindow(int startPiece) {
+    private void updateWindow(TorrentHandle handle, int startPiece) {
         synchronized (windowLock) {
-            for (int p : deadlinePieces) {
-                if (p < startPiece || p >= startPiece + windowPieces) {
+            if (handle == null || handle != th || !handle.isValid()) return;
+            java.util.Iterator<Integer> pending = deadlinePieces.iterator();
+            while (pending.hasNext()) {
+                int p = pending.next();
+                if (p < startPiece || (long) p >= (long) startPiece + windowPieces || handle.havePiece(p)) {
                     try {
-                        th.resetPieceDeadline(p);
-                        th.piecePriority(p, Priority.DEFAULT);
+                        handle.resetPieceDeadline(p);
+                        handle.piecePriority(p, Priority.DEFAULT);
                     } catch (Throwable ignored) {}
+                    pending.remove();
                 }
             }
-            deadlinePieces.clear();
             for (int i = 0; i < windowPieces; i++) {
                 int p = startPiece + i;
                 if (p > lastFilePiece) break;
                 try {
-                    if (!th.havePiece(p)) {
-                        th.piecePriority(p, Priority.TOP_PRIORITY);
-                        th.setPieceDeadline(p, i * 100);
+                    if (!deadlinePieces.contains(p) && !handle.havePiece(p)) {
+                        handle.piecePriority(p, Priority.TOP_PRIORITY);
+                        handle.setPieceDeadline(p, i * 100);
                         deadlinePieces.add(p);
                     }
                 } catch (Throwable ignored) {}
@@ -2087,13 +2095,12 @@ public class TorrentEnginePlugin extends Plugin {
         }
     }
 
-    private boolean ensurePiece(int piece) throws InterruptedException {
-        TorrentHandle handle = th;
-        if (handle == null || !handle.isValid()) return false;
+    private boolean ensurePiece(TorrentHandle handle, int piece) throws InterruptedException {
+        if (handle == null || handle != th || !handle.isValid()) return false;
         if (handle.havePiece(piece)) return true;
-        updateWindow(piece);
+        updateWindow(handle, piece);
         long deadline = System.currentTimeMillis() + PIECE_TIMEOUT_MS;
-        while (running) {
+        while (running && handle == th && handle.isValid()) {
             if (handle.havePiece(piece)) return true;
             if (System.currentTimeMillis() > deadline) {
                 Log.w(TAG, "piece " + piece + " timed out");
@@ -2132,7 +2139,13 @@ public class TorrentEnginePlugin extends Plugin {
     }
 
     private void handleConnection(Socket s) {
+        final TorrentHandle handle = th;
+        final File file = mediaFile;
+        final long size = fileSize;
+        final long offset = fileOffset;
+        final int pieceBytes = pieceLength;
         try (Socket socket = s) {
+            if (handle == null || file == null || size <= 0 || pieceBytes <= 0) return;
             socket.setSoTimeout(30000);
             InputStream in = socket.getInputStream();
             // Read request headers (cap 16KB)
@@ -2162,53 +2175,63 @@ public class TorrentEnginePlugin extends Plugin {
             }
 
             long rangeStart = 0;
-            long rangeEnd = fileSize - 1;
+            long rangeEnd = size - 1;
+            boolean partial = false;
             for (String line : lines) {
                 if (line.regionMatches(true, 0, "Range:", 0, 6)) {
                     String v = line.substring(6).trim();
                     if (v.startsWith("bytes=")) {
+                        partial = true;
                         String[] parts = v.substring(6).split("-", 2);
                         try {
+                            if (parts.length != 2 || v.indexOf(',') >= 0
+                                    || parts[0].trim().isEmpty() && parts[1].trim().isEmpty()) {
+                                throw new NumberFormatException();
+                            }
                             if (parts[0].isEmpty() && parts.length > 1 && !parts[1].isEmpty()) {
                                 // Suffix range "bytes=-N" (RFC 7233): los
                                 // ÚLTIMOS N bytes — ExoPlayer lo usa para el
                                 // moov/footer del mp4. Antes servía los
                                 // primeros N (rangeStart=0 → datos corruptos).
                                 long n = Long.parseLong(parts[1].trim());
-                                rangeStart = Math.max(0, fileSize - n);
-                                rangeEnd = fileSize - 1;
+                                if (n <= 0) throw new NumberFormatException();
+                                rangeStart = Math.max(0, size - n);
+                                rangeEnd = size - 1;
                             } else {
                                 if (!parts[0].isEmpty()) rangeStart = Long.parseLong(parts[0].trim());
                                 if (parts.length > 1 && !parts[1].isEmpty()) rangeEnd = Long.parseLong(parts[1].trim());
                             }
-                        } catch (NumberFormatException ignored) {}
+                        } catch (NumberFormatException ignored) {
+                            writeResponse(socket, 416, null, 0, 0, size);
+                            return;
+                        }
                     }
                 }
             }
-            if (rangeStart < 0) rangeStart = 0;
-            if (rangeEnd >= fileSize) rangeEnd = fileSize - 1;
-            if (rangeStart > rangeEnd || mediaFile == null || !mediaFile.exists() && !waitForFile()) {
-                writeResponse(socket, 416, null, 0, 0, 0);
+            if (rangeEnd >= size) rangeEnd = size - 1;
+            if (rangeStart < 0 || rangeStart > rangeEnd) {
+                writeResponse(socket, 416, null, 0, 0, size);
                 return;
             }
+            if (handle != th || !file.exists() && !waitForFile(handle, file, (int) ((offset + rangeStart) / pieceBytes))) return;
             servedPos = rangeStart;
 
             java.io.OutputStream out = socket.getOutputStream();
-            writeResponse(socket, 206, out == null ? null : out, rangeStart, rangeEnd, fileSize);
+            writeResponse(socket, partial ? 206 : 200, out, rangeStart, rangeEnd, size);
 
-            RandomAccessFile raf = new RandomAccessFile(mediaFile, "r");
+            RandomAccessFile raf = new RandomAccessFile(file, "r");
             try {
                 byte[] buf = new byte[CHUNK];
                 long pos = rangeStart;
                 int lastWindowStart = -1;
-                while (pos <= rangeEnd && running) {
-                    int piece = (int) ((fileOffset + pos) / pieceLength);
-                    if (!ensurePiece(piece)) break;
+                while (pos <= rangeEnd && running && handle == th) {
+                    int piece = (int) ((offset + pos) / pieceBytes);
+                    if (!ensurePiece(handle, piece)) break;
                     if (piece != lastWindowStart) {
                         lastWindowStart = piece;
-                        updateWindow(piece);
+                        updateWindow(handle, piece);
                     }
-                    long pieceFileEnd = Math.min(fileSize, ((long) (piece + 1) * pieceLength) - fileOffset);
+                    long pieceFileEnd = Math.min(size, ((long) (piece + 1) * pieceBytes) - offset);
                     long chunkEnd = Math.min(rangeEnd, Math.min(pos + CHUNK - 1, pieceFileEnd - 1));
                     int len = (int) (chunkEnd - pos + 1);
                     if (len <= 0) break;
@@ -2229,17 +2252,17 @@ public class TorrentEnginePlugin extends Plugin {
     }
 
     // Media files only materialize once their first piece lands
-    private boolean waitForFile() {
+    private boolean waitForFile(TorrentHandle handle, File file, int firstPiece) {
         // Acelerar la cabecera: sin deadlines, la primera pieza del archivo
         // dependía del orden arbitrario del swarm y con swarm lento el
         // servidor devolvía 416 permanente aunque el torrent estuviera sano.
-        try { updateWindow((int) (fileOffset / pieceLength)); } catch (Throwable ignored) {}
+        try { updateWindow(handle, firstPiece); } catch (Throwable ignored) {}
         long deadline = System.currentTimeMillis() + PIECE_TIMEOUT_MS;
-        while (running && mediaFile != null && !mediaFile.exists()) {
+        while (running && handle == th && !file.exists()) {
             if (System.currentTimeMillis() > deadline) return false;
             try { Thread.sleep(100); } catch (InterruptedException e) { return false; }
         }
-        return mediaFile != null && mediaFile.exists();
+        return running && handle == th && file.exists();
     }
 
     private void writeResponse(Socket socket, int code, java.io.OutputStream out,
@@ -2254,6 +2277,10 @@ public class TorrentEnginePlugin extends Plugin {
                 sb.append("Accept-Ranges: bytes\r\n");
                 sb.append("Content-Length: ").append(rangeEnd - rangeStart + 1).append("\r\n");
                 if (code == 206) sb.append("Content-Range: bytes ").append(rangeStart).append('-').append(rangeEnd).append('/').append(total).append("\r\n");
+            }
+            if (code == 416) {
+                sb.append("Content-Range: bytes */").append(total).append("\r\n");
+                sb.append("Content-Length: 0\r\n");
             }
             sb.append("Connection: close\r\n\r\n");
             o.write(sb.toString().getBytes("ISO-8859-1"));

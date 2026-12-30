@@ -28,12 +28,53 @@ function rootSignal(sig) {
   return s
 }
 
+// Algunos CDN anti-leech sirven playlists sin extensión (.txt, redirector.php,
+// endpoints opacos). Si el cuerpo descargado ya es la playlist, ese hecho debe
+// sobrevivir hasta la clasificación del stream o el enlace directo se oculta.
+function detectTextMediaType(text) {
+  const head = String(text || '').replace(/^\uFEFF/, '').trimStart().slice(0, 4096)
+  if (head.startsWith('#EXTM3U')) return 'hls'
+  if (/^<\?xml[\s\S]{0,1200}<MPD[\s>]/i.test(head) || /^<MPD[\s>]/i.test(head)) return 'dash'
+  return ''
+}
+
+// Varios hosters devuelven el MP4 final en endpoints firmados sin extensión
+// (doodstream pass_md5, CDN de OK.ru…). La URL no informa del contenedor, pero
+// el resolver sí sabe qué tipo de medio está construyendo; guardamos esa pista
+// para que la política "solo directo" no oculte una resolución correcta.
+const RESOLVER_FALLBACK_MEDIA_TYPE = new Map(Object.entries({
+  doodstream: 'mp4',
+  streamtape: 'mp4',
+  okru: 'mp4',
+  upstream: 'mp4',
+  mp4upload: 'mp4',
+  yourupload: 'mp4',
+  kwik: 'mp4',
+  sendvid: 'mp4',
+  fastream: 'mp4',
+  streamasia: 'hls',
+}))
+const resolvedMediaTypeHints = new Map()
+const resolvedMediaHeaderHints = new Map()
+function rememberResolvedMediaType(url, type) {
+  if (!url || !type || typeof url !== 'string') return
+  resolvedMediaTypeHints.set(url, type)
+  if (resolvedMediaTypeHints.size > 200) resolvedMediaTypeHints.delete(resolvedMediaTypeHints.keys().next().value)
+}
+function rememberResolvedMediaHeaders(url, headers) {
+  if (!url || !headers || typeof url !== 'string') return
+  resolvedMediaHeaderHints.set(url, { ...headers })
+  if (resolvedMediaHeaderHints.size > 200) resolvedMediaHeaderHints.delete(resolvedMediaHeaderHints.keys().next().value)
+}
+
 function capturePageMeta(url, html, signal) {
   if (!url || !html) return
   const text = typeof html === 'string' ? html : (() => { try { return JSON.stringify(html) } catch { return '' } })()
   if (!text) return
-  const meta = extractPageMeta(text, url)
+  const mediaStreamType = detectTextMediaType(text)
+  const meta = extractPageMeta(text, url) || (mediaStreamType ? {} : null)
   if (!meta) return
+  if (mediaStreamType) meta.mediaStreamType = mediaStreamType
   // Guardar la RAÍZ: el buffer así no retiene el grafo de listeners de
   // los signals derivados y el filtro por signal funciona siempre.
   recentPageMetas.push({ url, meta, ts: Date.now(), sig: rootSignal(signal) })
@@ -97,6 +138,19 @@ function re1(text, pattern, flags = 'i') {
   } catch {
     return ''
   }
+}
+
+function decodeBasicEntities(s) {
+  return String(s || '')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, '&')
+}
+
+function htmlAttr(tag, name) {
+  const re = new RegExp(`${name}\\s*=\\s*(["'])(.*?)\\1`, 'i')
+  const m = re.exec(String(tag || ''))
+  return m ? decodeBasicEntities(m[2]) : ''
 }
 
 // AbortSignal combinado: corta por el signal del caller O por timeout.
@@ -366,16 +420,27 @@ async function liveM3u8(url, referer, signal) {
   return bestVariantFromPlaylist(content, url) || url
 }
 
+const MEDIA_URL_EXT_RE = /\.(?:m3u8?|mp4|mkv|mpd|webm|m4v)(?=[?#]|$)/i
+const MEDIA_URL_ANYWHERE_RE = /(https?:\/\/[^"'\s<>]+\.(?:m3u8?|mp4|mkv|mpd|webm|m4v)[^"'\s<>]*)/i
+
+function samePageUrl(candidate, pageUrl) {
+  try {
+    const a = new URL(candidate, pageUrl)
+    const b = new URL(pageUrl)
+    return a.origin === b.origin && a.pathname.replace(/\/+$/, '') === b.pathname.replace(/\/+$/, '')
+  } catch { return false }
+}
+
 // Helper: scrape sources from common patterns
 function scrapeSources(html) {
   const sources = []
   const patterns = [
     /sources\s*:\s*\[\s*\{\s*file\s*:\s*["']([^"']+)/gi,
     /sources\s*:\s*\[\s*\{\s*["']?file["']?\s*:\s*["']([^"']+)/gi,
-    /file\s*:\s*["']([^"']+\.(?:m3u8|mp4|mkv)[^"']*)["']/gi,
+    /file\s*:\s*["']([^"']+\.(?:m3u8|mp4|mkv|mpd|webm|m4v)[^"']*)["']/gi,
     /source\s+src=["']([^"']+)/gi,
     /<source[^>]+src=["']([^"']+)/gi,
-    /\bfile["']?\s*[:=]\s*["']([^"']+\.(?:m3u8|mp4)[^"']*)["']/gi,
+    /\bfile["']?\s*[:=]\s*["']([^"']+\.(?:m3u8|mp4|mkv|mpd|webm|m4v)[^"']*)["']/gi,
   ]
   for (const p of patterns) {
     const matches = reAll(html, p.source, p.flags)
@@ -2395,7 +2460,9 @@ addResolver('vidsonic', [
   if (!html) return ''
 
   // PatrÃ³n: const _0x1 = 'hex|hex|hex...'; _decode() â†’ pares hex â†’ reverse
-  const hexMatch = re1(html, /(?:const|let|var)\s+\w+\s*=\s*'([0-9a-fA-F]{2}(?:\|[0-9a-fA-F]{2}){10,})'/)
+  // Los grupos NO son de un byte fijo (la página actual usa bloques de 10-20
+  // hex chars) y la URL puede ser root-relative (/uploads/id.mp4).
+  const hexMatch = re1(html, /(?:const|let|var)\s+\w+\s*=\s*'([0-9a-fA-F]+(?:\|[0-9a-fA-F]+){2,})'/)
   if (hexMatch) {
     const clean = hexMatch.split('|').join('')
     let out = ''
@@ -2403,9 +2470,10 @@ addResolver('vidsonic', [
       out += String.fromCharCode(parseInt(clean.substr(i, 2), 16))
     }
     const decoded = out.split('').reverse().join('')
-    if (/^https?:\/\//i.test(decoded) && /\.(m3u8|mp4)/i.test(decoded)) {
-      console.log('[Vidsonic] Resolved:', decoded.substring(0, 80))
-      return decoded
+    if ((/^https?:\/\//i.test(decoded) || decoded.startsWith('/')) && /\.(m3u8?|mp4)([?#]|$)/i.test(decoded)) {
+      const direct = absUrl(decoded, url)
+      console.log('[Vidsonic] Resolved:', direct.substring(0, 80))
+      return direct
     }
   }
 
@@ -2413,6 +2481,85 @@ addResolver('vidsonic', [
   if (sources.length) return pickSource(sources)
   const m3u8 = re1(html, /(https?:\/\/[^"'\s<>]+\.m3u8[^"'\s<>]*)/i)
   if (m3u8) return m3u8
+  return ''
+})
+
+// --- VIMEOS ---
+// La primera respuesta es un gate anti-bot trivial: un formulario oculto
+// con pg_challenge/pg_credential que la página auto-envía por POST. No hay
+// cómputo que emular: basta reenviar esos campos y la respuesta ya es el
+// player real, donde XVSPlaybackGuard.create({url:…master.m3u8…}) expone
+// el master HLS firmado.
+addResolver('vimeos', ['vimeos.net', 'vimeos.zip', 'vimeus.com'], async (url, signal) => {
+  const embedUrl = /embed-/.test(url) ? url : url.replace(/vimeos\.net\//, 'vimeos.net/embed-')
+  const first = await fetchPage(embedUrl, undefined, { 'User-Agent': UA_DESKTOP }, signal)
+  if (!first) return ''
+
+  const extractPlaybackUrl = (html) => {
+    const unpacked = `${html}\n${unpackPackedScripts(html)}`
+    return decodeBasicEntities(
+      re1(unpacked, /XVSPlaybackGuard\.create\(\{\\?["']url\\?["']\s*:\s*\\?["']([^\\"']+)/i)
+      || re1(unpacked, /file\s*:\s*["']([^"']+\.m3u8[^"']*)["']/i)
+      || re1(unpacked, /["'](https?:\/\/[^"'\s]+\.m3u8[^"'\s]*)["']/i)
+    )
+  }
+
+  const extractPlaybackCredential = (html) => re1(html, /\\?["']credential\\?["']\s*:\s*\\?["']([0-9a-f]{64})\\?["']/i)
+  let direct = extractPlaybackUrl(first)
+  let credential = extractPlaybackCredential(first)
+  if (!direct && /pg_challenge/.test(first) && /<form[^>]+id=["']playback["']/i.test(first)) {
+    const formTag = re1(first, /<form[^>]+id=["']playback["'][^>]*>/i)
+    const action = htmlAttr(formTag, 'action') || embedUrl
+    const fields = []
+    for (const m of first.matchAll(/<input\b[^>]*>/gi)) {
+      const tag = m[0]
+      const name = htmlAttr(tag, 'name')
+      if (!name) continue
+      fields.push([name, htmlAttr(tag, 'value')])
+    }
+    if (fields.length) {
+      const body = new URLSearchParams(fields).toString()
+      const postUrl = absUrl(decodeBasicEntities(action), embedUrl)
+      const posted = await postHtml(postUrl, body, signal, {
+        Referer: embedUrl,
+        Origin: `${new URL(embedUrl).origin}`,
+        'User-Agent': UA_DESKTOP,
+      })
+      if (posted) {
+        direct = extractPlaybackUrl(posted)
+        credential = extractPlaybackCredential(posted) || credential
+      }
+    }
+  }
+
+  if (!direct) return ''
+  direct = absUrl(direct, embedUrl)
+  if (!/^https?:\/\//i.test(direct)) return ''
+  if (credential) rememberResolvedMediaHeaders(direct, { 'X-XVS-Playback': credential })
+  console.log('[Vimeos] Resolved:', direct.substring(0, 90))
+  return direct
+})
+
+// --- STREAMASIA ---
+// /e/ es solo un wrapper con un iframe /player/?src=%2Fapi%2Ftg-stream%3F…
+// Ese endpoint api/tg-stream devuelve directamente el master HLS (con URIs
+// relativas de variantes/audio), así que la URL API es el stream reproducible.
+addResolver('streamasia', ['streamasia.live'], async (url, signal) => {
+  const html = await fetchPage(url, undefined, { 'User-Agent': UA_DESKTOP }, signal)
+  if (!html) return ''
+  const iframe = re1(html, /<iframe[^>]+src=["']([^"']+)["']/i).replace(/&amp;/g, '&')
+  if (!iframe) return ''
+  const playerUrl = absUrl(iframe, url)
+  let apiPath = ''
+  try { apiPath = new URL(playerUrl).searchParams.get('src') || '' } catch { /* ignorado */ }
+  if (!apiPath) return ''
+  const apiUrl = absUrl(apiPath, playerUrl)
+  if (!/^https?:\/\//i.test(apiUrl)) return ''
+  const playlist = await fetchPage(apiUrl, playerUrl, { 'User-Agent': UA_DESKTOP }, signal)
+  if (detectTextMediaType(playlist) === 'hls') {
+    console.log('[Streamasia] Resolved:', apiUrl.substring(0, 90))
+    return apiUrl
+  }
   return ''
 })
 
@@ -2433,19 +2580,19 @@ async function resolvePackedJsHost(url, signal) {
   if (decoded) {
     const hls = extractFromUnpacked(decoded, url) || extractHlsFromLinks(decoded, url)
     if (hls) return hls
-    const m = decoded.match(/https?:\/\/[^\s"']+\.(?:m3u8|mp4)[^\s"']*/i)
+    const m = decoded.match(/https?:\/\/[^\s"']+\.(?:m3u8|mp4|mpd|webm|m4v)[^\s"']*/i)
     if (m) return m[0]
   }
 
   // 3. unpackPackedScripts (multi-bloque eval)
   for (const block of unpackPackedScripts(html)) {
-    const m = block.match(/(https?:\/\/[^\s"']+\.(?:m3u8|mp4)[^\s"']*)/i)
+    const m = block.match(/(https?:\/\/[^\s"']+\.(?:m3u8|mp4|mpd|webm|m4v)[^\s"']*)/i)
     if (m) return absUrl(m[1], url)
   }
 
   // 4. m3u8/mp4 suelto en la pÃ¡gina
-  const direct = re1(html, /(https?:\/\/[^"'\s<>]+\.(?:m3u8|mp4)[^"'\s<>]*)/i)
-  if (direct) return direct
+  const direct = re1(html, MEDIA_URL_ANYWHERE_RE)
+  if (direct && !samePageUrl(direct, url)) return direct
   return ''
 }
 
@@ -2741,24 +2888,39 @@ async function genericResolve(url, signal) {
   // Página muerta confirmada (404, "file deleted", parking): el embed no
   // debe llegar a la lista — el WebView solo enseñaría la página muerta.
   if (isDeadPage(html) || isDeadEmbedPage(html, url)) return DEAD_LINK
+  // Endpoints tipo redirector.php/master.txt: la propia respuesta ya es el
+  // playlist HLS/DASH. Devolver la URL permite reproducirla directamente en
+  // vez de descartarla por no llevar extensión .m3u8/.mpd.
+  const textMediaType = detectTextMediaType(html)
+  if (textMediaType) return { url, mediaStreamType: textMediaType }
   const sources = scrapeSources(html)
-  if (sources.length) return pickSource(sources)
+  if (sources.length) {
+    const picked = pickSource(sources)
+    if (picked && !samePageUrl(picked, url)) return picked
+  }
   // Try video/source tags
   const videoSrc = re1(html, /<video[^>]+src=["']([^"']+)/) || re1(html, /<source[^>]+src=["']([^"']+)/)
-  if (videoSrc) return absUrl(videoSrc, url)
+  if (videoSrc && !samePageUrl(videoSrc, url)) return absUrl(videoSrc, url)
   // Try m3u8/mp4 anywhere
-  const directUrl = re1(html, /(https?:\/\/[^"'\s<>]+\.(?:m3u8|mp4)[^"'\s<>]*)/i)
-  if (directUrl) return directUrl
+  const directUrl = re1(html, MEDIA_URL_ANYWHERE_RE)
+  if (directUrl && !samePageUrl(directUrl, url)) return directUrl
   // Eval-packed player configs (ghbrisk/premilkyway, vidhide-style hls2/â€¦):
   // el HTML crudo no expone la URL â€” desempaquetar cada bloque eval.
   for (const block of unpackPackedScripts(html)) {
     const m3u8 = block.match(/https?:\/\/[^"'\s<>]+\.m3u8[^"'\s<>]*/i)
     if (m3u8) return m3u8[0]
-    const file = block.match(/file\s*:\s*["']([^"']+\.(?:m3u8|mp4)[^"']*)["']/i)
-    if (file) return absUrl(file[1], url)
+    const file = block.match(/file\s*:\s*["']([^"']+\.(?:m3u8|mp4|mkv|mpd|webm|m4v)[^"']*)["']/i)
+    if (file && !samePageUrl(file[1], url)) return absUrl(file[1], url)
     // protocol-relative tambiÃ©n (//cdn.host/...mp4 â€” MDCore.wurl style)
-    const mp4 = block.match(/(?:https?:)?\/\/[^"'\s<>]+\.(?:m3u8|mp4)[^"'\s<>]*/i)
+    const mp4 = block.match(/(?:https?:)?\/\/[^"'\s<>]+\.(?:m3u8|mp4|mkv|mpd|webm|m4v)[^"'\s<>]*/i)
     if (mp4) return mp4[0].startsWith('//') ? 'https:' + mp4[0] : mp4[0]
+  }
+  for (const m of html.matchAll(/<iframe[^>]+(?:src|data-src)=["']([^"']+)["']/gi)) {
+    const src = m[1].trim()
+    if (!src || /^about:|^javascript:|^data:/i.test(src)) continue
+    const abs = absUrl(src, url)
+    if (!abs || samePageUrl(abs, url) || !/^https?:\/\//i.test(abs)) continue
+    if (findResolver(abs)) return abs
   }
   return ''
 }
@@ -2856,7 +3018,7 @@ export async function resolveEmbed(url, depth = 0, signal) {
   // los early-returns de abajo sin pasar por isFetchableUrl.
   if (/^https?:/i.test(url) && !isFetchableUrl(url)) return ''
   // Already direct
-  if (/\.(?:m3u8|mp4|mkv)(\?|$)/i.test(url)) return url
+  if (MEDIA_URL_EXT_RE.test(url)) return url
   if (/^magnet:/i.test(url)) return url
   if (/videoplayback/.test(url)) return url
   // Prevent infinite recursion
@@ -2910,8 +3072,16 @@ export async function resolveEmbed(url, depth = 0, signal) {
         // If the result is still an embed URL, resolve recursively.
         // /get_video? (streamtape) ya es el stream final â€” sirve el vÃ­deo
         // con redirect 302; re-resolverlo lo fetchÃ©a como pÃ¡gina y muere.
-        if (findResolver(result) && !/\.(?:m3u8|mp4|mkv)(\?|$)/i.test(result) && !/^magnet:/i.test(result) && !/\/get_video\?/i.test(result)) {
+        // Los endpoints declarados como medio por su resolver (streamasia
+        // api/tg-stream, pass_md5 de doodstream…) tampoco se re-resuelven:
+        // muchos viven en el mismo host del embed y la recursión los trataba
+        // como una página HTML nueva.
+        const fallbackType = RESOLVER_FALLBACK_MEDIA_TYPE.get(resolver.name)
+        if (findResolver(result) && !fallbackType && !MEDIA_URL_EXT_RE.test(result) && !/^magnet:/i.test(result) && !/\/get_video\?/i.test(result)) {
           return await resolveEmbed(result, depth + 1, signal)
+        }
+        if (fallbackType && !MEDIA_URL_EXT_RE.test(result) && !/^magnet:/i.test(result) && !/videoplayback/i.test(result)) {
+          rememberResolvedMediaType(result, fallbackType)
         }
         return result
       }
@@ -2922,13 +3092,16 @@ export async function resolveEmbed(url, depth = 0, signal) {
 
   // Generic fallback
   try {
-    let result = await genericResolve(url, signal)
+    const genericResult = await genericResolve(url, signal)
+    const selfMedia = !!(genericResult && typeof genericResult === 'object' && genericResult.url)
+    let result = selfMedia ? genericResult.url : genericResult
     if (result === DEAD_LINK) return DEAD_LINK
     if (result && /^\/\//.test(result)) result = 'https:' + result
     if (result && !/^https?:\/\//i.test(result) && !/^magnet:/i.test(result)) result = ''
     if (result && /^https?:/i.test(result) && !isFetchableUrl(result)) result = ''
     if (result) {
-      if (findResolver(result) && !/\.(?:m3u8|mp4|mkv)(\?|$)/i.test(result) && !/^magnet:/i.test(result) && !/\/get_video\?/i.test(result)) {
+      if (samePageUrl(result, url) && !selfMedia) return ''
+      if (findResolver(result) && !MEDIA_URL_EXT_RE.test(result) && !/^magnet:/i.test(result) && !/\/get_video\?/i.test(result)) {
         return await resolveEmbed(result, depth + 1, signal)
       }
       return result
@@ -2960,24 +3133,33 @@ export async function resolveEmbedWithMeta(url, signal) {
   const metas = recentPageMetas.filter(m => m.sig === ctrl.signal)
   if (!signal) metas.push(...recentPageMetas.slice(start).filter(m => !m.sig))
   const meta = {}
+  const directUrl = typeof direct === 'string' ? direct : ''
   // Recorrer de la Ãºltima pÃ¡gina a la primera: la Ãºltima es la pÃ¡gina real
   // del player (los primeros hops suelen ser redirectores o gates).
   for (let i = metas.length - 1; i >= 0; i--) {
-    const m = metas[i].meta
+    const entry = metas[i]
+    const m = entry.meta
     if (!meta.title && m.title) meta.title = m.title
     if (!meta.lang && m.lang) meta.lang = m.lang
     if (!meta.quality && m.quality) meta.quality = m.quality
+    if (!meta.mediaStreamType && m.mediaStreamType && directUrl && samePageUrl(entry.url, directUrl)) {
+      meta.mediaStreamType = m.mediaStreamType
+    }
   }
+  const hintedType = directUrl ? resolvedMediaTypeHints.get(directUrl) : ''
+  if (!meta.mediaStreamType && hintedType) meta.mediaStreamType = hintedType
+  const hintedHeaders = directUrl ? resolvedMediaHeaderHints.get(directUrl) : null
+  if (hintedHeaders) meta.mediaHeaders = { ...hintedHeaders }
   return { url: direct, meta }
 }
 
 // Lee la playlist m3u8 para sacar la calidad real (RESOLUTION mÃ¡xima del
 // master) en vez de adivinar por la URL. Timeout corto: es solo una etiqueta.
-export async function probeM3u8Quality(m3u8Url, referer, signal) {
+export async function probeM3u8Quality(m3u8Url, referer, signal, extraHeaders = {}) {
   try {
     let timer
     const body = await Promise.race([
-      fetchPage(m3u8Url, referer, {}, signal),
+      fetchPage(m3u8Url, referer, extraHeaders, signal),
       new Promise(r => { timer = setTimeout(() => r(''), 6000); timer.unref?.() }),
     ]).finally(() => clearTimeout(timer))
     if (!body || !body.includes('#EXTM3U')) return ''
@@ -3005,7 +3187,7 @@ export async function probeM3u8Quality(m3u8Url, referer, signal) {
 // Check if a URL is resolvable (has a known resolver or looks like embed)
 export function isResolvable(url) {
   if (!url) return false
-  if (/\.(?:m3u8|mp4|mkv)(\?|$)/i.test(url)) return true
+  if (MEDIA_URL_EXT_RE.test(url)) return true
   if (/^magnet:/i.test(url)) return true
   return findResolver(url) !== null
 }

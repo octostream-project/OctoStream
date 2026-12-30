@@ -198,12 +198,12 @@ class TorrentEngine {
     const t = this.torrent
     const ev = {
       state: this.state,
-      progress: t ? t.progress : 0,
+      progress: this.file ? (this.file.length ? Math.min(1, this.file.downloaded / this.file.length) : 0) : 0,
       downloadRate: t ? t.downloadSpeed : 0,
       uploadRate: t ? t.uploadSpeed : 0,
       peers: t ? t.numPeers : 0,
       seeds: t ? t.numPeers : 0, // webtorrent no distingue seed de peer
-      totalDone: t ? t.downloaded : 0,
+      totalDone: this.file ? this.file.downloaded : 0,
       totalSize: this.file ? this.file.length : 0,
       fileName: this.file ? this.file.name : '',
     }
@@ -211,7 +211,7 @@ class TorrentEngine {
     this.sendEvent('torrentProgress', ev)
   }
 
-  _addTorrent(client, source, { deselect = false, path: addPath } = {}) {
+  _addTorrent(client, source, { deselect = true, path: addPath, strategy = 'sequential' } = {}) {
     return new Promise((resolve, reject) => {
       // Al expirar hay que destruir el torrent â€” sin deselect en start() el
       // torrent seguÃ­a bajando TODAS las piezas en background para siempre
@@ -222,7 +222,7 @@ class TorrentEngine {
       }, META_TIMEOUT_MS)
       let t
       try {
-        t = client.add(source, { path: addPath || this.downloadDir, deselect })
+        t = client.add(source, { path: addPath || this.downloadDir, deselect, strategy })
       } catch (e) {
         clearTimeout(to)
         return reject(e)
@@ -248,9 +248,12 @@ class TorrentEngine {
       try { await new Promise(r => this.metaTorrent.destroy(r)) } catch { /* no-op */ }
       this.metaTorrent = null
     }
-    let source = url
-    if (!/^magnet:/i.test(url)) source = await fetchTorrentFile(url, 0, this._agents(), this.isSafeTarget, this.lookup)
-    const torrent = await this._addTorrent(client, source, { deselect: true })
+    let torrent = this.metaUrl === url && !this.metaTorrent?.destroyed ? this.metaTorrent : null
+    if (!torrent) {
+      let source = url
+      if (!/^magnet:/i.test(url)) source = await fetchTorrentFile(url, 0, this._agents(), this.isSafeTarget, this.lookup)
+      torrent = await this._addTorrent(client, source, { deselect: true })
+    }
     this.metaTorrent = torrent
     this.metaUrl = url
     return {
@@ -264,8 +267,10 @@ class TorrentEngine {
     // Reutilizar el torrent de listFiles (si el usuario eligiÃ³ archivo):
     // stop() lo destruirÃ­a â€” guardarlo antes.
     const reuse = (this.metaTorrent && this.metaUrl === url) ? this.metaTorrent : null
-    this.metaTorrent = null
-    this.metaUrl = null
+    if (reuse) {
+      this.metaTorrent = null
+      this.metaUrl = null
+    }
     await this.stop()
     if (!url || typeof url !== 'string') throw new Error('URL de torrent vacÃ­a')
     if (!/^magnet:/i.test(url) && !/^https?:\/\//i.test(url)) {
@@ -368,15 +373,18 @@ class TorrentEngine {
   // archivo elegido a offlineDir y el progreso sale por 'torrentProgress'.
   // Comparte el slot del motor con start().
   async download({ url, season, episode, fileIndex } = {}) {
+    const metadata = this.metaUrl === url && this.metaTorrent?.ready && !this.metaTorrent.destroyed
+      ? this.metaTorrent.torrentFile : null
     await this.stop()
     if (!url || typeof url !== 'string') throw new Error('URL de torrent vacÃ­a')
     if (!/^magnet:/i.test(url) && !/^https?:\/\//i.test(url)) {
       throw new Error('Solo magnet: o URL http(s) de .torrent')
     }
     const client = await this._getClient()
-    let source = url
-    if (!/^magnet:/i.test(url)) source = await fetchTorrentFile(url, 0, this._agents(), this.isSafeTarget, this.lookup)
-    const torrent = await this._addTorrent(client, source, { deselect: true, path: this.offlineDir })
+    let source = metadata || url
+    if (!metadata && !/^magnet:/i.test(url)) source = await fetchTorrentFile(url, 0, this._agents(), this.isSafeTarget, this.lookup)
+    const torrent = await this._addTorrent(client, source, { deselect: true, path: this.offlineDir, strategy: 'rarest' })
+    this.offlineTorrent = torrent
     const file = (fileIndex != null && torrent.files[fileIndex])
       ? torrent.files[fileIndex]
       : pickFile(torrent.files, { season, episode })
@@ -579,7 +587,9 @@ class TorrentEngine {
       const t = this.torrent
       this.torrent = null
       this.file = null
-      await new Promise(r => t.destroy({ destroyStore: true }, r))
+      const destroyStore = t !== this.offlineTorrent
+      this.offlineTorrent = null
+      await new Promise(r => t.destroy({ destroyStore }, r))
     }
     // Torrent "sÃ³lo metadata" dejado por un listFiles cuyo start nunca llegÃ³.
     if (this.metaTorrent) {

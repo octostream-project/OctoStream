@@ -7,12 +7,13 @@ vi.mock('./http.js', () => ({
   hostOf: (u) => { try { return new URL(u).host } catch { return '' } },
 }))
 
-const { fetchHtml, postJson } = await import('./http.js')
-const { resolveEmbed, isResolvable, listResolvers, DEAD_LINK } = await import('./resolver.js')
+const { fetchHtml, postHtml, postJson } = await import('./http.js')
+const { resolveEmbed, resolveEmbedWithMeta, isResolvable, listResolvers, DEAD_LINK } = await import('./resolver.js')
 
 beforeEach(() => {
   vi.clearAllMocks()
   fetchHtml.mockResolvedValue('')
+  postHtml.mockResolvedValue('')
   postJson.mockResolvedValue(null)
 })
 
@@ -70,6 +71,53 @@ describe('vidsonic resolver', () => {
     fetchHtml.mockResolvedValue(`<script>const _0x1 = '${hex}';</script>`)
     const out = await resolveEmbed('https://vidsonic.net/e/aSqOEMhmdaJ7')
     expect(out).toBe(url)
+  })
+
+  it('decodes chunked hex into a root-relative mp4 and absolutizes it', async () => {
+    // Forma servida actualmente: '/uploads/id.mp4' invertida y cortada en
+    // grupos hex de varios bytes, no necesariamente un byte por grupo.
+    const path = '/uploads/Rgc57REPpdag.mp4'
+    const reversedHex = path.split('').reverse().join('')
+      .split('').map(c => c.charCodeAt(0).toString(16).padStart(2, '0')).join('')
+    const chunks = reversedHex.match(/.{1,10}/g).join('|')
+    fetchHtml.mockResolvedValue(`<script>const _0x1 = '${chunks}';</script>`)
+    const out = await resolveEmbed('https://vidsonic.net/e/Rgc57REPpdag')
+    expect(out).toBe('https://vidsonic.net/uploads/Rgc57REPpdag.mp4')
+  })
+})
+
+describe('vimeos resolver', () => {
+  it('submits the pg_challenge form and extracts the playback-guard HLS URL', async () => {
+    fetchHtml.mockResolvedValueOnce(`
+      <form id="playback" action="/embed-abc.html" method="post">
+        <input type="hidden" name="op" value="embed">
+        <input type="hidden" name="file_code" value="abc">
+        <input type="hidden" name="pg_challenge" value="pg1.token">
+        <input type="hidden" name="pg_credential" value="cred">
+      </form>`)
+    postHtml.mockResolvedValueOnce(`<script>window.xvsPlayback = XVSPlaybackGuard.create({"url":"https://p3.vimeos.zip/hls2/master.m3u8?pg=token","credential":"${'c'.repeat(64)}"});</script>`)
+    const out = await resolveEmbedWithMeta('https://vimeos.net/embed-abc.html')
+    expect(postHtml).toHaveBeenCalledWith(
+      'https://vimeos.net/embed-abc.html',
+      expect.stringContaining('pg_challenge=pg1.token'),
+      expect.anything(),
+      expect.objectContaining({ Referer: 'https://vimeos.net/embed-abc.html' }),
+    )
+    expect(out.url).toBe('https://p3.vimeos.zip/hls2/master.m3u8?pg=token')
+    expect(out.meta.mediaHeaders).toEqual({ 'X-XVS-Playback': 'c'.repeat(64) })
+  })
+})
+
+describe('streamasia resolver', () => {
+  it('unwraps the player iframe src API and validates the HLS body', async () => {
+    const apiPath = '/api/tg-stream?bot=248&vid=vid_j8222ao7'
+    const player = `/player/?src=${encodeURIComponent(apiPath)}&title=x`
+    fetchHtml
+      .mockResolvedValueOnce(`<html><iframe src="${player.replace(/&/g, '&amp;')}"></iframe></html>`)
+      .mockResolvedValueOnce('#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-STREAM-INF:BANDWIDTH=1\nvariant\n')
+    const out = await resolveEmbedWithMeta('https://streamasia.live/e/vid_j8222ao7')
+    expect(out.url).toBe('https://streamasia.live/api/tg-stream?bot=248&vid=vid_j8222ao7')
+    expect(out.meta.mediaStreamType).toBe('hls')
   })
 })
 
@@ -129,6 +177,100 @@ describe('packed-js generic hosts', () => {
   })
 })
 
+describe('generic media URL recognition', () => {
+  it('treats .mpd (DASH) URLs as direct media', async () => {
+    expect(isResolvable('https://cdn.example.com/manifest.mpd')).toBe(true)
+    const out = await resolveEmbed('https://cdn.example.com/m/manifest.mpd?tok=1')
+    expect(out).toBe('https://cdn.example.com/m/manifest.mpd?tok=1')
+    expect(fetchHtml).not.toHaveBeenCalled()
+  })
+
+  it('treats media URLs ending in a #fragment as direct', async () => {
+    const out = await resolveEmbed('https://cdn.example.com/v/clip.mp4#t=30')
+    expect(out).toBe('https://cdn.example.com/v/clip.mp4#t=30')
+    expect(fetchHtml).not.toHaveBeenCalled()
+  })
+
+  it('does not treat extension-like path segments as direct', async () => {
+    fetchHtml.mockResolvedValue('<html><body>nothing</body></html>')
+    const out = await resolveEmbed('https://unknown-cdn.test/v.mp4/seg')
+    expect(out).toBe('')
+  })
+})
+
+describe('generic fallback extraction', () => {
+  const PAGE = 'https://unknown-cdn.test/e/abc123'
+
+  it('resolves a plain <video src> mpd to an absolute URL', async () => {
+    fetchHtml.mockResolvedValue('<html><body><video src="/media/manifest.mpd"></video></body></html>')
+    const out = await resolveEmbed(PAGE)
+    expect(out).toBe('https://unknown-cdn.test/media/manifest.mpd')
+  })
+
+  it('resolves a plain <source src> webm', async () => {
+    fetchHtml.mockResolvedValue('<html><video><source src="https://cdn2.example.com/v/movie.webm"></video></html>')
+    const out = await resolveEmbed(PAGE)
+    expect(out).toBe('https://cdn2.example.com/v/movie.webm')
+  })
+
+  it('finds a loose .mpd URL anywhere in the page', async () => {
+    fetchHtml.mockResolvedValue('<html><script>var f = "https://cdn2.example.com/dash/index.mpd?x=1";</script></html>')
+    const out = await resolveEmbed(PAGE)
+    expect(out).toBe('https://cdn2.example.com/dash/index.mpd?x=1')
+  })
+
+  it('does not return the page itself when a source points back to it', async () => {
+    fetchHtml.mockResolvedValue(`<html><video><source src="${PAGE}"></video></html>`)
+    const out = await resolveEmbed(PAGE)
+    expect(out).toBe('')
+  })
+
+  it('does not return a self-referencing iframe as a direct stream', async () => {
+    fetchHtml.mockResolvedValue(`<html><body><iframe src="${PAGE}"></iframe></body></html>`)
+    const out = await resolveEmbed(PAGE)
+    expect(out).toBe('')
+    expect(fetchHtml).toHaveBeenCalledTimes(1)
+  })
+
+  it('ignores iframe embeds on hosts with no resolver', async () => {
+    fetchHtml.mockResolvedValue('<html><iframe src="https://other-unknown.test/embed/xyz"></iframe></html>')
+    const out = await resolveEmbed(PAGE)
+    expect(out).toBe('')
+    expect(fetchHtml).toHaveBeenCalledTimes(1)
+  })
+
+  it('follows an iframe to a host with a resolver and resolves it', async () => {
+    fetchHtml
+      .mockResolvedValueOnce('<html><iframe src="https://streamplay.to/embed-nested1.html"></iframe></html>')
+      .mockResolvedValueOnce('<script>sources:[{file:"https://cdn.x.com/nested/master.m3u8"}]</script>')
+    const out = await resolveEmbed(PAGE)
+    expect(out).toBe('https://cdn.x.com/nested/master.m3u8')
+    expect(fetchHtml).toHaveBeenCalledTimes(2)
+  })
+
+  it('drops media URLs that fail the SSRF gate', async () => {
+    fetchHtml.mockResolvedValue('<html><video><source src="http://127.0.0.1:8765/v.mp4"></video></html>')
+    const out = await resolveEmbed(PAGE)
+    expect(out).toBe('')
+  })
+
+  it('recognizes an extensionless HLS playlist body as direct media', async () => {
+    const playlistUrl = 'https://cdn.example.test/redirector.php?slug=abc'
+    fetchHtml.mockResolvedValue('#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:10,\nsegment.ts\n')
+    const out = await resolveEmbedWithMeta(playlistUrl)
+    expect(out.url).toBe(playlistUrl)
+    expect(out.meta.mediaStreamType).toBe('hls')
+  })
+
+  it('recognizes an extensionless DASH MPD body as direct media', async () => {
+    const mpdUrl = 'https://cdn.example.test/manifest.php?id=abc'
+    fetchHtml.mockResolvedValue('<?xml version="1.0"?><MPD type="static"><Period></Period></MPD>')
+    const out = await resolveEmbedWithMeta(mpdUrl)
+    expect(out.url).toBe(mpdUrl)
+    expect(out.meta.mediaStreamType).toBe('dash')
+  })
+})
+
 describe('doodstream resolver', () => {
   it('assembles pass_md5 link with dcplaytoken and ms expiry', async () => {
     const page = `<script>window.dcplaytoken = {"token":"AbCdEf123"};
@@ -153,5 +295,16 @@ describe('doodstream resolver', () => {
       .mockResolvedValueOnce('https://cdn.dood.test/v.mp4?X-Amz-Signature=abc')
     const out = await resolveEmbed('https://dood.re/e/xyz')
     expect(out).toBe('https://cdn.dood.test/v.mp4?X-Amz-Signature=abc')
+  })
+
+  it('marks extensionless pass_md5 URLs as progressive media metadata', async () => {
+    const page = `<script>window.dcplaytoken = {"token":"AbCdEf123"};
+      $.get('/pass_md5/abc/123', function(data){})</script>`
+    fetchHtml
+      .mockResolvedValueOnce(page)
+      .mockResolvedValueOnce('https://cdn.dood.test/video/xyz/')
+    const out = await resolveEmbedWithMeta('https://dood.re/e/abc123')
+    expect(out.url).toContain('https://cdn.dood.test/video/xyz/')
+    expect(out.meta.mediaStreamType).toBe('mp4')
   })
 })

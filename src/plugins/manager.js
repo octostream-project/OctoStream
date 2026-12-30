@@ -8,6 +8,7 @@ import { withCancelTimeout } from './utils.js'
 import { getJsonSync, setJsonSync, removeItemSync, getItemSync, setItemSync } from '../utils/storage.js'
 import { isFetchableUrl } from './netguard.js'
 import { isWarpPlaneHeld } from '../utils/warpStatus.js'
+import { inferStreamType } from '../utils/streamType.js'
 
 const META_TIMEOUT_MS = 8000
 const SEARCH_TIMEOUT_MS = 15000
@@ -26,6 +27,18 @@ function is4kStream(s) {
     const file = decodeURIComponent(String(s.url || '').split('?')[0].split('/').pop() || '')
     return RE_4K.test(file)
   } catch { return false }
+}
+const STRICT_DIRECT_TYPES = new Set(['movie', 'series', 'anime', 'dorama'])
+const DIRECT_STREAM_TYPES = new Set(['mp4', 'hls', 'dash', 'torrent', 'usenet'])
+const keepDirectStream = (type, stream) => {
+  if (!STRICT_DIRECT_TYPES.has(type)) return true
+  const declared = String(stream?.streamType || '').toLowerCase()
+  if (DIRECT_STREAM_TYPES.has(declared)) return true
+  if (declared === 'embed' || declared === 'iframe') return false
+  // Segunda línea de defensa para plugins que no etiquetan el tipo: solo
+  // entran URLs cuyo contenedor sea inequívoco. Las páginas opacas quedan
+  // fuera aunque no vengan marcadas como embed.
+  return DIRECT_STREAM_TYPES.has(inferStreamType(stream?.url, ''))
 }
 const EPG_TIMEOUT_MS = 12000
 const EXTERNAL_PLUGINS_KEY = 'octostream_external_plugins'
@@ -590,7 +603,7 @@ export class PluginManager {
     PluginManager._loadDiskCache()
     const cached = PluginManager.streamCache.get(cacheKey)
     if (PluginManager._cacheValid(cached)) {
-      return cached.streams.slice()
+      return cached.streams.filter(s => keepDirectStream(type, s))
     }
 
     const candidates = this.plugins.filter(p =>
@@ -625,7 +638,7 @@ export class PluginManager {
       }
     })
     const arrays = await Promise.all(promises)
-    let allStreams = arrays.flat()
+    let allStreams = arrays.flat().filter(s => keepDirectStream(type, s))
 
     // Ajuste "Búsquedas torrent" (Settings): cuando está apagado se descartan
     // los streams torrent/magnet de cualquier plugin (interno o externo).
@@ -662,8 +675,9 @@ export class PluginManager {
     PluginManager._loadDiskCache()
     const cached = PluginManager.streamCache.get(cacheKey)
     if (PluginManager._cacheValid(cached)) {
-      if (onBatch) onBatch(cached.streams)
-      return cached.streams.slice()
+      const streams = cached.streams.filter(s => keepDirectStream(type, s))
+      if (onBatch) onBatch(streams)
+      return streams
     }
 
     const candidates = this.plugins.filter(p =>
@@ -675,7 +689,7 @@ export class PluginManager {
     const torrentsOff = getItemSync('octostream_torrent_search') === 'false'
     const noTorrent = (s) => !(torrentsOff &&
       (s.streamType === 'torrent' || /magnet:|\.torrent(\?|$)/i.test(String(s.url || ''))))
-    const keep = (s) => noTorrent(s) && !is4kStream(s)
+    const keep = (s) => noTorrent(s) && !is4kStream(s) && keepDirectStream(type, s)
 
     const promises = candidates.map(async plugin => {
       const t0 = Date.now()

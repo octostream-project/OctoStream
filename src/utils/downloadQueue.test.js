@@ -58,6 +58,46 @@ describe('download queue', () => {
     queue.destroy()
   })
 
+  it('honors playback reservations made during the asynchronous playback check', async () => {
+    let finishCheck
+    const engine = mockEngine()
+    const check = vi.fn().mockImplementationOnce(() => new Promise(resolve => { finishCheck = resolve }))
+      .mockResolvedValue(false)
+    const queue = createDownloadQueue({ getEngine: async () => engine, isPlaybackActive: check })
+    const start = vi.fn(e => e.download({ url: 'magnet:?xt=urn:btih:waiting' }))
+    queue.enqueue({ name: 'waiting', kind: 'torrent', start })
+    const reservation = queue.reserveForPlayback()
+    finishCheck(false)
+    await tick()
+    expect(start).not.toHaveBeenCalled()
+    expect(queue.getSnapshot()[0].status).toBe('queued')
+    reservation.release()
+    await tick()
+    expect(start).toHaveBeenCalledOnce()
+    queue.destroy()
+  })
+
+  it('does not rewrite persisted jobs for progress-only updates', async () => {
+    const engine = mockEngine()
+    const store = { get: vi.fn(), set: vi.fn() }
+    const queue = createDownloadQueue({
+      getEngine: async () => engine, isPlaybackActive: async () => false, persistStore: store,
+    })
+    queue.enqueue({
+      name: 'movie.mkv', kind: 'torrent',
+      persist: { kind: 'torrent', url: 'magnet:?xt=urn:btih:movie' },
+      start: e => e.download({ url: 'magnet:?xt=urn:btih:movie' }),
+    })
+    await tick()
+    store.set.mockClear()
+    for (let i = 1; i <= 30; i++) engine.emit({ state: 'downloading', progress: i / 100, fileName: 'movie.mkv' })
+    expect(queue.getSnapshot()[0].progress).toBe(0.3)
+    expect(store.set).not.toHaveBeenCalled()
+    await queue.pauseActive()
+    expect(store.set).toHaveBeenCalledWith('octostream_download_queue', [expect.objectContaining({ status: 'paused' })])
+    queue.destroy()
+  })
+
   it('allows reordering queued jobs without starting a second engine task', async () => {
     const engine = mockEngine()
     const queue = createDownloadQueue({
@@ -81,14 +121,16 @@ describe('download queue', () => {
     queue.destroy()
   })
 
-  it('stops and requeues an active torrent when playback takes priority', async () => {
+  it.each(['torrent', 'http'])('stops and requeues an active %s when playback takes priority', async kind => {
     const engine = mockEngine()
     const queue = createDownloadQueue({
       getEngine: async () => engine,
       isPlaybackActive: async () => false,
     })
-    const start = vi.fn(e => e.download({ url: 'magnet:?xt=urn:btih:resume' }))
-    const id = queue.enqueue({ name: 'resume', kind: 'torrent', start })
+    const start = vi.fn(e => kind === 'torrent'
+      ? e.download({ url: 'magnet:?xt=urn:btih:resume' })
+      : e.downloadHttp({ url: 'https://cdn.example/movie.mp4' }))
+    const id = queue.enqueue({ name: 'resume', kind, start })
     await tick()
 
     const reservation = queue.reserveForPlayback()

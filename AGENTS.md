@@ -3448,3 +3448,56 @@ Redirects por hop en serveNative/serveDembed; DASH sin reescritura en relay
 nativo; window.open legit roto en embeds; playEmbed sin mutex; dedupe de
 resolveEmbed; cursor D-pad tras rotación; detección MSE opaca en iframes
 cross-origin; reResolveRef consumido en zap A no repuesto para zap B.
+
+### Preferencia VOD: resolver primero, ocultar embeds pendientes
+
+Para `movie`, `series`, `anime` y `dorama`, intentar la resolución existente
+y no mostrar los resultados que sigan siendo embed/iframe. Mantener esta
+política también en batches progresivos y lecturas de caché (plurtasko y
+PluginManager). La TV conserva su comportamiento; torrent/usenet no se
+desactivan con esta política. Una etiqueta `directo`, un segmento `/hls/` o
+una extensión dentro de un query no demuestran que la URL sea media: inferir
+por pathname y mantener un fallback conservador. La inferencia por URL no
+verifica que el CDN esté disponible ni sustituye una prueba de reproducción
+real.
+
+Rescates implementados/verificados en vivo:
+- `streamasia.live`: `/e/` → iframe `/player/?src=<api codificada>` →
+  `api/tg-stream` devuelve el master HLS. El endpoint no tiene extensión;
+  su tipo se etiqueta como `hls` en `RESOLVER_FALLBACK_MEDIA_TYPE` para no
+  re-resolverlo como página ni ocultarlo.
+- `vimeos.net` y el shell `videoapp.zip`: el gate `pg_challenge` es un
+  formulario auto-submit; hay que reenviar todos sus campos por POST. El
+  player expone `XVSPlaybackGuard.create({url, credential})`; el master HLS
+  exige la cabecera `X-XVS-Playback: <credential>` en playlist/segmentos.
+  Resolver sin propagar `meta.mediaHeaders` produce URLs que parecen directas
+  pero no reproducen. Verificado en vivo: playlist 200.
+- `vidsonic.net`: el formato hex-pipe se decodifica, pero los `/uploads/*.mp4`
+  reales probados devuelven 404 en origen; permanece bloqueado como muerto
+  aunque el resolver sepa extraer la ruta.
+- `mdnemonicplayer.xyz` está NXDOMAIN y `mdplayer.xyz` aparca/404: ocultos.
+
+### Torrent: rendimiento y verificación
+
+- El motor es de un solo slot: no aumentar la concurrencia de la cola;
+  streaming y descargas comparten `stop/start/download/downloadHttp`.
+- Electron: seleccionar solo el archivo elegido, estrategia `sequential`
+  para reproducción y `rarest` para descarga completa. Conservar el store
+  de descargas offline al detener; el store temporal de reproducción sí se
+  limpia. Los metadatos del picker se reutilizan al reproducir/descargar.
+- Android: preparar la ventana inicial de deadlines antes de devolver la
+  URL local; no reemitir todos los deadlines que siguen dentro de la ventana.
+  Las peticiones Range deben usar el handle/archivo capturado, no los de un
+  torrent posterior. Las descargas offline no se pausan por `onPause`, aunque
+  siguen sujetas a las restricciones de background de Android.
+- El watchdog genérico de arranque de 30s no aplica a torrents: sus presupuestos
+  de metadatos son mayores. Mantener los timeouts nativos y el control sin peers.
+- No escribir el descriptor persistido de la cola por cambios solo de progreso.
+  Revalidar las reservas de reproducción después del check async del player.
+- Tras modificar Electron: `node --check electron/torrent.cjs`, pruebas
+  `src/utils/torrentElectron.test.js` y `src/utils/downloadQueue.test.js`, y
+  `node scripts/bundle-torrent.mjs` para regenerar el bundle con el shim SOCKS.
+  Android: `android/gradlew.bat :octostream-torrent-engine:compileDebugJavaWithJavac`.
+- Conservar WARP/SOCKS fail-closed y verificación de piezas; no activar DHT,
+  LSD, uTP ni conexiones directas para ganar velocidad. Sin benchmark de un
+  mismo swarm no afirmar mejoras porcentuales ni velocidades concretas.

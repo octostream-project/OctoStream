@@ -14,7 +14,7 @@ import { withCancelTimeout, safeFetchJson } from '../../utils.js'
 const hostOf = (u) => { try { return new URL(u).host } catch { return 'unknown' } }
 
 import { getTmdbApiKey } from '../../builtIn/tmdb.js'
-import { resolveEmbedWithMeta, resolveEmbed69All, probeM3u8Quality, DEAD_LINK, isFetchableUrl } from './resolver.js'
+import { resolveEmbedWithMeta, resolveEmbed69All, probeM3u8Quality, DEAD_LINK, isFetchableUrl, hasResolver } from './resolver.js'
 import { fetchHtml } from './http.js'
 import { subscribeWarpStatus } from '../../../utils/warpStatus.js'
 import { detectLangFromText, normalizeLang, extractQualityFromUrl, extractQualityFromText } from './meta.js'
@@ -262,6 +262,19 @@ function pickQuality(...candidates) {
     return q
   }
   return generic
+}
+
+// Política de VOD: películas, series, anime y doramas solo exponen fuentes
+// reproducibles directamente. Un embed que el resolver no convierte en medio
+// no llega al picker (el usuario pidió explícitamente ocultar esos servidores).
+const STRICT_DIRECT_TYPES = new Set([CONTENT_TYPES.MOVIE, CONTENT_TYPES.SERIES, CONTENT_TYPES.ANIME, CONTENT_TYPES.DORAMA])
+const DIRECT_STREAM_TYPES = new Set(['mp4', 'hls', 'dash', 'torrent', 'usenet'])
+const strictDirectType = (type) => STRICT_DIRECT_TYPES.has(type)
+const isDirectPlaybackStream = (s) => {
+  const declared = String(s?.streamType || '').toLowerCase()
+  if (DIRECT_STREAM_TYPES.has(declared)) return true
+  if (declared === 'embed' || declared === 'iframe') return false
+  return DIRECT_STREAM_TYPES.has(inferStreamType(s?.url, ''))
 }
 
 // Ensure every stream has quality, lang, and a descriptive name.
@@ -688,10 +701,12 @@ const BLOCKED_SERVERS = [
   // Auditoría 2025: hosts muertos o sin resolver funcional — no aportan nada
   // en el picker y solo añaden ruido/espera.
   'byse',            // bysefujedu/bysesukior/byseweb/bysexo/byses.org — dominios caídos
-  'vidsonic',        // la página cambió de formato, el resolver no extrae
+  // vimeos/videoapp sí tienen resolver reparado (gate pg_challenge → HLS
+  // firmado verificado 200). vidsonic extrae /uploads/*.mp4 pero los enlaces
+  // reales probados devuelven 404 en origen — sigue oculto por muerto.
+  'vidsonic',
   'rpmvid',          // player propio de flizzmovies sin resolver
   'upnshare', 'uns.bio', // animeav1 — sin resolver
-  'vimeos',          // vimeos.net — sin resolver
   'la.movie', 'lamovie', // enlaces muertos
   // Auditoría en vivo dic/2026 (resolveEmbed probe): hosts muertos o gate
   // pages sin vídeo — emitirlos solo deja enlaces que nunca cargan.
@@ -704,7 +719,8 @@ const BLOCKED_SERVERS = [
   'mediafire',     // página de descarga, no stream
   // Auditoría móvil dic/2026 (verificado por el túnel): muertos/irresolubles.
   'uqload.vc',       // espejo muerto (404) — uqload.io/.is/.co siguen vivos
-  'videoapp',        // videoapp.zip — "Mi Player" JS-shell sin fuente extraíble
+  // videoapp.zip es solo un shell iframe hacia vimeos; al reparar vimeos el
+  // resolver genérico ya lo sigue hasta el HLS firmado — no bloquearlo.
   'okru.link',       // proxy de redirect JS a path ofuscado (no a ok.ru real)
   // ok.ru DESBLOQUEADO dic/2026: el resolver okru quedó reparado (entidades
   // HTML + metadata JSON de doble parseo) y produce URLs vkuser.net reales.
@@ -773,12 +789,10 @@ function normalizeStreamForPlayback(stream) {
   const url = String(stream?.url || '')
   const lowerUrl = url.toLowerCase()
   const server = String(stream?.server || '').toLowerCase().trim()
-  const isHls = /\.m3u8(?:$|[?#])|\/master(?:\.m3u8)?(?:$|[?#])|\/hls(?:\/|[?#])/i.test(url)
-  const isFile = /\.(?:mp4|mkv|webm)(?:$|[?#])/i.test(url)
-    || /videoplayback|\/(?:c1|um|jk)\.php(?:[?#]|$)/i.test(url)
+  const inferredType = inferStreamType(url, 'embed')
 
   // Some channels emit an actual media URL with streamType=embed. URL wins.
-  if (isHls || isFile) return { ...stream, streamType: isHls ? 'hls' : 'mp4' }
+  if (inferredType !== 'embed') return { ...stream, streamType: inferredType }
 
   // morencius /embed pages are Vidhide pages, not Voe pages.
   if (/morencius/i.test(lowerUrl) && /\/embed\//i.test(lowerUrl)) {
@@ -787,7 +801,7 @@ function normalizeStreamForPlayback(stream) {
 
   // A server labelled "directo" is intended for native playback.
   if (server === 'directo' && /^https?:\/\//i.test(url)) {
-    return { ...stream, streamType: 'mp4' }
+    return { ...stream, streamType: inferredType }
   }
 
   return stream
@@ -857,6 +871,7 @@ export function dedupeTorrentStreams(streams) {
 
 async function resolveStreams(streams, onBatch, context = {}) {
   if (!streams || !streams.length) return []
+  const strictDirect = context.strictDirect === true
 
   // Filter out blocked servers that crash the app
   const normalizedStreams = streams.map(normalizeStreamForPlayback)
@@ -930,6 +945,17 @@ async function resolveStreams(streams, onBatch, context = {}) {
   const embedStreams = limited.filter(s =>
     !(s.streamType === 'mp4' || s.streamType === 'hls' || s.streamType === 'torrent' || s.streamType === 'usenet' || s.streamType === 'dash')
   )
+  // Los wrappers embed69 se expanden a varios hosters conocidos y los hosts
+  // con resolver dedicado son los que más probabilidad tienen de acabar en
+  // reproducción directa. Resolverlos primero evita que embeds opacos/lentos
+  // consuman la ventana de 10-15s de la ficha y oculten servidores sí viables.
+  const resolutionRank = (s) => {
+    const u = String(s?.url || '')
+    if (/embed69\.org|cuevanapro\.org|\/vidurl\//.test(u)) return 0
+    if (hasResolver(u)) return 1
+    return 2
+  }
+  embedStreams.sort((a, b) => resolutionRank(a) - resolutionRank(b))
 
   // Resolve all embeds in parallel with a concurrency limit
   const CONCURRENCY = 5
@@ -947,12 +973,12 @@ async function resolveStreams(streams, onBatch, context = {}) {
           const resolvedServers = await Promise.all(
             allowed.map(async srv => {
               // Already direct?
-              if (/\.(?:m3u8|mp4|mkv)(\?|$)/i.test(srv.url) || /videoplayback/.test(srv.url)) {
+              if (['hls', 'dash', 'mp4'].includes(inferStreamType(srv.url, 'embed'))) {
                 // srv.url viene del dataLink descifrado (contenido del host):
                 // sin este gate un ".mp4" apuntando a 169.254.169.254 iba
                 // directo al player sin pasar por isFetchableUrl.
                 if (!isFetchableUrl(srv.url)) return null
-                return { ...srv, directUrl: srv.url, streamType: /m3u8/i.test(srv.url) ? 'hls' : 'mp4' }
+                return { ...srv, directUrl: srv.url, streamType: inferStreamType(srv.url, 'embed') }
               }
               // Try JS resolver
               let srvMeta = {}
@@ -961,13 +987,15 @@ async function resolveStreams(streams, onBatch, context = {}) {
                 const directUrl = res.url
                 srvMeta = res.meta || {}
                 if (directUrl === DEAD_LINK) return null
-                if (directUrl && directUrl !== srv.url) {
-                  return { ...srv, directUrl, streamType: inferStreamType(directUrl, 'hls'), meta: srvMeta }
+                if (directUrl && (directUrl !== srv.url || srvMeta.mediaStreamType)) {
+                  return { ...srv, directUrl, streamType: inferStreamType(directUrl, srvMeta.mediaStreamType || 'embed'), meta: srvMeta }
                 }
               } catch (e) {
                 logWarn(`[Plurtasko] JS resolver failed for ${srv.server}: ${hostOf(srv.url)}`, String(e?.message || e))
               }
-              // Resolution failed - keep as embed for native WebView
+              // Resolution failed: en VOD estricto ese servidor se oculta;
+              // solo el modo legacy lo conservaba para el WebView nativo.
+              if (strictDirect) return null
               return { ...srv, directUrl: null, streamType: 'embed' }
             })
           )
@@ -985,6 +1013,7 @@ async function resolveStreams(streams, onBatch, context = {}) {
             const lang = srv.lang || s.lang || meta.lang || ''
 
             if (!srv.directUrl) {
+              if (strictDirect) continue
               // Keep unresolved embeds - the WebView/native player can try to play them
               results.push({
                 ...s,
@@ -1020,8 +1049,9 @@ async function resolveStreams(streams, onBatch, context = {}) {
       } catch (e) {
         logWarn(`[Plurtasko] Failed to extract embed69 servers from ${hostOf(s.url)}`, String(e?.message || e))
       }
-      // Expansión vacía/fallida: conservar el embed original para el WebView
-      // nativo (comportamiento del resto de embeds) en vez de perder el stream.
+      // Expansión vacía/fallida: en modo estricto no hay servidor visible;
+      // el modo legacy conservaba el embed original para el WebView nativo.
+      if (strictDirect) return []
       return [{ ...s, streamType: 'embed', directUrl: null }]
     }
 
@@ -1043,7 +1073,7 @@ async function resolveStreams(streams, onBatch, context = {}) {
             console.log(`[Plurtasko] Dead link dropped: ${hostOf(s.url)}`)
             return []
           }
-          if (directUrl === s.url) directUrl = null
+          if (directUrl === s.url && !embedMeta.mediaStreamType) directUrl = null
           console.log(`[Plurtasko] resolveEmbed ${s.server}: ${directUrl ? hostOf(directUrl) : 'FAILED'}`)
         } catch (e) {
           logWarn(`[Plurtasko] Failed to resolve ${hostOf(s.url)}`, String(e?.message || e))
@@ -1055,7 +1085,7 @@ async function resolveStreams(streams, onBatch, context = {}) {
         // El tipo se deduce de la URL final — un .mkv resuelto clasificado
         // como 'hls' hacía que ExoPlayer lo parseara como playlist → error
         // 3002 "Input does not start with #EXTM3U" → caía al player web.
-        const newType = inferStreamType(directUrl, 'hls')
+        const newType = inferStreamType(directUrl, embedMeta.mediaStreamType || 'embed')
         console.log(`[Plurtasko] Resolved ${s.server}: ${directUrl.substring(0, 80)} → ${newType}`)
         // Set Referer/Origin based on provider.
         // Fastream requires the exact Kodi headers used by Alfa/Balandro:
@@ -1066,7 +1096,7 @@ async function resolveStreams(streams, onBatch, context = {}) {
         const isVoe = /voe\.?sx|voe-unblock|voeunblock/i.test(s.server || '') || /\bvoe\b/i.test(s.url)
         // mxcontent.net (MixDrop CDN) 403s without Referer: https://miixdrop.net/
         const isMxcontent = /mxcontent\.net|miixdrop|mixdrop|mixdrp/i.test(directUrl) || /mixdrop|mixdrp|miixdrop/i.test(s.url)
-        const headers = { 'User-Agent': DESKTOP_UA }
+        const headers = { 'User-Agent': DESKTOP_UA, ...(embedMeta.mediaHeaders || {}) }
         if (isMxcontent) {
           headers.Referer = 'https://miixdrop.net/'
         } else if (embedHost) {
@@ -1085,13 +1115,16 @@ async function resolveStreams(streams, onBatch, context = {}) {
         // URL directa no la delata, leyendo la playlist m3u8.
         let quality = pickQuality(urlQuality, embedMeta.quality, s.quality)
         if ((!quality || quality === 'HD') && /\.m3u8/i.test(directUrl)) {
-          const probed = await probeM3u8Quality(directUrl, s.url, sig)
+          const probed = await probeM3u8Quality(directUrl, s.url, sig, embedMeta.mediaHeaders || {})
           if (probed) quality = pickQuality(probed, quality)
         }
         const lang = s.lang || embedMeta.lang || ''
         const serverName = s.server
         return [{ ...s, server: serverName, name: serverName + (lang ? ` (${lang})` : ''), url: directUrl, streamType: newType, quality, lang, title: embedMeta.title || s.title, originalUrl: s.url, headers }]
       }
+      // En la política estricta un embed no resuelto no es una fuente:
+      // se oculta el servidor en vez de abrirlo en WebView/iframe.
+      if (strictDirect) return []
       // Keep as embed - the WebView/native player can try to play it.
       // But skip premium file hosts (rapidgator, nitroflare, etc.) —
       // they can never produce a playable stream:
@@ -1116,12 +1149,16 @@ async function resolveStreams(streams, onBatch, context = {}) {
   // Timeout por embed: un host muerto que no resetea la conexión (o un
   // resolver que itera mirrors caídos) colgaba resolveOne para siempre y el
   // timeout por canal descartaba TODOS los streams del canal — incluidos los
-  // ya resueltos. Al expirar, el embed se emite sin resolver: el WebView de
-  // reproducción aún puede abrirlo (es el fallback natural).
-  const RESOLVE_ONE_TIMEOUT_MS = 6000
+  // ya resueltos. 8s da margen a gates ligeros sin dejar que un host muerto
+  // consuma toda la ventana de la ficha; en modo estricto el vencido se oculta.
+  const RESOLVE_ONE_TIMEOUT_MS = 8000
   const resolveOneWithTimeout = (s) => {
     let t
     const embedFallback = (reason) => {
+      if (strictDirect) {
+        logWarn(`[Plurtasko] resolveOne ${reason} (${hostOf(s.url || '')}) — servidor oculto`)
+        return []
+      }
       logWarn(`[Plurtasko] resolveOne ${reason} (${hostOf(s.url || '')}) — emitido como embed sin resolver`)
       const embedHost = (() => { try { return new URL(s.url).origin } catch { return '' } })()
       const headers = {
@@ -1147,15 +1184,20 @@ async function resolveStreams(streams, onBatch, context = {}) {
     ]).finally(() => { clearTimeout(t); context.signal?.removeEventListener('abort', link) })
   }
 
-  // Process embeds in parallel batches, emitting as they arrive
+  // Process embeds in parallel batches. Emitir cada resultado al completarse:
+  // antes un solo host lento dentro del grupo de 5 retenía también los cuatro
+  // enlaces directos que ya se habían resuelto.
+  const emitExpanded = () => {
+    if (onBatch && expanded.length > 0) onBatch(expanded.map(s => normalizeStream(s, context.defaultLang)))
+  }
   for (let i = 0; i < embedStreams.length; i += CONCURRENCY) {
     const batch = embedStreams.slice(i, i + CONCURRENCY)
-    const batchResults = await Promise.all(batch.map(s => resolveOneWithTimeout(s)))
-    for (const results of batchResults) {
+    await Promise.all(batch.map(async s => {
+      const results = await resolveOneWithTimeout(s)
+      if (!results.length) return
       expanded.push(...results)
-    }
-    // Emit progressive update after each batch — normalized, igual que el return
-    if (onBatch && expanded.length > 0) onBatch(expanded.map(s => normalizeStream(s, context.defaultLang)))
+      emitExpanded()
+    }))
   }
 
   console.log(`[Plurtasko] resolveStreams: ${streams.length} raw → ${expanded.length} expanded (direct: ${directStreams.length}, embed: ${embedStreams.length})`)
@@ -1223,6 +1265,16 @@ export const plurtaskoFactory = (config) => {
     },
 
     async getStreams({ type, id, name, genres, season, episode, originalName, originCountry, originalLanguage, seasonsList, englishName, year, onBatch, signal }) {
+      const visibleStreams = (streams) => strictDirectType(type)
+        ? streams.filter(isDirectPlaybackStream)
+        : streams
+      if (onBatch && strictDirectType(type)) {
+        const emitBatch = onBatch
+        onBatch = (streams) => {
+          const visible = visibleStreams(streams)
+          if (visible.length) emitBatch(visible)
+        }
+      }
       try {
         if (isEpisodicType(type) && (season == null || episode == null)) return []
       // Los ids de Stremio traen season/episode como string ('1x5'): coerción
@@ -1245,7 +1297,7 @@ export const plurtaskoFactory = (config) => {
             streamId = providerEpisode.id
           }
           const rawStreams = await channel.getStreams({ type, id: streamId, season, episode, signal, name })
-          return dedupeTorrentStreams(await resolveStreams(rawStreams, onBatch, { season, episode, defaultLang: channel.defaultLang, signal }))
+          return visibleStreams(dedupeTorrentStreams(await resolveStreams(rawStreams, onBatch, { season, episode, defaultLang: channel.defaultLang, signal, strictDirect: strictDirectType(type) })))
         }
 
         // Caso 2: ID externo (ej: TMDB) - buscar por nombre en todos los canales
@@ -1260,7 +1312,7 @@ export const plurtaskoFactory = (config) => {
         const cached = getCachedSearch(cacheKey)
         if (cached) {
           console.log(`[Plurtasko] Cache hit for "${name}" S${season || '?'}E${episode || '?'} (${cached.length} streams)`)
-          return cached
+          return visibleStreams(cached)
         }
 
         // Extraer TMDB ID y fetch IMDb ID para validación estricta cuando el canal lo permita.
@@ -1778,7 +1830,7 @@ export const plurtaskoFactory = (config) => {
               allStreams = dedupeTorrentStreams(allStreams)
               onBatch(allStreams)
             } : null
-            const resolved = await resolveStreams(rawStreams, channelOnBatch, { season, episode, defaultLang: ch.defaultLang, signal: chSignal })
+            const resolved = await resolveStreams(rawStreams, channelOnBatch, { season, episode, defaultLang: ch.defaultLang, signal: chSignal, strictDirect: strictDirectType(type) })
             // Canal descartado por timeout: su merge tardío sobre allStreams
             // se colaba en el resultado final y en la caché.
             if (resolved && resolved.length > 0 && !chSignal?.aborted) {
@@ -1847,7 +1899,7 @@ export const plurtaskoFactory = (config) => {
               allStreams = dedupeTorrentStreams(allStreams)
               if (onBatch) onBatch(allStreams)
             }
-            const resolved = await resolveStreams(raw, onBatch ? mpBatch : null, { season, episode, defaultLang: 'Sub', signal })
+            const resolved = await resolveStreams(raw, onBatch ? mpBatch : null, { season, episode, defaultLang: 'Sub', signal, strictDirect: strictDirectType(type) })
             if (resolved.length && !signal?.aborted) {
               allStreams = allStreams.filter(s => s._channelId !== 'megaplay')
               allStreams = allStreams.concat(resolved.map(s => ({ ...s, _channelId: 'megaplay' })))
@@ -1883,7 +1935,7 @@ export const plurtaskoFactory = (config) => {
               if (onBatch) onBatch(allStreams)
             }
             try {
-              const resolved = await resolveStreams(raw, onBatch ? provBatch : null, { season, episode, defaultLang: 'Lat', signal })
+              const resolved = await resolveStreams(raw, onBatch ? provBatch : null, { season, episode, defaultLang: 'Lat', signal, strictDirect: strictDirectType(type) })
               if (resolved.length && !signal?.aborted) {
                 allStreams = allStreams.filter(s => s._channelId !== providerId)
                 allStreams = allStreams.concat(resolved.map(s => ({ ...s, _channelId: providerId })))
@@ -1899,7 +1951,7 @@ export const plurtaskoFactory = (config) => {
         await Promise.all([...channelPromises, megaplayPromise, idProvidersPromise])
 
         // Limpiar el marcador interno _channelId antes de devolver
-        allStreams = dedupeTorrentStreams(allStreams)
+        allStreams = visibleStreams(dedupeTorrentStreams(allStreams))
         allStreams = allStreams.map(s => {
           const { _channelId, ...rest } = s
           return rest

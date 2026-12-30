@@ -76,6 +76,7 @@ export function createDownloadQueue({
   const listeners = new Set()
   let enginePromise = null
   let engineListener = null
+  let persistedSnapshot = null
 
   const snapshot = () => jobs.map(({ id, name, kind, status, progress, error }) => ({
     id, name, kind, status, progress, error,
@@ -91,7 +92,9 @@ export function createDownloadQueue({
       if (persistStore) persistStore.set(key, value)
       else if (value == null) setJsonSync(key, [])
       else setJsonSync(key, value)
+      return true
     } catch { /* storage lleno/bloqueado */ }
+    return false
   }
 
   // Guarda los trabajos pendientes (con descriptor persistible) para
@@ -104,7 +107,9 @@ export function createDownloadQueue({
       .map(job => ({ name: job.name, persist: job.persist, addedAt: job.addedAt || Date.now(),
         status: job.status === 'paused' ? 'paused' : 'queued' }))
       .slice(-MAX_PERSISTED)
-    storeSet(PERSIST_KEY, pending)
+    const serialized = JSON.stringify(pending)
+    if (serialized === persistedSnapshot) return
+    if (storeSet(PERSIST_KEY, pending)) persistedSnapshot = serialized
   }
 
   const notify = () => {
@@ -210,7 +215,7 @@ export function createDownloadQueue({
         }
         // El check es async — una cancelación durante el await dejaba el job
         // en 'cancelled' y aquí se resucitaba asignándole status 'starting'.
-        if (next.status !== 'queued') return
+        if (next.status !== 'queued' || playbackOwners.size || engineDraining) return
         activeJob = next
         next.status = 'starting'
         notify()
@@ -367,7 +372,7 @@ export function createDownloadQueue({
       if (!playbackOwners.size) pump()
     }
     const job = activeJob
-    if (job?.kind === 'torrent') {
+    if (job && ['torrent', 'http'].includes(job.kind)) {
       const engine = activeEngine
       // Flag antes de notify — mismo hueco de carrera que pauseActive.
       engineDraining = true

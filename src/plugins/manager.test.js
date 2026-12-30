@@ -138,6 +138,40 @@ describe('PluginManager', () => {
     expect(plugin.getStreams).toHaveBeenCalledTimes(2)
   })
 
+  it.each(['getStreams', 'getStreamsProgressive'])('hides unresolved VOD embeds in %s and cached results', async method => {
+    for (const type of ['movie', 'series', 'anime', 'dorama']) {
+      PluginManager.clearStreamCache()
+      const direct = { url: 'https://cdn.example/movie.m3u8', streamType: 'hls' }
+      const embed = { url: 'https://player.example/embed/1', streamType: 'embed' }
+      const iframe = { url: 'https://player.example/frame/1', streamType: 'iframe' }
+      const opaque = { url: 'https://player.example/watch/1' }
+      const unlabeledDirect = { url: 'https://cdn.example/movie.mp4' }
+      const plugin = {
+        id: 'source', name: 'Source', manifest: { types: ['movie', 'series', 'anime', 'dorama'] },
+        getStreams: vi.fn(async ({ onBatch }) => {
+          onBatch?.([direct, unlabeledDirect, embed, iframe, opaque])
+          return [direct, unlabeledDirect, embed, iframe, opaque]
+        }),
+      }
+      const manager = new PluginManager([], [])
+      manager.plugins = [plugin]
+      manager._readyPromise = Promise.resolve()
+      const batches = []
+      const load = () => method === 'getStreams'
+        ? manager.getStreams(type, `item-${type}`, 'Item')
+        : manager.getStreamsProgressive(type, `item-${type}`, 'Item', undefined, batch => batches.push(batch))
+
+      expect((await load()).map(s => s.url)).toEqual([direct.url, unlabeledDirect.url])
+      for (const batch of batches) expect(batch.map(s => s.url)).toEqual([direct.url, unlabeledDirect.url])
+      const cached = [...PluginManager.streamCache.values()][0]
+      cached.streams.push(embed, iframe, opaque)
+      batches.length = 0
+      expect((await load()).map(s => s.url)).toEqual([direct.url, unlabeledDirect.url])
+      for (const batch of batches) expect(batch.map(s => s.url)).toEqual([direct.url, unlabeledDirect.url])
+      expect(plugin.getStreams).toHaveBeenCalledOnce()
+    }
+  })
+
   it('marks TDT streams as direct in progressive batches too', async () => {
     const stream = { url: 'https://cdn.example/live.m3u8' }
     const tdtPlugin = {
