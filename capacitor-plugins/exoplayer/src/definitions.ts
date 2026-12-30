@@ -165,26 +165,6 @@ export interface AiVideoFrameEvent {
   text: string
 }
 
-export interface PlayEmbedOptions {
-  url: string
-  title?: string
-  /** Referer para la petición inicial (players que lo exigen) */
-  referer?: string
-  /**
-   * Modo reproducción: el vídeo se reproduce DENTRO del WebView (CDNs que
-   * solo sirven al documento del proveedor, p.ej. los embeds DLive/tiestep).
-   * No se extrae la URL ni se abre ExoPlayer; el diálogo queda abierto hasta
-   * que el usuario cierra.
-   */
-  playback?: boolean
-  /**
-   * Límite (ms epoch) para páginas de cuenta atrás pre-emisión (FCTV muestra
-   * un contador hasta que arranca el directo): el embed se mantiene abierto
-   * esperando el vídeo hasta esta hora como máximo. 0 = sin espera extra.
-   */
-  waitUntil?: number
-}
-
 export interface PlayEmbedResult {
   status: string
   url?: string
@@ -201,6 +181,8 @@ export interface ResolveEmbedOptions {
   timeout?: number
   /** Referer para la petición inicial (players que lo exigen) */
   referer?: string
+  /** Límite epoch-ms para cuentas atrás pre-emisión; 0 = sin espera extra */
+  waitUntil?: number
 }
 
 export interface PlayRelayOptions {
@@ -257,13 +239,14 @@ export interface ExoPlayerPlugin {
    * Windows-1252 para los .srt en Latin-1 (tope 8 MB).
    */
   readTextFile(options: { uri: string }): Promise<{ text: string }>
-  playEmbed(options: PlayEmbedOptions): Promise<PlayEmbedResult>
   /**
    * Resuelve un embed de forma invisible: WebView oculto que deja correr el
    * challenge JS (Cloudflare/captcha), hace auto-play e intercepta la URL del
-   * vídeo. status: 'resolved' | 'failed' | 'busy'.
+   * vídeo. status: 'resolved' | 'failed' | 'busy' | 'captcha' | 'cancelled'.
    */
   resolveEmbed(options: ResolveEmbedOptions): Promise<PlayEmbedResult>
+  /** Cancela el resolver oculto en curso sin detener la reproducción activa. */
+  cancelResolveEmbed(): Promise<void>
   /**
    * Reproduce en ExoPlayer una media URL cuyo CDN solo la sirve al documento
    * del proveedor: relay local (WebView oculto en ese origen) que reenvía las

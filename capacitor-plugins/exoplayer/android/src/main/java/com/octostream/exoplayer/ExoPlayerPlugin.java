@@ -226,23 +226,21 @@ public class ExoPlayerPlugin extends Plugin {
     // vertical amplifier slider instead of a fixed 3-option menu.
     private int boostPercent = 100;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private WebView resolverWebView = null;
-    private Dialog embedDialog = null;
-    private String embedReferer = null;
-    private String embedCookies = null;
-    private View embedOverlay = null;
-    // Cursor virtual para mando a distancia (D-pad): Android TV no tiene ratón
-    // y el WebView del embed necesita clicks reales (captcha en iframe
-    // cross-origin no responde a element.click() por JS).
-    private View embedCursor = null;
-    private float embedCursorX = 0f, embedCursorY = 0f;
-
     // Headless WebView resolver ("FlareSolverr ligero"): carga el embed en un
     // WebView invisible enganchado al decorView, deja correr el challenge JS de
     // Cloudflare/captcha y devuelve la URL de vídeo interceptada a JS.
     private WebView headlessWebView = null;
     private boolean headlessBusy = false;
     private Runnable headlessTimeout = null;
+    // Generación del resolver: las sondas de playlist siguen en su pool tras
+    // cancelar/destruir el WebView; sin este sello podían resolver tarde y
+    // cleanupHeadless() destruir la ventana del resolver siguiente.
+    private long headlessGeneration = 0;
+    private PluginCall headlessCall = null;
+    // Generación externa de resolveEmbed: la resolución HTTP nativa corre en
+    // un hilo antes de crear el WebView oculto; cancelar/zapear invalida su
+    // resultado tardío aunque todavía no exista headlessCall.
+    private long embedResolveGeneration = 0;
     private Dialog overlayDialog = null;
     private Runnable positionUpdateRunnable = null;
     private long pendingSeekMs = 0;
@@ -561,122 +559,6 @@ public class ExoPlayerPlugin extends Plugin {
     }
 
     /**
-     * Show an embed page in a visible WebView.
-     * The user can interact with the page (solve captchas, click play).
-     * When a direct video URL (.mp4/.m3u8) is detected, the WebView closes
-     * and playback switches to ExoPlayer automatically.
-     * Notifies JS via 'playbackState' events:
-     *   { state: 'embed_resolved', url, streamType } - video URL found, switching to ExoPlayer
-     *   { state: 'embed_closed' } - user closed the WebView
-     */
-    @PluginMethod
-    public void playEmbed(PluginCall call) {
-        String url = call.getString("url");
-        if (url == null || url.isEmpty()) {
-            call.reject("url is required");
-            return;
-        }
-        Uri parsedEmbed = Uri.parse(url);
-        String embedScheme = parsedEmbed.getScheme();
-        if (embedScheme == null || !(embedScheme.equalsIgnoreCase("http") || embedScheme.equalsIgnoreCase("https"))) {
-            call.reject("invalid url scheme: only http/https are allowed");
-            return;
-        }
-        String embedTitle = call.getString("title", "");
-        String embedRefererArg = call.getString("referer");
-        final boolean playbackMode = call.getBoolean("playback", false);
-        final boolean noPromote = call.getBoolean("noPromote", false);
-        Long wu = call.getLong("waitUntil", 0L);
-        final long waitUntilMs = wu != null ? wu : 0L;
-
-        // Try native HTTP resolution first for Voe, Vidmoly, Doodstream and Waaw
-        // (AniWorld extractors: direct HTTP bypasses the embed player page)
-        if (!playbackMode && (isVoeUrl(url) || isWaawUrl(url) || isVidmolyUrl(url) || isDoodstreamUrl(url))) {
-            new Thread(() -> {
-                try {
-                    String directUrl = isVoeUrl(url) ? resolveVoeNative(url)
-                            : isVidmolyUrl(url) ? resolveVidmolyNative(url)
-                            : isDoodstreamUrl(url) ? resolveDoodstreamNative(url)
-                            : resolveWaawNative(url);
-                    if (directUrl != null && !directUrl.isEmpty() && isVideoUrl(directUrl)) {
-                        Log.d(TAG, "Native resolve success: " + hostOf(directUrl));
-                        String st = getStreamType(directUrl);
-                        // Close any existing embed dialog and start playback —
-                        // same contract as checkVideoUrl: resolve the call AND
-                        // open ExoPlayer, otherwise JS would just sit on a
-                        // black screen.
-                        JSObject notify = new JSObject();
-                        notify.put("state", "embed_resolved");
-                        notify.put("url", directUrl);
-                        notify.put("streamType", st);
-                        notifyListeners("playbackState", notify);
-                        JSObject result = new JSObject();
-                        result.put("status", "resolved");
-                        result.put("url", directUrl);
-                        result.put("streamType", st);
-                        call.resolve(result);
-                        mainHandler.post(() -> {
-                            try { if (embedDialog != null) embedDialog.dismiss(); } catch (Exception ignored) {}
-                            embedDialog = null;
-                            cleanupResolver();
-                            JSObject headers = new JSObject();
-                            headers.put("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
-                            if (embedRefererArg != null && embedRefererArg.startsWith("http")) {
-                                String origin = embedRefererArg;
-                                try {
-                                    java.net.URL u = new java.net.URL(embedRefererArg);
-                                    origin = u.getProtocol() + "://" + u.getHost();
-                                } catch (Exception ignored) {}
-                                headers.put("Referer", origin + "/");
-                                headers.put("Origin", origin);
-                            }
-                            currentBypassVpn = false;
-                            boundToWarp = null;
-                            openPlayer(directUrl, st, false, null, headers, new JSObject(), embedTitle, "vod", null, -1, null, null, 0, 0, null, "", 0, 0, null, -1, null);
-                        });
-                        return;
-                    }
-                    Log.d(TAG, "Native resolve failed, falling back to WebView");
-                } catch (Throwable e) {
-                    // Throwable, no Exception: un StackOverflowError de un
-                    // resolver recursivo también debe caer al WebView — si el
-                    // hilo muere sin captura, la PluginCall queda colgada.
-                    Log.e(TAG, "Native resolve error: " + e.getMessage());
-                }
-                // Fall back to WebView — use last working mirror, not dead voe.sx
-                String wvUrl = (lastVoeMirrorUrl != null && !lastVoeMirrorUrl.isEmpty())
-                    ? lastVoeMirrorUrl : url;
-                // Dominio definitivamente muerto (voe.sx = parked 404): no hay
-                // nada interactuable — la página de parking solo sirve ads
-                // porno. Mejor rechazar: el JS muestra "enlace caído" y el
-                // usuario prueba otra fuente.
-                if (lastVoeMirrorUrl == null && isDeadEmbedHost(url)) {
-                    call.reject("El enlace está caído (el host ya no existe)");
-                    return;
-                }
-                mainHandler.post(() -> {
-                    try {
-                        showEmbedWebView(call, wvUrl, embedTitle, embedRefererArg, false, waitUntilMs, false);
-                    } catch (Exception e) {
-                        Log.e(TAG, "Error showing embed WebView", e);
-                        call.reject("Failed to show embed: " + e.getMessage());
-                    }
-                });
-            }).start();
-            return;
-        }
-
-        mainHandler.post(() -> {
-            try {
-                showEmbedWebView(call, url, embedTitle, embedRefererArg, playbackMode, waitUntilMs, noPromote);
-            } catch (Exception e) {
-                Log.e(TAG, "Error showing embed WebView", e);
-                call.reject("Failed to show embed: " + e.getMessage());
-            }
-        });
-    }
-
-    /**
      * Headless embed resolver ("FlareSolverr ligero").
      * Loads the embed URL in an INVISIBLE WebView attached to the decorView,
      * lets anti-bot JS (Cloudflare, ALTCHA, fingerprint) run, auto-clicks the
@@ -699,12 +581,77 @@ public class ExoPlayerPlugin extends Plugin {
         }
         final int timeoutMs = Math.max(5000, call.getInt("timeout", 20000));
         final String referer = call.getString("referer");
+        Long wu = call.getLong("waitUntil", 0L);
+        final long waitUntilMs = wu != null ? wu : 0L;
         mainHandler.post(() -> {
-            if (headlessBusy) {
+            if (headlessBusy || headlessCall != null) {
                 call.resolve(new JSObject().put("status", "busy"));
                 return;
             }
-            startHeadlessResolve(call, url, timeoutMs, referer);
+            final long generation = ++embedResolveGeneration;
+            // Fast-path HTTP para hosts cuyo player se puede desempaquetar sin
+            // ejecutar su JS (Voe/Vidmoly/Doodstream). Si falla, el fallback es
+            // el mismo resolver oculto — nunca el WebView visible histórico.
+            if (isVoeUrl(url) || isWaawUrl(url) || isVidmolyUrl(url) || isDoodstreamUrl(url)) {
+                // La llamada queda registrada desde la fase HTTP: cancelResolveEmbed
+                // también debe resolverla como cancelada aunque el WebView oculto
+                // todavía no se haya creado.
+                headlessCall = call;
+                new Thread(() -> {
+                    String directUrl = null;
+                    try {
+                        directUrl = isVoeUrl(url) ? resolveVoeNative(url)
+                            : isVidmolyUrl(url) ? resolveVidmolyNative(url)
+                            : isDoodstreamUrl(url) ? resolveDoodstreamNative(url)
+                            : resolveWaawNative(url);
+                    } catch (Throwable e) {
+                        // Throwable, no Exception: un resolver recursivo hostil no
+                        // debe dejar la PluginCall colgada ni matar el hilo sin fallback.
+                        Log.e(TAG, "Native embed resolve error: " + e.getMessage());
+                    }
+                    final String directF = directUrl;
+                    mainHandler.post(() -> {
+                        if (generation != embedResolveGeneration) return;
+                        if (directF != null && !directF.isEmpty() && isVideoUrl(directF)) {
+                            Log.d(TAG, "Headless fast-path resolved: " + hostOf(directF));
+                            JSObject out = new JSObject()
+                                .put("status", "resolved")
+                                .put("url", directF)
+                                .put("streamType", getStreamType(directF));
+                            if (referer != null && referer.startsWith("http")) out.put("referer", referer);
+                            resolveHeadlessCall(out);
+                            return;
+                        }
+                        // Dominio definitivamente muerto/parked: no merece ni la
+                        // espera oculta; la fuente se descarta cuanto antes.
+                        if (lastVoeMirrorUrl == null && isDeadEmbedHost(url)) {
+                            resolveHeadlessCall(new JSObject().put("status", "failed"));
+                            return;
+                        }
+                        if (headlessBusy) {
+                            resolveHeadlessCall(new JSObject().put("status", "busy"));
+                            return;
+                        }
+                        // Los mirrors Voe que sí respondieron se conservan como
+                        // candidato de resolución oculta aunque no expusieran el
+                        // directo por HTTP estático.
+                        String hiddenUrl = (lastVoeMirrorUrl != null && !lastVoeMirrorUrl.isEmpty())
+                            ? lastVoeMirrorUrl : url;
+                        startHeadlessResolve(call, hiddenUrl, timeoutMs, referer, waitUntilMs);
+                    });
+                }).start();
+                return;
+            }
+            startHeadlessResolve(call, url, timeoutMs, referer, waitUntilMs);
+        });
+    }
+
+    @PluginMethod
+    public void cancelResolveEmbed(PluginCall call) {
+        mainHandler.post(() -> {
+            embedResolveGeneration++;
+            cancelHeadlessResolve();
+            call.resolve();
         });
     }
 
@@ -772,8 +719,22 @@ public class ExoPlayerPlugin extends Plugin {
         });
     }
 
-    private void startHeadlessResolve(PluginCall call, String url, int timeoutMs, String referer) {
+    private void resolveHeadlessCall(JSObject out) {
+        PluginCall pending = headlessCall;
+        headlessCall = null;
+        if (pending != null) pending.resolve(out);
+    }
+
+    private void cancelHeadlessResolve() {
+        if (!headlessBusy && headlessCall == null) return;
+        cleanupHeadless();
+        resolveHeadlessCall(new JSObject().put("status", "cancelled"));
+    }
+
+    private void startHeadlessResolve(PluginCall call, String url, int timeoutMs, String referer, long waitUntilMs) {
         headlessBusy = true;
+        headlessCall = call;
+        final long generation = ++headlessGeneration;
         Context context = getContext();
         final boolean[] done = {false};
         final String[] refererRef = {referer};
@@ -821,10 +782,10 @@ public class ExoPlayerPlugin extends Plugin {
             final String[] lastPageUrl = {url};
             final Runnable[] finishRef = new Runnable[1];
             finishRef[0] = () -> {
-                if (done[0]) return;
+                if (done[0] || generation != headlessGeneration) return;
                 done[0] = true;
                 cleanupHeadless();
-                call.resolve(new JSObject().put("status", "failed"));
+                resolveHeadlessCall(new JSObject().put("status", "failed"));
             };
             final Runnable finishFn = finishRef[0];
 
@@ -850,7 +811,7 @@ public class ExoPlayerPlugin extends Plugin {
             // respuestas reporta URLs sin extensión que ya SABE que sirvieron
             // un playlist (#EXTM3U) — p.ej. APIs tipo /api/stream de FCTV.
             java.util.function.BiConsumer<String, String> foundRaw = (u, forcedType) -> {
-                if (done[0] || u == null) return;
+                if (done[0] || generation != headlessGeneration || u == null) return;
                 done[0] = true;
                 Log.d(TAG, "Headless resolved: " + hostOf(u));
                 String cookies = null;
@@ -876,7 +837,7 @@ public class ExoPlayerPlugin extends Plugin {
                 // destroy del WebView debe hacerse en el hilo principal.
                 mainHandler.post(() -> {
                     cleanupHeadless();
-                    call.resolve(out);
+                    resolveHeadlessCall(out);
                 });
             };
             java.util.function.Consumer<String> found = u -> {
@@ -886,7 +847,7 @@ public class ExoPlayerPlugin extends Plugin {
             // .torrent/magnet capturado sin interacción: el caller JS arranca
             // el engine P2P con la URL (status 'torrent', no 'resolved').
             java.util.function.Consumer<String> foundTorrent = u -> {
-                if (done[0] || u == null) return;
+                if (done[0] || generation != headlessGeneration || u == null) return;
                 done[0] = true;
                 Log.d(TAG, "Headless resolved torrent: " + hostOf(u));
                 JSObject out = new JSObject()
@@ -894,7 +855,7 @@ public class ExoPlayerPlugin extends Plugin {
                     .put("url", u);
                 mainHandler.post(() -> {
                     cleanupHeadless();
-                    call.resolve(out);
+                    resolveHeadlessCall(out);
                 });
             };
 
@@ -1038,21 +999,21 @@ public class ExoPlayerPlugin extends Plugin {
                     injectResponseSniffer(view);
                     unregisterServiceWorkers(view);
                     // Si la página es un captcha no hay nada que resolver en
-                    // headless — terminar ya para que el caller abra el
-                    // WebView visible al instante en vez de esperar el timeout.
+                    // headless — terminar ya y descartar la fuente en vez de
+                    // esperar el timeout. No hay WebView visible de respaldo.
                     Runnable captchaCheck = () -> {
-                        if (done[0] || headlessWebView == null) return;
+                        if (done[0] || generation != headlessGeneration || headlessWebView == null) return;
                         view.evaluateJavascript(
                             "(function(){return document.querySelector('iframe[src*=captcha],iframe[src*=turnstile],"
                             + "iframe[src*=recaptcha],iframe[src*=hcaptcha],iframe[src*=\"challenges.cloudflare\"],"
                             + "iframe[src*=datadome],.g-recaptcha,.h-captcha,.cf-turnstile,#challenge-stage,"
                             + "form[action*=verify],form[action*=check]')?1:0})()",
                             v -> {
-                                if ("1".equals(v) && !done[0]) {
+                                if ("1".equals(v) && !done[0] && generation == headlessGeneration) {
                                     done[0] = true;
                                     Log.d(TAG, "Headless captcha detected: " + hostOf(pageUrl));
                                     cleanupHeadless();
-                                    call.resolve(new JSObject().put("status", "captcha"));
+                                    resolveHeadlessCall(new JSObject().put("status", "captcha"));
                                 }
                             });
                     };
@@ -1080,7 +1041,13 @@ public class ExoPlayerPlugin extends Plugin {
             });
 
             headlessTimeout = finishFn;
-            mainHandler.postDelayed(finishFn, timeoutMs);
+            // FCTV publica el minuto de inicio y activa el player al llegar
+            // la hora. El resolver oculto debe poder esperar esa cuenta atrás
+            // con cancelación explícita y un tope de seguridad de 4h.
+            long finishDelayMs = timeoutMs;
+            long waitRemainingMs = waitUntilMs - System.currentTimeMillis();
+            if (waitRemainingMs > 0) finishDelayMs = Math.min(waitRemainingMs, 4L * 3600 * 1000);
+            mainHandler.postDelayed(finishFn, finishDelayMs);
             if (referer != null && referer.startsWith("http")) {
                 java.util.Map<String, String> hdrs = new java.util.HashMap<>();
                 hdrs.put("Referer", referer);
@@ -1091,7 +1058,7 @@ public class ExoPlayerPlugin extends Plugin {
         } catch (Exception e) {
             Log.e(TAG, "Headless resolver error", e);
             cleanupHeadless();
-            call.resolve(new JSObject().put("status", "failed"));
+            resolveHeadlessCall(new JSObject().put("status", "failed"));
         }
     }
 
@@ -1879,6 +1846,7 @@ public class ExoPlayerPlugin extends Plugin {
     }
 
     private void cleanupHeadless() {
+        headlessGeneration++;
         if (headlessTimeout != null) {
             mainHandler.removeCallbacks(headlessTimeout);
             headlessTimeout = null;
@@ -2005,7 +1973,7 @@ public class ExoPlayerPlugin extends Plugin {
         // SSRF ciego: URLs derivadas de páginas de embed no deben pegar a
         // LAN/metadata (169.254.169.254, routers…) aunque la respuesta no
         // salga al atacante — mismo filtro que el relay (3985).
-        if (isLanUrl(urlStr) || isLoopbackUrl(urlStr)) return null;
+        if (isLanUrl(urlStr) || isLoopbackUrl(urlStr) || resolvesToPrivateIp(urlStr)) return null;
         java.net.HttpURLConnection conn = null;
         try {
             String cur = urlStr;
@@ -2013,7 +1981,7 @@ public class ExoPlayerPlugin extends Plugin {
             // Location a 127.0.0.1/metadata se seguía sin revalidar — el
             // mismo SSRF que el filtro de entrada pretendía cerrar.
             for (int hops = 0; ; hops++) {
-                if (isLanUrl(cur) || isLoopbackUrl(cur)) {
+                if (isLanUrl(cur) || isLoopbackUrl(cur) || resolvesToPrivateIp(cur)) {
                     if (conn != null) conn.disconnect();
                     return null;
                 }
@@ -2075,7 +2043,7 @@ public class ExoPlayerPlugin extends Plugin {
 
             do {
                 // Filtro por hop: un redirect a LAN/metadata no se sigue.
-                if (isLanUrl(fetchUrl) || isLoopbackUrl(fetchUrl)) return null;
+                if (isLanUrl(fetchUrl) || isLoopbackUrl(fetchUrl) || resolvesToPrivateIp(fetchUrl)) return null;
                 java.net.URL url = new java.net.URL(fetchUrl);
                 conn = (java.net.HttpURLConnection) url.openConnection();
                 conn.setRequestMethod("GET");
@@ -2303,7 +2271,7 @@ public class ExoPlayerPlugin extends Plugin {
         // StackOverflowError (un Error — el catch(Exception) no lo captura y la
         // PluginCall quedaba colgada para siempre).
         if (depth >= 4 || embedUrl == null || !visited.add(embedUrl)) return null;
-        if (isLanUrl(embedUrl) || isLoopbackUrl(embedUrl)) return null;
+        if (isLanUrl(embedUrl) || isLoopbackUrl(embedUrl) || resolvesToPrivateIp(embedUrl)) return null;
         try {
             // Redirects manuales por hop (mismo patrón que httpGetText):
             // con followRedirects ciego un Location a LAN/metadata se
@@ -2311,7 +2279,7 @@ public class ExoPlayerPlugin extends Plugin {
             String cur = embedUrl;
             java.net.HttpURLConnection conn = null;
             for (int hops = 0; ; hops++) {
-                if (isLanUrl(cur) || isLoopbackUrl(cur)) {
+                if (isLanUrl(cur) || isLoopbackUrl(cur) || resolvesToPrivateIp(cur)) {
                     if (conn != null) conn.disconnect();
                     return null;
                 }
@@ -2365,7 +2333,7 @@ public class ExoPlayerPlugin extends Plugin {
 
             // Gate ALTCHA (proof-of-work PBKDF2): soluble sin JS ni click —
             // challenge JSON → PoW → POST altcha → página real del player.
-            // Sin esto el mirror caía al WebView visible (con sus ads).
+            // Sin esto el mirror quedaba inservible para la resolución oculta.
             if (html.contains("altcha")) {
                 String gated = solveAltchaGateNative(finalUrl, html);
                 if (gated != null) html = gated;
@@ -2516,14 +2484,14 @@ public class ExoPlayerPlugin extends Plugin {
     }
 
     private String httpPostText(String urlStr, String body, String referer) throws Exception {
-        if (isLanUrl(urlStr) || isLoopbackUrl(urlStr)) return null;
+        if (isLanUrl(urlStr) || isLoopbackUrl(urlStr) || resolvesToPrivateIp(urlStr)) return null;
         // Redirects manuales por hop: 307/308 reenvían el body — sin
         // revalidación un Location a LAN/metadata recibía el POST entero.
         String cur = urlStr;
         String method = "POST";
         java.net.HttpURLConnection c = null;
         for (int hops = 0; ; hops++) {
-            if (isLanUrl(cur) || isLoopbackUrl(cur)) {
+            if (isLanUrl(cur) || isLoopbackUrl(cur) || resolvesToPrivateIp(cur)) {
                 if (c != null) c.disconnect();
                 return null;
             }
@@ -2756,883 +2724,6 @@ public class ExoPlayerPlugin extends Plugin {
         }
     }
 
-    private void showEmbedWebView(PluginCall call, String url, String embedTitle, String embedRefererArg, boolean playbackMode, long waitUntilMs, boolean noPromote) {
-        Log.d(TAG, "showEmbedWebView host=" + hostOf(url) + " playback=" + playbackMode);
-        Context context = getContext();
-        final boolean[] resolved = {false};
-        // En modo playback el vídeo se reproduce DENTRO del WebView (el CDN
-        // solo sirve a documentos del propio proveedor) — no se extrae URL.
-        final boolean[] mediaStarted = {false};
-        // En modo playback la página del proveedor nunca se muestra al
-        // usuario: o el vídeo arranca (media) o el embed cierra por timeout.
-        // Única excepción: un captcha/challenge que requiera interacción.
-        final boolean[] challengeRevealed = {false};
-        // Página de cuenta atrás pre-emisión (FCTV): el contador SÍ es
-        // contenido legítimo — se revela y el embed espera al vídeo hasta
-        // waitUntilMs en vez de cerrar por timeout.
-        final boolean[] countdownSeen = {false};
-        // Detector combinado: captcha → 'captcha'; cuenta atrás → 'countdown'.
-        final String detectJs =
-            "(function(){var c=document.querySelector('iframe[src*=captcha],"
-            + "iframe[src*=turnstile],iframe[src*=recaptcha],iframe[src*=hcaptcha],"
-            + "iframe[src*=altcha],.g-recaptcha,.h-captcha,.cf-turnstile,"
-            + "#challenge-stage,altcha-widget,[class*=captcha],[id*=captcha],"
-            + "[class*=challenge],[id*=challenge]');if(c)return 'captcha';"
-            + "var cd=document.querySelector('[class*=countdown],[id*=countdown],"
-            + "[class*=timer],[id*=timer],[class*=clock],[id*=clock],[class*=cuenta],"
-            + "[id*=cuenta],[class*=t-minus],[id*=t-minus],[data-countdown],[data-timer]');"
-            + "if(cd)return 'countdown';"
-            // La cuenta atrás puede vivir en un iframe same-origin (el player
-            // embebido) — los cross-origin lanzan y se ignoran.
-            + "var fr=document.querySelectorAll('iframe');"
-            + "for(var fi=0;fi<fr.length;fi++){try{var fd=fr[fi].contentDocument;"
-            + "if(fd&&fd.querySelector&&fd.querySelector('[class*=countdown],[id*=countdown],"
-            + "[class*=timer],[id*=timer],[class*=clock],[id*=clock],[data-countdown],[data-timer]'))"
-            + "return 'countdown';}catch(e){}}"
-            + "var b=document.body?document.body.innerText||'':'';"
-            + "var els=document.querySelectorAll('div,span,p,time');"
-            + "var timer=false;"
-            + "for(var i=0;i<els.length;i++){var tx=els[i].innerText||'';"
-            + "if(/^\\s*\\d{1,3}:\\d{2}(:\\d{2})?\\s*$/.test(tx)){timer=true;break;}}"
-            + "if(timer&&/empieza|comienza|comenzar|starts|begin|directo|live|qued|pronto|soon|previo|previa/i.test(b))return 'countdown';"
-            + "return 'none';})()";
-        final boolean[] pageLoaded = {false};
-        // ID del embed (último segmento del path) — los proveedores rotan de
-        // dominio pero conservan el ID (powvideo→powwideo, voe.sx→johnfullwonder).
-        // Sirve para permitir la navegación top al mirror en vez de bloquearla.
-        String embedId = "";
-        try {
-            String path = android.net.Uri.parse(url).getLastPathSegment();
-            if (path != null) embedId = path.replaceFirst("\\.html?$", "");
-        } catch (Exception ignored) {}
-        final String embedIdF = embedId;
-
-        // Clean up any previous embed WebView
-        cleanupResolver();
-        if (embedDialog != null) {
-            try { embedDialog.dismiss(); } catch (Exception ignored) {}
-            embedDialog = null;
-        }
-
-        // Create a dialog that shows only the captcha area (not full screen)
-        embedDialog = new Dialog(context, android.R.style.Theme_Black_NoTitleBar_Fullscreen) {
-            @Override
-            public boolean dispatchKeyEvent(KeyEvent e) {
-                // D-pad → cursor virtual: sin esto el WebView no es usable
-                // en Android TV (no hay ratón ni puntero táctil).
-                if (embedCursor != null && resolverWebView != null) {
-                    int kc = e.getKeyCode();
-                    int dx = 0, dy = 0;
-                    if (kc == KeyEvent.KEYCODE_DPAD_LEFT) dx = -1;
-                    else if (kc == KeyEvent.KEYCODE_DPAD_RIGHT) dx = 1;
-                    else if (kc == KeyEvent.KEYCODE_DPAD_UP) dy = -1;
-                    else if (kc == KeyEvent.KEYCODE_DPAD_DOWN) dy = 1;
-                    if (dx != 0 || dy != 0) {
-                        if (e.getAction() == KeyEvent.ACTION_DOWN) {
-                            embedCursorMove(dx, dy, e.getRepeatCount());
-                        }
-                        return true;
-                    }
-                    if (kc == KeyEvent.KEYCODE_DPAD_CENTER
-                        || kc == KeyEvent.KEYCODE_ENTER
-                        || kc == KeyEvent.KEYCODE_NUMPAD_ENTER) {
-                        if (e.getAction() == KeyEvent.ACTION_UP) embedCursorClick();
-                        return true;
-                    }
-                }
-                return super.dispatchKeyEvent(e);
-            }
-
-            @Override
-            public boolean onKeyDown(int keyCode, KeyEvent event) {
-                if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_ESCAPE) {
-                    if (!resolved[0]) {
-                        resolved[0] = true;
-                        notifyState("embed_closed", null);
-                        call.resolve(new JSObject().put("status", "closed"));
-                    }
-                    cleanupResolver();
-                    dismiss();
-                    return true;
-                }
-                return super.onKeyDown(keyCode, event);
-            }
-        };
-        embedDialog.setCancelable(true);
-        embedDialog.setOnDismissListener(d -> {
-            if (!resolved[0]) {
-                resolved[0] = true;
-                notifyState("embed_closed", null);
-                call.resolve(new JSObject().put("status", "closed"));
-                cleanupResolver();
-            }
-        });
-
-        FrameLayout container = new FrameLayout(context);
-        container.setBackgroundColor(0xFF000000);
-        container.setLayoutParams(new FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT
-        ));
-
-        // WebView is full-screen and VISIBLE so anti-bot JS (ALTCHA, Cloudflare)
-        // sees a real visible viewport and runs its challenge automatically.
-        // A black overlay on top hides the page from the user.
-        resolverWebView = new WebView(context);
-        FrameLayout.LayoutParams webParams = new FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT
-        );
-        webParams.gravity = Gravity.CENTER;
-        resolverWebView.setLayoutParams(webParams);
-        resolverWebView.setVisibility(View.VISIBLE);
-
-        WebSettings settings = resolverWebView.getSettings();
-        settings.setJavaScriptEnabled(true);
-        settings.setDomStorageEnabled(true);
-        // Contenido de terceros: sin acceso a archivos ni providers locales.
-        settings.setAllowFileAccess(false);
-        settings.setAllowContentAccess(false);
-        settings.setMediaPlaybackRequiresUserGesture(false);
-        settings.setJavaScriptCanOpenWindowsAutomatically(false);
-        settings.setSupportMultipleWindows(false);
-        // Use a desktop Chrome User-Agent to avoid anti-bot detection
-        settings.setUserAgentString("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
-        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
-        settings.setLoadWithOverviewMode(true);
-        settings.setUseWideViewPort(true);
-        // Enable cookies for anti-bot persistence
-        settings.setCacheMode(WebSettings.LOAD_DEFAULT);
-        android.webkit.CookieManager.getInstance().setAcceptCookie(true);
-        android.webkit.CookieManager.getInstance().setAcceptThirdPartyCookies(resolverWebView, true);
-
-        // Anti-leak: la página del embed corre JS de terceros que podría usar
-        // WebRTC (STUN) para revelar la IP real, saltándose WARP. Mismo
-        // blindaje que el WebView principal.
-        com.octostream.cloudproxy.CloudProxyPlugin.applyAntiLeak(resolverWebView, true);
-        applySandboxPatchDocumentStart(resolverWebView);
-
-        // Descargas del WebView (Content-Disposition attachment o a[download]):
-        // un .torrent no llega por shouldOverrideUrlLoading si el servidor lo
-        // sirve como adjunto — el listener captura esa vía hacia el engine P2P.
-        resolverWebView.setDownloadListener((dlUrl, userAgent, contentDisposition, mimetype, contentLength) -> {
-            String cd = contentDisposition != null ? contentDisposition.toLowerCase(java.util.Locale.ROOT) : "";
-            if (isTorrentUrl(dlUrl) || "application/x-bittorrent".equalsIgnoreCase(mimetype) || cd.contains(".torrent")) {
-                if (!resolved[0]) resolveEmbedTorrent(dlUrl, resolved, call);
-            }
-        });
-
-        // En móvil/tablet la página del embed sale diminuta (está hecha para
-        // escritorio): pinch-zoom táctil y la zona del captcha se agranda por
-        // CSS al revelar la página. En TV no aplica (se usa el cursor D-pad).
-        boolean embedIsTv = false;
-        try {
-            android.app.UiModeManager um =
-                (android.app.UiModeManager) context.getSystemService(Context.UI_MODE_SERVICE);
-            embedIsTv = um != null
-                && um.getCurrentModeType() == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION;
-        } catch (Exception ignored) {}
-        final boolean isTvEmbed = embedIsTv;
-        if (!isTvEmbed) {
-            settings.setSupportZoom(true);
-            settings.setBuiltInZoomControls(true);
-            settings.setDisplayZoomControls(false);
-        }
-
-        // JS bridge - called from injected JavaScript when a video URL is found
-        class VideoResolverInterface {
-            private void resolveEmbedVideo(String videoUrl, String st) {
-                resolved[0] = true;
-                Log.d(TAG, "Embed resolved (JS bridge): " + hostOf(videoUrl));
-                        // Extract cookies from the WebView for the video URL's domain
-                        try {
-                            embedCookies = android.webkit.CookieManager.getInstance().getCookie(videoUrl);
-                            if (embedCookies != null && !embedCookies.isEmpty()) {
-                                Log.d(TAG, "Embed cookies extracted (" + embedCookies.length() + " chars)");
-                            }
-                        } catch (Exception ignored) {}
-                        JSObject notify = new JSObject();
-                        notify.put("state", "embed_resolved");
-                        notify.put("url", videoUrl);
-                        notify.put("streamType", st);
-                        notifyListeners("playbackState", notify);
-                        JSObject result = new JSObject();
-                        result.put("status", "resolved");
-                        result.put("url", videoUrl);
-                        result.put("streamType", st);
-                        call.resolve(result);
-                        mainHandler.post(() -> {
-                            if (embedDialog != null) {
-                                try { embedDialog.dismiss(); } catch (Exception ignored) {}
-                                embedDialog = null;
-                            }
-                            String ref = embedReferer;
-                            String cookies = embedCookies;
-                            cleanupResolver();
-                            JSObject headers = new JSObject();
-                            headers.put("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
-                            if (ref != null && !ref.isEmpty()) {
-                                String origin = ref;
-                                try {
-                                    java.net.URL u = new java.net.URL(ref);
-                                    origin = u.getProtocol() + "://" + u.getHost();
-                                } catch (Exception ignored) {}
-                                headers.put("Referer", origin + "/");
-                                headers.put("Origin", origin);
-                            }
-                            // Pass cookies from WebView to ExoPlayer
-                            if (cookies != null && !cookies.isEmpty()) {
-                                headers.put("Cookie", cookies);
-                            }
-                            currentBypassVpn = false;
-                            boundToWarp = null;
-                            openPlayer(videoUrl, st, false, null, headers, new JSObject(), embedTitle, "vod", null, -1, null, null, 0, 0, null, "", 0, 0, null, -1, null);
-                        });
-            }
-
-            // Promoción playback→ExoPlayer: la señal apareció DESPUÉS de la
-            // fase resolver (p.ej. FCTV "señal procesándose" hasta el pitido
-            // inicial). Cuando la sonda captura el playlist del iframe, el
-            // embed visible entrega el vídeo a ExoPlayer con los headers del
-            // request original (Referer/Origin del iframe, no del documento).
-            private void promoteEmbedToPlayer(String videoUrl, String st, java.util.Map<String, String> reqHeaders) {
-                resolved[0] = true;
-                Log.d(TAG, "Embed promoted to ExoPlayer: " + hostOf(videoUrl));
-                try {
-                    embedCookies = android.webkit.CookieManager.getInstance().getCookie(videoUrl);
-                } catch (Exception ignored) {}
-                JSObject notify = new JSObject();
-                notify.put("state", "embed_resolved");
-                notify.put("url", videoUrl);
-                notify.put("streamType", st);
-                notifyListeners("playbackState", notify);
-                String ref = pickHeader(reqHeaders, "Referer");
-                String ua = pickHeader(reqHeaders, "User-Agent");
-                String origin = pickHeader(reqHeaders, "Origin");
-                String cookies = embedCookies;
-                mainHandler.post(() -> {
-                    if (embedDialog != null) {
-                        try { embedDialog.dismiss(); } catch (Exception ignored) {}
-                        embedDialog = null;
-                    }
-                    cleanupResolver();
-                    // CDN Smart Link (FCTV): el playlist tokenizado solo es
-                    // reproducible por el relay — sus segmentos son punteros
-                    // _ctump/_ctuph que el CDN rechaza en directo con 487.
-                    if (needsCslRelay(videoUrl)) {
-                        String embOrigin = originOf(url);
-                        if (embOrigin != null) {
-                            // relayKeepAlive dentro del onReady: activarlo antes
-                            // haría que el stopEmbedRelay() inicial de
-                            // startEmbedRelay se saltara la limpieza del relay
-                            // anterior (fuga de socket+WebView).
-                            startEmbedRelay(embOrigin, () -> {
-                                String relayUrl = relayUrlFor(videoUrl);
-                                if (relayUrl != null) {
-                                    relayKeepAlive = true;
-                                    try {
-                                        currentBypassVpn = false;
-                                        boundToWarp = null;
-                                        openPlayer(relayUrl, "hls", false, null,
-                                                new JSObject(), new JSObject(), embedTitle, "live",
-                                                null, -1, null, null, 0, 0, null, "", 0, 0, null, -1, null);
-                                        castUrl = videoUrl; // no el loopback
-                                    } finally {
-                                        relayKeepAlive = false;
-                                    }
-                                }
-                            });
-                            // Si el bind falló startEmbedRelay sale sin llamar
-                            // onReady — no dejar al usuario en pantalla negra.
-                            if (relayPort > 0) {
-                                return;
-                            }
-                            Log.w(TAG, "relay bind failed — direct fallback");
-                        }
-                    }
-                    JSObject headers = new JSObject();
-                    headers.put("User-Agent", ua != null ? ua
-                        : "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
-                    if (ref != null && ref.startsWith("http")) headers.put("Referer", ref);
-                    if (origin != null && origin.startsWith("http")) headers.put("Origin", origin);
-                    if (cookies != null && !cookies.isEmpty()) headers.put("Cookie", cookies);
-                    currentBypassVpn = false;
-                    boundToWarp = null;
-                    openPlayer(videoUrl, st, false, null, headers, new JSObject(), embedTitle, "live", null, -1, null, null, 0, 0, null, "", 0, 0, null, -1, null);
-                });
-            }
-
-            @android.webkit.JavascriptInterface
-            public void onVideoFound(String videoUrl) {
-                // Mismo filtro que onPlaylistFound: el bridge es visible para
-                // todos los frames (ads incluidos) — una página hostil podía
-                // reportar http://192.168.x.x/ o el sync-server loopback y
-                // ExoPlayer fetcheaba servicios locales.
-                if (videoUrl != null && !videoUrl.isEmpty() && !resolved[0] && isVideoUrl(videoUrl)
-                        && !isLanUrl(videoUrl) && !isLoopbackUrl(videoUrl) && !isBaitUrl(videoUrl)) {
-                    resolveEmbedVideo(videoUrl, getStreamType(videoUrl));
-                }
-            }
-
-            // El sniffer de respuestas reporta URLs sin extensión que ya
-            // sirvieron un playlist (#EXTM3U) — bypass de isVideoUrl, pero el
-            // bridge es visible para todos los frames (ads incluidos): esquema
-            // http(s) obligatorio y nada de LAN/loopback/bait.
-            @android.webkit.JavascriptInterface
-            public void onPlaylistFound(String videoUrl) {
-                if (videoUrl == null || videoUrl.isEmpty() || resolved[0]) return;
-                String l = videoUrl.toLowerCase(java.util.Locale.ROOT);
-                if ((!l.startsWith("http://") && !l.startsWith("https://"))
-                        || isLanUrl(videoUrl) || isLoopbackUrl(videoUrl) || isBaitUrl(videoUrl)) return;
-                resolveEmbedVideo(videoUrl, "hls");
-            }
-
-            // Modo playback: el helper inyectado avisa cuando un <video> de
-            // la página realmente reproduce (cubre MSE/blob cuyas peticiones
-            // de segmentos no llevan extensión reconocible).
-            @android.webkit.JavascriptInterface
-            public void onPlaybackStarted() {
-                markEmbedPlaying(mediaStarted);
-            }
-        }
-
-        // Headers del request del playlist capturado por la sonda playback —
-        // se reutilizan al promover el stream a ExoPlayer. ConcurrentHashMap:
-        // pickHeader() itera entrySet() desde el hilo del bridge mientras
-        // shouldInterceptRequest escribe — con synchronizedMap la iteración
-        // no es atómica (ConcurrentModificationException).
-        final java.util.Map<String, String> promoHeaders =
-            new java.util.concurrent.ConcurrentHashMap<>();
-        final VideoResolverInterface videoBridge = new VideoResolverInterface();
-        resolverWebView.addJavascriptInterface(videoBridge, "AndroidVideoResolver");
-
-        resolverWebView.setWebViewClient(new WebViewClient() {
-            private boolean isAllowedTopUrl(String u) {
-                if (u == null) return false;
-                if (isVideoUrl(u)) return true;
-                String host = null;
-                try {
-                    host = android.net.Uri.parse(u).getHost();
-                } catch (Exception ignored) {}
-                if (host == null) return false;
-                String h = host.toLowerCase();
-                // Popunders: navegación top a dominios de anuncios — nunca.
-                // Va ANTES del bypass por ID: los trackers de ads suelen
-                // llevar el ID del embed como parámetro y se colaban.
-                if (isAdRequest(u)) {
-                    Log.d(TAG, "Blocked top nav to ad host: " + host);
-                    return false;
-                }
-                // Rotación de mirrors: el proveedor cambia de dominio pero
-                // conserva el ID del embed (powvideo.org→powwideo.org). Sin
-                // esto la redirección se bloqueaba y la página quedaba negra.
-                // Exige ID ≥4 chars y host distinto del actual.
-                if (!playbackMode && embedIdF.length() >= 4 && u.contains(embedIdF)) {
-                    try {
-                        String curH = resolverWebView.getUrl() != null
-                            ? android.net.Uri.parse(resolverWebView.getUrl()).getHost() : null;
-                        if (curH == null || !curH.equalsIgnoreCase(h)) return true;
-                    } catch (Exception ignored) {}
-                }
-                // Challenges anti-bot interactivos — el usuario debe poder
-                // verlos y resolverlos (captcha, Cloudflare Turnstile…).
-                // Por etiqueta/dominio, no substring: "google.com.evil.com"
-                // y "notchallenges.evil.com" no pasan.
-                if (hostHasLabel(h, "cloudflare") || hostHasLabel(h, "datadome")
-                    || hostHasLabel(h, "recaptcha") || hostHasLabel(h, "hcaptcha")
-                    || hostHasLabel(h, "altcha")) return true;
-                // Allow known Voe/protection domains
-                if (hostIsOrSubdomainOf(h, "voe.sx")
-                    || hostIsOrSubdomainOf(h, "johnfullwonder.com")
-                    || hostHasLabel(h, "voe-unblock")
-                    || hostHasLabel(h, "voeunblock")
-                    || hostIsOrSubdomainOf(h, "morencius.com")
-                    || hostHasLabel(h, "eugenemakedraw")
-                    || hostIsOrSubdomainOf(h, "waaw.tv")
-                    || hostIsOrSubdomainOf(h, "waaw.to")
-                    || hostHasLabel(h, "wolfstream")
-                    // Acortador del flujo de descarga de wolfmax4k: los usuarios
-                    // gratuitos pasan por enlacito.com/s.php antes del .torrent.
-                    || hostIsOrSubdomainOf(h, "enlacito.com")
-                    || hostIsOrSubdomainOf(h, "google.com")
-                    || hostIsOrSubdomainOf(h, "gstatic.com")
-                    || hostIsOrSubdomainOf(h, "googleapis.com")) return true;
-                // Allow same-domain as current embed page
-                try {
-                    String curHost = android.net.Uri.parse(resolverWebView.getUrl()).getHost();
-                    if (curHost != null && curHost.toLowerCase().equals(h)) return true;
-                } catch (Exception ignored) {}
-                // Allow Voe mirror domains (long unusual domain names that Voe uses)
-                // Mirrors de dominio largo: solo en modo resolver — en
-                // playback los dominios de ads también son largos y aleatorios.
-                if (!playbackMode && h.length() > 15 && !h.contains("facebook") && !h.contains("twitter")
-                    && !h.contains("instagram") && !h.contains("ads")
-                    && !h.contains("analytics") && !h.contains("tracker")) return true;
-                return false;
-            }
-
-            @Override
-            public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
-                Log.d(TAG, "Embed page started: " + hostOf(url));
-            }
-
-            @Override
-            public boolean shouldOverrideUrlLoading(WebView view, String u) {
-                if (isTorrentUrl(u) && !resolved[0]) {
-                    resolveEmbedTorrent(u, resolved, call);
-                    return true;
-                }
-                if (!playbackMode && isVideoUrl(u) && !resolved[0]) {
-                    new VideoResolverInterface().onVideoFound(u);
-                    return true;
-                }
-                if (playbackMode) {
-                    if (isPlaybackNavBlocked(u, view.getUrl())) {
-                        Log.d(TAG, "Playback blocked nav (ad/popunder): " + hostOf(u));
-                        return true;
-                    }
-                    return false;
-                }
-                if (!isAllowedTopUrl(u)) {
-                    Log.d(TAG, "Blocked top navigation: " + hostOf(u));
-                    return true;
-                }
-                return false;
-            }
-
-            @Override
-            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                String u = request.getUrl().toString();
-                if (isTorrentUrl(u) && !resolved[0]) {
-                    resolveEmbedTorrent(u, resolved, call);
-                    return true;
-                }
-                if (!playbackMode && isVideoUrl(u) && !resolved[0]) {
-                    new VideoResolverInterface().onVideoFound(u);
-                    return true;
-                }
-                if (playbackMode) {
-                    if (isPlaybackNavBlocked(u, view.getUrl())) {
-                        Log.d(TAG, "Playback blocked nav (ad/popunder): " + hostOf(u));
-                        return true;
-                    }
-                    return false;
-                }
-                if (!isAllowedTopUrl(u)) {
-                    Log.d(TAG, "Blocked top navigation: " + hostOf(u));
-                    return true;
-                }
-                return false;
-            }
-
-            @Override
-            public WebResourceResponse shouldInterceptRequest(WebView view, String u) {
-                // Bloqueo uBlock: anuncios/trackers fuera (respuesta vacía).
-                if (isAdRequest(u)) return emptyAdResponse();
-                // Service worker tiers : meme blocage que ci-dessus.
-                if (isSwScript(u)) return emptyAdResponse();
-                // La propia URL del embed nunca es media (p.ej. /e/<id>/001.mp4).
-                if (u.equals(url)) return null;
-                if (playbackMode) {
-                    if (isMediaRequest(u)) markEmbedPlaying(mediaStarted);
-                    return null;
-                }
-                checkVideoUrl(u, resolved, call, embedTitle);
-                return null;
-            }
-
-            @Override
-            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
-                String u = request.getUrl().toString();
-                // Bloqueo uBlock: anuncios/trackers fuera (respuesta vacía).
-                if (isAdRequest(u)) return emptyAdResponse();
-                // Service worker tiers (matchora /sw.js intercepte les
-                // navigations et sert une page promotionnelle).
-                if (isSwScript(u)) return emptyAdResponse();
-                if (playbackMode) {
-                    // Hosts con WAF anti-WebView se sirven por proxy nativo
-                    // (mismo mecanismo que el resolver headless) — incluye el
-                    // documento principal del embed.
-                    if (isProxyEmbedHost(u)) {
-                        WebResourceResponse p = proxyEmbedGet(u, embedRefererArg, request.getRequestHeaders());
-                        if (p != null) return p;
-                    }
-                    // NO interceptar con serveInjectedDocument si el host es
-                    // dembed.st o daddy: romper la respuesta de red de Chromium
-                    // altera los headers CSP/CORS que Cloudflare Turnstile
-                    // exige para validar el ticket. addDocumentStartJavaScript
-                    // ya inyecta el sandbox patch y el autoplay en todos los
-                    // frames de forma nativa sin tocar la conexión HTTP.
-                    if (!request.isForMainFrame() && "GET".equalsIgnoreCase(request.getMethod())
-                            && isPlayerishDocument(u) && !isMediaRequest(u) && !isChallengeHost(u)
-                            && !u.contains("dembed.st") && !u.contains("daddy.php")) {
-                        WebResourceResponse inj = serveInjectedDocument(u, request.getRequestHeaders());
-                        if (inj != null) return inj;
-                    }
-                    // La petición de media la hace el propio player de la
-                    // página — se deja pasar y marca que el vídeo arrancó.
-                    // La URL del main frame no cuenta: streamtape usa
-                    // /e/<id>/001.mp4 como página del embed y se marcaría
-                    // playback con una página HTML.
-                    if (!request.isForMainFrame() && isMediaRequest(u)) {
-                        markEmbedPlaying(mediaStarted);
-                        // Playlists/contenedores reconocibles también se
-                        // promueven a ExoPlayer (mismo mecanismo que la
-                        // sonda): una vez por URL — si ExoPlayer falla y el
-                        // usuario reabre el embed, la misma URL no vuelve a
-                        // promoverse (evita el bucle embed→player→embed).
-                        if (!noPromote && isPromotableMedia(u) && !resolved[0] && playbackPromoted.add(u)) {
-                            // Snapshot por request: dos media concurrentes
-                            // (playlist + variant) pisaban promoHeaders antes
-                            // de que el runnable del primero lo leyera → la
-                            // promoción salía con el Referer/Origin del otro.
-                            final java.util.Map<String, String> snap =
-                                new java.util.concurrent.ConcurrentHashMap<>(promoHeaders);
-                            java.util.Map<String, String> rh = request.getRequestHeaders();
-                            if (rh != null) { snap.putAll(rh); promoHeaders.putAll(rh); }
-                            String st0 = getStreamType(u);
-                            mainHandler.post(() -> {
-                                if (!resolved[0]) videoBridge.promoteEmbedToPlayer(u, st0, snap);
-                            });
-                            return emptyAdResponse();
-                        }
-                    }
-                    // Sonda de playlist en playback: si la señal aún no
-                    // existía durante la fase resolver (FCTV "señal en vivo
-                    // procesándose"), el playlist llega tarde — cuando el
-                    // iframe lo pida, promover a ExoPlayer con los headers
-                    // del propio request (Referer del iframe incluido).
-                    if (!noPromote && !request.isForMainFrame() && "GET".equalsIgnoreCase(request.getMethod())) {
-                        // Mismo snapshot por request — la sonda es asíncrona
-                        // y leer promoHeaders al resolver era la misma carrera.
-                        final java.util.Map<String, String> probeSnap =
-                            new java.util.concurrent.ConcurrentHashMap<>(promoHeaders);
-                        java.util.Map<String, String> prh = request.getRequestHeaders();
-                        if (prh != null) { probeSnap.putAll(prh); promoHeaders.putAll(prh); }
-                        probePlaylist(u, prh, probeSnap, null,
-                            (hit, st) -> mainHandler.post(() -> {
-                                if (!resolved[0]) videoBridge.promoteEmbedToPlayer(hit, st, probeSnap);
-                            }), resolved);
-                    }
-                    // Bloqueo ISP (LaLiga): el WebView sale en directo y los
-                    // hosts de embed son inalcanzables — servir el GET por
-                    // WARP. TDT/geoip/LAN/challenges nunca se desvian.
-                    if ("GET".equalsIgnoreCase(request.getMethod()) && shouldWarpWebView(u)) {
-                        WebResourceResponse w = warpWebViewGet(u, request.getRequestHeaders());
-                        if (w != null) return w;
-                    }
-                    return null;
-                }
-                // Igual en modo resolver: el main frame nunca es media.
-                // Bloqueo ISP (LaLiga): el documento principal tampoco carga
-                // en directo con el host bloqueado — se sirve por WARP.
-                if (request.isForMainFrame()) {
-                    if ("GET".equalsIgnoreCase(request.getMethod()) && shouldWarpWebView(u)) {
-                        WebResourceResponse w = warpWebViewGet(u, request.getRequestHeaders());
-                        if (w != null) return w;
-                    }
-                    return null;
-                }
-                // Log all requests to understand provider patterns
-                if (u.contains("/stream/") || u.contains(".m3u8") || u.contains(".mp4")
-                    || u.contains("/hls/") || u.contains("/dash/") || u.contains("master")) {
-                    Log.d(TAG, "Intercept candidate: " + hostOf(u));
-                }
-                // Sonda async: playlist sin extensión dentro de iframe
-                // cross-origin (FCTV IframePlayer) — el wrapper JS de
-                // fetch/XHR solo vive en el documento top.
-                if ("GET".equalsIgnoreCase(request.getMethod()))
-                    probePlaylist(u, request.getRequestHeaders(), null, null,
-                        (hit, st) -> mainHandler.post(() -> {
-                            if (!resolved[0]) videoBridge.resolveEmbedVideo(hit, st);
-                        }), resolved);
-                checkVideoUrl(u, resolved, call, embedTitle);
-                if ("GET".equalsIgnoreCase(request.getMethod()) && !isVideoUrl(u)
-                        && shouldWarpWebView(u)) {
-                    WebResourceResponse w = warpWebViewGet(u, request.getRequestHeaders());
-                    if (w != null) return w;
-                }
-                return null;
-            }
-
-            @Override
-            public void onPageFinished(WebView view, String pageUrl) {
-                Log.d(TAG, "Embed page finished: " + hostOf(pageUrl));
-                pageLoaded[0] = true;
-                embedReferer = pageUrl;
-                injectPlaybackAutoplay(view);
-                if (!playbackMode) injectResponseSniffer(view);
-                unregisterServiceWorkers(view);
-                // Detect error pages (503, 404, file deleted) and close immediately
-                view.evaluateJavascript(
-                    "(function(){var t=document.body?document.body.innerText||'':'';" +
-                    "var title=document.title||'';" +
-                    // Check for 503/404/error pages
-                    "if(/503|Service Temporarily|404|Not Found|Server Error|Bad Gateway/i.test(title)&&t.length<500)" +
-                    "  return 'error:'+title;" +
-                    // Check for file deleted
-                    "if(/no longer available|has been deleted|expired or has been|file not found|not available/i.test(t)&&t.length<500)" +
-                    "  return 'deleted';" +
-                    "return 'ok';})()",
-                    result -> {
-                        if (resolved[0]) return;
-                        String r = result != null ? result.replace("\"", "") : "ok";
-                        if (r.startsWith("error:")) {
-                            Log.d(TAG, "Embed error page: " + r + " for " + hostOf(pageUrl));
-                            resolved[0] = true;
-                            notifyState("embed_error", r.substring(6));
-                            call.resolve(new JSObject().put("status", "error").put("message", r.substring(6)));
-                            mainHandler.post(() -> {
-                                if (embedDialog != null) { try { embedDialog.dismiss(); } catch (Exception ignored) {} embedDialog = null; }
-                                cleanupResolver();
-                            });
-                            return;
-                        }
-                        if (r.equals("deleted")) {
-                            Log.d(TAG, "Embed page says file deleted: " + hostOf(pageUrl));
-                            resolved[0] = true;
-                            notifyState("embed_deleted", null);
-                            call.resolve(new JSObject().put("status", "deleted"));
-                            mainHandler.post(() -> {
-                                if (embedDialog != null) { try { embedDialog.dismiss(); } catch (Exception ignored) {} embedDialog = null; }
-                                cleanupResolver();
-                            });
-                            return;
-                        }
-                        if (playbackMode) injectPlaybackHelper(view);
-                        else injectVideoDetector(view);
-                        injectAdBlocker(view);
-                    });
-                // Re-inject after delays for dynamic content
-                mainHandler.postDelayed(() -> {
-                    if (!resolved[0] && resolverWebView != null) {
-                        if (playbackMode) injectPlaybackHelper(resolverWebView);
-                        else injectVideoDetector(resolverWebView);
-                        injectAdBlocker(resolverWebView);
-                    }
-                }, 2000);
-                mainHandler.postDelayed(() -> {
-                    if (!resolved[0] && resolverWebView != null) {
-                        if (playbackMode) injectPlaybackHelper(resolverWebView);
-                        else injectVideoDetector(resolverWebView);
-                        injectAdBlocker(resolverWebView);
-                    }
-                }, 5000);
-            }
-        });
-
-        resolverWebView.setWebChromeClient(new WebChromeClient() {
-            @Override
-            public void onConsoleMessage(String message, int lineNumber, String sourceID) {
-                String m = message != null ? message : "";
-                Log.d(TAG, "WebViewConsole: " + m.substring(0, Math.min(m.length(), 200)) + " (" + hostOf(sourceID) + ":" + lineNumber + ")");
-            }
-            @Override
-            public boolean onConsoleMessage(android.webkit.ConsoleMessage consoleMessage) {
-                String m = consoleMessage.message() != null ? consoleMessage.message() : "";
-                Log.d(TAG, "WebViewConsole: " + m.substring(0, Math.min(m.length(), 200)) + " (" + hostOf(consoleMessage.sourceId()) + ":" + consoleMessage.lineNumber() + ")");
-                return true;
-            }
-        });
-        resolverWebView.setInitialScale(100);
-
-        // Branded OctoStream loading overlay on top of the WebView (logo +
-        // spinner + text) — hides the page rendering/ads while resolving.
-        // Instance field: markEmbedPlaying() lo retira al arrancar el vídeo.
-        embedOverlay = buildLoadingOverlay("Resolviendo vídeo…");
-
-        // Add a close button (top-right)
-        ImageButton closeBtn = new ImageButton(context);
-        closeBtn.setImageResource(android.R.drawable.ic_menu_close_clear_cancel);
-        closeBtn.setBackgroundColor(0x88000000);
-        closeBtn.setPadding(24, 24, 24, 24);
-        int scale = (int) (context.getResources().getDisplayMetrics().density * 48);
-        FrameLayout.LayoutParams closeParams = new FrameLayout.LayoutParams(scale, scale);
-        closeParams.gravity = Gravity.TOP | Gravity.END;
-        closeParams.setMargins(16, 16, 16, 16);
-        closeBtn.setLayoutParams(closeParams);
-        closeBtn.setOnClickListener(v -> {
-            if (!resolved[0]) {
-                resolved[0] = true;
-                notifyState("embed_closed", null);
-                call.resolve(new JSObject().put("status", "closed"));
-            }
-            if (embedDialog != null) {
-                try { embedDialog.dismiss(); } catch (Exception ignored) {}
-                embedDialog = null;
-            }
-            cleanupResolver();
-        });
-
-        // A los 18s sin resolver/arrancar media la página se revela sola:
-        // el WebView visible es el fallback de reproducción y el usuario
-        // interactúa con el cursor del mando (captcha, play…).
-        final Runnable revealPage = () -> {
-            // Remove the black overlay so user can see and interact with the page
-            if (embedOverlay != null && embedOverlay.getParent() instanceof ViewGroup) {
-                ((ViewGroup) embedOverlay.getParent()).removeView(embedOverlay);
-                embedOverlay = null;
-            }
-            // El #resolver-overlay negro inyectado tapa la página real: al
-            // revelar se elimina para que el usuario vea la página completa
-            // (captcha en su sitio, botón de play, iframe del player…).
-            // En móvil además se agrandan captcha/botones (~1.7×) porque la
-            // página del proveedor está pensada para pantallas de escritorio.
-            // El embed pudo cerrarse (cleanupResolver → resolverWebView=null)
-            // mientras este runnable seguía en cola a los +30s — invalidate()
-            // sobre null era un NPE fatal en main.
-            if (resolverWebView == null) return;
-            String revealJs =
-                "javascript:(function(){var o=document.getElementById('resolver-overlay');"
-                + "if(o)o.remove();"
-                + (isTvEmbed ? "" :
-                    "var c=document.querySelectorAll('iframe[src*=captcha],iframe[src*=turnstile],"
-                    + ".g-recaptcha,.h-captcha,.cf-turnstile,#challenge-stage,altcha-widget,"
-                    + "[class*=captcha],[id*=captcha]');"
-                    + "for(var i=0;i<c.length;i++){c[i].style.transform='scale(1.7)';"
-                    + "c[i].style.transformOrigin='center top';}"
-                    + "var b=document.querySelectorAll('button,input[type=submit],[class*=play],[id*=play]');"
-                    + "for(var j=0;j<b.length;j++){b[j].style.transform='scale(1.4)';}")
-                + "})()";
-            try {
-                resolverWebView.evaluateJavascript(revealJs, null);
-            } catch (Exception ignored) {}
-            if (resolverWebView == null) return;
-            closeBtn.bringToFront();
-            resolverWebView.invalidate();
-        };
-        // Sondeo cada 7s hasta el timeout: la página del proveedor NO se
-        // revela salvo captcha (interacción manual) o cuenta atrás pre-
-        // emisión (FCTV — el contador es el contenido esperado). Sin vídeo,
-        // captcha ni contador, el embed se queda oculto y cierra por timeout.
-        final Runnable[] detect = new Runnable[1];
-        detect[0] = () -> {
-            if (resolved[0] || mediaStarted[0] || challengeRevealed[0]
-                || countdownSeen[0] || embedOverlay == null || resolverWebView == null) return;
-            resolverWebView.evaluateJavascript(detectJs, r -> {
-                if (resolved[0] || mediaStarted[0]) return;
-                if (r != null && r.contains("captcha")) {
-                    Log.d(TAG, "Embed: captcha detected — revealing page");
-                    challengeRevealed[0] = true;
-                    revealPage.run();
-                } else if (r != null && r.contains("countdown")) {
-                    Log.d(TAG, "Embed: pre-match countdown — revealing and waiting");
-                    countdownSeen[0] = true;
-                    revealPage.run();
-                } else {
-                    mainHandler.postDelayed(detect[0], 7000);
-                }
-            });
-        };
-        mainHandler.postDelayed(detect[0], 7000);
-        // Cursor virtual para D-pad: anillo visible que se mueve con las
-        // flechas del mando; OK envía un toque real en su posición.
-        final float density = context.getResources().getDisplayMetrics().density;
-        final int cursorSize = (int) (density * 30);
-        embedCursor = new View(context);
-        android.graphics.drawable.GradientDrawable cursorBg = new android.graphics.drawable.GradientDrawable();
-        cursorBg.setShape(android.graphics.drawable.GradientDrawable.OVAL);
-        cursorBg.setColor(0x552196F3);
-        cursorBg.setStroke((int) (density * 3), 0xFFFFFFFF);
-        embedCursor.setBackground(cursorBg);
-        // En móvil hay pantalla táctil — el cursor D-pad no se muestra.
-        if (!isTvEmbed) embedCursor.setVisibility(View.GONE);
-        FrameLayout.LayoutParams cursorLp = new FrameLayout.LayoutParams(cursorSize, cursorSize);
-        container.addView(resolverWebView);
-        container.addView(embedOverlay);  // Branded overlay hides the page
-        container.addView(closeBtn);
-        container.addView(embedCursor, cursorLp);
-        embedDialog.setContentView(container);
-        // Mantener la pantalla encendida: sin el flag el salvapantallas de
-        // Android TV salta encima del vídeo/captcha del embed.
-        embedDialog.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        embedDialog.show();
-        // Posición inicial al centro (cuando el WebView ya tiene medidas).
-        resolverWebView.getViewTreeObserver().addOnGlobalLayoutListener(
-            new android.view.ViewTreeObserver.OnGlobalLayoutListener() {
-                @Override
-                public void onGlobalLayout() {
-                    if (resolverWebView == null || embedCursor == null) return;
-                    resolverWebView.getViewTreeObserver().removeOnGlobalLayoutListener(this);
-                    embedCursorX = resolverWebView.getWidth() / 2f;
-                    embedCursorY = resolverWebView.getHeight() / 2f;
-                    embedCursor.setTranslationX(embedCursorX - embedCursor.getWidth() / 2f);
-                    embedCursor.setTranslationY(embedCursorY - embedCursor.getHeight() / 2f);
-                }
-            });
-
-        final Runnable closeWithTimeout = () -> {
-            if (resolved[0] || mediaStarted[0]) return;
-            Log.d(TAG, "Embed timeout — no media started, closing");
-            resolved[0] = true;
-            notifyState("embed_timeout", null);
-            call.resolve(new JSObject().put("status", "timeout"));
-            if (embedDialog != null) {
-                try { embedDialog.dismiss(); } catch (Exception ignored) {}
-                embedDialog = null;
-            }
-            cleanupResolver();
-        };
-        // 30s sin resolver ni arrancar media = sin vídeo — se cierra, la
-        // página del proveedor no se muestra nunca. Excepciones: captcha
-        // revelado (+60s para resolverlo a mano) y cuenta atrás pre-emisión
-        // (FCTV): se mantiene el embed abierto hasta waitUntilMs, y cuando el
-        // contador desaparece hay ~10 min de gracia para que arranque el
-        // vídeo.
-        final Runnable startWatch = () -> {
-            final long deadline = waitUntilMs > 0
-                ? waitUntilMs : System.currentTimeMillis() + 4L * 3600 * 1000;
-            final int[] misses = {0};
-            final Runnable[] watch = new Runnable[1];
-            watch[0] = () -> {
-                if (resolved[0] || mediaStarted[0]) return;
-                if (System.currentTimeMillis() > deadline
-                    || resolverWebView == null) {
-                    closeWithTimeout.run();
-                    return;
-                }
-                resolverWebView.evaluateJavascript(detectJs, r -> {
-                    if (resolved[0] || mediaStarted[0]) return;
-                    // 'none' = el contador/challenge ya no está — cuenta
-                    // como fallo; 10 fallos (~10 min) sin vídeo → cerrar.
-                    if (r != null && !r.contains("none")) {
-                        misses[0] = 0;
-                    } else if (++misses[0] >= 10) {
-                        closeWithTimeout.run();
-                        return;
-                    }
-                    mainHandler.postDelayed(watch[0], 60000);
-                });
-            };
-            mainHandler.postDelayed(watch[0], 30000);
-        };
-        mainHandler.postDelayed(() -> {
-            if (resolved[0] || mediaStarted[0]) return;
-            if (challengeRevealed[0]) {
-                mainHandler.postDelayed(closeWithTimeout, 60000);
-            } else if (countdownSeen[0]) {
-                startWatch.run();
-            } else {
-                // Nada detectado: la cuenta atrás puede estar dentro de un
-                // iframe cross-origin (invisible para detectJs) o el player
-                // espera un gesto — mostrar la página real en vez de cerrar
-                // a ciegas. El usuario la ve (con su cuenta atrás/ads) y la
-                // vigila el mismo watch de arriba.
-                Log.d(TAG, "Embed: nothing detected — revealing page");
-                revealPage.run();
-                startWatch.run();
-            }
-        }, 30000);
-
-        if (embedRefererArg != null && embedRefererArg.startsWith("http")) {
-            java.util.Map<String, String> hdrs = new java.util.HashMap<>();
-            hdrs.put("Referer", embedRefererArg);
-            resolverWebView.loadUrl(url, hdrs);
-        } else {
-            resolverWebView.loadUrl(url);
-        }
-    }
-
     // En modo playback el vídeo ya corre dentro de la página del embed — no
     // existe navegación top legítima. Solo se permite recargar el MISMO
     // documento (mismo host + mismo path) y los challenges anti-bot; todo lo
@@ -3816,61 +2907,6 @@ public class ExoPlayerPlugin extends Plugin {
                 + "return 1})()",
                 null);
         } catch (Exception ignored) {}
-    }
-
-    // D-pad → movimiento del cursor virtual; al llegar al borde hace scroll
-    // de la página en vez de salir de la pantalla.
-    private void embedCursorMove(int dx, int dy, int repeat) {
-        if (resolverWebView == null || embedCursor == null) return;
-        float density = resolverWebView.getResources().getDisplayMetrics().density;
-        int w = resolverWebView.getWidth(), h = resolverWebView.getHeight();
-        // Paso por eje proporcional a la dimensión (~7%) + aceleración al
-        // mantener pulsado hasta ~25% del eje. Atravesar la pantalla cuesta
-        // ~14 pulsaciones cortas o ~4-5 manteniendo la tecla.
-        float axis = dx != 0 ? w : h;
-        float step = axis * 0.07f * (1f + repeat * 0.4f);
-        float maxStep = axis * 0.25f;
-        if (step > maxStep) step = maxStep;
-        if (step < density * 45) step = density * 45;
-        float nx = embedCursorX + dx * step;
-        float ny = embedCursorY + dy * step;
-        if (ny < 0) { resolverWebView.scrollBy(0, -(int) step); ny = 0; }
-        else if (ny > h) { resolverWebView.scrollBy(0, (int) step); ny = h; }
-        if (nx < 0) { resolverWebView.scrollBy(-(int) step, 0); nx = 0; }
-        else if (nx > w) { resolverWebView.scrollBy((int) step, 0); nx = w; }
-        embedCursorX = nx;
-        embedCursorY = ny;
-        embedCursor.setTranslationX(nx - embedCursor.getWidth() / 2f);
-        embedCursor.setTranslationY(ny - embedCursor.getHeight() / 2f);
-    }
-
-    // OK del mando → toque real en la posición del cursor. Dispatch de
-    // MotionEvent (no element.click()) porque los captchas viven en iframes
-    // cross-origin que el JS de la página no puede tocar.
-    private void embedCursorClick() {
-        if (resolverWebView == null || embedCursor == null) return;
-        long t = android.os.SystemClock.uptimeMillis();
-        MotionEvent down = MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, embedCursorX, embedCursorY, 0);
-        MotionEvent up = MotionEvent.obtain(t, t + 60, MotionEvent.ACTION_UP, embedCursorX, embedCursorY, 0);
-        resolverWebView.dispatchTouchEvent(down);
-        resolverWebView.dispatchTouchEvent(up);
-        down.recycle();
-        up.recycle();
-    }
-
-    // Modo playback: la primera petición de media significa que el player
-    // embebido arrancó — quitar el overlay de marca y avisar al JS.
-    private void markEmbedPlaying(boolean[] mediaStarted) {
-        if (mediaStarted[0]) return;
-        mediaStarted[0] = true;
-        mainHandler.post(() -> {
-            Log.d(TAG, "Embed playback started in WebView");
-            if (embedOverlay != null && embedOverlay.getParent() instanceof ViewGroup) {
-                try { ((ViewGroup) embedOverlay.getParent()).removeView(embedOverlay); } catch (Exception ignored) {}
-                embedOverlay = null;
-            }
-            notifyState("embed_webview_playing", null);
-        });
     }
 
     // ─── Relay local: fetch con origen del embed → HTTP para ExoPlayer ───
@@ -5312,367 +4348,6 @@ public class ExoPlayerPlugin extends Plugin {
         }
     }
 
-    // Modo playback: expandir el iframe del player a pantalla completa y
-    // sacar a pantalla completa cualquier <video> del documento principal.
-    // El player embebido queda dentro de un iframe cross-origin — no se puede
-    // tocar su DOM, pero llenando el iframe el vídeo ocupa toda la pantalla.
-    private void injectPlaybackHelper(WebView view) {
-        String js = "javascript:(function(){"
-            + "if(window.__pvInit)return;window.__pvInit=1;"
-            + "var st=document.createElement('style');st.textContent='"
-            + "body{background:#000!important;margin:0!important;padding:0!important}"
-            + "iframe[src*=ad],iframe[src*=pop],iframe[src*=banner],iframe[src*=click],"
-            + "iframe[src*=traffic],iframe[src*=sponsor],iframe[src*=promo],"
-            + "iframe[src*=exoclick],iframe[src*=juicyads],iframe[src*=doubleclick],"
-            + "iframe[src*=googlesyndication],ins.adsbygoogle{display:none!important}';"
-            + "(document.head||document.documentElement).appendChild(st);"
-            + "function expand(){"
-            + "  var v=document.querySelector('video');"
-            + "  if(v){v.style.cssText='position:fixed!important;top:0!important;left:0!important;"
-            + "width:100vw!important;height:100vh!important;z-index:2147483647!important;"
-            + "background:#000!important;object-fit:contain!important';"
-            + "    try{var pr=v.play();if(pr&&pr.catch)pr.catch(function(){});}catch(e){}"
-            + "    if(v.currentTime>0||(!v.paused&&v.readyState>=3)){"
-            + "      try{AndroidVideoResolver.onPlaybackStarted()}catch(e){}}}"
-            + "  var best=null,ba=0,fs=document.querySelectorAll('iframe');"
-            + "  for(var i=0;i<fs.length;i++){var f=fs[i],s=f.src||'';"
-            + "    if(!/^https?:/.test(s))continue;"
-            + "    if(/ads?|banner|pop|click|traffic|sponsor|promo|doubleclick|googlesyndication|exoclick|juicyads/i.test(s))continue;"
-            + "    var r=f.getBoundingClientRect(),a=r.width*r.height;if(a>ba){ba=a;best=f}}"
-            + "  if(best){best.style.cssText='position:fixed!important;top:0!important;left:0!important;"
-            + "width:100vw!important;height:100vh!important;z-index:2147483646!important;"
-            + "border:0!important;background:#000!important';}"
-            + "}"
-            + "expand();setInterval(expand,1500);"
-            + "})();";
-        view.evaluateJavascript(js, null);
-    }
-
-    private void checkVideoUrl(String url, boolean[] resolved, PluginCall call, String title) {
-        if (url == null || url.isEmpty() || resolved[0]) return;
-        if (!isVideoUrl(url)) return;
-        resolved[0] = true;
-        Log.d(TAG, "Embed resolved (intercept): " + hostOf(url));
-        String st = getStreamType(url);
-        // Extract cookies from the WebView for the video URL's domain
-        try {
-            embedCookies = android.webkit.CookieManager.getInstance().getCookie(url);
-            if (embedCookies != null && !embedCookies.isEmpty()) {
-                Log.d(TAG, "Embed cookies extracted: " + embedCookies.length() + " chars");
-            }
-        } catch (Exception ignored) {}
-        JSObject notify = new JSObject();
-        notify.put("state", "embed_resolved");
-        notify.put("url", url);
-        notify.put("streamType", st);
-        notifyListeners("playbackState", notify);
-        JSObject result = new JSObject();
-        result.put("status", "resolved");
-        result.put("url", url);
-        result.put("streamType", st);
-        call.resolve(result);
-        mainHandler.post(() -> {
-            if (embedDialog != null) {
-                try { embedDialog.dismiss(); } catch (Exception ignored) {}
-                embedDialog = null;
-            }
-            String ref = embedReferer;
-            String cookies = embedCookies;
-            cleanupResolver();
-            JSObject headers = new JSObject();
-            headers.put("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
-            if (ref != null && !ref.isEmpty()) {
-                String origin = ref;
-                try {
-                    java.net.URL u = new java.net.URL(ref);
-                    origin = u.getProtocol() + "://" + u.getHost();
-                } catch (Exception ignored) {}
-                headers.put("Referer", origin + "/");
-                headers.put("Origin", origin);
-            }
-            // Pass cookies from WebView to ExoPlayer
-            if (cookies != null && !cookies.isEmpty()) {
-                headers.put("Cookie", cookies);
-            }
-            currentBypassVpn = false;
-            boundToWarp = null;
-            openPlayer(url, st, false, null, headers, new JSObject(), title, "vod", null, -1, null, null, 0, 0, null, "", 0, 0, null, -1, null);
-        });
-    }
-
-    private void injectVideoDetector(WebView view) {
-        // CSS: black background, hide everything
-        String css = "javascript:(function(){" +
-            "var style=document.getElementById('adblock-style');" +
-            "if(style)return;" +
-            "style=document.createElement('style');" +
-            "style.id='adblock-style';" +
-            "style.textContent='" +
-            "body{background:#000 !important;margin:0 !important;padding:0 !important;}" +
-            // Hide ads by URL/class patterns
-            "iframe[src*=ad],iframe[src*=pop],iframe[src*=banner],iframe[src*=click]," +
-            "iframe[src*=traffic],iframe[src*=sponsor],iframe[src*=promo]," +
-            "iframe[src*=exoclick],iframe[src*=juicyads],iframe[src*=trafficjunky]," +
-            "iframe[src*=doubleclick],iframe[src*=googlesyndication]," +
-            "ins.adsbygoogle,div[id*=google_ads],div[class*=google_ads]," +
-            "a[href*=porn],a[href*=xxx],a[href*=adult],a[href*=sex]," +
-            "[class*=exoclick],[class*=juicyads],[class*=trafficjunky]," +
-            "[id*=exoclick],[id*=juicyads],[id*=trafficjunky]," +
-            "[style*=z-index:2147483647],[style*=z-index: 2147483647]" +
-            "{display:none !important;}" +
-            "';" +
-            "document.head.appendChild(style);" +
-            "})();";
-
-        // JS: find captcha and play button, move them to a clean overlay, hide everything else
-        String js = "javascript:(function(){" +
-            // Inyección única por documento: onPageFinished re-inyecta a +2s/+5s
-            // y sin guard cada evaluación suma un setInterval más (ANR por flood).
-            "if(window._detInstalled)return;window._detInstalled=true;" +
-            // Create a clean overlay container
-            "if(document.getElementById('resolver-overlay'))return;" +
-            "var overlay=document.createElement('div');" +
-            "overlay.id='resolver-overlay';" +
-            "overlay.style.cssText='position:fixed !important;top:0 !important;left:0 !important;" +
-            "width:100% !important;height:100% !important;background:#000 !important;" +
-            "z-index:2147483646 !important;display:flex !important;flex-direction:column !important;" +
-            "align-items:center !important;justify-content:center !important;gap:20px !important;" +
-            "padding:20px !important;box-sizing:border-box !important;';" +
-            "document.body.appendChild(overlay);" +
-            // Function to scan for captcha and play elements
-            "function scanForElements(){" +
-            // ALTCHA is proof-of-work — clicking its shadow checkbox starts the
-            // solver and the page auto-submits. No user interaction needed.
-            "  try{var aw=document.querySelector('altcha-widget');" +
-            "  if(aw&&aw.shadowRoot){var acb=aw.shadowRoot.querySelector('input[type=checkbox],input,button');" +
-            "  if(acb&&!acb.checked&&!acb.disabled)acb.click();}}catch(e){}" +
-            "  // Find captcha: altcha, recaptcha, hcaptcha, or any iframe with captcha" +
-            "  var captcha=null;" +
-            "  // altcha-widget (VOE uses this)" +
-            "  captcha=document.querySelector('altcha-widget,altcha,#altcha,.altcha');" +
-            "  if(captcha&&captcha.tagName&&captcha.tagName.toLowerCase().indexOf('altcha')===0)captcha=null;" +
-            "  if(!captcha)captcha=document.querySelector('iframe[src*=captcha],iframe[src*=recaptcha],iframe[src*=hcaptcha]');" +
-            "  if(!captcha)captcha=document.querySelector('.g-recaptcha,#recaptcha,.h-captcha,#h-captcha');" +
-            "  if(!captcha)captcha=document.querySelector('[class*=captcha],[id*=captcha]');" +
-            "  if(captcha&&captcha.tagName&&captcha.tagName.toLowerCase().indexOf('altcha')===0)captcha=null;" +
-            "  if(!captcha)captcha=document.querySelector('form[action*=access],form[action*=verify],form[action*=check]');" +
-            // Find play button
-            "  var playBtn=null;" +
-            "  var btns=document.querySelectorAll('button,input[type=submit],a.btn,a.play,button.play,[class*=play],[id*=play]');" +
-            "  for(var i=0;i<btns.length;i++){" +
-            "    var b=btns[i];" +
-            "    var txt=(b.textContent||b.value||b.title||'').toLowerCase();" +
-            "    if(txt.indexOf('play')>-1||txt.indexOf('reproducir')>-1||txt.indexOf('ver')>-1||" +
-            "       txt.indexOf('start')>-1||txt.indexOf('continue')>-1||txt.indexOf('confirm')>-1||" +
-            "       b.type==='submit'){" +
-            "      playBtn=b;break;" +
-            "    }" +
-            "  }" +
-            // Find any visible video element (not placeholder)
-            "  var video=document.querySelector('video');" +
-            // If we found captcha or play button, add to overlay
-            "  if(captcha&&!document.getElementById('overlay-captcha')){" +
-            "    var c=captcha.cloneNode(true);" +
-            "    c.id='overlay-captcha';" +
-            "    c.style.cssText='display:block !important;visibility:visible !important;opacity:1 !important;';" +
-            "    overlay.appendChild(c);" +
-            "    // Also move the original to keep it functional" +
-            "    captcha.id='original-captcha';" +
-            "  }" +
-            "  if(playBtn&&!document.getElementById('overlay-play')){" +
-            "    var p=playBtn.cloneNode(true);" +
-            "    p.id='overlay-play';" +
-            "    p.style.cssText='display:block !important;visibility:visible !important;opacity:1 !important;" +
-            "    padding:15px 40px !important;font-size:18px !important;cursor:pointer !important;" +
-            "    background:#e50914 !important;color:#fff !important;border:none !important;" +
-            "    border-radius:8px !important;';" +
-            "    p.onclick=function(){playBtn.click();};" +
-            "    overlay.appendChild(p);" +
-            "  }" +
-            // If video found and has src, notify
-            "  if(video&&video.src&&video.src.indexOf('blob:')===-1){" +
-            "    window.AndroidVideoResolver.onVideoFound(video.src);" +
-            "  }" +
-            "  // Check video sources" +
-            "  var sources=document.querySelectorAll('video source');" +
-            "  for(var j=0;j<sources.length;j++){" +
-            "    if(sources[j].src)window.AndroidVideoResolver.onVideoFound(sources[j].src);" +
-            "  }" +
-            "}" +
-            "scanForElements();" +
-            "var _detN=0;var _detIv=setInterval(function(){if(++_detN>45){clearInterval(_detIv);return;}scanForElements();},2000);" +
-            // Also check scripts for video URLs
-            "var scripts=document.getElementsByTagName('script');" +
-            "for(var i=0;i<scripts.length;i++){" +
-            "  var s=scripts[i].textContent||'';" +
-            "  var m=s.match(/https?:\\/\\/[^\"'\\s<>]+\\.(?:m3u8|mp4|mkv)[^\"'\\s<>]*/i);" +
-            "  if(m&&m[0]) window.AndroidVideoResolver.onVideoFound(m[0]);" +
-            "}" +
-            // VOE decode: <script type="application/json"> with encoded payload
-            // and var a168c='...' pattern. Decodes ROT13 + junk removal + base64 + shift + reverse base64.
-            "function voeRot13(s){return s.split('').map(function(c){var x=c.charCodeAt(0);" +
-            "if(x>=65&&x<=90)x=(x-65+13)%26+65;else if(x>=97&&x<=122)x=(x-97+13)%26+97;return String.fromCharCode(x);}).join('');}" +
-            "function voeDecode(enc){try{" +
-            "  var junk=['@$','^^','~@','%?','*~','!!','#&'];" +
-            "  var s=voeRot13(enc);" +
-            "  for(var i=0;i<junk.length;i++)s=s.split(junk[i]).join('_');" +
-            "  s=s.replace(/_/g,'');" +
-            "  s=atob(s);" +
-            "  s=s.split('').map(function(c){return String.fromCharCode(c.charCodeAt(0)-3);}).join('');" +
-            "  s=atob(s.split('').reverse().join(''));" +
-            "  var d=JSON.parse(s);" +
-            "  return d.source||d.file||d.direct_access_url||'';" +
-            "}catch(e){return '';}}" +
-            "var jsonScripts=document.querySelectorAll('script[type=\"application/json\"]');" +
-            "for(var i=0;i<jsonScripts.length;i++){" +
-            "  var enc=jsonScripts[i].textContent.trim();" +
-            "  if(enc.startsWith('\"'))enc=enc.slice(1,-1);" +
-            "  var src=voeDecode(enc);" +
-            "  if(src)window.AndroidVideoResolver.onVideoFound(src);" +
-            "}" +
-            "var a168=document.querySelector('script:not([type])');" +
-            "if(a168){var m=a168.textContent.match(/var\\s+a168c\\s*=\\s*['\"]([^'\"]+)['\"]/);" +
-            "  if(m){var src=voeDecode(m[1]);if(src)window.AndroidVideoResolver.onVideoFound(src);}}" +
-            // Override fetch/XHR
-            "var origFetch=window.fetch;" +
-            "window.fetch=function(u,o){" +
-            "  if(typeof u==='string'&&(u.indexOf('.m3u8')>-1||u.indexOf('.mp4')>-1))" +
-            "    window.AndroidVideoResolver.onVideoFound(u);" +
-            "  return origFetch.apply(this,arguments);" +
-            "};" +
-            "var origOpen=XMLHttpRequest.prototype.open;" +
-            "XMLHttpRequest.prototype.open=function(m,u){" +
-            "  if(u&&(u.indexOf('.m3u8')>-1||u.indexOf('.mp4')>-1))" +
-            "    window.AndroidVideoResolver.onVideoFound(u);" +
-            "  return origOpen.apply(this,arguments);" +
-            "};" +
-            // Override video.src setter
-            // origGet/origSet se capturan ANTES de defineProperty: si el get
-            // se toma después, devuelve nuestro propio getter y cada lectura
-            // de video.src recursa hasta RangeError (página del embed rota).
-            "try{" +
-            "  var srcDesc=Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype,'src');" +
-            "  var origSet=srcDesc&&srcDesc.set, origGet=srcDesc&&srcDesc.get;" +
-            "  Object.defineProperty(HTMLMediaElement.prototype,'src',{" +
-            "    set:function(v){if(origSet)origSet.call(this,v);if(v&&v.indexOf('blob:')===-1&&v.length>0)" +
-            "      window.AndroidVideoResolver.onVideoFound(v);}," +
-            "    get:function(){return origGet?origGet.call(this):'';}," +
-            "    configurable:true" +
-            "  });" +
-            "}catch(e){}" +
-            "})();";
-        view.evaluateJavascript(css, null);
-        view.evaluateJavascript(js, null);
-        // VOE encoded source decoder (AniWorld-Downloader port) - separate injection
-        String voeJs = "(function(){" +
-            "if(window._voeInstalled)return;window._voeInstalled=true;" +
-            "function voeRot13(s){var o='';for(var i=0;i<s.length;i++){var c=s.charCodeAt(i);if(c>=65&&c<=90)c=(c-65+13)%26+65;else if(c>=97&&c<=122)c=(c-97+13)%26+97;o+=String.fromCharCode(c);}return o;}" +
-            "function voeB64(s){while(s.length%4)s+='=';try{return atob(s);}catch(e){return '';}}" +
-            "function voeShiftBack(s,n){var o='';for(var i=0;i<s.length;i++){o+=String.fromCharCode(s.charCodeAt(i)-n);}return o;}" +
-            "function voeIsBait(u){if(!u)return false;var l=u.toLowerCase();return l.indexOf('test-videos')>-1||l.indexOf('big_buck_bunny')>-1||l.indexOf('sample-videos')>-1||l.indexOf('example.com')>-1||l.indexOf('testvideo')>-1||l.indexOf('buckbunny')>-1;}" +
-            "function voeDecodeString(enc){var s1=voeRot13(enc);var s2=s1;['@$','^^','~@','%?','*~','!!','#&'].forEach(function(p){s2=s2.split(p).join('_');});s2=s2.replace(/_/g,'');var s3=voeB64(s2);var s4=voeShiftBack(s3,3);var s5=voeB64(s4.split('').reverse().join(''));return JSON.parse(s5);}" +
-            "function voeExtractSource(){" +
-            "  var html=document.documentElement.outerHTML;" +
-            // Method 1: JSON script + voe decode (AniWorld approach)
-            "  var blocks=html.match(/<script[^>]*type=[\"']application\\/json[\"'][^>]*>[\\s\\S]*?<\\/script>/g)||[];" +
-            "  for(var i=0;i<blocks.length;i++){" +
-            "    var raw=blocks[i].replace(/<script[^>]*>/,'').replace(/<\\/script>/,'').trim();" +
-            "    try{var decStr=JSON.parse(raw);if(typeof decStr==='string'){var dec=voeDecodeString(decStr);if(dec){console.log('[VoeDecode] source='+(dec.source||'none')+' hls='+(dec.hls||'none')+' file='+(dec.file||'none'));if(dec.source&&!voeIsBait(dec.source))return dec.source;if(dec.hls&&!voeIsBait(dec.hls))return dec.hls;if(dec.file&&!voeIsBait(dec.file))return dec.file;}}}catch(e){console.log('[VoeDecode] error: '+e.message);}" +
-            "  }" +
-            // Method 2: var a168c (voe-dl method6)
-            "  var m=html.match(/var a168c=([^;]+)/);if(m){try{var dec=voeDecodeString(m[1]);if(dec&&dec.source&&!voeIsBait(dec.source))return dec.source;}catch(e){}}" +
-            // Method 3: HLS field - not bait
-            "  var m2=html.match(/hls[^a-zA-Z]*['\"]([^'\"]+\\.m3u8[^'\"]*)['\"]/);if(m2&&!voeIsBait(m2[1]))return m2[1];" +
-            // Method 4: video/source tags - not bait
-            "  var vids=document.querySelectorAll('video source,video[src],source[src]');for(var v=0;v<vids.length;v++){var s=vids[v].src||vids[v].getAttribute('src');if(s&&/m3u8|mp4/i.test(s)&&!voeIsBait(s))return s;}" +
-            // Method 5: direct mp4/hls patterns - not bait
-            "  var m3=html.match(/(?:mp4|hls)['\"]?\\s*:\\s*['\"]([^'\"]+)/);if(m3&&/^https?:/.test(m3[1])&&!voeIsBait(m3[1]))return m3[1];" +
-            // Method 6: base64 encoded URL - not bait
-            "  var m4=html.match(/['\"](eyJ[A-Za-z0-9+/=]+)['\"]/);if(m4){try{var dec=atob(m4[1]);if(/^https?:/.test(dec)&&/m3u8|mp4/i.test(dec)&&!voeIsBait(dec))return dec;}catch(e){}}" +
-            // Method 7: any m3u8 URL - not bait
-            "  var m5=html.match(/(https?:\\/\\/[^'\"\\s]+\\.m3u8[^'\"\\s]*)/);if(m5&&!voeIsBait(m5[1]))return m5[1];" +
-            // Method 8: any mp4 URL - not bait
-            "  var m6=html.match(/(https?:\\/\\/[^'\"\\s]+\\.mp4[^'\"\\s]*)/);if(m6&&!voeIsBait(m6[1]))return m6[1];" +
-            "  return null;" +
-            "}" +
-            "function voeScan(){" +
-            "  var html=document.documentElement.outerHTML;" +
-            "  var src=voeExtractSource();" +
-            "  var hasJson=html.indexOf('application/json')>-1;" +
-            "  var hasM3u8=html.indexOf('m3u8')>-1;" +
-            "  var hasAltcha=html.indexOf('altcha')>-1;" +
-            "  var hasIframe=html.indexOf('iframe')>-1;" +
-            "  var hasVideo=html.indexOf('video')>-1;" +
-            "  var ifrSrc='';var ifr=document.querySelector('iframe');if(ifr)ifrSrc=ifr.src||'';" +
-            "  var smallHtml='';if(html.length<2000)smallHtml=html.substring(0,500);" +
-            // Log throttled: solo los 3 primeros scans y luego 1 de cada 15 —
-            // cada console.log cruza al hilo UI (Log.d) y el flood provoca ANR.
-            "  window._voeScanN=(window._voeScanN||0)+1;" +
-            "  if(window._voeScanN<=3||window._voeScanN%15===0)" +
-            "  console.log('[VoeScan] len='+html.length+' src='+(src?src.substring(0,80):'none')+' json='+hasJson+' m3u8='+hasM3u8+' altcha='+hasAltcha+' iframe='+hasIframe+' video='+hasVideo+' ifrSrc='+ifrSrc+' html='+smallHtml);" +
-            // Follow iframe if page is small and has no video source (voe-dl approach)
-            "  if(ifrSrc&&html.length<3000&&!src&&!hasM3u8&&window._iframeFollowed!==ifrSrc){" +
-            "    window._iframeFollowed=ifrSrc;" +
-            "    console.log('[VoeIframe] following iframe to: '+ifrSrc);" +
-            "    window.location.href=ifrSrc;" +
-            "  }" +
-            "  if(html.length>0&&window._voeLogged!==true){window._voeLogged=true;var body=document.body?document.body.innerHTML.substring(0,800):'nobody';console.log('[VoeBody] '+body);var scripts=document.querySelectorAll('script');var si='';for(var k=0;k<scripts.length&&si.length<500;k++){si+=scripts[k].src+'|'+scripts[k].textContent.substring(0,100)+'||';}console.log('[VoeScripts] '+si);var forms=document.querySelectorAll('form');console.log('[VoeForms] count='+forms.length);for(var f=0;f<forms.length;f++){console.log('[VoeForm'+f+'] action='+forms[f].action+' method='+forms[f].method+' html='+forms[f].outerHTML.substring(0,300));}var btns=document.querySelectorAll('button,input[type=submit],a.btn,a.button');console.log('[VoeBtns] count='+btns.length);for(var b=0;b<btns.length;b++){console.log('[VoeBtn'+b+'] '+btns[b].outerHTML.substring(0,200));}}" +
-            // Check ALTCHA state and auto-submit when verified
-            "  if(hasAltcha){" +
-            "    var aw=document.querySelector('altcha-widget');" +
-            "    if(aw&&window._altchaSolving!==true){" +
-            "      window._altchaSolving=true;" +
-            "      var challengeUrl=aw.getAttribute('challenge');" +
-            "      console.log('[VoeAltcha] starting manual solve, challengeUrl='+challengeUrl);" +
-            // Click checkbox to trigger widget
-            "      var cb=document.querySelector('.altcha input[type=checkbox],input[type=checkbox]');if(cb){console.log('[VoeAltcha] clicking checkbox');cb.click();}" +
-            // Manual ALTCHA solver: fetch challenge, compute POW, fill input, submit
-            "      if(challengeUrl){" +
-            "        fetch(challengeUrl).then(function(r){return r.json();}).then(function(ch){" +
-            "          console.log('[VoeAltcha] challenge received: alg='+ch.algorithm+' max='+ch.maxnumber+' salt='+(ch.salt||'').substring(0,20)+' challenge='+(ch.challenge||'').substring(0,20));" +
-            "          var salt=ch.salt||'';var challenge=ch.challenge||'';var maxn=ch.maxnumber||1000000;var alg=ch.algorithm||'SHA-256';" +
-            "          function hex(b){var h='';var bytes=new Uint8Array(b);for(var i=0;i<bytes.length;i++){h+=('00'+bytes[i].toString(16)).slice(-2);}return h;}" +
-            "          function trySolve(n){" +
-            "            if(n>maxn){console.log('[VoeAltcha] no solution found in '+maxn+' tries');return Promise.reject('no solution');}" +
-            "            var data=new TextEncoder().encode(salt+n);" +
-            "            return crypto.subtle.digest(alg,data).then(function(hash){" +
-            "              var h=hex(hash);" +
-            "              if(h.indexOf(challenge)===0){" +
-            "                var solution={algorithm:alg,challenge:challenge,number:n,salt:salt,signature:ch.signature||''};" +
-            "                var encoded=btoa(JSON.stringify(solution));" +
-            "                var altchaInput=document.querySelector('input[name=altcha]');" +
-            "                if(altchaInput){altchaInput.value=encoded;}" +
-            "                console.log('[VoeAltcha] SOLVED! nonce='+n+' hash='+h.substring(0,20)+'...');" +
-            "                if(window._formSubmitted!==true){" +
-            "                  window._formSubmitted=true;" +
-            "                  console.log('[VoeAltcha] submitting form with solution');" +
-            "                  var f=document.querySelector('form.access-form,form');if(f)f.submit();" +
-            "                }" +
-            "                return true;" +
-            "              }" +
-            "              if(n%10000===0)console.log('[VoeAltcha] trying n='+n+' hash='+h.substring(0,20));" +
-            "              return trySolve(n+1);" +
-            "            });" +
-            "          }" +
-            "          trySolve(0).catch(function(e){console.log('[VoeAltcha] solve error: '+e);});" +
-            "        }).catch(function(e){console.log('[VoeAltcha] fetch challenge error: '+e);});" +
-            "      }" +
-            "    }" +
-            // Also check if altcha got a value from the widget itself
-            "    var altchaInput=document.querySelector('input[name=altcha]');" +
-            "    if(altchaInput&&altchaInput.value&&altchaInput.value.length>10&&window._formSubmitted!==true){" +
-            "      window._formSubmitted=true;console.log('[VoeSubmit] altcha has value, submitting');" +
-            "      var f=document.querySelector('form.access-form,form');if(f)f.submit();" +
-            "    }" +
-            "  }" +
-            "  if(src){if(window._voeIv)clearInterval(window._voeIv);window.AndroidVideoResolver.onVideoFound(src);}" +
-            "}" +
-            "voeScan();" +
-            "window._voeIv=setInterval(function(){if(window._voeScanN>90){clearInterval(window._voeIv);return;}voeScan();},1000);" +
-            "})();";
-        view.evaluateJavascript(voeJs, null);
-    }
-
     private void notifyState(String state, String message) {
         JSObject notify = new JSObject();
         notify.put("state", state);
@@ -5747,29 +4422,6 @@ public class ExoPlayerPlugin extends Plugin {
         return lower.endsWith(".torrent");
     }
 
-    // El embed navegó a un .torrent/magnet: notificar a JS (arranca el engine
-    // P2P y abre ExoPlayer con el loopback) y cerrar el WebView.
-    private void resolveEmbedTorrent(String torrentUrl, boolean[] resolved, PluginCall call) {
-        if (resolved[0]) return;
-        resolved[0] = true;
-        Log.d(TAG, "Embed resolved to torrent: " + hostOf(torrentUrl));
-        JSObject notify = new JSObject();
-        notify.put("state", "embed_torrent");
-        notify.put("url", torrentUrl);
-        notifyListeners("playbackState", notify);
-        JSObject result = new JSObject();
-        result.put("status", "torrent");
-        result.put("url", torrentUrl);
-        call.resolve(result);
-        mainHandler.post(() -> {
-            if (embedDialog != null) {
-                try { embedDialog.dismiss(); } catch (Exception ignored) {}
-                embedDialog = null;
-            }
-            cleanupResolver();
-        });
-    }
-
     // Host (y puerto) de una URL para logs: las URLs de stream llevan tokens
     // firmados en query params que no deben acabar en logcat.
     private static String hostOf(String url) {
@@ -5805,34 +4457,6 @@ public class ExoPlayerPlugin extends Plugin {
         if (lower.contains(".m3u8")) return "hls";
         if (lower.contains(".mpd")) return "dash";
         return "mp4";
-    }
-
-    private void cleanupResolver() {
-        // El diálogo fullscreen negro vive ligado al resolver: si se limpia el
-        // WebView sin cerrarlo, queda una pantalla negra modal y isActive()
-        // devuelve true para siempre. Null ANTES de dismiss: su
-        // OnDismissListener llama a cleanupResolver() y recursaría.
-        if (embedDialog != null) {
-            Dialog d = embedDialog;
-            embedDialog = null;
-            try { d.dismiss(); } catch (Exception ignored) {}
-        }
-        if (resolverWebView != null) {
-            try {
-                resolverWebView.stopLoading();
-                resolverWebView.destroy();
-            } catch (Exception ignored) {}
-            resolverWebView = null;
-        }
-        embedCookies = null;
-        // embedReferer también: un embed que intercepta media en su primera
-        // navegación (antes de onPageFinished) firmaba ExoPlayer con el
-        // Referer/Origin del embed ANTERIOR → 403 del CDN.
-        embedReferer = null;
-        embedOverlay = null;
-        embedCursor = null;
-        embedCursorX = 0f;
-        embedCursorY = 0f;
     }
 
     @PluginMethod
@@ -6629,7 +5253,7 @@ public class ExoPlayerPlugin extends Plugin {
         // pendingSeekMs lo pone play() ANTES de openPlayer y closePlayer()
         // lo resetea a 0 — sin preservarlo el resume nunca se aplicaba.
         long savedPendingSeekMs = pendingSeekMs;
-        if (player != null || dialog != null || resolverWebView != null || embedDialog != null) {
+        if (player != null || dialog != null) {
             // Suppress the "closed" event so the JS side doesn't unmount the
             // VideoPlayer when we're about to open a new player for the next
             // episode. This makes the transition seamless.
@@ -6966,7 +5590,7 @@ public class ExoPlayerPlugin extends Plugin {
         // closePlayer() limpia currentUrl; restaurarla después de la limpieza
         // para que Cast siempre reciba la URL reproducida.
         currentUrl = url != null ? url : "";
-        // Y el sello de ruta: el caller (play/playEmbed/…) lo asignó ANTES
+        // Y el sello de ruta: el caller lo asignó ANTES
         // de openPlayer — el cleanup interno no debe borrarlo.
         boundToWarp = keepBound;
         // Hint the GC to collect freed memory before allocating PlayerView
@@ -10019,7 +8643,7 @@ public class ExoPlayerPlugin extends Plugin {
     public void isActive(PluginCall call) {
         mainHandler.post(() -> {
             boolean active = player != null || pipPlayer != null
-                    || embedDialog != null || dialog != null || overlayDialog != null;
+                    || dialog != null || overlayDialog != null;
             call.resolve(new JSObject().put("active", active));
         });
     }
@@ -13415,6 +12039,9 @@ public class ExoPlayerPlugin extends Plugin {
         // created a player yet (closePlayer runs with suppressed events here).
         playRequestId.incrementAndGet();
         mainHandler.post(() -> {
+            // Un resolver headless puede quedarse esperando una cuenta atrás
+            // pre-partido durante horas; stop() es también la señal de cancelarla.
+            cancelHeadlessResolve();
             // stop() se usa para limpiar el player desde React (cleanup,
             // fallback HLS o cambio de stream), no para una pulsación explícita
             // de Back/X. No emitir "closed" aquí: React lo interpretaría como
@@ -14020,8 +12647,6 @@ public class ExoPlayerPlugin extends Plugin {
         dismissNextEpLoading();
         dismissStreamLoading();
         nextEpShown = false;
-        // Always destroy resolver WebView and its dialog before releasing playback.
-        cleanupResolver();
         // Y el relay local (WebView oculto + servidor loopback) si estaba
         // sirviendo media de un embed con CDN bloqueado.
         stopEmbedRelay();
@@ -14038,10 +12663,6 @@ public class ExoPlayerPlugin extends Plugin {
             mainHandler.removeCallbacks(menuHideRunnable);
         }
         pendingSeekMs = 0;
-        if (embedDialog != null) {
-            try { embedDialog.dismiss(); } catch (Exception ignored) {}
-            embedDialog = null;
-        }
         releaseLoudnessEnhancer();
         boostButton = null;
         boostSeek = null;
@@ -14204,7 +12825,6 @@ public class ExoPlayerPlugin extends Plugin {
         // WebViews de resolución ejecutando JS de terceros (incl. WebRTC)
         // en background.
         try { if (headlessWebView != null) headlessWebView.onPause(); } catch (Throwable ignored) {}
-        try { if (resolverWebView != null) resolverWebView.onPause(); } catch (Throwable ignored) {}
         try { if (relayWebView != null) relayWebView.onPause(); } catch (Throwable ignored) {}
         super.handleOnPause();
     }
@@ -14218,7 +12838,6 @@ public class ExoPlayerPlugin extends Plugin {
             pipPlayer.setPlayWhenReady(true);
         }
         try { if (headlessWebView != null) headlessWebView.onResume(); } catch (Throwable ignored) {}
-        try { if (resolverWebView != null) resolverWebView.onResume(); } catch (Throwable ignored) {}
         try { if (relayWebView != null) relayWebView.onResume(); } catch (Throwable ignored) {}
         super.handleOnResume();
     }

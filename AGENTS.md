@@ -3451,9 +3451,9 @@ doodstream corregida.
 ### Pendiente documentado no aplicado (invasivo o de bajo valor)
 
 Redirects por hop en serveNative/serveDembed; DASH sin reescritura en relay
-nativo; window.open legit roto en embeds; playEmbed sin mutex; dedupe de
-resolveEmbed; cursor D-pad tras rotación; detección MSE opaca en iframes
-cross-origin; reResolveRef consumido en zap A no repuesto para zap B.
+nativo; window.open legit roto en embeds ocultos; dedupe de resolveEmbed;
+detección MSE opaca en iframes cross-origin; reResolveRef consumido en zap A
+no repuesto para zap B.
 
 ### Preferencia VOD: resolver primero, ocultar embeds pendientes
 
@@ -3507,3 +3507,36 @@ Rescates implementados/verificados en vivo:
 - Conservar WARP/SOCKS fail-closed y verificación de piezas; no activar DHT,
   LSD, uTP ni conexiones directas para ganar velocidad. Sin benchmark de un
   mismo swarm no afirmar mejoras porcentuales ni velocidades concretas.
+
+### Política estricta: streaming sin embeds visibles (dic/2026)
+
+Ninguna plataforma puede abrir el player/web del proveedor en pantalla. Una
+fuente `embed`/`iframe` solo es válida si el resolver oculto la convierte en
+media directa, torrent o relay servido al player propio; si no, se descarta y
+se prueba la alternativa. No reintroducir `webEmbed`, iframes de fallback,
+ventanas Electron visibles ni WebViews visibles “solo para captcha”.
+
+- Android: `playEmbed` ya no existe como API nativa ni en las definiciones del
+  plugin. La maquinaria legacy del WebView visible (`embedDialog`, cursor
+  virtual D-pad, inyectores de captcha/playback) se eliminó del binario.
+  `resolveEmbed` usa un WebView oculto; puede esperar cuentas atrás FCTV hasta
+  4h, por lo que toda salida/cambio debe cancelarlo. Usar `cancelResolveEmbed`
+  nativo / `cancelEmbedResolve()` JS: `stop()` y los zaps lo invocan, y los
+  zaps esperan esa cancelación antes de resolver el siguiente embed para no
+  recibir un `busy` espurio. Antes de abrir el WebView oculto, `resolveEmbed`
+  lanza en paralelo la vía HTTP nativa de voe/vidmoly/doodstream/waaw (más
+  rápida y sin Chromium); ambas carreras comparten la generación de cancelación
+  y solo gana la primera media válida. Esas peticiones revalidan redirects por
+  hop con `resolvesToPrivateIp` (literal + DNS) — no relajar ese gate por
+  rendimiento.
+- Electron: no existe IPC `embed:play` ni bridge `embed:state`; solo
+  `embed:resolve` y `embed:relay` con BrowserWindow oculta. Al desmontar el
+  player hay que llamar `embed.closeAll()` porque la ventana oculta puede estar
+  esperando una cuenta atrás. `relayStop` solo no basta si aún no se creó relay.
+- `VideoPlayer`: los fallos de resolución/relay no cierran sin más; pasan por
+  `tryAlternativeOrFail`. `_refreshUrl` jamás puede sustituir el stream por otro
+  `embed`/`iframe`. `_wvOnly` significa “no vale la extracción estática”, no
+  “omitir el resolver oculto”; `_wvPlayback` con referer va preferentemente al
+  relay. YouTube va siempre por extractor, incluido el tráiler (sin iframe).
+- Verificación mínima tras tocar esta ruta: `npm test`, `npm run build` y
+  `android/gradlew.bat :octostream-exo-player:compileDebugJavaWithJavac`.

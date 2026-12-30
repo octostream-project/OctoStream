@@ -13,6 +13,7 @@ vi.mock('@octostream/exo-player', () => ({
     setSubtitleStyle: vi.fn(() => Promise.resolve()),
     playEmbed: vi.fn(),
     resolveEmbed: vi.fn(),
+    cancelResolveEmbed: vi.fn(),
   },
 }))
 
@@ -33,6 +34,8 @@ import {
   setPlaybackRate,
   isExoPlayerAvailable,
   resolveEmbed,
+  cancelEmbedResolve,
+  playEmbed,
 } from './exoPlayer.js'
 
 beforeEach(() => {
@@ -138,6 +141,14 @@ describe('resolveEmbed', () => {
     expect(res.status).toBe('resolved')
   })
 
+  it('forwards pre-match waitUntil to the native resolver', async () => {
+    isAndroidNative.mockReturnValue(true)
+    ExoPlayer.resolveEmbed.mockResolvedValue({ status: 'resolved', url: 'https://cdn/x.m3u8' })
+    const waitUntil = Date.now() + 60000
+    await resolveEmbed('https://example.com/e/abc', 15000, 'https://example.com/', waitUntil)
+    expect(ExoPlayer.resolveEmbed).toHaveBeenCalledWith(expect.objectContaining({ waitUntil }))
+  })
+
   it('returns failed on invalid url', async () => {
     isAndroidNative.mockReturnValue(true)
     const res = await resolveEmbed('not-a-url')
@@ -150,6 +161,30 @@ describe('resolveEmbed', () => {
     ExoPlayer.resolveEmbed.mockRejectedValue(new Error('boom'))
     const res = await resolveEmbed('https://example.com/e/abc')
     expect(res).toEqual({ status: 'failed' })
+  })
+})
+
+describe('cancelEmbedResolve', () => {
+  it('forwards cancellation to the native plugin on Android', async () => {
+    isAndroidNative.mockReturnValue(true)
+    ExoPlayer.cancelResolveEmbed.mockResolvedValue(undefined)
+    await cancelEmbedResolve()
+    expect(ExoPlayer.cancelResolveEmbed).toHaveBeenCalled()
+  })
+
+  it('is a no-op off Android native', async () => {
+    isAndroidNative.mockReturnValue(false)
+    await cancelEmbedResolve()
+    expect(ExoPlayer.cancelResolveEmbed).not.toHaveBeenCalled()
+  })
+})
+
+describe('playEmbed disabled', () => {
+  it('never invokes the visible native/embed window API', async () => {
+    isAndroidNative.mockReturnValue(true)
+    const res = await playEmbed('https://example.com/e/abc')
+    expect(res.status).toBe('failed')
+    expect(ExoPlayer.playEmbed).not.toHaveBeenCalled()
   })
 })
 

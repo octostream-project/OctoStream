@@ -20,7 +20,7 @@ import { resolveEmbed } from '../plugins/bundled/plurtasko/resolver.js'
 import { resolveYouTubeStream } from '../utils/youtube.js'
 import { waitForWarp } from '../utils/warpStatus.js'
 import { isAndroidNative, isElectron } from '../utils/platform.js'
-import { switchChannel, stopPlayback } from '../utils/exoPlayer.js'
+import { switchChannel, stopPlayback, resolveEmbed as resolveNativeEmbed, cancelEmbedResolve as cancelNativeEmbedResolve, playRelay as playNativeRelay } from '../utils/exoPlayer.js'
 import { getTorrentEngine } from '../utils/torrentEngine.js'
 import { enqueueDownload, subscribeDownloadQueue } from '../utils/downloadQueue.js'
 import { formatDuration } from '../utils/format.js'
@@ -420,7 +420,9 @@ export default function Details() {
           })()
           const streams = await pluginManager.getStreams(type, id, m?.name || '')
           if (cancelled) return
-          const stream = streams?.[0]
+          // Clonar antes de enganchar _refreshUrl: los objetos del plugin
+          // manager se persisten en caché y mutarlos contamina hits futuros.
+          const stream = streams?.[0] ? { ...streams[0] } : null
           if (stream) {
             // Los enlaces de directo caducan a mitad de sesion (492
             // atresmedia / 403 hdnea) — mismo hook que LiveTV: re-resolver
@@ -1149,27 +1151,67 @@ export default function Details() {
           const signal = zapAbortNew()
           const streams = await pluginManager.getStreams(target.type || 'live', target.id, target.name, signal)
           if (signal.aborted) continue
-          const stream = streams?.[0]
+          let stream = streams?.[0]
+          let relayPlayback = null
+          if (stream && (stream.streamType === 'embed' || stream.streamType === 'iframe')) {
+            // El zap nativo no puede parsear HTML: se prefiere una fuente
+            // directa y, si no existe, el embed se resuelve oculto igual que
+            // en VideoPlayer. Nunca se abre el player embebido del proveedor.
+            stream = streams.find(s =>
+              s.streamType !== 'embed' && s.streamType !== 'iframe' &&
+              /^https?:/i.test(s.url || ''))
+            const embedCandidate = streams.find(s =>
+              (s.streamType === 'embed' || s.streamType === 'iframe') &&
+              /^https?:/i.test(s.url || ''))
+            if (!stream && embedCandidate && isAndroidNative()) {
+              const referer = embedCandidate.referer || embedCandidate.headers?.Referer || ''
+              const cancelHiddenResolve = () => { cancelNativeEmbedResolve().catch?.(() => {}) }
+              signal.addEventListener('abort', cancelHiddenResolve, { once: true })
+              try {
+                // Si el zap anterior acaba de abortar, su cancelación nativa puede
+                // seguir en cola del bridge; esperarla evita un 'busy' espurio.
+                await cancelNativeEmbedResolve()
+                const res = await resolveNativeEmbed(embedCandidate.url, 15000, referer)
+                if (signal.aborted) continue
+                if (res?.status === 'resolved' && res.url) {
+                  const headers = { ...(res.requestHeaders || {}), ...(embedCandidate.headers || {}) }
+                  if (res.referer && !headers.Referer) headers.Referer = res.referer
+                  if (res.cookies && !headers.Cookie) headers.Cookie = res.cookies
+                  stream = { ...embedCandidate, url: res.url, streamType: res.streamType || 'hls', headers }
+                  if (embedCandidate._wvPlayback && res.referer) relayPlayback = { url: res.url, referer: res.referer }
+                }
+              } catch { /* zap fallido — no switch */ } finally {
+                signal.removeEventListener('abort', cancelHiddenResolve)
+              }
+            }
+          }
           if (stream?.url) {
-            await switchChannel({
-              url: stream.url,
-              streamType: stream.streamType || 'hls',
-              direct: stream.direct === true,
-              bypassVpn: stream.bypassVpn === true,
-              // Mismo sello IP-bound que LiveTV — sin él el zap desde la
-              // ficha perdía la ruta del túnel en streams firmados por IP.
-              warpBound: stream.warpBound,
-              headers: stream.headers || {},
-              licenseUrl: stream.licenseUrl || null,
-              clearKeys: stream.drm?.clearKeys || stream.clearKeys || null,
-              drmHeaders: stream.drm?.headers || stream.drmHeaders || null,
-              title: target.name,
-              channelIndex: index,
-              epgNow: target.nowPlaying || '',
-              epgNext: target.nextPlaying || '',
-              epgStart: target.nowPlayingStart || 0,
-              epgEnd: target.nowPlayingEnd || 0,
-            })
+            if (relayPlayback) {
+              // CDN ligado al documento del embed: relay oculto hacia ExoPlayer,
+              // nunca WebView visible del proveedor.
+              const rr = await playNativeRelay(relayPlayback.url, relayPlayback.referer, target.name, 'live')
+              if (rr?.status !== 'playing') continue
+            } else {
+              await switchChannel({
+                url: stream.url,
+                streamType: stream.streamType || 'hls',
+                direct: stream.direct === true,
+                bypassVpn: stream.bypassVpn === true,
+                // Mismo sello IP-bound que LiveTV — sin él el zap desde la
+                // ficha perdía la ruta del túnel en streams firmados por IP.
+                warpBound: stream.warpBound,
+                headers: stream.headers || {},
+                licenseUrl: stream.licenseUrl || null,
+                clearKeys: stream.drm?.clearKeys || stream.clearKeys || null,
+                drmHeaders: stream.drm?.headers || stream.drmHeaders || null,
+                title: target.name,
+                channelIndex: index,
+                epgNow: target.nowPlaying || '',
+                epgNext: target.nextPlaying || '',
+                epgStart: target.nowPlayingStart || 0,
+                epgEnd: target.nowPlayingEnd || 0,
+              })
+            }
             // No guardar al historial en cada zap — solo se guarda el último
             // canal al cerrar el player (onClose abajo), igual que en LiveTV.
           } else {
@@ -1258,7 +1300,7 @@ export default function Details() {
     }
   }
 
-  // Play trailer using NewPipeExtractor (Android) or iframe fallback (web)
+  // Play trailer using NewPipeExtractor (Android) o yt-dlp (Electron).
   const handlePlayTrailer = async () => {
     if (!meta.trailer) return
     const url = sanitizeUrl(meta.trailer)
@@ -1290,8 +1332,8 @@ export default function Details() {
       }
       setTrailerLoading(false)
     } else {
-      // Web: use iframe
-      setTrailerStream({ url: url, streamType: 'embed', fallback: true })
+      // Web sin extractor nativo: no hay reproducción embebida de respaldo.
+      toast.error('El tráiler solo está disponible en la app')
     }
   }
 
@@ -2280,37 +2322,13 @@ export default function Details() {
         <div className="h-8" />
       </div>
 
-      {/* Trailer player (NewPipeExtractor on Android, iframe fallback on web) */}
-      {trailerStream && !trailerStream.fallback && (
+      {/* Trailer player: solo extractor directo; sin fallback a iframe visible */}
+      {trailerStream && (
         <VideoPlayer
           stream={trailerStream}
           title={`Tráiler: ${meta.name}`}
           onClose={() => setTrailerStream(null)}
         />
-      )}
-      {trailerStream && trailerStream.fallback && (
-        <div
-          className="fixed inset-0 z-50 bg-black flex items-center justify-center"
-          onClick={() => setTrailerStream(null)}
-        >
-          <button
-            onClick={() => setTrailerStream(null)}
-            className="absolute top-4 right-4 z-10 btn-secondary p-2"
-            aria-label="Cerrar tráiler"
-          >
-            <X size={18} />
-          </button>
-          <div className="aspect-video w-full max-w-4xl">
-            <iframe
-              src={trailerStream.url}
-              className="w-full h-full"
-              allowFullScreen
-              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-              referrerPolicy="no-referrer"
-              sandbox="allow-scripts allow-same-origin allow-popups"
-            />
-          </div>
-        </div>
       )}
 
       {/* Person details popup rendered outside the scrollable TV content */}

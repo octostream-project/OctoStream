@@ -5,6 +5,7 @@ import { embedStreamPlugin } from '../plugins/builtIn/index.js'
 import { pickLocalVideo, pickLocalSubtitle, playLocalFile } from '../utils/exoPlayer.js'
 import { isAndroidNative, isElectron } from '../utils/platform.js'
 import { resolveYouTubeStream } from '../utils/youtube.js'
+import { inferStreamType } from '../utils/streamType.js'
 import { Play, Link2, Plus, Trash2, Clapperboard, Usb, Subtitles, X } from 'lucide-react'
 import EmptyState from '../components/ui/EmptyState.jsx'
 import { getItemSync, setItemSync } from '../utils/storage.js'
@@ -130,9 +131,13 @@ export default function AddStream() {
       return
     }
     const resolved = embedStreamPlugin.resolveEmbed(streamUrl)
+    // No etiquetar todo como embed: un mp4/m3u8/mpd pegado por el usuario es
+    // reproducción directa y no debe pasar por la cadena de resolución de
+    // páginas embed. Las URLs opacas sí siguen como candidatas a resolver;
+    // si no producen medio directo, el player las descarta sin mostrar iframe.
     setPlaying({
       url: resolved,
-      streamType: 'embed',
+      streamType: inferStreamType(resolved, 'embed'),
       name: streamName || 'Reproductor Embed',
       quality: 'Auto',
     })

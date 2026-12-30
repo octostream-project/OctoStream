@@ -6,9 +6,8 @@
 //    local sirve /embed-relay haciendo ses.fetch() con la SESIÓN del embed
 //    (TLS Chromium + cookies propias de la página) — los CDNs ligados al
 //    origen del documento (DLive/tiestep) solo sirven así; es el playRelay.
-//  - play(): ventana VISIBLE — resolución interactiva (playback:false) o
-//    reproducción dentro de la propia ventana (playback:true, el último
-//    fallback del WebView visible de Android).
+//  No existe play(): la política estricta prohíbe ventanas visibles del
+//  proveedor; solo hay resolución y relay ocultos.
 
 const { BrowserWindow, session } = require('electron')
 const { Readable } = require('stream')
@@ -58,7 +57,6 @@ const MAX_WAIT_MS = 2 * 60 * 60 * 1000 // tope absoluto para waitUntil (pre-part
 let getProxyBase = null // () => 'http://127.0.0.1:PORT'
 let getProxyToken = null
 let getRouting = null  // () => ({proxyRules, proxyBypassRules} | null)
-let sendState = null   // (payload) => webContents.send('embed:state', payload)
 
 let embedSession = null
 let requestSeq = 0
@@ -244,7 +242,6 @@ function init(opts) {
   getProxyBase = opts.getProxyBase
   getProxyToken = opts.getProxyToken
   getRouting = opts.getRouting
-  sendState = opts.sendState
 }
 
 // Resolución headless: devuelve {status:'resolved', url, referer,
@@ -300,68 +297,6 @@ async function resolve({ url, referer = '', timeout = 20000, waitUntil = 0 } = {
         if (!win.isDestroyed()) win.webContents.executeJavaScript(AUTOPLAY_JS).catch(() => {})
       }, 2500)
       console.log('[Embed] resolve #' + id + ':', (() => { try { return new URL(url).host } catch { return '?' } })())
-      win.loadURL(url, referer ? { httpReferrer: referer } : {}).catch((e) => {
-        finish({ status: 'failed', message: String(e?.message || e) })
-      })
-    })
-  } finally {
-    unwatchWindow(win)
-    liveWindows.delete(win)
-    if (!win.isDestroyed()) try { win.destroy() } catch {}
-  }
-}
-
-// Reproducción dentro de una ventana propia o resolución interactiva:
-//   playback:true  → la ventana ES el reproductor (último fallback);
-//                    resuelve {status:'closed'} al cerrarla el usuario.
-//   playback:false → el usuario puede resolver captchas/clicks; al detectar
-//                    el vídeo se cierra y devuelve {status:'resolved', url,...}.
-async function play({ url, title = '', referer = '', playback = false, timeout = 0, waitUntil = 0 } = {}) {
-  if (!/^https?:\/\//i.test(url || '')) return { status: 'failed', message: 'invalid url' }
-  if (liveWindows.size >= 8) return { status: 'failed', message: 'demasiadas ventanas' }
-  const win = makeWindow({ visible: true, title })
-  liveWindows.add(win)
-  applySessionRouting()
-  const deadline = Math.min(
-    Math.max(timeout || 0, waitUntil > Date.now() ? waitUntil - Date.now() : 0),
-    MAX_WAIT_MS)
-  try {
-    return await new Promise((resolvePromise) => {
-      let done = false
-      let autoplayTimer = null
-      let timer = null
-      const finish = (result) => {
-        if (done) return
-        done = true
-        clearInterval(autoplayTimer)
-        if (timer) clearTimeout(timer)
-        unwatchWindow(win)
-        if (!win.isDestroyed()) try { win.destroy() } catch {}
-        resolvePromise(result)
-      }
-      if (deadline > 0) timer = setTimeout(() => finish({ status: 'timeout' }), deadline)
-      watchWindow(win, async (mediaUrl) => {
-        if (playback) {
-          // Modo player: quedarse abierto; avisar al renderer de que ya suena.
-          try { sendState?.({ state: 'embed_webview_playing', url: mediaUrl }) } catch {}
-          return
-        }
-        await new Promise(r => setTimeout(r, 0))
-        const headers = sentHeaders.get(win.webContents.id + '\n' + mediaUrl) || {}
-        const cookies = await cookiesFor([mediaUrl])
-        finish({ status: 'resolved', url: mediaUrl, referer: url, requestHeaders: headers, cookies, streamType: streamTypeFor(mediaUrl) })
-      }, (u) => finish({ status: 'torrent', url: u, referer: url }))
-      win.webContents.on('did-finish-load', () => {
-        win.webContents.executeJavaScript(AUTOPLAY_JS).catch(() => {})
-        if (playback) {
-          // Aviso optimista: la ventana cargó y se considera "reproduciendo".
-          try { sendState?.({ state: 'embed_webview_playing', url: '' }) } catch {}
-        }
-      })
-      autoplayTimer = setInterval(() => {
-        if (!win.isDestroyed()) win.webContents.executeJavaScript(AUTOPLAY_JS).catch(() => {})
-      }, 3000)
-      win.on('closed', () => finish({ status: 'closed' }))
       win.loadURL(url, referer ? { httpReferrer: referer } : {}).catch((e) => {
         finish({ status: 'failed', message: String(e?.message || e) })
       })
@@ -564,4 +499,4 @@ setInterval(() => {
   }
 }, 60 * 1000).unref?.()
 
-module.exports = { init, resolve, play, relay, stopRelay, closeAll, handleRelayRequest, applySessionRouting }
+module.exports = { init, resolve, relay, stopRelay, closeAll, handleRelayRequest, applySessionRouting }

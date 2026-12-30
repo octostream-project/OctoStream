@@ -31,8 +31,8 @@ function is4kStream(s) {
 const STRICT_DIRECT_TYPES = new Set(['movie', 'series', 'anime', 'dorama'])
 const DIRECT_STREAM_TYPES = new Set(['mp4', 'hls', 'dash', 'torrent', 'usenet'])
 const keepDirectStream = (type, stream) => {
-  if (!STRICT_DIRECT_TYPES.has(type)) return true
   const declared = String(stream?.streamType || '').toLowerCase()
+  if (!STRICT_DIRECT_TYPES.has(type)) return true
   if (DIRECT_STREAM_TYPES.has(declared)) return true
   if (declared === 'embed' || declared === 'iframe') return false
   // Segunda línea de defensa para plugins que no etiquetan el tipo: solo
@@ -695,6 +695,9 @@ export class PluginManager {
       const t0 = Date.now()
       try {
         const pluginOnBatch = onBatch ? (batch) => {
+          // Un batch tardío de un plugin abortado no debe reintroducir fuentes
+          // después de que el usuario zapeó/cerró la ficha.
+          if (signal?.aborted) return
           const tagged = batch.map(s => PluginManager._tagStream(s, plugin, resolvedViaWarp)).filter(keep)
           allStreams = allStreams.filter(s => s.pluginId !== plugin.id)
           allStreams = allStreams.concat(tagged)

@@ -1081,13 +1081,15 @@ export default function Sports() {
   // si el edge devuelve 403 (ventanas en que el proveedor cae — su propio
   // player falla igual), el reintento pesca la variante embed del mismo
   // canal vía triedStreams.
-  const embTier = (s) => s.streamType === 'embed'
-  // Matchora primero (fuente principal), luego los hls nativos de FCTV,
-  // DLive y por último el resto de embeds WebView.
+  const embTier = (s) => s.streamType === 'embed' || s.streamType === 'iframe'
+  // Directos primero (menos latencia y sin resolución); los embeds quedan
+  // como candidatos ocultos que deben convertirse en directo/relay. No hay
+  // tier de WebView visible.
   const orderStreams = (list) => [
-    ...esFirst(list.filter(s => isMatchoraSrc(s))),
+    ...esFirst(list.filter(s => isMatchoraSrc(s) && !embTier(s))),
     ...esFirst(list.filter(s => !isMatchoraSrc(s) && !isDliveSrc(s) && !embTier(s))),
     ...esFirst(list.filter(s => isDliveSrc(s) && !embTier(s))),
+    ...esFirst(list.filter(s => isMatchoraSrc(s) && embTier(s))),
     ...esFirst(list.filter(s => isDliveSrc(s) && embTier(s))),
     ...esFirst(list.filter(s => !isMatchoraSrc(s) && !isDliveSrc(s) && embTier(s))),
   ]

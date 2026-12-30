@@ -172,6 +172,20 @@ describe('PluginManager', () => {
     }
   })
 
+  it('keeps live embed-only sources as hidden-resolution candidates', async () => {
+    const embed = { url: 'https://player.example/embed/1', streamType: 'embed', _wvOnly: true }
+    const plugin = {
+      id: 'sports', name: 'Sports', manifest: { types: ['channel'] },
+      getStreams: vi.fn().mockResolvedValue([embed]),
+    }
+    const manager = new PluginManager([], [])
+    manager.plugins = [plugin]
+    manager._readyPromise = Promise.resolve()
+
+    const result = await manager.getStreams('channel', 'event-1', 'Event')
+    expect(result.map(s => s.url)).toEqual([embed.url])
+  })
+
   it('marks TDT streams as direct in progressive batches too', async () => {
     const stream = { url: 'https://cdn.example/live.m3u8' }
     const tdtPlugin = {

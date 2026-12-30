@@ -1646,14 +1646,10 @@ Embed.init({
   getRouting: () => (aetherState.connected || aetherState.routingHeld || aetherState.connecting)
     ? { proxyRules: `socks5://${proxyHost()}:${AETHER_SOCKS_PORT}`, proxyBypassRules: AETHER_BYPASS_CHROMIUM }
     : null,
-  sendState: (payload) => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      try { mainWindow.webContents.send('embed:state', payload) } catch {}
-    }
-  },
 })
 ipcMain.handle('embed:resolve', (_e, arg) => Embed.resolve(arg || {}))
-ipcMain.handle('embed:play', (_e, arg) => Embed.play(arg || {}))
+// Solo existen resolución oculta y relay servido al player propio; no hay
+// endpoint IPC para abrir una ventana visible del proveedor.
 ipcMain.handle('embed:relay', (_e, arg) => Embed.relay(arg || {}))
 ipcMain.handle('embed:relay-stop', (_e, arg) => Embed.stopRelay(arg?.id || arg))
 ipcMain.handle('embed:close-all', () => Embed.closeAll())

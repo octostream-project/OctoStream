@@ -1,7 +1,7 @@
 import { useEffect, useState, useRef, useCallback } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { pluginManager, PluginManager } from '../plugins/manager.js'
-import { switchChannel, resolveEmbed } from '../utils/exoPlayer.js'
+import { switchChannel, resolveEmbed, cancelEmbedResolve, playRelay } from '../utils/exoPlayer.js'
 import { useWindowedList } from '../hooks/useWindowedList.js'
 import { useStore } from '../store/useStore.js'
 import { CONTENT_TYPES } from '../plugins/base.js'
@@ -326,7 +326,10 @@ export default function LiveTV() {
   // VideoPlayer la pide al fallar la fuente en vez de morir con el error.
   const attachStreamRefresh = (stream) => {
     if (!stream) return stream
-    stream._refreshUrl = async () => {
+    // No mutar el objeto cacheado del plugin manager: el hook captura el
+    // canal de ESTA pantalla y un hit posterior podría resolver otro canal.
+    const refreshed = { ...stream }
+    refreshed._refreshUrl = async () => {
       const ch = currentChannelRef.current
       if (!ch) return null
       try {
@@ -340,7 +343,7 @@ export default function LiveTV() {
         return fresh?.[0] || null
       } catch { return null }
     }
-    return stream
+    return refreshed
   }
 
   useEffect(() => () => {
@@ -454,6 +457,7 @@ export default function LiveTV() {
           const streams = await pluginManager.getStreams(target.type, target.id, target.name, ctrl.signal)
           if (ctrl.signal.aborted) continue
           let stream = streams?.[0]
+          let relayPlayback = null
           if (stream && (stream.streamType === 'embed' || stream.streamType === 'iframe')) {
             // El nativo no puede parsear una página embed como media — un zap
             // con streamType:'embed' moría en ERROR_CODE_PARSING_MANIFEST_
@@ -462,10 +466,18 @@ export default function LiveTV() {
             stream = streams.find(s =>
               s.streamType !== 'embed' && s.streamType !== 'iframe' &&
               /^https?:/i.test(s.url || ''))
-            if (!stream && streams?.[0]?.url && isAndroidNative()) {
-              const src = streams[0]
+            const embedCandidate = streams?.find(s =>
+              (s.streamType === 'embed' || s.streamType === 'iframe') &&
+              /^https?:/i.test(s.url || ''))
+            if (!stream && embedCandidate && isAndroidNative()) {
+              const src = embedCandidate
               const referer = src.referer || src.headers?.Referer || ''
+              const cancelHiddenResolve = () => { cancelEmbedResolve().catch?.(() => {}) }
+              ctrl.signal.addEventListener('abort', cancelHiddenResolve, { once: true })
               try {
+                // Si el zap anterior acaba de abortar, su cancelación nativa puede
+                // seguir en cola del bridge; esperarla evita un 'busy' espurio.
+                await cancelEmbedResolve()
                 const res = await resolveEmbed(src.url, 15000, referer)
                 if (ctrl.signal.aborted) continue
                 if (res?.status === 'resolved' && res.url) {
@@ -473,8 +485,11 @@ export default function LiveTV() {
                   if (res.referer && !headers.Referer) headers.Referer = res.referer
                   if (res.cookies && !headers.Cookie) headers.Cookie = res.cookies
                   stream = { ...src, url: res.url, streamType: res.streamType || 'hls', headers }
+                  if (src._wvPlayback && res.referer) relayPlayback = { url: res.url, referer: res.referer }
                 }
-              } catch { /* zap fallido — no switch */ }
+              } catch { /* zap fallido — no switch */ } finally {
+                ctrl.signal.removeEventListener('abort', cancelHiddenResolve)
+              }
             }
           }
           if (stream?.url) {
@@ -483,24 +498,32 @@ export default function LiveTV() {
               // orden puede diferir del índice nativo del evento.
               const resolvedIdx = channelsRef.current.indexOf(target)
               console.log('[LiveTV] switchChannel to:', urlHost(stream.url))
-              await switchChannel({
-                url: stream.url,
-                streamType: stream.streamType || 'hls',
-                direct: stream.direct === true,
-                bypassVpn: stream.bypassVpn === true,
-                // Sello de resolve-time del plugin manager (IP-bound).
-                warpBound: stream.warpBound,
-                headers: stream.headers || {},
-                licenseUrl: stream.licenseUrl || null,
-                clearKeys: stream.drm?.clearKeys || stream.clearKeys || null,
-                drmHeaders: stream.drm?.headers || stream.drmHeaders || null,
-                title: target.name,
-                channelIndex: resolvedIdx >= 0 ? resolvedIdx : index,
-                epgNow: target.nowPlaying || '',
-                epgNext: target.nextPlaying || '',
-                epgStart: target.nowPlayingStart || 0,
-                epgEnd: target.nowPlayingEnd || 0,
-              })
+              if (relayPlayback) {
+                // CDNs ligados al documento (DLive/tiestep/matchora): la URL
+                // extraída da 403 fuera de ese origen. El relay oculto la sirve
+                // a ExoPlayer sin mostrar jamás la página del proveedor.
+                const rr = await playRelay(relayPlayback.url, relayPlayback.referer, target.name, 'live')
+                if (rr?.status !== 'playing') continue
+              } else {
+                await switchChannel({
+                  url: stream.url,
+                  streamType: stream.streamType || 'hls',
+                  direct: stream.direct === true,
+                  bypassVpn: stream.bypassVpn === true,
+                  // Sello de resolve-time del plugin manager (IP-bound).
+                  warpBound: stream.warpBound,
+                  headers: stream.headers || {},
+                  licenseUrl: stream.licenseUrl || null,
+                  clearKeys: stream.drm?.clearKeys || stream.clearKeys || null,
+                  drmHeaders: stream.drm?.headers || stream.drmHeaders || null,
+                  title: target.name,
+                  channelIndex: resolvedIdx >= 0 ? resolvedIdx : index,
+                  epgNow: target.nowPlaying || '',
+                  epgNext: target.nextPlaying || '',
+                  epgStart: target.nowPlayingStart || 0,
+                  epgEnd: target.nowPlayingEnd || 0,
+                })
+              }
               // El canal que suena solo se actualiza tras un switch OK: un
               // zap fallido no debe mover el índice ni quedar en historial.
               currentChannelRef.current = target

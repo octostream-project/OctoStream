@@ -78,12 +78,6 @@ if (isAndroidNative()) {
   ExoPlayer.addListener('bookmarkRequested', (event) => {
     if (bookmarkRequestListener) bookmarkRequestListener(event)
   })
-} else if (isElectron() && window.octostream?.embed?.onState) {
-  // Estados del player embebido en ventana propia (embed_webview_playing) —
-  // mismo canal que el playbackState de Android para VideoPlayer.
-  window.octostream.embed.onState((event) => {
-    if (stateListener) stateListener(event)
-  })
 }
 
 /**
@@ -537,41 +531,15 @@ export async function isDesktopPlayerAvailable() {
 }
 
 /**
- * Show an embed page in a visible native WebView on Android.
- * The user can interact with the page (solve captchas, click play).
- * When a direct video URL (.mp4/.m3u8) is detected, the WebView closes
- * and playback switches to ExoPlayer automatically.
- * @param {string} url - Embed URL to show
- * @param {string} title - Title for the player
- * @returns {Promise<{status: string, url?: string, streamType?: string}>}
+ * Compatibilidad del API antigua de embeds visibles. La reproducción visible
+ * del proveedor está deshabilitada: esta función falla siempre y las fuentes
+ * deben usar resolveEmbed/playRelay ocultos o descartarse.
+ * @returns {Promise<{status: string, message?: string}>}
  */
-export async function playEmbed(url, title = '', referer = '', playback = false, waitUntil = 0, noPromote = false) {
-  if (!isAndroidNative()) {
-    // Electron: ventana BrowserWindow propia (electron/embed.cjs) — misma
-    // superficie: playback:true reproduce dentro de la ventana hasta que el
-    // usuario la cierra; playback:false resuelve al detectar el vídeo.
-    if (isElectron() && window.octostream?.embed?.play) {
-      const safeUrl = sanitizeHttpUrl(url)
-      if (!safeUrl) throw new Error('URL de embed no válida')
-      const safeRef = referer ? sanitizeHttpUrl(referer) : null
-      return window.octostream.embed.play({
-        url: safeUrl, title, referer: safeRef || undefined,
-        playback: playback === true, waitUntil: waitUntil || 0,
-      })
-    }
-    throw new Error('ExoPlayer playEmbed only available on Android native')
-  }
-  const safeUrl = sanitizeHttpUrl(url)
-  if (!safeUrl) throw new Error('URL de embed no válida')
-  const safeRef = referer ? sanitizeHttpUrl(referer) : null
-  return ExoPlayer.playEmbed({
-    url: safeUrl,
-    title,
-    referer: safeRef || undefined,
-    playback: playback === true,
-    waitUntil: waitUntil || 0,
-    noPromote: noPromote === true,
-  })
+export async function playEmbed() {
+  // Política estricta: nunca se abre el player visible del proveedor. Las
+  // fuentes embed pasan por resolveEmbed/playRelay ocultos o se descartan.
+  return { status: 'failed', message: 'visible embed playback disabled' }
 }
 
 // Asigna el callback global de playbackState sin abrir el player — lo usa el
@@ -582,7 +550,7 @@ export function setPlaybackStateListener(cb) {
 
 // Ídem para el zap de canales: la lista llega por setChannels y el OSD nativo
 // emite channelZap aunque la reproducción la hubiera abierto el nativo por
-// dentro (playEmbed promovido, playRelay, playStream tras resolver embed —
+// dentro (playRelay o playStream tras resolver embed —
 // rutas que nunca reciben options.onZap).
 export function setZapListener(cb) {
   zapListener = cb || null
@@ -595,7 +563,7 @@ export function setZapListener(cb) {
  * requests. Falls back to 'failed' if the challenge needs user interaction.
  * @param {string} url - Embed URL to resolve
  * @param {number} [timeout] - Timeout in ms (min 5000, default 20000)
- * @returns {Promise<{status: 'resolved'|'failed'|'busy', url?: string, streamType?: string, referer?: string, cookies?: string}>}
+ * @returns {Promise<{status: 'resolved'|'failed'|'busy'|'captcha'|'cancelled', url?: string, streamType?: string, referer?: string, cookies?: string}>}
  */
 export async function resolveEmbed(url, timeout = 20000, referer = '', waitUntil = 0) {
   if (!isAndroidNative()) {
@@ -607,7 +575,7 @@ export async function resolveEmbed(url, timeout = 20000, referer = '', waitUntil
       const safeRef = referer ? sanitizeHttpUrl(referer) : null
       try {
         // waitUntil: cuenta atrás pre-partido — sin él el deadline quedaba
-        // en 15s y los embeds FCTV caían directos a la ventana interactiva.
+        // en 15s y los embeds FCTV se descartaban antes de la cuenta atrás.
         return await window.octostream.embed.resolve({ url: safeUrl, timeout, referer: safeRef || undefined, waitUntil: waitUntil || undefined })
       } catch {
         return { status: 'failed' }
@@ -619,10 +587,16 @@ export async function resolveEmbed(url, timeout = 20000, referer = '', waitUntil
   if (!safeUrl) return { status: 'failed' }
   const safeRef = referer ? sanitizeHttpUrl(referer) : null
   try {
-    return await ExoPlayer.resolveEmbed({ url: safeUrl, timeout, referer: safeRef || undefined })
+    return await ExoPlayer.resolveEmbed({ url: safeUrl, timeout, referer: safeRef || undefined, waitUntil: waitUntil || undefined })
   } catch {
     return { status: 'failed' }
   }
+}
+
+/** Cancela el resolver oculto en curso sin detener la reproducción activa. */
+export async function cancelEmbedResolve() {
+  if (!isAndroidNative()) return
+  try { await ExoPlayer.cancelResolveEmbed() } catch { /* no resolver activo */ }
 }
 
 /**

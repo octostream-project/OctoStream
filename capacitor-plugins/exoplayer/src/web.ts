@@ -1,5 +1,5 @@
 import { WebPlugin } from '@capacitor/core'
-import type { ExoPlayerPlugin, PlayOptions, PlayPipOptions, PickVideoResult, SeekOptions, RateOptions, PlayEmbedOptions, PlayEmbedResult, ResolveEmbedOptions, PlayRelayOptions, PlayRelayResult, SetChannelsOptions, SetEpisodesOptions, SwitchChannelOptions, SetExternalCuesOptions } from './definitions'
+import type { ExoPlayerPlugin, PlayOptions, PlayPipOptions, PickVideoResult, SeekOptions, RateOptions, PlayEmbedResult, ResolveEmbedOptions, PlayRelayOptions, PlayRelayResult, SetChannelsOptions, SetEpisodesOptions, SwitchChannelOptions, SetExternalCuesOptions } from './definitions'
 
 export class ExoPlayerWeb extends WebPlugin implements ExoPlayerPlugin {
   async getLogs(): Promise<{ logs: string }> {
@@ -33,13 +33,11 @@ export class ExoPlayerWeb extends WebPlugin implements ExoPlayerPlugin {
 
   async setLoadingText(_options: { text: string }): Promise<void> {}
 
-  async playEmbed(_options: PlayEmbedOptions): Promise<PlayEmbedResult> {
-    throw new Error('ExoPlayer is only available on Android native')
-  }
-
   async resolveEmbed(_options: ResolveEmbedOptions): Promise<PlayEmbedResult> {
     return { status: 'failed' }
   }
+
+  async cancelResolveEmbed(): Promise<void> {}
 
   async playRelay(_options: PlayRelayOptions): Promise<PlayRelayResult> {
     return { status: 'failed' }

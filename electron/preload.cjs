@@ -117,19 +117,13 @@ contextBridge.exposeInMainWorld('octostream', {
       return () => ipcRenderer.removeListener('sync-event', wrapped)
     },
   },
-  // Paridad con el WebView oculto/relay de Android: resolver headless,
-  // reproducción en ventana propia y relay de origen por el proxy local.
+  // Paridad con el WebView oculto/relay de Android: resolver headless y relay
+  // de origen por el proxy local. No se expone reproducción visible de embeds.
   embed: {
     resolve: (arg) => ipcRenderer.invoke('embed:resolve', arg),
-    play: (arg) => ipcRenderer.invoke('embed:play', arg),
     relay: (arg) => ipcRenderer.invoke('embed:relay', arg),
     relayStop: (arg) => ipcRenderer.invoke('embed:relay-stop', arg),
     closeAll: () => ipcRenderer.invoke('embed:close-all'),
-    onState: (cb) => {
-      const wrapped = (_e, payload) => cb(payload)
-      ipcRenderer.on('embed:state', wrapped)
-      return () => ipcRenderer.removeListener('embed:state', wrapped)
-    },
   },
   // DLNA "Enviar a TV" — paridad con openDlna() de Android.
   cast: {

@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
 import { sanitizeUrl, sanitizeHttpUrl } from '../utils/sanitizeUrl.js'
-import { isFetchableUrl } from '../plugins/netguard.js'
 import { inferStreamType } from '../utils/streamType.js'
 import { nlog } from '../utils/nativeLog.js'
 import { parseStreamLang } from '../utils/streamMeta.js'
@@ -9,7 +8,7 @@ import { resolveYouTubeStream } from '../utils/youtube.js'
 import { setPlayerOpen, markPlayerClosed } from '../utils/tvNavigation.js'
 import {
   playStream, stopPlayback, pausePlayback, resumePlayback, seekTo,
-  isExoPlayerAvailable, isDesktopPlayerAvailable, playEmbed, playRelay,
+  isExoPlayerAvailable, isDesktopPlayerAvailable, playRelay,
   resolveEmbed, setChannels, setEpisodes, setNextEpisode,
   setCastRequestListener, setBookmarkRequestListener, setLoadingText, setPlaybackStateListener, setZapListener,
   isMpvEmbedded, mpvOscState, mpvOscMenu, mpvMouse, mpvKey, mpvPip, mpvClick,
@@ -80,8 +79,6 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
   const [playing, setPlaying] = useState(false)
   const playingRef = useRef(playing)
   useEffect(() => { playingRef.current = playing }, [playing])
-  // Embeds en web (sin app): el iframe del proveedor es la única vía.
-  const [webEmbed, setWebEmbed] = useState(false)
   const lastStreamRef = useRef(null)
   // Guard: onClose solo una vez — el nativo emite 'closed' al pulsar atrás y
   // el cleanup vuelve a emitirlo al llamar stopPlayback().
@@ -442,14 +439,13 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
       warpRetryRef.current = false
       setLoading(true)
       setError(null)
-      setWebEmbed(false)
       closedRef.current = false
       endedRef.current = false
       openedAtRef.current = Date.now()
       if (stallWatchdogRef.current) clearTimeout(stallWatchdogRef.current)
       // Embeds exentos del watchdog de 30s: el flujo nativo tiene sus propios
-      // deadlines (waitUntil de pre-partido FCTV = kickoff+90min, captchas
-      // interactivos…) — aquí no llegan estados de playback durante la espera
+      // deadlines (waitUntil de pre-partido FCTV = kickoff+90min) — aquí no
+      // llegan estados de playback durante la espera
       // y el watchdog mataba el embed en uso a los 30s.
       if (!['embed', 'iframe', 'torrent'].includes(stream.streamType)) {
         stallWatchdogRef.current = setTimeout(() => {
@@ -471,373 +467,239 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
 
     const isEmbedStream = stream.streamType === 'embed' || stream.streamType === 'iframe'
 
+    let cancelled = false
+
     if (isEmbedStream) {
-      // On Android: first try the invisible headless resolver (runs the JS
-      // challenge, auto-plays, intercepts the media URL). If it resolves we
-      // play the direct URL in ExoPlayer without ever showing a WebView.
-      // Only if it fails do we open the visible interactive WebView.
-      if (isExoPlayerAvailable()) {
-        // setState diferido a microtask: el linter prohíbe setState directo
-        // en el cuerpo del efecto y el WebView nativo pinta su propio loading.
+      // Política estricta: el usuario nunca ve el player del proveedor. Un
+      // embed solo puede seguir como candidato si el resolver OCULTO lo
+      // convierte en medio directo o en relay servido a ExoPlayer; si esa
+      // cadena falla, se prueba otra fuente y no existe fallback visible.
+      const rejectEmbed = (msg) => {
         queueMicrotask(() => {
+          if (cancelled || closedRef.current) return
           setLoading(false)
           setResolvingEmbed(false)
-          setNativeKind('exo')
+          tryAlternativeOrFail(msg)
         })
-        nativeKindRef.current = 'exo'
-        let embedCancelled = false
-        let webPlaybackTried = false
-        let relayTried = false
-        let relayCtx = null
-        let lastPlayAt = 0
-        // El stopPlayback() intencional de las transiciones de fallback emite
-        // un 'closed' espurio que puede llegar tardío (>1s) — se consume una
-        // vez dentro de una ventana en vez de adivinar por tiempo.
-        let suppressClosedUntil = 0
-        const embedReferer = stream.referer || stream.headers?.Referer || ''
-        // Embeds de deportes con cuenta atrás pre-emisión (FCTV): el nativo
-        // mantiene el embed abierto esperando el vídeo hasta kickoff+90min.
-        const kickoff = stream._fctvItem?._matchDate || 0
-        const embedWaitUntil = kickoff > Date.now() ? kickoff + 90 * 60 * 1000 : 0
+      }
 
-        // Reproducir el embed DENTRO del WebView nativo: CDNs como el de
-        // DLive/tiestep solo sirven el m3u8 a documentos del propio proveedor
-        // (Referer+TLS del iframe), así que la URL extraída da 403 fuera.
-        const openWebViewPlayback = () => {
-          webPlaybackTried = true
-          setResolvingEmbed(true)
-          lastPlayAt = Date.now()
-          setPlaybackStateListener(onEmbedState) // stopPlayback() lo limpia
-          setZapListener((...a) => onZapRef.current?.(...a))
-          return playEmbed(stream.url, title || '', embedReferer, true, embedWaitUntil, stream._wvOnly).then(result => {
-            if (embedCancelled) return
-            if (result?.status === 'torrent' && result.url) {
-              openEmbedTorrent(result.url)
-              return
-            }
-            setResolvingEmbed(false)
-            if (result?.status === 'closed') {
-              if (!closedRef.current) { closedRef.current = true; markPlayerClosed(); onClose?.() }
-              return
-            }
-            const msg = result?.status === 'timeout' ? 'Tiempo de espera agotado'
-              : 'El vídeo no se pudo cargar'
-            // Último eslabón de la cadena embed agotado → ofrecer otra fuente
-            // antes de rendirse (antes el player se cerraba directamente).
-            tryAlternativeOrFail(msg)
-          }).catch(e => {
-            if (embedCancelled) return
-            setResolvingEmbed(false)
-            tryAlternativeOrFail(e?.message || 'No se pudo abrir el reproductor web')
+      if (!isExoPlayerAvailable()) {
+        rejectEmbed('La fuente no se pudo resolver a reproducción directa')
+        return () => { cancelled = true }
+      }
+
+      queueMicrotask(() => {
+        if (cancelled) return
+        setLoading(false)
+        setResolvingEmbed(true)
+        setNativeKind('exo')
+      })
+      nativeKindRef.current = 'exo'
+      let embedCancelled = false
+      let relayTried = false
+      let relayCtx = null
+      let lastPlayAt = 0
+      let suppressClosedUntil = 0
+      const embedReferer = stream.referer || stream.headers?.Referer || ''
+      // Embeds de deportes con cuenta atrás pre-emisión (FCTV): el resolver
+      // oculto puede esperar el vídeo hasta kickoff+90min.
+      const kickoff = stream._fctvItem?._matchDate || 0
+      const embedWaitUntil = kickoff > Date.now() ? kickoff + 90 * 60 * 1000 : 0
+
+      const failEmbed = (msg) => {
+        if (embedCancelled || cancelled) return
+        setResolvingEmbed(false)
+        tryAlternativeOrFail(msg)
+      }
+
+      // El embed derivó a un .torrent/magnet: arrancar el engine P2P y servir
+      // su loopback. Esto sigue siendo reproducción directa en ExoPlayer.
+      const openEmbedTorrent = async (torrentUrl) => {
+        setResolvingEmbed(true)
+        lastPlayAt = Date.now()
+        try {
+          const TorrentEngine = await Promise.race([
+            getTorrentEngine(),
+            new Promise((_, rej) => setTimeout(() => rej(new Error('motor torrent no responde')), 15000)),
+          ])
+          if (!TorrentEngine) throw new Error('Motor torrent no disponible')
+          torrentListenerRef.current = await TorrentEngine.addListener('torrentProgress', ev => {
+            if (!embedCancelled) setTorrentProgress(ev)
+            setLoadingText(torrentStatusText(ev)).catch(() => {})
           })
-        }
-
-        // Reproducir el embed por ExoPlayer a través del relay local: un
-        // WebView oculto cargado en el origen del embed hace los fetch() del
-        // playlist/segmentos (el CDN solo los sirve a ese origen con stack
-        // Chromium) y un servidor loopback se los pasa a ExoPlayer.
-        const openRelayPlayback = (ctx) => {
-          relayTried = true
-          setResolvingEmbed(true)
+          const res = await TorrentEngine.start({
+            url: torrentUrl,
+            season: meta?.season ?? undefined,
+            episode: meta?.episode ?? undefined,
+            title: title || '',
+          })
+          if (embedCancelled || cancelled || !res) {
+            try { torrentListenerRef.current?.remove?.() } catch { /* noop */ }
+            torrentListenerRef.current = null
+            try { TorrentEngine.stop?.() } catch { /* noop */ }
+            return
+          }
+          torrentActiveRef.current = true
+          setResolvingEmbed(false)
+          setPlayerOpen(true)
           lastPlayAt = Date.now()
-          setPlaybackStateListener(onEmbedState)
-          setZapListener((...a) => onZapRef.current?.(...a))
-          return playRelay(ctx.url, ctx.referer || '', title || '', mode === 'live' ? 'live' : 'vod')
-            .then(r => {
-              if (embedCancelled) return
-              if (r?.status !== 'playing') openWebViewPlayback()
-            })
-            .catch(() => {
-              if (!embedCancelled) openWebViewPlayback()
-            })
+          await playStream({
+            url: res.url,
+            streamType: 'mp4',
+            title: title || '',
+            direct: true,
+            longBuffering: true,
+            loadingText: 'Descargando torrent…',
+            mode: 'vod',
+            season: meta?.season ?? 0,
+            episode: meta?.episode ?? 0,
+            imdbId: meta?.imdbId || '',
+            lang: parseStreamLang(stream) || '',
+            episodes: episodes?.length ? episodes.map(e => ({
+              name: e.name || `Episodio ${e.episode}`,
+              season: e.season ?? 1,
+              episode: e.episode ?? 0,
+              watched: !!e.watched,
+            })) : null,
+            episodeIndex: episodes?.length && meta?.season != null
+              ? episodes.findIndex(e => e.season === meta.season && e.episode === meta.episode)
+              : -1,
+            bookmarks: getBookmarks(
+              mediaKeyFor(meta) || `url|${stream.url}`).map(b => b.t),
+            onZap: (...a) => onZapRef.current?.(...a),
+          }, onEmbedState)
+        } catch (e) {
+          if (embedCancelled || cancelled) return
+          console.warn('[Player] embed torrent failed:', e?.message)
+          failEmbed(e?.message || 'No se pudo iniciar el torrent')
         }
+      }
 
-        // Estados nativos durante el flujo de embed: el play() posterior a la
-        // resolución y el openPlayer interno del resolver emiten aquí.
-        const onEmbedState = (state) => {
-          if (embedCancelled || !state) return
-          if (state.state === 'ready' || state.state === 'embed_webview_playing') {
-            setResolvingEmbed(false)
-            setPlayerOpen(true)
-            return
-          }
-          if (state.state === 'error') {
-            // URL resuelta que el CDN rechaza fuera del WebView (403/404) →
-            // primero relay local a ExoPlayer; si el relay tampoco puede,
-            // reproducir dentro del propio WebView del embed.
-            if (!webPlaybackTried) {
-              suppressClosedUntil = Date.now() + 5000
-              stopPlayback().catch(() => {})
-              if (!relayTried && relayCtx?.referer) {
-                console.log('[Player] Embed-resolved URL failed (code ' + (state.errorCode ?? '?') + ') — relay to ExoPlayer')
-                openRelayPlayback(relayCtx)
-              } else {
-                console.log('[Player] Embed-resolved URL failed (code ' + (state.errorCode ?? '?') + ') — playing inside WebView')
-                openWebViewPlayback()
-              }
-            } else {
-              setResolvingEmbed(false)
-            }
-            return
-          }
-          if (state.state === 'closed') {
-            // Tras el fallback a WebView el 'closed' de ExoPlayer es espurio —
-            // el diálogo del embed se gestiona con su propio resultado.
-            if (webPlaybackTried) return
-            if (Date.now() < suppressClosedUntil) {
-              suppressClosedUntil = 0 // closed espurio del stop intencional, consumido
-              return
-            }
-            if (Date.now() - lastPlayAt < 1000) return // closed espurio post-open
-            if (!closedRef.current) {
-              closedRef.current = true
-              markPlayerClosed()
-              onClose?.()
-            }
-          }
-        }
-        // El resolver visible abre ExoPlayer desde nativo (sin playStream) —
-        // el listener debe estar puesto antes de que lleguen sus estados.
+      // Relay local: la media ya resuelta se sirve a ExoPlayer mediante un
+      // contexto oculto del origen. Nunca se muestra la página del proveedor.
+      const openRelayPlayback = (ctx) => {
+        relayTried = true
+        setResolvingEmbed(true)
+        lastPlayAt = Date.now()
         setPlaybackStateListener(onEmbedState)
         setZapListener((...a) => onZapRef.current?.(...a))
-
-        // Embeds con CDN bloqueado a no-Chromium (DLive/tiestep): la URL
-        // extraída da 403 en ExoPlayer directo — ir directo al relay local
-        // (ExoPlayer + WebView-origin fetch) y solo si falla, al WebView.
-        if (stream._wvPlayback) {
-          if (stream._wvOnly) {
-            openWebViewPlayback()
-            return () => { embedCancelled = true; setPlaybackStateListener(null); setPlayerOpen(false); stopPlayback().catch(() => {}) }
-          }
-          queueMicrotask(() => { if (!embedCancelled) setResolvingEmbed(true) })
-          resolveEmbed(stream.url, 15000, embedReferer).then(res => {
-            if (embedCancelled) return
-            if (res?.status === 'resolved' && res.url && res.referer) {
-              relayCtx = { url: res.url, referer: res.referer }
-              openRelayPlayback(relayCtx)
-            } else {
-              openWebViewPlayback()
-            }
-          }).catch(() => { if (!embedCancelled) openWebViewPlayback() })
-          return () => { embedCancelled = true; setPlaybackStateListener(null); setPlayerOpen(false); stopPlayback().catch(() => {}) }
-        }
-
-        // El embed derivó a un .torrent/magnet (wolfmax4k): el usuario resolvió
-        // el captcha del sitio en el WebView y el nativo interceptó la
-        // navegación al fichero — arrancar el engine P2P y servir su loopback.
-        const openEmbedTorrent = async (torrentUrl) => {
-          setResolvingEmbed(true)
-          lastPlayAt = Date.now()
-          try {
-            const TorrentEngine = await Promise.race([
-              getTorrentEngine(),
-              new Promise((_, rej) => setTimeout(() => rej(new Error('motor torrent no responde')), 15000)),
-            ])
-            if (!TorrentEngine) throw new Error('Motor torrent no disponible')
-            torrentListenerRef.current = await TorrentEngine.addListener('torrentProgress', ev => {
-              if (!embedCancelled) setTorrentProgress(ev)
-              setLoadingText(torrentStatusText(ev)).catch(() => {})
-            })
-            const res = await TorrentEngine.start({
-              url: torrentUrl,
-              season: meta?.season ?? undefined,
-              episode: meta?.episode ?? undefined,
-              title: title || '',
-            })
-            if (embedCancelled || !res) {
-              try { torrentListenerRef.current?.remove?.() } catch { /* noop */ }
-              torrentListenerRef.current = null
-              try { TorrentEngine.stop?.() } catch { /* noop */ }
-              return
-            }
-            torrentActiveRef.current = true
-            setResolvingEmbed(false)
-            setPlayerOpen(true)
-            lastPlayAt = Date.now()
-            await playStream({
-              url: res.url,
-              streamType: 'mp4',
-              title: title || '',
-              direct: true,
-              longBuffering: true,
-              loadingText: 'Descargando torrent…',
-              mode: 'vod',
-              season: meta?.season ?? 0,
-              episode: meta?.episode ?? 0,
-              imdbId: meta?.imdbId || '',
-              lang: parseStreamLang(stream) || '',
-              episodes: episodes?.length ? episodes.map(e => ({
-                name: e.name || `Episodio ${e.episode}`,
-                season: e.season ?? 1,
-                episode: e.episode ?? 0,
-                watched: !!e.watched,
-              })) : null,
-              episodeIndex: episodes?.length && meta?.season != null
-                ? episodes.findIndex(e => e.season === meta.season && e.episode === meta.episode)
-                : -1,
-              bookmarks: getBookmarks(
-                mediaKeyFor(meta) || `url|${stream.url}`).map(b => b.t),
-              onZap: (...a) => onZapRef.current?.(...a),
-            }, onEmbedState)
-          } catch (e) {
-            if (embedCancelled) return
-            console.warn('[Player] embed torrent failed:', e?.message)
-            setResolvingEmbed(false)
-            tryAlternativeOrFail(e?.message || 'No se pudo iniciar el torrent')
-          }
-        }
-
-        const openVisibleEmbed = () => {
-          return playEmbed(stream.url, title || '', embedReferer, false, embedWaitUntil).then(result => {
-          if (embedCancelled) return
-          if (result?.status === 'torrent' && result.url) {
-            openEmbedTorrent(result.url)
-            return
-          }
-          setResolvingEmbed(false)
-          if (result && result.status === 'resolved') {
-            // Video URL was found and ExoPlayer started automatically
-            console.log('[Player] Embed resolved to ExoPlayer:', urlHost(result.url || ''))
-            setPlayerOpen(true)
-          } else if (!result || result.status === 'closed') {
-            // Salida deliberada del usuario (Back/cerrar el WebView) — cerrar
-            // el player, sin buscar fuente alternativa.
-            console.log('[Player] Embed closed by user without resolving')
-            if (!closedRef.current) { closedRef.current = true; onClose?.() }
-          } else {
-            // timeout/error/deleted = la fuente está muerta → probar la
-            // siguiente en vez de cerrar el player.
-            const msg = result?.status === 'timeout' ? 'Tiempo de espera agotado'
-              : result?.status === 'error' ? 'Error: ' + (result.message || 'desconocido')
-              : result?.status === 'deleted' ? 'El archivo ya no está disponible'
-              : 'El vídeo no se pudo cargar'
-            console.log('[Player] Embed failed:', result?.status, msg)
-            tryAlternativeOrFail(msg)
-          }
-          }).catch(e => {
-            if (embedCancelled) return
-            console.warn('[Player] playEmbed failed:', e?.message)
-            setResolvingEmbed(false)
-            setLoading(false)
-            tryAlternativeOrFail('No se pudo abrir el embed')
+        return playRelay(ctx.url, ctx.referer || '', title || '', mode === 'live' ? 'live' : 'vod')
+          .then(r => {
+            if (embedCancelled || cancelled) return
+            if (r?.status !== 'playing') failEmbed('La fuente no se pudo reproducir directamente')
           })
-        }
+          .catch(() => {
+            if (!embedCancelled && !cancelled) failEmbed('La fuente no se pudo reproducir directamente')
+          })
+      }
 
-        // Intento invisible primero: corre el challenge JS/captcha en un WebView
-        // oculto y captura la URL directa. Solo si falla abrimos el WebView visible.
-        queueMicrotask(() => { if (!embedCancelled) setResolvingEmbed(true) })
-        resolveEmbed(stream.url, 15000, embedReferer).then(res => {
-          if (embedCancelled) return
-          if (res?.status === 'torrent' && res.url) {
-            // .torrent/magnet capturado en headless (sin captcha necesario).
-            openEmbedTorrent(res.url)
-            return
-          }
-          if (res?.status === 'resolved' && res.url) {
-            console.log('[Player] Headless embed resolved:', urlHost(res.url))
-            // Si la reproducción directa falla (CDN ligado al documento),
-            // el error cae al relay local antes del WebView visible.
-            if (res.referer) relayCtx = { url: res.url, referer: res.referer }
-            // Los headers originales de la petición del player (UA, Referer,
-            // Origin, Cookie) los exige el CDN firmado — se aplican primero.
-            const headers = { ...(res.requestHeaders || {}), ...(stream.headers || {}) }
-            if (res.referer && !headers.Referer) headers.Referer = res.referer
-            if (res.cookies && !headers.Cookie) headers.Cookie = res.cookies
-            relayCtx = { url: res.url, referer: res.referer || '' }
-            // Keep resolvingEmbed until the native player takes over so the
-            // branded loader never drops to a black gap.
-            lastPlayAt = Date.now()
-            playStream({
-              url: res.url,
-              streamType: res.streamType || 'hls',
-              title: title || '',
-              headers,
-              // Los flags de ruta del stream original (p.ej. embeds tdtspain
-              // marcados direct+bypassVpn por el manager) sobreviven al
-              // resolve headless — sin ellos la URL resuelta salía por el
-              // túnel con el WebView del resolver en directo (IP-mismatch,
-              // el mismo bug del HTTP 492).
-              direct: stream.direct === true,
-              bypassVpn: stream.bypassVpn === true,
-              warpBound: stream.warpBound,
-              mode: mode === 'live' ? 'live' : 'vod',
-              onZap: (...a) => onZapRef.current?.(...a),
-              // Misma clave que saveBookmarkAtCurrentPos: sin meta la URL
-              // del enlace original (no la resuelta) es la clave estable.
-              bookmarks: getBookmarks(
-                mediaKeyFor(meta) || `url|${stream.url}`).map(b => b.t),
-            }, onEmbedState).then(() => setResolvingEmbed(false)).catch(e => {
-              console.warn('[Player] playStream after headless resolve failed:', e?.message)
-              openVisibleEmbed()
-            })
+      // Estados nativos durante el flujo de embed: el play() posterior a la
+      // resolución y el openPlayer interno del relay emiten aquí.
+      const onEmbedState = (state) => {
+        if (embedCancelled || cancelled || !state) return
+        if (state.state === 'ready' || state.state === 'playing') {
+          setResolvingEmbed(false)
+          setPlayerOpen(true)
+          return
+        }
+        if (state.state === 'error') {
+          // Si el CDN rechaza la URL extraída fuera de su documento, la única
+          // recuperación permitida es el relay oculto. Si tampoco reproduce,
+          // la fuente se descarta: no hay WebView visible de respaldo.
+          if (!relayTried && relayCtx?.referer) {
+            suppressClosedUntil = Date.now() + 5000
+            stopPlayback().catch(() => {})
+            console.log('[Player] Embed-resolved URL failed (code ' + (state.errorCode ?? '?') + ') — relay to ExoPlayer')
+            openRelayPlayback(relayCtx)
           } else {
-            console.log('[Player] Headless resolve', res?.status, '→ visible WebView')
-            openVisibleEmbed()
+            failEmbed('El vídeo no se pudo reproducir directamente')
           }
-        }).catch(() => openVisibleEmbed())
-        return () => { embedCancelled = true; setPlaybackStateListener(null); setPlayerOpen(false); stopPlayback().catch(() => {}) }
-      }
-
-      // Electron: la cadena embed vive en el wrapper (resolver → relay →
-      // ventana). Si aun así llega un embed sin resolver, último recurso:
-      // ventana visible con el player del proveedor (equivalente del
-      // WebView playback de Android).
-      if (isElectron() && window.octostream?.embed?.play) {
-        let embedCancelled = false
-        queueMicrotask(() => {
-          if (embedCancelled) return
-          setLoading(false)
-          setResolvingEmbed(true)
-        })
-        const embedReferer = stream.referer || stream.headers?.Referer || ''
-        const kickoff = stream._fctvItem?._matchDate || 0
-        const embedWaitUntil = kickoff > Date.now() ? kickoff + 90 * 60 * 1000 : 0
-        // La ventana es el reproductor y su promesa solo resuelve al cerrarla:
-        // sin este listener el overlay "Resolviendo vídeo…" quedaba pegado
-        // durante toda la reproducción (embed.cjs emite embed_webview_playing
-        // por el mismo canal que los estados de playback).
-        setPlaybackStateListener((state) => {
-          if (embedCancelled || !state) return
-          if (state.state === 'embed_webview_playing' || state.state === 'ready' || state.state === 'playing') {
-            playerStalledRef.current = false
-            setResolvingEmbed(false)
-          }
-        })
-        playEmbed(stream.url, title || '', embedReferer, true, embedWaitUntil).then(result => {
-          if (embedCancelled) return
-          setResolvingEmbed(false)
-          if (result?.status === 'closed' || result?.status === 'stopped') {
-            if (!closedRef.current) { closedRef.current = true; markPlayerClosed(); onClose?.() }
+          return
+        }
+        if (state.state === 'closed') {
+          if (Date.now() < suppressClosedUntil) {
+            suppressClosedUntil = 0 // closed espurio del stop intencional, consumido
             return
           }
-          // 'resolved'/'playing' = la ventana detectó el vídeo y reproduce
-          // dentro — no es error (antes pintaba overlay de fallo sobre una
-          // ventana que sí estaba reproduciendo).
-          if (result?.status === 'resolved' || result?.status === 'playing') return
-          tryAlternativeOrFail('El vídeo no se pudo cargar')
-        }).catch(e => {
-          if (embedCancelled) return
-          setResolvingEmbed(false)
-          tryAlternativeOrFail(e?.message || 'No se pudo abrir el embed')
-        })
-        return () => {
-          embedCancelled = true
-          setPlaybackStateListener(null)
-          setPlayerOpen(false)
-          // La BrowserWindow del embed queda huérfana reproduciendo si el
-          // desmontaje ocurre con ella abierta — cerrarla igual que el path
-          // Android (stopPlayback → embed.closeAll).
-          window.octostream?.embed?.closeAll?.()?.catch?.(() => {})
+          if (Date.now() - lastPlayAt < 1000) return // closed espurio post-open
+          if (!closedRef.current) {
+            closedRef.current = true
+            markPlayerClosed()
+            onClose?.()
+          }
         }
       }
 
-      // Web sin app: el iframe del proveedor (no es player interno — es la
-      // página remota embebida). loading hasta el onLoad del iframe.
-      queueMicrotask(() => setWebEmbed(true))
-      return
-    }
+      const startResolvedPlayback = (res) => {
+        // Los headers originales de la petición del player (UA, Referer,
+        // Origin, Cookie) los exige el CDN firmado — se aplican primero.
+        const headers = { ...(res.requestHeaders || {}), ...(stream.headers || {}) }
+        if (res.referer && !headers.Referer) headers.Referer = res.referer
+        if (res.cookies && !headers.Cookie) headers.Cookie = res.cookies
+        relayCtx = { url: res.url, referer: res.referer || '' }
+        // CDNs ligados al documento (DLive/tiestep): ir directo al relay —
+        // la URL extraída suele dar 403 en ExoPlayer sin el contexto origen.
+        if (stream._wvPlayback && res.referer) {
+          openRelayPlayback(relayCtx)
+          return
+        }
+        // Keep resolvingEmbed until the native player takes over so the
+        // branded loader never drops to a black gap.
+        lastPlayAt = Date.now()
+        playStream({
+          url: res.url,
+          streamType: res.streamType || 'hls',
+          title: title || '',
+          headers,
+          direct: stream.direct === true,
+          bypassVpn: stream.bypassVpn === true,
+          warpBound: stream.warpBound,
+          mode: mode === 'live' ? 'live' : 'vod',
+          onZap: (...a) => onZapRef.current?.(...a),
+          bookmarks: getBookmarks(
+            mediaKeyFor(meta) || `url|${stream.url}`).map(b => b.t),
+        }, onEmbedState).then(() => {
+          if (!embedCancelled && !cancelled) setResolvingEmbed(false)
+        }).catch(e => {
+          if (embedCancelled || cancelled) return
+          console.warn('[Player] playStream after headless resolve failed:', e?.message)
+          if (!relayTried && relayCtx?.referer) {
+            suppressClosedUntil = Date.now() + 5000
+            stopPlayback().catch(() => {})
+            openRelayPlayback(relayCtx)
+          } else {
+            failEmbed(e?.message || 'La fuente no se pudo reproducir directamente')
+          }
+        })
+      }
 
-    let cancelled = false
+      // El listener debe estar puesto antes de que lleguen los estados del
+      // resolver; el resto de la cadena permanece oculta para el usuario.
+      setPlaybackStateListener(onEmbedState)
+      setZapListener((...a) => onZapRef.current?.(...a))
+      resolveEmbed(stream.url, 15000, embedReferer, embedWaitUntil).then(res => {
+        if (embedCancelled || cancelled) return
+        if (res?.status === 'torrent' && res.url) {
+          openEmbedTorrent(res.url)
+          return
+        }
+        if (res?.status === 'resolved' && res.url) {
+          console.log('[Player] Headless embed resolved:', urlHost(res.url))
+          startResolvedPlayback(res)
+        } else {
+          failEmbed('No se pudo resolver la fuente a reproducción directa')
+        }
+      }).catch(() => {
+        if (!embedCancelled && !cancelled) failEmbed('No se pudo resolver la fuente a reproducción directa')
+      })
+      return () => {
+        cancelled = true
+        embedCancelled = true
+        setPlaybackStateListener(null)
+        setPlayerOpen(false)
+        stopPlayback().catch(() => {})
+      }
+    }
 
     const init = async () => {
     await downloadReservationRef.current?.ready
@@ -859,6 +721,11 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
           // reproducción (drm error o 492 por ruta equivocada).
           if (r && typeof r === 'object' && /^https?:/i.test(r.url || '')) {
             if (r.url === stream.url) return null
+            const refreshedType = String(r.streamType || '').toLowerCase()
+            // El hook re-resuelve fuentes vivas y puede devolver la primera
+            // variante del provider. Una página embed jamás se intercambia
+            // como media directa en el player activo.
+            if (refreshedType === 'embed' || refreshedType === 'iframe') return null
             return { ...r, url: sanitizeUrl(r.url), _full: true }
           }
           if (r && r !== stream.url && /^https?:/i.test(r)) return sanitizeUrl(r)
@@ -880,7 +747,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
         // una IP que ya no es la de salida).
         PluginManager.invalidateStreamCache(src.type, src.id)
         const list = await pluginManager.getStreams(src.type, src.id, src.name)
-        const direct = (list || []).filter(s => s.streamType !== 'embed' && /^https?:/i.test(s.url || ''))
+        const direct = (list || []).filter(s => s.streamType !== 'embed' && s.streamType !== 'iframe' && /^https?:/i.test(s.url || ''))
         const pick = direct.find(s => s.name === stream.name && s.url !== stream.url) || direct.find(s => s.url !== stream.url)
         if (pick) return sanitizeUrl(pick.url)
       }
@@ -1587,8 +1454,8 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
     }).catch(() => {})
     // El zap del OSD emite channelZap al listener global — hay que asignarlo
     // aquí también porque no toda reproducción nativa pasó por playStream con
-    // onZap (embed resuelto headless, playRelay, embed promovido por el
-    // nativo): en esas rutas el panel "Canales" aparece pero el zap moría
+    // onZap (embed resuelto headless o playRelay): en esas rutas el panel
+    // "Canales" aparece pero el zap moría
     // en un listener null.
     if (onZapRef.current) setZapListener((...args) => onZapRef.current?.(...args))
     // Re-empujar estado al OSC embebido cuando la lista llega tarde: el push
@@ -1672,13 +1539,13 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
 
   // En escritorio el player va a ventana completa (como el diálogo nativo de
   // Android): al abrir, la ventana Electron va fullscreen; al cerrar, vuelve.
-  // Con embeds no aplica — el proveedor se reproduce en su propia ventana.
+  // Con embeds sin resolver no aplica — nunca llegan a abrir el player.
   useEffect(() => {
     const embed = stream?.streamType === 'embed' || stream?.streamType === 'iframe'
-    if (!window.octostream?.setFullscreen || embed || webEmbed) return undefined
+    if (!window.octostream?.setFullscreen || embed) return undefined
     window.octostream.setFullscreen(true).catch?.(() => {})
     return () => { window.octostream.setFullscreen(false).catch?.(() => {}) }
-  }, [webEmbed, stream?.streamType])
+  }, [stream?.streamType])
 
   // Atajos de teclado para cuando la ventana de la app tiene el foco (mpv es
   // una ventana aparte con sus propios atajos; aquí Esc cierra, PgUp/PgDn
@@ -2147,62 +2014,16 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
         </div>
       )}
 
-      {/* isFetchableUrl (netguard): un iframe embed que apunte a
-          192.168.x/169.254.x sería SSRF del contexto de la app — el
-          navegador/WebView cargaría páginas internas de la LAN. */}
-      {webEmbed && isEmbed && sanitizeHttpUrl(stream.url) && isFetchableUrl(stream.url) && (
-        <iframe
-          src={sanitizeHttpUrl(stream.url)}
-          className="w-full h-full"
-          onLoad={() => setLoading(false)}
-          allowFullScreen
-          allow="autoplay; fullscreen; encrypted-media; picture-in-picture; gyroscope; accelerometer; media-controls; downloads"
-          sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-presentation allow-modals allow-popups-to-escape-sandbox"
-          referrerPolicy="no-referrer"
-        />
-      )}
-
-      {/* Controles para embed web (solo externos — no hay player interno) */}
-      {webEmbed && isEmbed && !error && (
-        <div className="absolute bottom-0 left-0 right-0 z-20 bg-gradient-to-t from-black/90 to-transparent pb-4 pt-12">
-          <div className="flex items-center justify-center gap-2">
-            <span className="text-dark-400 text-xs mr-2">Reproducir en externo:</span>
-            <button
-              onClick={() => openInExternal('vlc')}
-              className="text-white p-2 hover:bg-white/10 rounded-lg transition-colors text-xs font-bold"
-              title="Abrir en VLC"
-            >
-              VLC
-            </button>
-            <button
-              onClick={() => openInExternal('mpv')}
-              className="text-white p-2 hover:bg-white/10 rounded-lg transition-colors text-xs font-bold"
-              title="Abrir en MPV"
-            >
-              MPV
-            </button>
-            <button
-              onClick={() => openInExternal('system')}
-              className="text-white p-2 hover:bg-white/10 rounded-lg transition-colors"
-              title="Reproductor del sistema"
-            >
-              <ExternalLink size={20} />
-            </button>
-          </div>
-        </div>
-      )}
     </div>
   )
 }
 
 // ─── Wrapper con resolución de embeds en Electron ────────────────────────────
-// En Android la cadena embed → WebView oculto → relay → WebView visible vive
-// dentro del flujo nativo. En Electron el equivalente corre aquí ANTES de
-// montar el player: (1) resolver headless (BrowserWindow oculta + sniff de
-// red) → URL directa + headers; (2) relay de origen para CDNs ligados al
-// documento (DLive/tiestep) → URL loopback /embed-relay; (3) para embeds con
-// «sandbox check», el player embebido en ventana propia; (4) resolución
-// interactiva o ventana-player como último recurso.
+// En Android la cadena embed → resolver oculto → directo/relay vive dentro
+// del flujo nativo. En Electron el equivalente corre aquí ANTES de montar el
+// player: (1) resolver headless → URL directa + headers; (2) relay de origen
+// para CDNs ligados al documento → URL loopback /embed-relay. No existe paso
+// visible: si la cadena falla, la fuente se descarta.
 export default function VideoPlayer(props) {
   const { stream, title, onClose, mode } = props
   const isElectronEnv = !!window.octostream?.isElectron
@@ -2256,6 +2077,8 @@ export default function VideoPlayer(props) {
         return
       }
       // 1) Resolver headless — el equivalente del resolveEmbed de Android.
+      // `_wvOnly` solo descarta la extracción estática; el resolver oculto sí
+      // carga el embed real y puede capturar la media por red.
       let res = null
       try { res = await resolveEmbed(url, 15000, referer, waitUntil) } catch { /* fallthrough */ }
       if (cancelled) return
@@ -2295,46 +2118,9 @@ export default function VideoPlayer(props) {
           return
         }
       } catch { /* fallthrough */ }
-      // 3) Fallbacks de ventana visible (misma cadena que Android):
-      //    - _wvPlayback (sandbox check DLive/tiestep): reproducir dentro de
-      //      la ventana del embed (playEmbed playback:true).
-      //    - resto: resolución interactiva — el usuario completa el
-      //      captcha/click y la ventana se cierra sola al detectar el vídeo
-      //      (playEmbed playback:false), devolviendo la URL directa.
-      try {
-        if (stream._wvPlayback) {
-          const r = await playEmbed(url, title || '', referer, true, waitUntil)
-          if (cancelled) return
-          if (r?.status === 'torrent' && r.url) {
-            setResolution({ for: stream, stream: { ...stream, url: r.url, streamType: 'torrent' } })
-            return
-          }
-          if (r?.status === 'closed') { onCloseRef.current?.(); return }
-          // playback:true deja el vídeo corriendo DENTRO de la ventana del
-          // embed — caer al paso 4 abría una segunda ventana embed encima.
-          return
-        } else {
-          const r = await playEmbed(url, title || '', referer, false, waitUntil)
-          if (cancelled) return
-          if (r?.status === 'torrent' && r.url) {
-            setResolution({ for: stream, stream: { ...stream, url: r.url, streamType: 'torrent' } })
-            return
-          }
-          if (r?.status === 'resolved' && r.url) {
-            const headers = { ...(r.requestHeaders || {}), ...(stream.headers || {}) }
-            if (r.referer && !headers.Referer && !headers.referer) headers.Referer = r.referer
-            if (r.cookies && !headers.Cookie && !headers.cookie) headers.Cookie = r.cookies
-            setResolution({ for: stream, stream: {
-              ...stream, url: r.url,
-              streamType: r.streamType || inferStreamType(r.url) || 'hls', headers,
-            } })
-            return
-          }
-          if (r?.status === 'closed') { onCloseRef.current?.(); return }
-        }
-      } catch { /* fallthrough */ }
-      // 4) Último recurso: el stream queda sin resolver — VideoPlayerInner
-      // abrirá la ventana-player del embed (Electron) o el iframe (web).
+      // Nunca abrir una ventana visible del proveedor. Sin URL directa ni
+      // relay reproducible, la fuente queda sin resolver y VideoPlayerInner
+      // la descarta en favor de otra alternativa.
       if (!cancelled) setResolution({ for: stream, stream: null })
     })()
 
@@ -2344,6 +2130,9 @@ export default function VideoPlayer(props) {
         window.octostream?.embed?.relayStop?.({ id: relayIdRef.current })?.catch?.(() => {})
         relayIdRef.current = null
       }
+      // El resolver oculto puede estar esperando una cuenta atrás pre-partido
+      // durante horas: al salir/cambiar de fuente hay que destruir su ventana.
+      window.octostream?.embed?.closeAll?.()?.catch?.(() => {})
     }
   }, [stream, canResolve, needsExtract, mode])
 

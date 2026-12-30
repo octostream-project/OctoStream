@@ -845,8 +845,8 @@ async function fetchHtmlInner(url, signal, extraHeaders) {
     }
 
     // Captcha por-enlace: no probar proxies (recibirían el mismo captcha —
-    // es el contenido del enlace, no un bloqueo de IP). Devolver vacío ya
-    // para que caiga al WebView visible sin esperar.
+    // es el contenido del enlace, no un bloqueo de IP). Devolver vacío ya:
+    // la fuente se descartará si el resolver oculto no puede resolverla.
     if (status === 'captcha') {
       console.log(`[Plurtasko] ${hostOf(url)} → captcha, skipping proxies`)
       return ''
