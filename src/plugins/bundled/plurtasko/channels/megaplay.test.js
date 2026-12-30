@@ -39,6 +39,19 @@ describe('megaplayStreams', () => {
     expect(streams[0].url).toContain('/1/sub')
   })
 
+  it('convierte temporada/episodio TMDB a episodio absoluto sin contar especiales', async () => {
+    const streams = await megaplayStreams({
+      id: 'anilist-anime-5114',
+      season: 2,
+      episode: 1,
+      seasonsList: [
+        { seasonNumber: 0, episodeCount: 4 },
+        { seasonNumber: 1, episodeCount: 25 },
+      ],
+    })
+    expect(streams[0].url).toBe('https://megaplay.buzz/stream/ani/21/26/sub')
+  })
+
   it('ids ajenos devuelven vacío', async () => {
     expect(await megaplayStreams({ id: 'tmdb-movie-550' })).toEqual([])
     expect(await megaplayStreams({ id: 'jkanime:anime:naruto' })).toEqual([])

@@ -117,7 +117,7 @@ async function fetchListingPage(section, pageIdx, signal) {
     if (!j || j.error || !j.html) return ''
     if (p === pageIdx) return j.html
     if (!j.has_more || !j.cursor) return ''
-    body = { cursor: j.cursor }
+    body = { url: `/${section}`, cursor: j.cursor }
   }
   return ''
 }

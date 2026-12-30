@@ -12,7 +12,6 @@
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, cleanHtml, decodeEntities, absoluteUrl } from '../http.js'
 import { findSingleMatch, findMultipleMatches, baseTitle, makeTorrentStream, matchesQueryLoose } from '../scraper.js'
-import { extractQualityFromText } from '../meta.js'
 
 const HOST = 'https://pasateatorrent.org/'
 
@@ -124,7 +123,7 @@ export const pasateatorrent = {
     ).replace(/<[^>]+>/g, '').replace(/\s*[-–|].*pasatea.*$/i, '').trim()
     const { base } = baseTitle(rawTitle)
     const poster = findSingleMatch(html, 'property="og:image"[^>]*content="([^"]+)"')
-      || findSingleMatch(html, '<img[^>]*src="(https?:\/\/[^"]*\(poster\)[^"]*)"')
+      || findSingleMatch(html, '<img[^>]*src="(https?://[^"]*\\(poster\\)[^"]*)"')
     const meta = {
       id,
       type: isSeries ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE,
@@ -158,6 +157,7 @@ export const pasateatorrent = {
       const matches = rows.filter(r => r.season === s && r.episode === e)
       return matches.map(r => makeTorrentStream('PasateaTorrent', r.torrent, r.quality || 'HDTV', `${r.season}x${r.episode} ${r.langFlag}`.trim()))
     }
+    if (isSerieUrl(url)) return []
     return rows.map(r => {
       const label = r.season ? `${r.season}x${r.episode} ${r.quality}`.trim() : `${r.quality} ${r.langFlag}`.trim()
       return makeTorrentStream('PasateaTorrent', r.torrent, r.quality || 'HD', label || undefined)

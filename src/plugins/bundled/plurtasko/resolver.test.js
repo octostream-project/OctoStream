@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { createCipheriv, createHash } from 'node:crypto'
 
 vi.mock('./http.js', () => ({
   fetchHtml: vi.fn().mockResolvedValue(''),
@@ -104,7 +105,11 @@ describe('vimeos resolver', () => {
       expect.objectContaining({ Referer: 'https://vimeos.net/embed-abc.html' }),
     )
     expect(out.url).toBe('https://p3.vimeos.zip/hls2/master.m3u8?pg=token')
-    expect(out.meta.mediaHeaders).toEqual({ 'X-XVS-Playback': 'c'.repeat(64) })
+    expect(out.meta.mediaHeaders).toEqual(expect.objectContaining({
+      'X-XVS-Playback': 'c'.repeat(64),
+      Referer: 'https://vimeos.net/embed-abc.html',
+      Origin: 'https://vimeos.net',
+    }))
   })
 })
 
@@ -305,6 +310,48 @@ describe('doodstream resolver', () => {
       .mockResolvedValueOnce('https://cdn.dood.test/video/xyz/')
     const out = await resolveEmbedWithMeta('https://dood.re/e/abc123')
     expect(out.url).toContain('https://cdn.dood.test/video/xyz/')
+    expect(out.meta.mediaStreamType).toBe('mp4')
+  })
+})
+
+describe('vidnest resolver', () => {
+  const secret = 'K3p8vQ2mX9rL5wZ0fN7bG1sH4tJ6dC9_y8S3wM1nQ5pL2'
+  const b64url = (buf) => Buffer.from(buf).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+  const encryptV2 = (obj, nonce) => {
+    const key = createHash('sha256').update(`${nonce}|${secret}`, 'utf8').digest()
+    const iv = Buffer.alloc(12, 7)
+    const cipher = createCipheriv('aes-256-gcm', key, iv)
+    const body = Buffer.concat([cipher.update(JSON.stringify(obj), 'utf8'), cipher.final()])
+    return b64url(Buffer.concat([iv, body, cipher.getAuthTag()]))
+  }
+
+  it('decrypts the promox v2 AES-GCM payload and returns direct HLS', async () => {
+    const hls = 'https://cdn.example.test/hls/master.m3u8'
+    fetchHtml.mockImplementation(async (url) => {
+      if (!url.includes('promox.vidnest.fun/primesrc/movie/324857')) return ''
+      const nonce = new URL(url).searchParams.get('_n')
+      return JSON.stringify({
+        v: 2,
+        d: encryptV2({ status: 'success', sources: [{ url: hls, type: 'hls', quality: 'auto' }] }, nonce),
+      })
+    })
+    const out = await resolveEmbedWithMeta('https://vidnest.fun/movie/324857')
+    expect(out.url).toBe(hls)
+    expect(out.meta.mediaStreamType).toBe('hls')
+    expect(out.meta.mediaHeaders?.Referer).toBe('https://vidnest.fun/')
+  })
+
+  it('uses tv season/episode in the promox endpoint', async () => {
+    fetchHtml.mockImplementation(async (url) => {
+      if (!url.includes('promox.vidnest.fun/primesrc/tv/94997/2/5')) return ''
+      const nonce = new URL(url).searchParams.get('_n')
+      return JSON.stringify({
+        v: 2,
+        d: encryptV2({ streams: [{ url: 'https://cdn.example.test/ep.mp4', type: 'mp4' }] }, nonce),
+      })
+    })
+    const out = await resolveEmbedWithMeta('https://vidnest.fun/tv/94997/2/5')
+    expect(out.url).toBe('https://cdn.example.test/ep.mp4')
     expect(out.meta.mediaStreamType).toBe('mp4')
   })
 })

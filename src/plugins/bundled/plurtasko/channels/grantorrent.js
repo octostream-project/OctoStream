@@ -120,7 +120,7 @@ export const grantorrent = {
       // Dedupe SxE para el meta — la tabla lista el mismo episodio en
       // varias calidades (todas se conservan para getStreams).
       const seenEps = new Set()
-      meta.episodes = parseEpisodeRows(html, url).filter(r => {
+      meta.episodes = parseEpisodeRows(html).filter(r => {
         const k = `${r.season}x${r.episode}`
         if (seenEps.has(k)) return false
         seenEps.add(k)
@@ -146,10 +146,10 @@ export const grantorrent = {
 
     if (isSeries) {
       // Strict: only the requested SxEE row, never another episode.
-      const rows = parseEpisodeRows(html, pageUrl)
+      const rows = parseEpisodeRows(html)
       const matches = (season != null && episode != null)
         ? rows.filter(r => r.season === season && r.episode === episode)
-        : rows.slice(0, 1)
+        : []
       const out = []
       const seenT = new Set()
       for (const row of matches) {
@@ -231,7 +231,7 @@ function parseCards(html, host) {
 }
 
 // Serie page episode rows: <tr class="episode-…">…<td>SxE</td>…<a href="s.php">
-function parseEpisodeRows(html, pageUrl) {
+function parseEpisodeRows(html) {
   const episodes = []
   const rows = findMultipleMatches(html,
     /episode-[\s\S]*?<td[^>]*>\s*(\d+)x(\d+)\s*<\/td>[\s\S]*?<a href="([^"]+)"/)

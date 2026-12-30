@@ -91,13 +91,14 @@ describe('Plurtasko hierarchy', () => {
     ])
     resolveEmbedWithMeta.mockResolvedValue({
       url: 'https://s10.vimeos.net/hls2/master.m3u8?pg=token',
-      meta: { mediaHeaders: { 'X-XVS-Playback': 'credential' } },
+      meta: { mediaHeaders: { 'X-XVS-Playback': 'credential', Referer: 'https://vimeos.net/embed-real.html' } },
     })
     const streams = await plurtaskoFactory({ manifest: {} }).getStreams({
       type: CONTENT_TYPES.MOVIE, id: 'animeflvone:https://provider.example/movie',
     })
     expect(streams).toHaveLength(1)
     expect(streams[0].headers['X-XVS-Playback']).toBe('credential')
+    expect(streams[0].headers.Referer).toBe('https://vimeos.net/embed-real.html')
   })
 
   it.each([CONTENT_TYPES.MOVIE, CONTENT_TYPES.SERIES, CONTENT_TYPES.ANIME, CONTENT_TYPES.DORAMA])('drops unresolved-only batches for strict VOD type %s', async type => {
@@ -277,6 +278,22 @@ describe('Plurtasko hierarchy', () => {
 
     expect(meta).toBeNull()
     expect(channel.getMeta).not.toHaveBeenCalled()
+  })
+
+  it('includes dorama-only channels when genres identify a dorama search', async () => {
+    const doramaChannel = CHANNELS.find(ch => ch.id === 'doramasmp4')
+    const searchStub = stubAllSearches()
+    try {
+      const plugin = plurtaskoFactory({ manifest: {} })
+      await plugin.search({ query: 'demo', type: CONTENT_TYPES.SERIES, genres: ['dorama'] })
+
+      expect(doramaChannel.search).toHaveBeenCalledWith(expect.objectContaining({
+        query: 'demo',
+        type: CONTENT_TYPES.DORAMA,
+      }))
+    } finally {
+      searchStub.restore()
+    }
   })
 })
 

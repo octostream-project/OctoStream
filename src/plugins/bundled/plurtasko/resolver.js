@@ -51,8 +51,9 @@ const RESOLVER_FALLBACK_MEDIA_TYPE = new Map(Object.entries({
   yourupload: 'mp4',
   kwik: 'mp4',
   sendvid: 'mp4',
-  fastream: 'mp4',
+  fastream: 'hls',
   streamasia: 'hls',
+  megaplay: 'hls',
 }))
 const resolvedMediaTypeHints = new Map()
 const resolvedMediaHeaderHints = new Map()
@@ -2535,7 +2536,13 @@ addResolver('vimeos', ['vimeos.net', 'vimeos.zip', 'vimeus.com'], async (url, si
   if (!direct) return ''
   direct = absUrl(direct, embedUrl)
   if (!/^https?:\/\//i.test(direct)) return ''
-  if (credential) rememberResolvedMediaHeaders(direct, { 'X-XVS-Playback': credential })
+  const playbackHeaders = {
+    'User-Agent': UA_DESKTOP,
+    Referer: embedUrl,
+    Origin: new URL(embedUrl).origin,
+  }
+  if (credential) playbackHeaders['X-XVS-Playback'] = credential
+  rememberResolvedMediaHeaders(direct, playbackHeaders)
   console.log('[Vimeos] Resolved:', direct.substring(0, 90))
   return direct
 })
@@ -2881,6 +2888,384 @@ export async function resolveEmbed69All(url, signal, depth = 0) {
   console.log('[embed69] Resolved', resolved.length, 'servers from', url)
   return resolved
 }
+
+
+// --- MEGAPLAY ---
+const MEGAPLAY_KEY_STR = 'i?LMTAx0Q6,:}50U'
+const MEGAPLAY_IV_STR = "W0;27ToaUpl_P%'c"
+
+function megaplayBytes(text) {
+  return Uint8Array.from(String(text), c => c.charCodeAt(0) & 0xff)
+}
+
+async function megaplayDecrypt(encB64Url) {
+  const b64 = String(encB64Url || '').replace(/-/g, '+').replace(/_/g, '/')
+  const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4)
+  const cipher = Uint8Array.from(atob(padded), c => c.charCodeAt(0))
+  const keyBytes = new Uint8Array(32)
+  keyBytes.set(megaplayBytes(MEGAPLAY_KEY_STR).slice(0, 16), 0)
+  const key = await crypto.subtle.importKey('raw', keyBytes, { name: 'AES-CBC' }, false, ['decrypt'])
+  const plain = await crypto.subtle.decrypt({ name: 'AES-CBC', iv: megaplayBytes(MEGAPLAY_IV_STR) }, key, cipher)
+  return new TextDecoder().decode(plain)
+}
+
+function megaplayFileOf(sources) {
+  return (typeof sources?.file === 'string' && sources.file)
+    || (Array.isArray(sources) && typeof sources[0]?.file === 'string' && sources[0].file)
+    || ''
+}
+
+async function megaplaySourceFromResponse(data) {
+  if (!data || typeof data !== 'object') return ''
+  if (typeof data.enc === 'string' && data.enc) {
+    let plain = ''
+    try { plain = await megaplayDecrypt(data.enc) } catch { plain = '' }
+    if (plain) {
+      let parsed = null
+      try { parsed = JSON.parse(plain) } catch { parsed = null }
+      const url = megaplayFileOf(parsed?.sources) || (typeof parsed?.file === 'string' ? parsed.file : '')
+      if (url) return url.replace(/\\/g, '').trim()
+      if (/^https?:\/\//i.test(plain) || plain.includes('.m3u8')) return plain.replace(/\\/g, '').trim()
+    }
+  }
+  return megaplayFileOf(data.sources).replace(/\\/g, '').trim()
+}
+
+addResolver('megaplay', ['megaplay.buzz'], async (url, signal) => {
+  let embed
+  try { embed = new URL(url) } catch { return '' }
+  const page = await fetchPage(embed.toString(), embed.toString(), {
+    'User-Agent': UA_DESKTOP,
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+  }, signal)
+  if (!page || isDeadPage(page)) return isDeadPage(page) ? DEAD_LINK : ''
+  const playerTag = page.match(/<div\b[^>]*id=["']megaplay-player["'][^>]*>/i)?.[0]
+    || page.match(/<div\b[^>]*data-id=["'][^"']+["'][^>]*id=["']megaplay-player["'][^>]*>/i)?.[0]
+    || ''
+  const mediaId = htmlAttr(playerTag, 'data-id') || page.match(/id=["']megaplay-player["'][^>]*data-id=["']([^"']+)/i)?.[1] || ''
+  if (!mediaId) return ''
+  const sParam = embed.searchParams.get('s')
+  const sQuery = sParam ? `&s=${encodeURIComponent(sParam)}` : ''
+  const apiHeaders = {
+    'User-Agent': UA_DESKTOP,
+    'Accept': 'application/json, text/javascript, */*; q=0.01',
+    'X-Requested-With': 'XMLHttpRequest',
+    'Referer': `${embed.origin}/`,
+    'Origin': embed.origin,
+  }
+  const fetchSources = async (endpoint) => {
+    const raw = await fetchPage(`${embed.origin}/stream/${endpoint}?id=${encodeURIComponent(mediaId)}${sQuery}`, `${embed.origin}/`, apiHeaders, signal)
+    if (!raw) return null
+    try { return JSON.parse(raw) } catch { return null }
+  }
+  const [defSources, newSources] = await Promise.all([fetchSources('getSources'), fetchSources('getSourcesNew')])
+  const streamUrl = (await megaplaySourceFromResponse(defSources)) || (await megaplaySourceFromResponse(newSources))
+  if (!streamUrl || !/^https?:\/\//i.test(streamUrl)) return ''
+  rememberResolvedMediaHeaders(streamUrl, {
+    'User-Agent': UA_DESKTOP,
+    'Referer': `${embed.origin}/`,
+    'Origin': embed.origin,
+  })
+  if (!/\.m3u8(?:[?#]|$)/i.test(streamUrl)) rememberResolvedMediaType(streamUrl, 'hls')
+  return streamUrl
+})
+
+// --- KISSKH ---
+function kisskhStringToWords(str) {
+  const words = []
+  for (let i = 0; i < str.length; i++) {
+    words[i >>> 2] |= (0xff & str.charCodeAt(i)) << (24 - (i % 4) * 8)
+  }
+  return [words, str.length]
+}
+
+function kisskhWordsToHex(words, byteLength) {
+  let out = ''
+  for (let i = 0; i < byteLength; i++) {
+    const b = (words[i >>> 2] >>> (24 - (i % 4) * 8)) & 0xff
+    out += b.toString(16).padStart(2, '0')
+  }
+  return out
+}
+
+const kisskhCrypto = (() => {
+  const keySchedule = [
+    0x4f6bdaa3, -0x61d07350, 0x7f5e722d, -0x61210cec,
+    0x536620a8, -0x32b653e8, -0x4de821cb, 0x2cc92d21,
+    -0x73412227, 0x41f771c1, -0xc1f500c, -0x20d67d2b,
+    0x2dadde47, 0x6c5aaf86, -0x6045ff8e, 0x409382a7,
+    -0x6417db2, -0x6a1bd238, 0xa5e2dba, 0x4acdaf1d,
+    0x54c72698, -0x3edcf4b0, -0x3482d916, -0x7e4f7609,
+    -0x6c9fb16c, 0x524345c4, -0x66c19cd2, 0x188eead9,
+    -0x351884c7, -0x675bc103, 0x19a5dd3, 0x1914b70a,
+    -0x4fb1e313, 0x28ea2210, 0x29707fc3, 0x3064c8c9,
+    -0x17593e17, -0x3fb31c07, -0x16c363c6, -0x26a7ab0d,
+    -0x4b793324, 0x74ca2f25, -0x62094ce1, 0x44aee7ec,
+  ]
+  const T0 = [], T1 = [], T2 = [], T3 = [], SBox = [], d = []
+  for (let i = 0; i < 256; i++) d[i] = i < 128 ? i << 1 : (i << 1) ^ 0x11b
+  let p = 0, q = 0
+  for (let i = 0; i < 256; i++) {
+    let x = q ^ (q << 1) ^ (q << 2) ^ (q << 3) ^ (q << 4)
+    x = (x >>> 8) ^ (0xff & x) ^ 0x63
+    SBox[p] = x
+    const xtime = d[p], y = d[d[xtime]], z = 0x101 * d[x] ^ 0x1010100 * x
+    T0[p] = (z << 24) | (z >>> 8)
+    T1[p] = (z << 16) | (z >>> 16)
+    T2[p] = (z << 8) | (z >>> 24)
+    T3[p] = z
+    p ? (p = xtime ^ d[d[d[y ^ xtime]]], q ^= d[d[q]]) : (p = q = 1)
+  }
+  function encryptBlock(words, offset) {
+    const iv = offset === 0
+      ? [0x1504af3, 0x56e619cf, 0x2e42bba6, -0x73c08f07]
+      : words.slice(offset - 4, offset)
+    for (let i = 0; i < 4; i++) words[offset + i] ^= iv[i]
+    let s0 = words[offset] ^ keySchedule[0]
+    let s1 = words[offset + 1] ^ keySchedule[1]
+    let s2 = words[offset + 2] ^ keySchedule[2]
+    let s3 = words[offset + 3] ^ keySchedule[3]
+    let k = 4
+    for (let round = 1; round < 10; round++) {
+      const t0 = T0[s0 >>> 24] ^ T1[(s1 >>> 16) & 0xff] ^ T2[(s2 >>> 8) & 0xff] ^ T3[s3 & 0xff] ^ keySchedule[k++]
+      const t1 = T0[s1 >>> 24] ^ T1[(s2 >>> 16) & 0xff] ^ T2[(s3 >>> 8) & 0xff] ^ T3[s0 & 0xff] ^ keySchedule[k++]
+      const t2 = T0[s2 >>> 24] ^ T1[(s3 >>> 16) & 0xff] ^ T2[(s0 >>> 8) & 0xff] ^ T3[s1 & 0xff] ^ keySchedule[k++]
+      s3 = T0[s3 >>> 24] ^ T1[(s0 >>> 16) & 0xff] ^ T2[(s1 >>> 8) & 0xff] ^ T3[s2 & 0xff] ^ keySchedule[k++]
+      s0 = t0; s1 = t1; s2 = t2
+    }
+    const t0 = ((SBox[s0 >>> 24] << 24) | (SBox[(s1 >>> 16) & 0xff] << 16) | (SBox[(s2 >>> 8) & 0xff] << 8) | SBox[s3 & 0xff]) ^ keySchedule[k++]
+    const t1 = ((SBox[s1 >>> 24] << 24) | (SBox[(s2 >>> 16) & 0xff] << 16) | (SBox[(s3 >>> 8) & 0xff] << 8) | SBox[s0 & 0xff]) ^ keySchedule[k++]
+    const t2 = ((SBox[s2 >>> 24] << 24) | (SBox[(s3 >>> 16) & 0xff] << 16) | (SBox[(s0 >>> 8) & 0xff] << 8) | SBox[s1 & 0xff]) ^ keySchedule[k++]
+    s3 = ((SBox[s3 >>> 24] << 24) | (SBox[(s0 >>> 16) & 0xff] << 16) | (SBox[(s1 >>> 8) & 0xff] << 8) | SBox[s2 & 0xff]) ^ keySchedule[k++]
+    words[offset] = t0
+    words[offset + 1] = t1
+    words[offset + 2] = t2
+    words[offset + 3] = s3
+  }
+  return { encryptBlock }
+})()
+
+function kisskhHashString(str) {
+  let hash = 0
+  for (let i = 0; i < str.length; i++) hash = (hash << 5) - hash + str.charCodeAt(i)
+  return hash
+}
+
+function kisskhPadString(str) {
+  const padLen = 16 - (str.length % 16)
+  return str + String.fromCharCode(padLen).repeat(padLen)
+}
+
+function kisskhGetKey(episodeId, isSub = false) {
+  const guid = isSub ? 'VgV52sWhwvBSf8BsM3BRY9weWiiCbtGp' : '62f176f3bb1b5b8e70e39932ad34a0c7'
+  const appName = 'kisskh'
+  const trim48 = v => String(v || '').substring(0, 48)
+  const parts = [
+    '', String(episodeId), null, 'mg3c3b04ba', '2.8.10', guid, 4830201,
+    trim48(appName), trim48(appName.toLowerCase()), trim48(appName),
+    appName, appName, appName, '00', '',
+  ]
+  const hash = kisskhHashString(parts.join('|'))
+  parts.splice(1, 0, hash)
+  const padded = kisskhPadString(parts.join('|'))
+  const [words, byteLen] = kisskhStringToWords(padded)
+  for (let i = 0; i < words.length; i += 4) kisskhCrypto.encryptBlock(words, i)
+  return kisskhWordsToHex(words, byteLen).toUpperCase()
+}
+
+addResolver('kisskh', ['kisskh.co', 'kisskh.do', 'kisskh.is'], async (url, signal) => {
+  let watch
+  try { watch = new URL(url) } catch { return '' }
+  const episodeId = watch.searchParams.get('ep') || watch.searchParams.get('episode') || ''
+  if (!/^\d+$/.test(episodeId)) return ''
+  const kkey = kisskhGetKey(episodeId, false)
+  const api = `${watch.origin}/api/DramaList/Episode/${episodeId}.png?err=false&ts=&time=&kkey=${kkey}`
+  const raw = await fetchPage(api, `${watch.origin}/`, {
+    'User-Agent': UA_DESKTOP,
+    'Accept': 'application/json, text/plain, */*',
+    'Referer': `${watch.origin}/`,
+  }, signal)
+  if (!raw) return ''
+  let data
+  try { data = JSON.parse(raw) } catch { return '' }
+  let video = data?.Video || data?.Video_tmp || ''
+  if (video.startsWith('//')) video = 'https:' + video
+  if (video && /^https?:\/\//i.test(video)) {
+    rememberResolvedMediaHeaders(video, {
+      'User-Agent': UA_DESKTOP,
+      'Referer': `${watch.origin}/`,
+      'Origin': watch.origin,
+    })
+    return video
+  }
+  const thirdParty = data?.ThirdParty || ''
+  return /^https?:\/\//i.test(thirdParty) ? thirdParty : ''
+})
+
+// --- VIDNEST ---
+const VIDNEST_ALPHABET = 'RB0fpH8ZEyVLkv7c2i6MAJ5u3IKFDxlS1NTsnGaqmXYdUrtzjwObCgQP94hoeW+/='
+const VIDNEST_REVERSE = (() => {
+  const map = new Map()
+  for (let i = 0; i < VIDNEST_ALPHABET.length; i++) map.set(VIDNEST_ALPHABET[i], i)
+  return map
+})()
+
+function decodeVidnestBase64(input) {
+  let padded = String(input || '')
+  const mod = padded.length % 4
+  if (mod) padded += '='.repeat(4 - mod)
+  const bytes = []
+  for (let i = 0; i < padded.length; i += 4) {
+    const c0 = VIDNEST_REVERSE.get(padded[i]) ?? 64
+    const c1 = VIDNEST_REVERSE.get(padded[i + 1]) ?? 64
+    const c2 = padded[i + 2] === '=' ? 64 : (VIDNEST_REVERSE.get(padded[i + 2]) ?? 64)
+    const c3 = padded[i + 3] === '=' ? 64 : (VIDNEST_REVERSE.get(padded[i + 3]) ?? 64)
+    bytes.push(((c0 << 2) | (c1 >> 4)) & 0xff)
+    if (c2 !== 64) bytes.push((((c1 & 0x0f) << 4) | (c2 >> 2)) & 0xff)
+    if (c3 !== 64) bytes.push((((c2 & 0x03) << 6) | c3) & 0xff)
+  }
+  return new TextDecoder().decode(new Uint8Array(bytes))
+}
+
+function decryptVidnestPayload(payload) {
+  try { return JSON.parse(decodeVidnestBase64(payload)) } catch { return null }
+}
+
+const VIDNEST_V2_SECRET = 'K3p8vQ2mX9rL5wZ0fN7bG1sH4tJ6dC9_y8S3wM1nQ5pL2'
+
+function vidnestNonce() {
+  const bytes = new Uint8Array(16)
+  if (globalThis.crypto?.getRandomValues) globalThis.crypto.getRandomValues(bytes)
+  else for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256)
+  let binary = ''
+  for (const b of bytes) binary += String.fromCharCode(b)
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+}
+
+function vidnestBytesFromB64Url(input) {
+  let s = String(input || '').replace(/-/g, '+').replace(/_/g, '/')
+  while (s.length % 4) s += '='
+  const raw = atob(s)
+  const out = new Uint8Array(raw.length)
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i)
+  return out
+}
+
+async function decryptVidnestV2(payload, nonce) {
+  try {
+    if (!payload || payload.v !== 2 || !payload.d) return payload?.data || payload
+    const subtle = globalThis.crypto?.subtle
+    if (!subtle) return null
+    const digest = await subtle.digest('SHA-256', new TextEncoder().encode(`${nonce}|${VIDNEST_V2_SECRET}`))
+    const key = await subtle.importKey('raw', digest, 'AES-GCM', false, ['decrypt'])
+    const bytes = vidnestBytesFromB64Url(payload.d)
+    if (bytes.length < 29) return null
+    const plain = await subtle.decrypt(
+      { name: 'AES-GCM', iv: bytes.slice(0, 12) },
+      key,
+      bytes.slice(12),
+    )
+    const text = new TextDecoder().decode(plain)
+    try { return JSON.parse(text) } catch { return text }
+  } catch { return null }
+}
+
+function vidnestPushCandidate(out, value, inheritedHeaders, depth = 0) {
+  if (!value || depth > 5) return
+  if (Array.isArray(value)) {
+    for (const item of value) vidnestPushCandidate(out, item, inheritedHeaders, depth + 1)
+    return
+  }
+  if (typeof value !== 'object') return
+  const headers = value.headers && typeof value.headers === 'object' && !Array.isArray(value.headers)
+    ? { ...(inheritedHeaders || {}), ...value.headers }
+    : inheritedHeaders
+  const type = value.type || value.format || value.mimeType || ''
+  const quality = value.quality || value.label || value.resolution || ''
+  const lang = value.language || value.lang || ''
+  for (const field of ['url', 'file', 'playlist', 'link', 'src']) {
+    const v = value[field]
+    if (typeof v === 'string' && /^https?:\/\//i.test(v)) {
+      out.push({ url: v, headers, type, quality, lang })
+    } else if (Array.isArray(v) || (v && typeof v === 'object')) {
+      vidnestPushCandidate(out, v, headers, depth + 1)
+    }
+  }
+  for (const key of ['streams', 'sources', 'data', 'stream', 'result']) {
+    if (value[key]) vidnestPushCandidate(out, value[key], headers, depth + 1)
+  }
+}
+
+function vidnestCandidates(server, root) {
+  void server
+  const out = []
+  vidnestPushCandidate(out, root, root?.headers)
+  const seen = new Set()
+  return out.filter(c => {
+    if (!c.url || seen.has(c.url)) return false
+    seen.add(c.url)
+    return true
+  })
+}
+
+function vidnestTypeScore(candidate) {
+  const type = String(candidate.type || '').toLowerCase()
+  const url = String(candidate.url || '').toLowerCase()
+  if (type.includes('hls') || type.includes('mpegurl') || /\.m3u8(?:[?#]|$)/.test(url)) return 0
+  if (type.includes('mp4') || /\.mp4(?:[?#]|$)/.test(url)) return 1
+  if (type.includes('dash') || /\.mpd(?:[?#]|$)/.test(url)) return 2
+  return 3
+}
+
+function vidnestMediaType(candidate) {
+  const score = vidnestTypeScore(candidate)
+  return score === 0 ? 'hls' : score === 1 ? 'mp4' : score === 2 ? 'dash' : ''
+}
+
+addResolver('vidnest', ['vidnest.fun'], async (url, signal) => {
+  let embed
+  try { embed = new URL(url) } catch { return '' }
+  const parts = embed.pathname.split('/').filter(Boolean)
+  const kind = parts[0]
+  const tmdbId = parts[1]
+  if (!/^\d+$/.test(tmdbId || '')) return ''
+  const tail = kind === 'tv' ? `tv/${tmdbId}/${parts[2] || 1}/${parts[3] || 1}`
+    : kind === 'movie' ? `movie/${tmdbId}` : ''
+  if (!tail) return ''
+  const apiBase = 'https://promox.vidnest.fun'
+  const baseHeaders = {
+    'User-Agent': UA_DESKTOP,
+    'Accept': 'application/json, text/javascript, */*; q=0.01',
+    'Accept-Language': 'en-US,en;q=0.9',
+    'Referer': 'https://vidnest.fun/',
+    'Origin': 'https://vidnest.fun',
+  }
+  const servers = ['primesrc', 'flixhq', 'vidlink', 'allmovies', 'hollymoviehd', 'vidzee']
+  for (const server of servers) {
+    if (signal?.aborted) return ''
+    const nonce = vidnestNonce()
+    const api = `${apiBase}/${server}/${tail}?_n=${encodeURIComponent(nonce)}`
+    const raw = await fetchPage(api, 'https://vidnest.fun/', baseHeaders, signal)
+    if (!raw) continue
+    let payload
+    try { payload = JSON.parse(raw) } catch { continue }
+    const root = payload?.encrypted
+      ? decryptVidnestPayload(payload.data)
+      : await decryptVidnestV2(payload, nonce)
+    if (!root || typeof root !== 'object') continue
+    const candidates = vidnestCandidates(server, root)
+    candidates.sort((a, b) => vidnestTypeScore(a) - vidnestTypeScore(b))
+    const picked = candidates.find(c => c.url && /^https?:\/\//i.test(c.url) && vidnestTypeScore(c) < 3)
+    if (!picked) continue
+    const mediaHeaders = { ...baseHeaders, ...(picked.headers || {}) }
+    delete mediaHeaders.Origin
+    rememberResolvedMediaHeaders(picked.url, mediaHeaders)
+    const type = vidnestMediaType(picked)
+    if (type) rememberResolvedMediaType(picked.url, type)
+    return picked.url
+  }
+  return ''
+})
 
 // --- GENERIC FALLBACK ---
 async function genericResolve(url, signal) {

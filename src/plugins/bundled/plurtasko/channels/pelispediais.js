@@ -78,8 +78,8 @@ function parseTrembeds(html) {
   const out = []
   const seen = new Set()
   for (const m of findMultipleMatches(html, '<div id="options-(\\d+)"[^>]*>[\\s\\S]{0,1500}?<iframe[^>]*(?:data-src|src)="([^"]*trembed=[^"]+)"')) {
-    const u = decodeEntities(m[2]).replace(/&#0?38;/g, '&')
-    if (seen.has(m[1])) continue
+    const u = absoluteUrl(decodeEntities(m[2]).replace(/&#0?38;/g, '&'), HOST)
+    if (!u || seen.has(m[1])) continue
     seen.add(m[1])
     out.push({ optId: m[1], url: u })
   }
@@ -197,7 +197,7 @@ export const pelispediais = {
       // comparten el patrón (magistv24 — mismo tema).
       const slugCount = new Map()
       for (const e of epMatches) slugCount.set(e[1], (slugCount.get(e[1]) || 0) + 1)
-      const ownSlug = slugCount.has(slug) ? slug : ''
+      const ownSlug = slugCount.has(slug) ? slug : ([...slugCount.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || '')
       const seen = new Set()
       meta.episodes = []
       for (const e of epMatches) {

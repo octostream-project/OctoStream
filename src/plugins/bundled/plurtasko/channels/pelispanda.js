@@ -74,9 +74,12 @@ function itemFromResult(r, typeOverride) {
 }
 
 // Descarga → stream torrent (magnet directo del API).
-function downloadToStream(d, fallbackSeasonEp) {
+function downloadToStream(d) {
   const link = String(d.download_link || '').replace(/\\\//g, '/')
-  if (!/^magnet:|^https?:.*\.torrent/i.test(link)) return null
+  const isTorrentFile = (() => {
+    try { return new URL(link).pathname.toLowerCase().endsWith('.torrent') } catch { return false }
+  })()
+  if (!/^magnet:/i.test(link) && !isTorrentFile) return null
   const quality = extractQualityFromText(d.quality || '') || 'HD'
   const stream = makeTorrentStream('PelisPanda', link, quality, '')
   const lang = mapLang(d.language)
@@ -165,6 +168,10 @@ export const pelispanda = {
     // El SxE embebido en el id vale cuando el caller no pasa los params.
     if (season == null && m[3] != null) season = Number(m[3])
     if (episode == null && m[4] != null) episode = Number(m[4])
+    // Una ficha de serie/anime sin episodio no tiene reproducción propia:
+    // devolver todos los downloads mezclaba capítulos enteros en una sola
+    // lista de fuentes. El caller usa los ids #SxE de getMeta.
+    if (kind !== 'movie' && (season == null || episode == null)) return []
     const data = await fetchApi(kind === 'movie' ? `movie/${slug}` : `${kind}/${slug}/related/`, signal)
     if (!data) return []
 

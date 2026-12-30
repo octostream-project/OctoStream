@@ -1976,6 +1976,29 @@ alfaresolver*.py estan ofuscados en base64, usar los .py individuales).
   'vidara' prefix -> vidara, 'my3cloud' -> doodstream; resolvers nuevos
   savefiles/streamhls/bigwings y youdbox/youdboox (puertos de Alfa).
   vidhide canonical = vidhidevip.com (normalizacion de Alfa; vidhide.com 522).
+- MegaPlay se resuelve nativamente: pagina embed -> `#megaplay-player[data-id]`
+  -> `/stream/getSources|getSourcesNew` -> AES-256-CBC (key ascii de 16 bytes
+  + 16 NUL, IV fijo). Los enlaces HLS llevan Referer/Origin `megaplay.buzz`;
+  verificado vivo 200 sin WebView.
+- VidNest ya no usa `new.vidnest.fun` ni el base64 viejo: el API vivo es
+  `https://promox.vidnest.fun/{server}/{movie|tv}/...?_n={nonce}` y responde
+  `{v:2,d}` AES-256-GCM con key SHA256(`${nonce}|${secret}`). Los backends por
+  path fallan de forma independiente — no lanzar todos en paralelo ni tratar un
+  502 de un server como caida global del host. `primesrc` es el fallback mas
+  estable para movie/tv.
+- KissKH kkey implementado (AES-CBC propio + hash de campos); la API
+  `/api/DramaList/Episode/{id}.png?kkey=` devuelve mp4 R2 firmado (206/video-mp4
+  verificado vivo). No resolverlo como embed generico.
+- Vimeos/videoapp: el HLS firmado exige UA desktop + Referer/Origin del embed
+  real vimeos + `X-XVS-Playback`. En cadenas videoapp→vimeos, NO pisar el
+  Referer del resolver con el wrapper (`index.js` solo pone `s.url` si el
+  resolver no trajo Referer). Sin esas cabeceras la playlist da 403.
+- pelis182: los ids deben llevar prefijo `pelis182:` y las series tienen un
+  iframe paulinito por episodio en `data-iframe` HTML-encoded (pendientes con
+  `data-pending=true` no reproducibles). El m3u8 de paulinito es directo.
+- MegaPlay/AniList/MAL numeran episodios absolutos; al venir de TMDB hay que
+  convertir S/E sumando `episodeCount` de temporadas >=1 anteriores (nunca la
+  temporada 0 de especiales).
 - OJO test vivo desde PC: por el egress WARP, hosters como doodstream sirven
   captcha-player y CF mira a WARP con 403 � esos FALLO son artefacto del PC;
   en Android van direct-first via EMBED_HOSTER_RE (mantener esa regex al dia

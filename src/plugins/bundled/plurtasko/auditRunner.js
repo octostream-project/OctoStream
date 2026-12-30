@@ -7,7 +7,7 @@
 // (para copiar/recoger por CDP). No corre nada al importar: solo se expone
 // la función.
 
-import { CHANNELS, BLOCKED_SERVERS } from './index.js'
+import { CHANNELS, BLOCKED_SERVERS, activeChannels } from './index.js'
 import { matchesQueryLoose } from './scraper.js'
 import { resolveEmbedWithMeta } from './resolver.js'
 import { isWarpConnected, getWarpDetails, checkIpLeak, waitForWarp } from '../../../utils/warpStatus.js'
@@ -109,7 +109,7 @@ export async function runPlurtaskoAudit(itemsPerChannel = 4) {
   log(`WARP: ${warp ? 'ON' : 'OFF'} ${details ? JSON.stringify(details).slice(0, 200) : ''}`)
   if (leak) log(`IP-LEAK: ${JSON.stringify(leak).slice(0, 200)}`)
 
-  const live = CHANNELS.filter(ch => !ch.disabled)
+  const live = activeChannels()
   const results = []
   const CONC = 5
   for (let i = 0; i < live.length; i += CONC) {

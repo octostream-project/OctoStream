@@ -105,7 +105,7 @@ export const lamovie = {
 
   async getMeta({ id, signal }) {
     const numId = String(id).replace(/^lamovie:/, '').split(':')[0]
-    if (!/^\d+$/.test(numId)) return null
+    if (!/^[\w-]+$/.test(numId)) return null
     // la API no tiene endpoint single público — la ficha se reconstruye
     // desde lo que ya trae search/listing (lo pasa el caller en el item).
     // Aquí solo se resuelven los episodios de series/anime.
@@ -169,7 +169,7 @@ export const lamovie = {
 
   async getStreams({ id, signal }) {
     const numId = String(id).replace(/^lamovie:/, '').split('#')[0].split(':')[0]
-    if (!/^\d+$/.test(numId)) return []
+    if (!/^[\w-]+$/.test(numId)) return []
     const data = await apiGet(`/player?postId=${numId}&demo=0`, signal)
     const embeds = Array.isArray(data?.embeds) ? data.embeds : []
     const streams = []

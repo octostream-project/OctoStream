@@ -75,7 +75,7 @@ export const subtorrents = {
       pluginId: 'plurtasko',
     }
 
-    if (isSeries) meta.episodes = parseEpisodeRows(html, url)
+    if (isSeries) meta.episodes = parseEpisodeRows(html)
     return meta
   },
 
@@ -93,12 +93,12 @@ export const subtorrents = {
     const isSeries = isSerieUrl(liveUrl)
 
     if (isSeries) {
-      const rows = parseEpisodeRows(html, liveUrl)
+      const rows = parseEpisodeRows(html)
       // El caller puede pasar season/episode como string ("1"): === con
       // el parseInt de la fila fallaba silenciosamente → 0 streams.
       const matches = (season != null && episode != null)
         ? rows.filter(r => r.season === Number(season) && r.episode === Number(episode))
-        : rows.slice(0, 1)
+        : []
       if (!matches.length) return []
       return matches.map(r => makeStream(r.torrent, 'HDTV', r.name))
     }
@@ -203,7 +203,7 @@ function parseSearchRows(html, host) {
 }
 
 // Serie page episode rows: anchor with data-src="b64" and title="Name SxEE".
-function parseEpisodeRows(html, pageUrl) {
+function parseEpisodeRows(html) {
   const episodes = []
   // title= puede preceder a data-src (orden de atributos variable) — atrapar
   // el anchor entero y extraer attrs por nombre.

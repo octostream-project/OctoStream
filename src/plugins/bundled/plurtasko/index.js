@@ -178,7 +178,7 @@ subscribeWarpStatus((connected) => {
   }
   _prevWarpConnected = !!connected
 })
-const activeChannels = () => {
+export const activeChannels = () => {
   const alive = CHANNELS.filter(ch => {
     if (DEAD_CHANNEL_IDS.has(ch.id)) return false
     const deadAt = sessionDeadChannels.get(ch.id)
@@ -269,6 +269,7 @@ function pickQuality(...candidates) {
 // no llega al picker (el usuario pidió explícitamente ocultar esos servidores).
 const STRICT_DIRECT_TYPES = new Set([CONTENT_TYPES.MOVIE, CONTENT_TYPES.SERIES, CONTENT_TYPES.ANIME, CONTENT_TYPES.DORAMA])
 const DIRECT_STREAM_TYPES = new Set(['mp4', 'hls', 'dash', 'torrent', 'usenet'])
+const DESKTOP_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
 const strictDirectType = (type) => STRICT_DIRECT_TYPES.has(type)
 const isDirectPlaybackStream = (s) => {
   const declared = String(s?.streamType || '').toLowerCase()
@@ -367,11 +368,9 @@ async function latestEpisodesCatalog({ top = 20, type, signal } = {}) {
       .filter(ch => typeof ch.getLatestEpisodes === 'function' && (!type || ch.types.includes(type)))
       .filter(ch => type !== CONTENT_TYPES.ANIME || LATEST_ANIME_SOURCES.has(ch.id))
       .map(ch => {
-        let timer
-        return Promise.race([
-          ch.getLatestEpisodes({ top, signal }),
-          new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('latest-src timeout')), LATEST_SOURCE_MS); timer.unref?.() }),
-        ]).finally(() => clearTimeout(timer))
+        return withCancelTimeout(
+          sig => ch.getLatestEpisodes({ top, signal: sig }),
+          LATEST_SOURCE_MS, signal, 'latest-src timeout')
       })
   )
   const lists = sources.filter(r => r.status === 'fulfilled').map(r => r.value || [])
@@ -409,7 +408,7 @@ function normalizeTitle(s) {
 }
 
 // Check if two titles are similar enough to be the same movie/show.
-function isTitleMatch(itemName, targetName) {
+export function isTitleMatch(itemName, targetName) {
   const a = normalizeTitle(itemName)
   const b = normalizeTitle(targetName)
   if (!a || !b) return false
@@ -670,7 +669,7 @@ function findProviderEpisode(episodes, season, episode, seasonsList) {
       episodes.every(item => (Number(item.season) || 1) === 1)) {
     let absolute = Number(episode) || 1
     for (const item of seasonsList) {
-      if (Number(item.seasonNumber) < Number(season)) absolute += Number(item.episodeCount) || 0
+      if (Number(item.seasonNumber) >= 1 && Number(item.seasonNumber) < Number(season)) absolute += Number(item.episodeCount) || 0
     }
     match = episodes.find(item => Number(item.episode) === absolute)
   }
@@ -1003,13 +1002,20 @@ async function resolveStreams(streams, onBatch, context = {}) {
           const results = []
           for (const srv of resolvedServers) {
             if (!srv) continue // DEAD_LINK: ese servidor no existe; no tirar el resto
-            // Set Referer/Origin to the embed page origin
-            const embedHost = (() => { try { return new URL(s.url).origin } catch { return '' } })()
-            const headers = embedHost ? { Referer: embedHost + '/', Origin: embedHost } : {}
+            // Referer/Origin del hoster real (srv.url), no del wrapper
+            // embed69/vidurl. Los mediaHeaders capturados de la petición del
+            // medio (X-XVS-Playback, cookies/UA exactos) son autoridad final.
+            const meta = srv.meta || {}
+            const embedHost = (() => { try { return new URL(srv.url).origin } catch { return '' } })()
+              || (() => { try { return new URL(s.url).origin } catch { return '' } })()
+            const headers = {
+              'User-Agent': DESKTOP_UA,
+              ...(embedHost ? { Referer: embedHost + '/', Origin: embedHost } : {}),
+              ...(meta.mediaHeaders || {}),
+            }
 
             // Extract quality from the resolved URL (m3u8/mp4 URLs often contain quality hints)
             const urlQuality = srv.directUrl ? extractQualityFromUrl(srv.directUrl) : ''
-            const meta = srv.meta || {}
             const lang = srv.lang || s.lang || meta.lang || ''
 
             if (!srv.directUrl) {
@@ -1091,7 +1097,6 @@ async function resolveStreams(streams, onBatch, context = {}) {
         // Fastream requires the exact Kodi headers used by Alfa/Balandro:
         // Referer = https://fastream.to/ and Origin = https://fastream.to
         const embedHost = (() => { try { return new URL(s.url).origin } catch { return '' } })()
-        const DESKTOP_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
         const isFastream = /fastream\.?to/i.test(s.server || '') || /fastream\.?to/i.test(s.url)
         const isVoe = /voe\.?sx|voe-unblock|voeunblock/i.test(s.server || '') || /\bvoe\b/i.test(s.url)
         // mxcontent.net (MixDrop CDN) 403s without Referer: https://miixdrop.net/
@@ -1105,8 +1110,10 @@ async function resolveStreams(streams, onBatch, context = {}) {
             headers.Origin = embedHost
             headers.Accept = 'application/vnd.apple.mpegurl, */*;q=0.9'
             headers['Accept-Language'] = 'es-ES,es;q=0.9,en-US;q=0.5,en;q=0.3'
-          } else if (!isVoe) {
-            // Voe CDN links work with UA only; adding a cross-domain Referer can 403
+          } else if (!isVoe && !headers.Referer) {
+            // Voe CDN links work with UA only; adding a cross-domain Referer can 403.
+            // Si el resolver ya fijó el Referer del hoster real (cadena videoapp→vimeos),
+            // no lo pisemos con el wrapper externo.
             headers.Referer = s.url
           }
         }
@@ -1149,9 +1156,10 @@ async function resolveStreams(streams, onBatch, context = {}) {
   // Timeout por embed: un host muerto que no resetea la conexión (o un
   // resolver que itera mirrors caídos) colgaba resolveOne para siempre y el
   // timeout por canal descartaba TODOS los streams del canal — incluidos los
-  // ya resueltos. 8s da margen a gates ligeros sin dejar que un host muerto
-  // consuma toda la ventana de la ficha; en modo estricto el vencido se oculta.
-  const RESOLVE_ONE_TIMEOUT_MS = 8000
+  // ya resueltos. 20s da margen a gates PoW/ALTCHA reales sin dejar que un
+  // host muerto consuma toda la ventana de la ficha; en modo estricto el
+  // vencido se oculta.
+  const RESOLVE_ONE_TIMEOUT_MS = 20000
   const resolveOneWithTimeout = (s) => {
     let t
     const embedFallback = (reason) => {
@@ -1190,15 +1198,21 @@ async function resolveStreams(streams, onBatch, context = {}) {
   const emitExpanded = () => {
     if (onBatch && expanded.length > 0) onBatch(expanded.map(s => normalizeStream(s, context.defaultLang)))
   }
-  for (let i = 0; i < embedStreams.length; i += CONCURRENCY) {
-    const batch = embedStreams.slice(i, i + CONCURRENCY)
-    await Promise.all(batch.map(async s => {
+  // Pool de concurrencia en vez de tandas: antes un embed lento dentro de la
+  // primera tanda retenía el arranque de TODOS los siguientes aunque los otros
+  // cuatro workers estuvieran libres. Con gates PoW de ~20s eso dejaba la mayoría
+  // de servidores sin ni siquiera intentarse dentro del presupuesto del canal.
+  let nextEmbedIndex = 0
+  const workers = Array.from({ length: Math.min(CONCURRENCY, embedStreams.length) }, async () => {
+    while (nextEmbedIndex < embedStreams.length && !context.signal?.aborted) {
+      const s = embedStreams[nextEmbedIndex++]
       const results = await resolveOneWithTimeout(s)
-      if (!results.length) return
+      if (!results.length) continue
       expanded.push(...results)
       emitExpanded()
-    }))
-  }
+    }
+  })
+  await Promise.all(workers)
 
   console.log(`[Plurtasko] resolveStreams: ${streams.length} raw → ${expanded.length} expanded (direct: ${directStreams.length}, embed: ${embedStreams.length})`)
   // Normalize all streams to ensure they have quality, lang, and a descriptive name
@@ -1228,6 +1242,10 @@ export const plurtaskoFactory = (config) => {
     isExternal: true,
     isBundled: true,
     originalManifest: config.manifest,
+    // La resolución estricta embed→directo puede pagar gates PoW/ALTCHA de
+    // ~20s. Las fuentes se emiten progresivamente por batches, así el arranque
+    // rápido no espera al presupuesto completo.
+    streamsTimeoutMs: 30000,
 
     async getCatalog({ id, skip = 0, top = 50, signal }) {
       try {
@@ -1656,7 +1674,7 @@ export const plurtaskoFactory = (config) => {
                       episodes.every(e => (Number(e.season) || 1) === 1)) {
                     let absEp = episode || 1
                     for (const s of seasonsList) {
-                      if (Number(s.seasonNumber) < season) {
+                      if (Number(s.seasonNumber) >= 1 && Number(s.seasonNumber) < season) {
                         absEp += (s.episodeCount || 0)
                       }
                     }
@@ -1727,7 +1745,7 @@ export const plurtaskoFactory = (config) => {
                       episodes.every(e => (Number(e.season) || 1) === 1)) {
                     let absEp = episode || 1
                     for (const s of seasonsList) {
-                      if (Number(s.seasonNumber) < season) absEp += (s.episodeCount || 0)
+                      if (Number(s.seasonNumber) >= 1 && Number(s.seasonNumber) < season) absEp += (s.episodeCount || 0)
                     }
                     ep = episodes.find(e => Number(e.episode) === absEp)
                   }
@@ -1784,7 +1802,7 @@ export const plurtaskoFactory = (config) => {
                           let absEp = episode || 1
                           if (seasonsList && season > 1) {
                             for (const s of seasonsList) {
-                              if (Number(s.seasonNumber) < season) absEp += (s.episodeCount || 0)
+                              if (Number(s.seasonNumber) >= 1 && Number(s.seasonNumber) < season) absEp += (s.episodeCount || 0)
                             }
                           }
                           vEp = vEps.find(e => Number(e.episode) === absEp) || vEps.find(e => Number(e.episode) === episode)
@@ -1849,7 +1867,7 @@ export const plurtaskoFactory = (config) => {
         // resetea, CF interminable) no puede comerse el presupuesto de 15s del
         // PluginManager y arrastrar a TODOS los demás canales — antes un solo
         // canal lento dejaba la búsqueda entera sin enlaces.
-        const CHANNEL_STREAMS_TIMEOUT_MS = 10000
+        const CHANNEL_STREAMS_TIMEOUT_MS = 24000
         // Providers por id (megaplay/idProviders): cap propio — sus cadenas
         // de API son secuenciales y no encajan en el presupuesto de canal.
         const PROVIDER_TIMEOUT_MS = 20000
@@ -1889,7 +1907,7 @@ export const plurtaskoFactory = (config) => {
         const megaplayPromise = (async () => {
           try {
             const raw = await withCancelTimeout(
-              (s) => megaplayStreams({ id, episode, signal: s }),
+              (s) => megaplayStreams({ id, episode, season, seasonsList, signal: s }),
               PROVIDER_TIMEOUT_MS, signal, 'megaplay timeout')
             if (!raw.length || signal?.aborted) return
             const mpBatch = (batch) => {
@@ -1975,11 +1993,10 @@ export const plurtaskoFactory = (config) => {
         // Nota: search() no recibe originCountry (viene de la UI de búsqueda,
         // no de Details), así que solo podemos usar géneros aquí.
         const genreStr = Array.isArray(genres) ? genres.join(' ').toLowerCase() : ''
-        const isAnime = /anime|animación|animation|animacion/.test(genreStr)
-        // Dorama por género: TMDB no tiene género "dorama", pero si el usuario
-        // busca desde una categoría de dorama, los géneros incluirán "Drama"
-        // y la UI puede pasar "dorama" como género extra.
-        const isDorama = /dorama|korean|corean|japanese|japon|chinese|chin|asiatic|asian/.test(genreStr)
+        const isAnime = type === CONTENT_TYPES.ANIME || /anime|animación|animation|animacion/.test(genreStr)
+        // Dorama por tipo explícito o género: TMDB no tiene género "dorama",
+        // pero la UI puede pasarlo como type o como género extra.
+        const isDorama = type === CONTENT_TYPES.DORAMA || /dorama|korean|corean|japanese|japon|chinese|chin|asiatic|asian/.test(genreStr)
 
         let channelFilter
         if (isAnime) {
@@ -1988,7 +2005,7 @@ export const plurtaskoFactory = (config) => {
         } else if (isDorama) {
           // Dorama: buscar en series de canales no anime-céntricos
           channelFilter = ch =>
-            ch.types.includes(CONTENT_TYPES.SERIES) && !isAnimeCentric(ch)
+            (ch.types.includes(CONTENT_TYPES.SERIES) || ch.types.includes(CONTENT_TYPES.DORAMA)) && !isAnimeCentric(ch)
         } else if (type) {
           // Tipo específico: excluir solo canales anime-céntricos — un canal
           // mixto (movies+series+anime como lamovie) sí busca películas.
@@ -1998,7 +2015,7 @@ export const plurtaskoFactory = (config) => {
           // Sin tipo ni géneros (búsqueda manual): incluir TODOS los canales.
           // Así al buscar "bleach" aparecen jkanime, animeav1, etc.
           // Los canales de anime devuelven [] si no encuentran el título.
-          channelFilter = ch => true
+          channelFilter = () => true
         }
         // Timeout por canal: una fuente lenta no debe retrasar al resto.
         // Cuando no hay type (búsqueda manual), pasamos undefined para que los
@@ -2007,11 +2024,21 @@ export const plurtaskoFactory = (config) => {
         // bloqueados por Cloudflare.
         const results = await Promise.all(
           activeChannels().filter(channelFilter)
-            .map(ch => withCancelTimeout(
-              sig => ch.search({ query, type: type || undefined, signal: sig }),
-              20000, signal,
-              `channel search timeout`
-            ).catch((e) => { noteChannelError(ch.id, e); return [] }))
+            .map(ch => {
+              // Anime detectado por géneros llega desde TMDB como type='series':
+              // pasar ese type crudo a jkanime/animeflvone devolvía 0 resultados.
+              // Dorama al revés: un canal genérico de series no entiende 'dorama'.
+              const channelType = isAnime && ch.types.includes(CONTENT_TYPES.ANIME)
+                ? CONTENT_TYPES.ANIME
+                : isDorama
+                  ? (ch.types.includes(CONTENT_TYPES.SERIES) ? CONTENT_TYPES.SERIES : CONTENT_TYPES.DORAMA)
+                  : (type || undefined)
+              return withCancelTimeout(
+                sig => ch.search({ query, type: channelType, signal: sig }),
+                20000, signal,
+                `channel search timeout`
+              ).catch((e) => { noteChannelError(ch.id, e); return [] })
+            })
         )
         return rankSearchResults(query, results.flat())
       } catch (e) {

@@ -45,8 +45,17 @@ async function resolveAnimeIds(id, signal) {
 
 // Emite los embeds MegaPlay para un episodio. Devuelve [] si el item no trae
 // un id anilist/kitsu o si ani.zip no tiene mappings para él.
-export async function megaplayStreams({ id, episode, signal }) {
-  const ep = Number(episode) > 0 ? Number(episode) : 1
+export async function megaplayStreams({ id, episode, season, seasonsList, signal }) {
+  // MegaPlay/AniList/MAL numeran la serie completa de forma absoluta. TMDB
+  // numera por temporada: S2E1 debe convertirse sumando los episodios de las
+  // temporadas anteriores o reproduce el capítulo 1 otra vez.
+  let ep = Number(episode) > 0 ? Number(episode) : 1
+  if (Number(season) > 1 && Array.isArray(seasonsList)) {
+    for (const s of seasonsList) {
+      const n = Number(s?.seasonNumber)
+      if (n >= 1 && n < Number(season)) ep += Number(s?.episodeCount) || 0
+    }
+  }
   const ids = await resolveAnimeIds(id, signal).catch(() => null)
   if (!ids || (!ids.anilistId && !ids.malId)) return []
 

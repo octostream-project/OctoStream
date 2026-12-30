@@ -15,7 +15,7 @@
 //             → <button class="pl__srv" data-src="{embed}#lang=X"> directo
 
 import { CONTENT_TYPES } from '../../../base.js'
-import { fetchHtml, decodeEntities } from '../http.js'
+import { fetchHtml, decodeEntities, absoluteUrl } from '../http.js'
 import { findSingleMatch, findMultipleMatches, normalizeServer } from '../scraper.js'
 
 const HOST = 'https://ver.cuevana3.one'
@@ -69,7 +69,9 @@ function listFromPage(html, forceType) {
 
 // Cadena trembed → links.fiuxy2 → data-src embeds (2 fetches por opción)
 async function resolveTrembed(trembedUrl, lang, signal) {
-  const page = await fetchHtml(trembedUrl.replace(/&#038;/g, '&'), signal, { referer: `${HOST}/` })
+  const absTrembed = absoluteUrl(trembedUrl.replace(/&#038;/g, '&'), HOST)
+  if (!absTrembed) return []
+  const page = await fetchHtml(absTrembed, signal, { referer: `${HOST}/` })
   if (!page) return []
   const linksPage = findSingleMatch(page, '<iframe[^>]*src="([^"]+)"')
   if (!linksPage) return []
@@ -178,7 +180,7 @@ export const cuevanavip = {
     const title = decodeEntities(
       findSingleMatch(compact, 'class="c3-detail__title">([^<]+)') ||
       findSingleMatch(compact, '<h1[^>]*>([^<]+)</h1>') ||
-      findSingleMatch(compact, '<title>(.*?)(?:\|| - |—)'))
+      findSingleMatch(compact, '<title>(.*?)(?:\\|| - |—)'))
     const meta = {
       id,
       type: kind === 'serie' ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE,
