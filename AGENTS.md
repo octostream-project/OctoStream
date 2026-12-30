@@ -32,7 +32,13 @@ OctoStream: media center multiplataforma (web, Electron, Android) con sistema de
   `armeabi-v7a`, `x86_64`. `x86` 32-bit queda fuera porque libaether
   (cloud-proxy) no lo incluye; jlibtorrent sí cubre las 4. Si se regenera
   `android/` con `cap add android` hay que volver a poner los abiFilters
-  y regenerar los iconos con `python3 scripts/gen-android-icons.py`.
+  y regenerar los iconos/banners con `python3 scripts/gen-android-icons.py`.
+- Android TV exige dos cosas para aparecer en su launcher:
+  `android.intent.category.LEANBACK_LAUNCHER` en la actividad y un banner
+  16:9 (`android:banner="@mipmap/ic_banner"`). `scripts/prepare-android.mjs`
+  los reinserta junto con `uses-feature` leanback/touchscreen opcionales;
+  `gen-android-icons.py` genera `ic_banner` legacy por densidad y adaptive
+  banner v26. Si se regenera `android/` hay que ejecutar ambos scripts.
 - `android:usesCleartextTraffic="true"` en `AndroidManifest.xml` es
   **obligatorio** (targetSdk 36 bloquea HTTP cleartext por defecto y sin él
   mueren: el sync LAN `http://:8765`, el servidor local de torrents

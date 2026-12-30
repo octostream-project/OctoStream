@@ -98,6 +98,9 @@ manifest = manifest.replace(/<application\b([^>]*)>/, (_tag, rawAttributes) => {
     'android:largeHeap': 'true',
     'android:extractNativeLibs': 'true',
     'android:usesCleartextTraffic': 'true',
+    // Android TV muestra el launcher con el banner 16:9; sin android:banner
+    // y LEANBACK_LAUNCHER la app no aparece en la lista de aplicaciones TV.
+    'android:banner': '@mipmap/ic_banner',
   }
   for (const [name, value] of Object.entries(desired)) {
     const attr = new RegExp(`\\s${name.replace(':', '\\:')}="[^"]*"`)
@@ -107,6 +110,21 @@ manifest = manifest.replace(/<application\b([^>]*)>/, (_tag, rawAttributes) => {
   }
   return `<application${attributes}>`
 })
+if (!manifest.includes('android.intent.category.LEANBACK_LAUNCHER')) {
+  const launcherCategory = /(\s*<category android:name="android\.intent\.category\.LAUNCHER"\s*\/>)/
+  if (!launcherCategory.test(manifest)) throw new Error('Could not find LAUNCHER category in AndroidManifest.xml')
+  manifest = manifest.replace(launcherCategory,
+    '$1\n                <category android:name="android.intent.category.LEANBACK_LAUNCHER" />')
+}
+if (!manifest.includes('android.software.leanback')) {
+  const features = '    <uses-feature android:name="android.software.leanback" android:required="false" />\n'
+    + '    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />\n\n'
+  if (/\s*<!-- Permissions -->/.test(manifest)) {
+    manifest = manifest.replace(/\s*<!-- Permissions -->/, `\n${features}    <!-- Permissions -->`)
+  } else {
+    manifest = manifest.replace(/\s*<\/manifest>/, `\n${features}</manifest>`)
+  }
+}
 writeFileSync(manifestPath, manifest)
 
 function findMainActivity(dir) {

@@ -8,6 +8,8 @@ Requiere Pillow (pip install pillow). Hay que ejecutarlo tras
 Genera en android/app/src/main/res/:
 - ic_launcher.png / ic_launcher_round.png (48dp legacy, 5 densidades)
 - ic_launcher_foreground.png (108dp adaptive icon, transparente)
+- ic_banner.png 16:9 para Android TV (160x90→640x360 según densidad)
+- ic_banner_foreground.png + mipmap-anydpi-v26/ic_banner.xml adaptive banner
 - fija ic_launcher_background al color de marca #010007
 """
 from pathlib import Path
@@ -39,8 +41,37 @@ def round_mask(img):
     return out.resize(img.size, Image.LANCZOS)
 
 
+def wordmark_crop():
+    # En logo-full.png el wordmark ocupa aproximadamente y=630..720; el
+    # subtítulo queda fuera para que el nombre siga siendo legible en 320x180.
+    full = Image.open(ROOT / 'public/logo-full.png').convert('RGBA')
+    return full.crop((0, 625, full.width, 725))
+
+
+def compose_tv_banner(symbol, wordmark, width, height, transparent=False):
+    canvas = Image.new('RGBA', (width, height), (0, 0, 0, 0) if transparent else BG)
+    sh = int(height * 0.72)
+    sw = int(sh * symbol.width / symbol.height)
+    sx = int(width * 0.045)
+    sy = (height - sh) // 2
+    canvas.alpha_composite(symbol.resize((sw, sh), Image.LANCZOS), (sx, sy))
+
+    gap = int(width * 0.035)
+    right_margin = int(width * 0.045)
+    ww = width - (sx + sw) - gap - right_margin
+    wh = int(ww * wordmark.height / wordmark.width)
+    # El wordmark original es muy panorámico; una expansión vertical suave
+    # mantiene el texto legible en la tarjeta del launcher sin deformarlo.
+    wh = int(wh * 1.25)
+    wx = sx + sw + gap
+    wy = (height - wh) // 2 + int(height * 0.015)
+    canvas.alpha_composite(wordmark.resize((ww, wh), Image.LANCZOS), (wx, wy))
+    return canvas
+
+
 def main():
     symbol = Image.open(SYMBOL).convert('RGBA')
+    wordmark = wordmark_crop()
     densities = {'mdpi': 1, 'hdpi': 1.5, 'xhdpi': 2, 'xxhdpi': 3, 'xxxhdpi': 4}
     for d, m in densities.items():
         out = RES / f'mipmap-{d}'
@@ -55,7 +86,24 @@ def main():
         fgimg.alpha_composite(symbol.resize((w, h), Image.LANCZOS),
                               ((fg - w) // 2, (fg - h) // 2))
         fgimg.save(out / 'ic_launcher_foreground.png')
+
+        bw = int(160 * m)
+        bh = int(90 * m)
+        compose_tv_banner(symbol, wordmark, bw, bh).save(out / 'ic_banner.png')
+        compose_tv_banner(symbol, wordmark, bw, bh, transparent=True).save(out / 'ic_banner_foreground.png')
         print(f'mipmap-{d}: ok')
+
+    banner_xml = RES / 'mipmap-anydpi-v26/ic_banner.xml'
+    banner_xml.parent.mkdir(parents=True, exist_ok=True)
+    banner_xml.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n'
+        '    <background android:drawable="@color/ic_launcher_background"/>\n'
+        '    <foreground>\n'
+        '        <inset android:drawable="@mipmap/ic_banner_foreground" android:inset="12%"/>\n'
+        '    </foreground>\n'
+        '</adaptive-icon>\n')
+    print('adaptive banner: ok')
 
     bg_xml = RES / 'values/ic_launcher_background.xml'
     bg_xml.parent.mkdir(parents=True, exist_ok=True)
