@@ -599,16 +599,14 @@ export class PluginManager {
     // Check cache first - avoids re-fetching when navigating back.
     // S/E siempre explícitos: `season ? …` colisionaba episodios sueltos
     // (season=0/sin season) con la entrada sin sufijo.
-    const cacheKey = `${type}:${id}:S${season ?? ''}E${episode ?? ''}:P${PluginManager._pluginSetKey(this.plugins.filter(p => !p.manifest?.types || p.manifest.types.includes(type)))}`
+    const candidates = this.matchingPlugins(type, id)
+    const cacheKey = `${type}:${id}:S${season ?? ''}E${episode ?? ''}:P${PluginManager._pluginSetKey(candidates)}`
     PluginManager._loadDiskCache()
     const cached = PluginManager.streamCache.get(cacheKey)
     if (PluginManager._cacheValid(cached)) {
       return cached.streams.filter(s => keepDirectStream(type, s))
     }
 
-    const candidates = this.plugins.filter(p =>
-      !p.manifest?.types || p.manifest.types.includes(type)
-    )
     // Sello por RUTA REAL: durante un swap/reconnect connected=false pero
     // el plano sigue armado — las peticiones van al proxy igualmente y la
     // URL queda ligada al túnel. Se evalúa cuando cada plugin TERMINA de
@@ -670,7 +668,8 @@ export class PluginManager {
 
     await this.ensureReady()
     // Check cache first
-    const cacheKey = `${type}:${id}:S${season ?? ''}E${episode ?? ''}:P${PluginManager._pluginSetKey(this.plugins.filter(p => !p.manifest?.types || p.manifest.types.includes(type)))}`
+    const candidates = this.matchingPlugins(type, id)
+    const cacheKey = `${type}:${id}:S${season ?? ''}E${episode ?? ''}:P${PluginManager._pluginSetKey(candidates)}`
     PluginManager._loadDiskCache()
     const cached = PluginManager.streamCache.get(cacheKey)
     if (PluginManager._cacheValid(cached)) {
@@ -679,9 +678,6 @@ export class PluginManager {
       return streams
     }
 
-    const candidates = this.plugins.filter(p =>
-      !p.manifest?.types || p.manifest.types.includes(type)
-    )
     let allStreams = []
     // Ajuste "Búsquedas torrent" (Settings) — también en carga progresiva.
     const torrentsOff = getItemSync('octostream_torrent_search') === 'false'

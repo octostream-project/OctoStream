@@ -45,7 +45,12 @@ const SCORE_MEM_TTL = 6 * 60 * 60 * 1000
 const scoreKey = (i) => {
   const a = i._home?.name, b = i._away?.name
   if (!a || !b) return null
-  return [normTeam(a), normTeam(b)].sort().join('|')
+  // El par de equipos solo colisiona en ida/vuelta o competiciones paralelas;
+  // la liga y el dÃ­a desambigÃºan sin romper pequeÃ±as diferencias de horario
+  // entre proveedores.
+  const day = i._matchDate ? new Date(i._matchDate).toISOString().slice(0, 10) : ''
+  const lg = leagueKey(i._league?.name || '') || String(i._league?.name || '').toLowerCase()
+  return [normTeam(a), normTeam(b)].sort().join('|') + `|${lg}|${day}`
 }
 const applyStickyScores = (list) => {
   const now = Date.now()
@@ -151,7 +156,14 @@ function dedupeMatches(items) {
         : (item.type === 'marca' ? item._fctvItem : item)
       if (fItem) dup._fctvItem = fItem
     }
-    if (!dup._isLive && item._isLive) dup._isLive = true
+    // Las fuentes auxiliares tampoco se pierden cuando el duplicado que se
+    // descarta era quien las portaba.
+    for (const key of ['_offsideItem', '_matchoraItem', '_sxhdItem']) {
+      if (!dup[key] && item[key]) dup[key] = item[key]
+    }
+    const itemLive = item._isLive || item._dliveItem?._isLive || item._offsideItem?._isLive
+      || item._matchoraItem?._isLive || item._sxhdItem?._isLive
+    if (!dup._isLive && itemLive) dup._isLive = true
     for (const side of ['_home', '_away']) {
       if (dup[side] && !dup[side].logo && item[side]?.logo) dup[side].logo = item[side].logo
     }
@@ -759,6 +771,7 @@ export default function Sports() {
             const f = merged.find(i => sameMatch(i, d))
             if (f) {
               f._dliveItem = d
+              if (!f._isLive && d._isLive) f._isLive = true
               // Heredar escudos/logo de liga de DLive si FCTV no los tiene.
               for (const side of ['_home', '_away']) {
                 if (f[side] && !f[side].logo && d[side]?.logo) f[side].logo = d[side].logo
@@ -775,6 +788,7 @@ export default function Sports() {
             const f = merged.find(i => sameMatch(i, o))
             if (f) {
               f._offsideItem = o
+              if (!f._isLive && o._isLive) f._isLive = true
               for (const side of ['_home', '_away']) {
                 if (f[side] && !f[side].logo && o[side]?.logo) f[side].logo = o[side].logo
               }
@@ -790,6 +804,7 @@ export default function Sports() {
             const f = merged.find(i => sameMatch(i, mo))
             if (f) {
               f._matchoraItem = mo
+              if (!f._isLive && mo._isLive) f._isLive = true
               for (const side of ['_home', '_away']) {
                 if (f[side] && !f[side].logo && mo[side]?.logo) f[side].logo = mo[side].logo
               }
@@ -805,6 +820,7 @@ export default function Sports() {
             const f = merged.find(i => sameMatch(i, sx))
             if (f) {
               f._sxhdItem = sx
+              if (!f._isLive && sx._isLive) f._isLive = true
               for (const side of ['_home', '_away']) {
                 if (f[side] && !f[side].logo && sx[side]?.logo) f[side].logo = sx[side].logo
               }
@@ -961,8 +977,13 @@ export default function Sports() {
       // catálogo el objeto seguía con _isLive=false aunque el partido siguiese
       // en juego en otra fuente/refresco.
       let item = sourceItem
-      if (finishedMatches.has(item.id) && finishedMatches.get(item.id).catId === catId) {
-        item = { ...sourceItem, _isLive: false, _justFinished: true }
+      const finished = finishedMatches.get(item.id)
+      if (finished?.catId === catId) {
+        // No es pegajoso contra la realidad: si cualquier refresco lo vuelve
+        // a marcar EN DIRECTO (prÃ³rroga, proveedor que lo retirÃ³ por error),
+        // el sello FINALIZADO se borra en vez de ocultarlo 5 minutos.
+        if (sourceItem._isLive) finishedMatches.delete(item.id)
+        else item = { ...sourceItem, _isLive: false, _justFinished: true }
       }
       const lname = item._league?.name || item.genre || t('sports.other')
       // leagueKey une "EGY Premier League" (DLive) con "Egyptian Premier
@@ -989,6 +1010,10 @@ export default function Sports() {
     for (const [id, f] of finishedMatches) {
       if (f.catId !== catId) continue
       if (items.some(i => i.id === id)) continue
+      if (items.some(i => i._isLive && sameMatch(i, f.item))) {
+        finishedMatches.delete(id)
+        continue
+      }
       const ghost = { ...f.item, _isLive: false, _justFinished: true }
       const lname = ghost._league?.name || ghost.genre || t('sports.other')
       const key = leagueKey(lname) || lname
@@ -1476,7 +1501,7 @@ export default function Sports() {
   // sus enlaces de stream al seleccionarlo). Si el catálogo está vacío por
   // el challenge de Cloudflare, el índice del sitemap cubre el hueco.
   const findFctvItem = (marcaItem) => marcaItem._fctvItem || items.find(i =>
-    i !== marcaItem && i.pluginId !== DLIVE_PLUGIN && sameMatch(i, marcaItem))
+    i !== marcaItem && i.pluginId === SPORTS_PLUGIN && sameMatch(i, marcaItem))
     || fctvLookupItem(marcaItem)
 
   // Grupo fijo "EN DIRECTO": todos los partidos en emisión de cualquier liga,
@@ -1604,6 +1629,10 @@ export default function Sports() {
         // (sin duplicados técnicos). El zap reinicia la reproducción con
         // el stream elegido — handleZapChannel.
         const rows = channelList?.streams?.length > 1 ? channelRowsOf(channelList.streams) : null
+        const currentChannelIndex = rows
+          ? rows.findIndex(r => channelBaseName(r.name) === channelBaseName(playing.stream.name)
+              && provOf(r) === provOf(playing.stream))
+          : -1
         return (
           <VideoPlayer
             mode="live"
@@ -1611,6 +1640,7 @@ export default function Sports() {
             title={playing.item.title || playing.item.name}
             meta={{ id: playing.item.id, type: 'live', name: playing.item.name, poster: playing.item.poster || '' }}
             channels={rows ? rows.map(r => ({ name: zapName(r) })) : null}
+            channelIndex={currentChannelIndex}
             onZapChannel={handleZapChannel}
             onRequestAlternative={handleRequestAlternative}
             onClose={() => {

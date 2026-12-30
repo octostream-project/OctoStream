@@ -378,7 +378,11 @@ async function resolveTvnow(chanId, signal) {
     // playerUrl va al WebView de playback — mismo gate.
     const playerUrl = data.proxyPlayerUrl && isFetchableUrl(data.proxyPlayerUrl)
       ? data.proxyPlayerUrl : null
-    return { url, referer: data.referer || null, playerUrl }
+    return {
+      url,
+      referer: data.referer && isFetchableUrl(data.referer) ? data.referer : null,
+      playerUrl,
+    }
   } catch (e) {
     if (e?.name === 'AbortError') throw e
     return null
@@ -390,8 +394,11 @@ async function resolveDembedChain(playerUrl, signal) {
     const pageHtml = await httpGetText(playerUrl, UA, shortSignal(signal, 8000))
     if (!pageHtml) return null
     const im = pageHtml.match(IFRAME_RE)
-    const embedUrl = im?.[1] || im?.[2]
-    if (!embedUrl || !isFetchableUrl(embedUrl)) return null
+    const embedRaw = im?.[1] || im?.[2]
+    if (!embedRaw) return null
+    let embedUrl
+    try { embedUrl = new URL(embedRaw, playerUrl).href } catch { return null }
+    if (!isFetchableUrl(embedUrl)) return null
     const embedHtml = await httpGetText(embedUrl, { ...UA, Referer: playerUrl }, shortSignal(signal, 8000))
     if (!embedHtml) return null
     const src = embedHtml.match(DEMBED_SRC_RE)?.[1]
@@ -412,7 +419,7 @@ async function resolveEventStreams(item, signal) {
   // Solo canales con nombre real: los códigos genéricos de respaldo
   // (admin/delta/foxtrot… Stream) se ocultan cuando hay al menos un canal
   // nombrado — usableLinks los conserva solo si TODOS lo son.
-  const links = usableLinks(item._links)
+  const links = usableLinks(item._links).slice(0, 10)
   // Los jobs corren en paralelo pero el resultado se coloca en el índice
   // original: sortLinks ya puso los canales con nombre real antes que los
   // códigos genéricos de respaldo (admin/delta/foxtrot…) — si se empujara al
@@ -434,7 +441,10 @@ async function resolveEventStreams(item, signal) {
         const html = await httpGetText(link.url, UA, shortSignal(signal, 8000))
         const r = extractLiveLiveUrl(html, link.url)
         if (r) {
-          const quality = await probeHlsQuality(r.url,
+          // Los m3u8 firmados no se sondean: la descarga previa puede
+          // consumir/rotar el token antes de que el usuario reproduzca.
+          const signed = /[?&](txSecret|token|expires|wsSecret)=/i.test(r.url)
+          const quality = signed ? null : await probeHlsQuality(r.url,
             r.referer ? { Referer: r.referer } : UA, signal)
           slots[i] = {
             name: cleanLabel,

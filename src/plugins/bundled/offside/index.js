@@ -39,7 +39,7 @@ const SPORT_LABEL = {
 // 'ice hockey', 'motorsport', 'boxing', 'mma', 'darts') — mapping directo.
 const catFor = (category) => {
   const c = String(category || '').toLowerCase()
-  if (/football/.test(c) && !/american/.test(c)) return 'offside-football'
+  if (/soccer|football/.test(c) && !/american/.test(c)) return 'offside-football'
   if (/basketball/.test(c)) return 'offside-basketball'
   if (/tennis/.test(c)) return 'offside-tennis'
   if (/motorsport|formula|racing|nascar|motogp/.test(c)) return 'offside-motor'
@@ -144,10 +144,13 @@ function mergeWaves(events, wavesJson) {
         }
       }
     } else {
-      // solo en directo o por empezar hoy — la API de waves mezcla mucho
+      // solo en directo o por empezar hoy — la API de waves mezcla mucho.
+      // Sin ends_at se acota a 4h desde el inicio: antes un evento liveish
+      // huérfano quedaba visible indefinidamente.
       const t = w.time ? w.time * 1000 : null
-      const liveish = w.event_stage === 'LIVE' || (t && now >= t - 30 * 60000 && (!w.live_until || now <= w.live_until))
-      if (liveish) extra.push(w)
+      const end = w.live_until || (t ? t + 4 * 3600 * 1000 : null)
+      const inWindow = !!(t && end && now >= t - 30 * 60000 && now <= end)
+      if (inWindow) extra.push(w)
     }
   }
   return [...events, ...extra]
@@ -171,6 +174,9 @@ async function fetchAllEvents(signal) {
       // No cachear cuando la API principal falló (respuesta nula/transitoria):
       // la caché de 3 min suprimiría todos los eventos hasta expirar.
       if (offJson) eventsCache = { ts: Date.now(), events }
+      // Fallo transitorio de ambas fuentes: mejor servir la Ãºltima lista
+      // buena (aunque haya expirado) que vaciar Deportes durante minutos.
+      if (!events.length && eventsCache?.events?.length) return eventsCache.events
       return events
     } finally {
       eventsInflight = null
@@ -286,7 +292,9 @@ export function offsideFactory(config = {}) {
             name: `Offside ${label || 'Web'}`,
             title: 'Offside · Web',
             url,
-            referer: src.referer || `${HOST}/`,
+            referer: (src.referer && !/[\r\n]/.test(src.referer) && isFetchableUrl(src.referer))
+              ? src.referer
+              : `${HOST}/`,
             streamType: 'embed',
             quality: /hd/i.test(src.ppvLabel || '') ? 'HD' : undefined,
             isLive: true,

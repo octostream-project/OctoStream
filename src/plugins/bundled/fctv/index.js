@@ -9,7 +9,7 @@
 import { createPlugin, PluginManifest, CONTENT_TYPES } from '../../base.js'
 import { logWarn } from '../../../utils/logger.js'
 import {
-  parseLiveResponse, parseDetailStreams, parseStreamDetail, parseUserInfo, rot47,
+  parseLiveResponse, parseDetailStreams, parseStreamDetail, parseUserInfo, parseSignatureEntries, rot47,
 } from './proto.js'
 import { enrichLogos } from '../../../utils/sofascore.js'
 import { httpGetBlob, httpGetBlobWithHeaders, httpGetText, shortSignal } from '../../../utils/httpClient.js'
@@ -18,6 +18,8 @@ import { canonTeam } from '../../../utils/teamMatch.js'
 import { parseMasterQuality } from '../../../utils/streamProbe.js'
 import { langFromChannelLabel } from '../../../utils/streamMeta.js'
 import { isMatchInLiveWindow } from '../../../utils/sportsMatch.js'
+import { md5Hex } from '../../../utils/hash.js'
+import { isFetchableUrl } from '../../netguard.js'
 
 // slug → API sportType (values reverse-engineered from the official app)
 const SPORT_TYPES = {
@@ -104,7 +106,9 @@ async function fetchParams(apiHost, signal) {
 
 function parseConfig(params, apiHost) {
   const targets = safeJson(params['common:web:sw2'])?.targets
-  const foth = targets?.[0]?.digit?.foth || targets?.[0]?.digit?.seth
+  const digitBlock = targets?.[0]?.digit || {}
+  const digit = digitBlock.foth ? 'foth' : digitBlock.seth ? 'seth' : 'foth'
+  const foth = digitBlock[digit] || digitBlock.foth || digitBlock.seth
   const webDomain = foth?.main?.startsWith('https://') ? foth.main : WEB_DOMAIN_FALLBACKS[0]
 
   const pd = safeJson(params['g_player_domains'])
@@ -122,6 +126,7 @@ function parseConfig(params, apiHost) {
     ts: Date.now(),
     apiHost,
     webDomain,
+    digit,
     playerDomains: playerDomains.length ? playerDomains : PLAYER_DOMAIN_FALLBACKS,
     iframeDomains: iframeDomains.length ? [...new Set(iframeDomains)] : IFRAME_DOMAIN_FALLBACKS,
   }
@@ -172,6 +177,7 @@ async function resolveConfig(signal) {
     ts: Date.now(),
     apiHost: API_HOST_CANDIDATES[0],
     webDomain: webDomain || WEB_DOMAIN_FALLBACKS[0],
+    digit: 'foth',
     playerDomains: PLAYER_DOMAIN_FALLBACKS,
     iframeDomains: IFRAME_DOMAIN_FALLBACKS,
   }
@@ -251,6 +257,77 @@ async function apiGetRaw(cfg, path, params, signal) {
   }, signal)
 }
 
+
+// ─── Signed API (/sfver…) ───────────────────────────────────────────────────
+// Desde dic/2026 el prefijo sfver se valida: /sfver000000 devuelve 423 y el
+// path plano cae en Cloudflare. La firma es
+//   /sfver<md5(JSON.stringify(paramsOrdenados))[0:6]><suffix>/api/…
+// donde suffix lo publica /api/common/bs para el código de endpoint
+// (0x64=live, 0x66=match/detail). Los parámetros se serializan en el orden
+// fijo del cliente oficial y sportType/language como números.
+const SIGNATURE_CODES = [0x64, 0x65, 0x66, 0x67, 0x68, 0x69]
+const SIG_LIVE = 0x64
+const SIG_MATCH_DETAIL = 0x66
+const REQUEST_PARAM_ORDER = ['matchId', 'sportType', 'language', 'stream']
+const signatureCache = new Map() // `${matchId}:${sportType}` → Map(code,suffix)
+
+function sortRequestParams(params) {
+  const order = new Map(REQUEST_PARAM_ORDER.map((k, i) => [k, i]))
+  const normalized = {}
+  for (const [key, value] of Object.entries(params)) {
+    normalized[key] = (key === 'sportType' || key === 'language') && /^\d+$/.test(String(value))
+      ? Number(value)
+      : value
+  }
+  return Object.fromEntries(Object.keys(normalized)
+    .sort((a, b) => (order.get(a) ?? 999) - (order.get(b) ?? 999))
+    .map(k => [k, normalized[k]]))
+}
+
+function requestHashPrefix(params) {
+  return md5Hex(JSON.stringify(sortRequestParams(params))).slice(0, 6)
+}
+
+function apiRequestHeaders(c) {
+  return {
+    'User-Agent': API_UA,
+    'Referer': c.webDomain + '/',
+    'X-Octo-Referer': c.webDomain + '/',
+    'Accept': 'application/octet-stream, */*',
+  }
+}
+
+async function loadSignatures(cfg, matchId, sportType, signal) {
+  const cacheKey = `${matchId || 0}:${sportType}`
+  if (signatureCache.get(cacheKey)?.size) return
+  const qs = new URLSearchParams()
+  qs.set('stream', 'true')
+  qs.set('sportType', String(sportType))
+  qs.set('matchId', String(matchId || 0))
+  for (const code of SIGNATURE_CODES) qs.append('code', String(code))
+  await apiCall(cfg, async (c) => {
+    const data = await httpGetBlob(`${c.apiHost}/api/common/bs?${qs}`, apiRequestHeaders(c), signal)
+    const entries = parseSignatureEntries(new Uint8Array(await blobToBuffer(data)))
+    if (!entries.length) throw new Error('signature bootstrap empty')
+    signatureCache.set(cacheKey, new Map(entries.map(e => [e.code, e.value])))
+  }, signal)
+}
+
+async function signedApiGet(cfg, path, params, code, signal) {
+  const matchId = params.matchId || 0
+  await loadSignatures(cfg, matchId, params.sportType, signal)
+  return apiCall(cfg, async (c) => {
+    const suffix = signatureCache.get(`${matchId}:${params.sportType}`)?.get(code)
+    if (!suffix) throw new Error(`missing signature ${code}`)
+    const ordered = sortRequestParams(params)
+    const qs = new URLSearchParams()
+    for (const [k, v] of Object.entries(ordered)) qs.set(k, String(v))
+    const signedPath = `/sfver${requestHashPrefix(params)}${suffix}${path}`
+    const data = await httpGetBlob(`${c.apiHost}${signedPath}?${qs}`, apiRequestHeaders(c), signal)
+    return blobToBuffer(data)
+  }, signal)
+}
+
 // ─── Normalization ──────────────────────────────────────────────────────────
 
 const LIST_TTL = 60 * 1000 // live data changes fast
@@ -283,6 +360,7 @@ function matchPageUrl(base, m) {
 const OFFLINE_CFG = {
   apiHost: API_HOST_CANDIDATES[0],
   webDomain: WEB_DOMAIN_FALLBACKS[0],
+  digit: 'foth',
   playerDomains: PLAYER_DOMAIN_FALLBACKS,
   iframeDomains: IFRAME_DOMAIN_FALLBACKS,
 }
@@ -304,27 +382,33 @@ function buildEmbedStreams(cfg, m, matchId, channelNames = []) {
   const sub = chans.length ? ` · ${chans.join(', ')}` : ''
   const embeds = []
   for (const [i, dom] of cfg.iframeDomains.slice(0, 3).entries()) {
+    const url = `https://${dom}/es/player.html?mdata=${mdata}&ilang=es`
+    if (!isFetchableUrl(url)) continue
     embeds.push({
       name: `${lead} · Web ${i + 1}`,
       title: `FCTV · Web${sub}`,
-      url: `https://${dom}/es/player.html?mdata=${mdata}&ilang=es`,
+      url,
       referer,
       streamType: 'embed',
       quality: 'auto',
       isLive: true,
+      _noCache: true,
     })
   }
   // Fallback: the full match page on the player/web domains (the page
   // itself creates the iframe with the proper Referer).
   for (const [i, base] of [cfg.playerDomains[0], cfg.webDomain].entries()) {
     if (!base) continue
+    const url = matchPageUrl(base, m)
+    if (!isFetchableUrl(url)) continue
     embeds.push({
       name: `${lead} · Página${i ? ' (alt)' : ''}`,
       title: `FCTV · Web${sub}`,
-      url: matchPageUrl(base, m),
+      url,
       streamType: 'embed',
       quality: 'auto',
       isLive: true,
+      _noCache: true,
     })
   }
   return embeds
@@ -636,9 +720,11 @@ function matchToItem(m, cfg, streamEntry) {
 
 // ─── Direct stream resolution ───────────────────────────────────────────────
 // Reverse-engineered from the official player bundle:
-//  1. /api/match/detail?stream=true&usls=rbp → stream entries {streamId, siteType}
-//  2. /api/stream/detail?…&usls=rbp&continent&country → f4=ROT47 url (8-char
-//     prefix), f12=ROT47 backup origins, header rb-session
+//  1. /api/match/detail?stream=true → stream entries {streamId, siteType}
+//     (firmado /sfver…; el fallback plano conserva usls=rbp)
+//  2. /api/stream/detail?…&digit=<foth|seth>&continent&country → f4=ROT47 url
+//     (8-char prefix), f12=ROT47 backup origins, header rb-session.
+//     usls=rbp/withOriginal=true ya devuelven 403 en este endpoint.
 //  3. final url = origin + '/token-' + encUri(base64(AES-256-CBC(rbSession))) + 'a'
 //     + pathname + search
 
@@ -666,7 +752,7 @@ async function signRbSession(rbSession) {
 
 function decodeStreamUrl(enc) {
   const dec = rot47(enc).slice(8)
-  return /^https:\/\//.test(dec) ? dec : ''
+  return /^https?:\/\//.test(dec) ? dec : ''
 }
 
 let userInfoCache = null // { ts, country, continent }
@@ -687,12 +773,13 @@ async function getUserInfo(cfg, signal) {
 // Stream entries del partido ({streamId, siteType, name…}) — los nombres
 // alimentan también las etiquetas de los embeds web.
 async function fetchStreamEntries(cfg, m, signal) {
-  // Mismo esquema sfver que match/live (firma no verificada, prefijo fijo).
+  // Mismo esquema sfver que match/live: el prefijo ya se valida y hay que
+  // firmarlo con el suffix publicado por /api/common/bs.
   let detBuf
   try {
-    detBuf = await apiGet(cfg, '/sfver000000/api/match/detail', {
-      matchId: m.matchId, language: 4, sportType: m.sportType, stream: 'true',
-    }, signal)
+    detBuf = await signedApiGet(cfg, '/api/match/detail', {
+      matchId: m.matchId, language: 4, sportType: m.sportType, stream: true,
+    }, SIG_MATCH_DETAIL, signal)
   } catch (e) {
     if (e?.name === 'AbortError' || signal?.aborted) throw e
     detBuf = await apiGet(cfg, '/api/match/detail', {
@@ -706,83 +793,92 @@ async function fetchStreamEntries(cfg, m, signal) {
 async function resolveDirectStreams(cfg, m, entries, signal) {
   if (!entries.length) return []
 
-  const ui = await getUserInfo(cfg, signal)
+  let ui = { country: '', continent: '' }
+  try {
+    ui = await getUserInfo(cfg, shortSignal(signal, 6000))
+  } catch (e) {
+    if (signal?.aborted) return []
+  }
   const geo = ui.country ? { continent: ui.continent, country: ui.country } : {}
   const streams = []
 
-  for (const e of entries.slice(0, 4)) {
-    try {
-      const { buf, headers } = await apiGetRaw(cfg, '/api/stream/detail', {
-        matchId: m.matchId, sportType: m.sportType,
-        streamId: e.streamId, siteType: e.siteType, usls: 'rbp',
-        withOriginal: 'true', ...geo,
-      }, signal)
-      const sd = parseStreamDetail(new Uint8Array(buf))
-      const rbSession = headers['rb-session']
-      const decUrl = decodeStreamUrl(sd.url)
-      if (!decUrl || !rbSession) continue
+  // stream/detail ya no acepta usls/withOriginal (403); el cliente oficial
+  // manda digit + geo. Se resuelven las primeras entradas en paralelo y cada
+  // una con presupuesto propio para que un host lento no queme los 30s del
+  // manager ni arrastre los embeds ya construidos.
+  const results = await Promise.allSettled(entries.slice(0, 4).map(async (e, index) => {
+    const { buf, headers } = await apiGetRaw(cfg, '/api/stream/detail', {
+      matchId: m.matchId, sportType: m.sportType,
+      streamId: e.streamId, siteType: e.siteType, digit: cfg.digit || 'foth',
+      ...geo,
+    }, shortSignal(signal, 8000))
+    const sd = parseStreamDetail(new Uint8Array(buf))
+    const rbSession = headers['rb-session']
+    const decUrl = decodeStreamUrl(sd.url)
+    if (!decUrl || !isFetchableUrl(decUrl) || !rbSession) return null
 
-      const token = await signRbSession(rbSession)
-      const u = new URL(decUrl)
-      const sign = (origin) => `${origin}/token-${token}${u.pathname}${u.search}`
-      // e.name (match/detail) es el nombre del canal/emisora ("Tod Arabic",
-      // "beIN Sports") — sd.name (stream/detail) suele ser un codename
-      // interno tipo "SKA", solo sirve de respaldo.
-      const label = e.name || sd.name || 'Live'
-      const lang = langFromChannelLabel(label) || undefined
-      // The segment CDN 302-redirects to an edge host that requires the
-      // iframe-player Referer — ExoPlayer must send it on every request.
-      // Rotar el dominio de iframe por entrada: si uno muere, los siguientes
-      // enlaces usan otro (los dominios rotan a menudo).
-      const iframeDom = cfg.iframeDomains[streams.length % cfg.iframeDomains.length] || cfg.iframeDomains[0]
-      const reqHeaders = { Referer: `https://${iframeDom}/` }
+    const token = await signRbSession(rbSession)
+    const u = new URL(decUrl)
+    const sign = (origin) => `${origin}/token-${token}${u.pathname}${u.search}`
+    // e.name (match/detail) es el nombre del canal/emisora ("Tod Arabic",
+    // "beIN Sports") — sd.name (stream/detail) suele ser un codename
+    // interno tipo "SKA", solo sirve de respaldo.
+    const label = e.name || sd.name || 'Live'
+    const lang = langFromChannelLabel(label) || undefined
+    // The segment CDN 302-redirects to an edge host that requires the
+    // iframe-player Referer — ExoPlayer must send it on every request.
+    // Rotar el dominio de iframe por entrada: si uno muere, los siguientes
+    // enlaces usan otro (los dominios rotan a menudo).
+    const iframeDom = cfg.iframeDomains[index % cfg.iframeDomains.length] || cfg.iframeDomains[0]
+    const reqHeaders = { Referer: `https://${iframeDom}/` }
 
-      // _viaRelay: los segmentos del playlist son punteros CDN Smart Link
-      // (_ctump/_ctuph) — el fetch directo da HTTP 487; el relay local los
-      // descifra a hosts espejo firmados (_s2) como hace la app oficial.
-      streams.push({
-        name: label,
-        title: 'FCTV · Directo',
-        url: sign(u.origin),
-        streamType: 'hls',
-        quality: 'LIVE',
-        lang,
-        isLive: true,
-        headers: reqHeaders,
-        _noCache: true,
-        _viaRelay: true,
-      })
-      // Backup origins (same token works across their CDN hosts)
-      for (const b of sd.backups.slice(0, 2)) {
-        const bd = decodeStreamUrl(b)
-        if (!bd || bd === u.origin || bd === decUrl) continue
-        try {
-          streams.push({
-            name: `${label} (alt)`,
-            title: 'FCTV · Directo (respaldo)',
-            url: sign(new URL(bd).origin),
-            streamType: 'hls',
-            quality: 'LIVE',
-            lang,
-            isLive: true,
-            headers: reqHeaders,
-            _noCache: true,
-            _viaRelay: true,
-          })
-        } catch { /* bad backup origin */ }
-      }
-    } catch (e2) {
-      if (e2?.name === 'AbortError') throw e2
-      logWarn('[FCTV] stream detail failed:', String(e2?.message || e2))
+    const out = [{
+      name: label,
+      title: 'FCTV · Directo',
+      url: sign(u.origin),
+      streamType: 'hls',
+      quality: 'LIVE',
+      lang,
+      isLive: true,
+      headers: reqHeaders,
+      _noCache: true,
+      _viaRelay: true,
+    }]
+    // Backup origins (same token works across their CDN hosts)
+    for (const b of sd.backups.slice(0, 2)) {
+      const bd = decodeStreamUrl(b)
+      if (!bd || !isFetchableUrl(bd) || bd === u.origin || bd === decUrl) continue
+      try {
+        out.push({
+          name: `${label} (alt)`,
+          title: 'FCTV · Directo (respaldo)',
+          url: sign(new URL(bd).origin),
+          streamType: 'hls',
+          quality: 'LIVE',
+          lang,
+          isLive: true,
+          headers: reqHeaders,
+          _noCache: true,
+          _viaRelay: true,
+        })
+      } catch { /* bad backup origin */ }
+    }
+    return out
+  }))
+  for (const [i, r] of results.entries()) {
+    if (r.status === 'fulfilled' && r.value) streams.push(...r.value)
+    else if (r.status === 'rejected' && r.reason?.name !== 'AbortError') {
+      logWarn('[FCTV] stream detail failed:', String(r.reason?.message || r.reason), entries[i]?.streamId)
     }
   }
+
   // Resolución real del master .m3u8 (los CDN rotan; sonda paralela con
   // timeout propio — nunca bloquea la lista si un origen está caído). Si el
   // cuerpo no es playlist ("ok rtmp" en hosts play.* cuando la API no da el
   // endpoint HLS regional) el stream se descarta: ExoPlayer no lo abriría.
   await Promise.allSettled(streams.slice(0, 8).map(async (s) => {
     try {
-      const text = await httpGetText(s.url, s.headers, shortSignal(signal, 6000))
+      const text = await httpGetText(s.url, s.headers, shortSignal(signal, 5000))
       if (!text.includes('#EXT')) { s._dead = true; return }
       const q = parseMasterQuality(text)
       if (q) s.quality = q
@@ -832,6 +928,13 @@ async function fetchLive(cfg, sportType, signal) {
   if (listInflight.has(cacheKey)) return listInflight.get(cacheKey)
   // Compartida → sin signal del caller (su aborto no debe matarla para otros).
   const p = fetchLiveUncached(cfg, sportType, null)
+    .catch(e => {
+      // Stale-on-failure: un blip de Cloudflare/API no debe vaciar Deportes
+      // cuando hay una lista anterior aunque haya expirado LIST_TTL.
+      const stale = listCache.get(cacheKey)
+      if (e?.name !== 'AbortError' && stale?.items?.length) return stale.items
+      throw e
+    })
     .finally(() => listInflight.delete(cacheKey))
   listInflight.set(cacheKey, p)
   return p
@@ -846,7 +949,7 @@ async function fetchLiveUncached(cfg, sportType, signal) {
   // language=4 (PBLanguage.L_ES) — la app lo manda siempre.
   let buf
   try {
-    buf = await apiGet(cfg, '/sfver000000/api/match/live', { language: 4, sportType, stream: 'true' }, signal)
+    buf = await signedApiGet(cfg, '/api/match/live', { language: 4, sportType, stream: true }, SIG_LIVE, signal)
   } catch (e) {
     if (e?.name === 'AbortError' || signal?.aborted) throw e
     buf = await apiGet(cfg, '/api/match/live', { sportType }, signal)

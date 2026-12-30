@@ -77,6 +77,7 @@ async function fetchLive(signal) {
       // No cachear "vacío" cuando el fetch falló (json null) — un blip de
       // red dejaba el rail vacío 90s/10min.
       if (json) liveCache = { ts: Date.now(), events }
+      if (!events.length && liveCache?.events?.length) return liveCache.events
       return events
     } finally {
       liveInflight = null
@@ -95,6 +96,7 @@ async function fetchSchedule(signal) {
       const json = await httpGetJson(`${API}/schedule?_t=${now}`, UA, shortSignal(null, 15000))
       const events = json?.events || []
       if (json) schedCache = { ts: Date.now(), events }
+      if (!events.length && schedCache?.events?.length) return schedCache.events
       return events
     } finally {
       schedInflight = null
@@ -127,7 +129,22 @@ async function fetchAllEvents(signal) {
   })
 }
 
-const eventId = (e) => `matchora:${e.id}`
+// ids remotos van a path/URL: whitelist estricta o un payload hostil podrÃ­a
+// producir embed/channel/null, traversal o query injection.
+const safeRemoteId = (v) => {
+  const s = String(v ?? '')
+  return /^[A-Za-z0-9_-]{1,32}$/.test(s) ? s : null
+}
+// fallback estable para ids corruptos sin exponer el valor remoto en paths
+const md5ish = (s) => {
+  let h = 0
+  for (let i = 0; i < s.length; i++) h = ((h * 31) + s.charCodeAt(i)) >>> 0
+  return h.toString(36)
+}
+const eventId = (e) => {
+  const id = safeRemoteId(e.id)
+  return id ? `matchora:${id}` : `matchora:invalid-${md5ish(String(e.id))}`
+}
 
 function parseScore(e) {
   if (!e.score) return null
@@ -140,7 +157,11 @@ function toItem(e, catId) {
   const localTime = kickoff
     ? new Date(kickoff).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' })
     : ''
-  const isLive = !!e.live || e.status === 'LIVE'
+  // Para la UI "live" debe significar reproducible: schedule marca live a
+  // partidos sin cobertura alguna (phantom-live). Los catÃ¡logos por deporte
+  // usan el mismo criterio que el rail En directo.
+  const hasCoverage = !!e._liveApi || (e.channels || []).some(c => !c.dead) || e.channel_count > 0
+  const isLive = (!!e.live || e.status === 'LIVE') && hasCoverage
   const minute = e.minute ? `${e.minute}'` : ''
   return {
     id: eventId(e),
@@ -158,7 +179,7 @@ function toItem(e, catId) {
     genre: SPORT_LABEL[catId] || 'Otros',
     poster: null,
     _channels: e.channels || null, // presentes solo en payload live
-    _embedMatch: `${WEB}/embed/match/${e.id}`,
+    _embedMatch: safeRemoteId(e.id) ? `${WEB}/embed/match/${safeRemoteId(e.id)}` : null,
   }
 }
 
@@ -181,31 +202,37 @@ const COUNTRY_LANG = { '🇪🇸': 'Esp', '🇲🇽': 'Lat', '🇦🇷': 'Lat', 
 // Las variantes de calidad son ids de canal distintos del mismo feed.
 function parseMatchPicker(html) {
   const out = []
-  // class y data-lang en cualquier orden (lookahead sobre el tag).
-  const chanRe = /<div(?=[^>]*\bclass="[^"]*\bchan\b)[^>]*\bdata-lang="([^"]*)"[^>]*>([\s\S]*?)<\/div>/g
+  const byId = new Map()
+  let currentName = ''
+  let currentLang = ''
+  // Escaneo por anchors en orden de documento. La versiÃ³n por <div> se
+  // truncaba en el primer </div> anidado y exigÃ­a data-lang en el opening
+  // tag; aquÃ­ el idioma se infiere del Ãºltimo data-lang visto antes del
+  // anchor y las variantes cuelgan del Ãºltimo chanmain.
+  const aRe = /<a\b[^>]*>[\s\S]*?<\/a>/gi
   let m
-  while ((m = chanRe.exec(html))) {
-    const lang = m[1] || ''
-    const block = m[2]
-    const main = block.match(/chanmain" href="\?ch=([a-z0-9-]+)"[\s\S]*?<span class="nm">([^<]*)<\/span>/i)
-    if (!main) continue
-    const name = main[2].trim()
-    const variants = []
-    // el propio chanmain es la variante base (suele ser SD o la única)
-    variants.push({ id: main[1], quality: '' })
-    const qbRe = /<a class="qb" href="\?ch=([a-z0-9-]+)"[^>]*>([^<]*)<\/a>/gi
-    let q
-    while ((q = qbRe.exec(block))) {
-      const qv = q[2].trim().toUpperCase()
-      const existing = variants.find(v => v.id === q[1])
-      // el primer qb suele apuntar al propio chanmain ("SD") — en vez de
-      // descartarlo, etiqueta la variante base con su calidad real.
-      if (existing) { if (!existing.quality) existing.quality = qv }
-      else variants.push({ id: q[1], quality: qv })
+  while ((m = aRe.exec(html))) {
+    const tag = m[0]
+    const href = tag.match(/href=["']\?ch=([A-Za-z0-9_-]+)["']/i)?.[1]
+    if (!href) continue
+    const before = html.slice(Math.max(0, m.index - 2000), m.index)
+    const langs = [...before.matchAll(/data-lang=["']([^"']+)["']/gi)]
+    if (langs.length) currentLang = langs[langs.length - 1][1]
+    const text = tag.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
+    if (/chanmain/.test(tag)) {
+      const nm = tag.match(/<span[^>]*class=["'][^"']*\bnm\b[^"']*["'][^>]*>([^<]*)<\/span>/i)?.[1]
+      currentName = (nm || text || '').trim()
+      if (!byId.has(href)) byId.set(href, { id: href, name: currentName, quality: '', lang: currentLang })
+      continue
     }
-    for (const v of variants) {
-      out.push({ id: v.id, name, quality: v.quality, lang })
-    }
+    if (!/\bqb\b/.test(tag)) continue
+    const qv = text.toUpperCase()
+    const existing = byId.get(href)
+    if (existing) { if (!existing.quality) existing.quality = qv; continue }
+    byId.set(href, { id: href, name: currentName, quality: qv, lang: currentLang })
+  }
+  for (const ch of byId.values()) {
+    if (ch.id && ch.name) out.push(ch)
   }
   return out
 }
@@ -213,9 +240,10 @@ function parseMatchPicker(html) {
 function channelToStream(ch, eventLabel) {
   const langTag = COUNTRY_LANG[ch.country] || (/spanish/i.test(ch.lang) ? 'Esp' : /english/i.test(ch.lang) ? 'Eng' : '')
   const label = [ch.name, ch.quality].filter(Boolean).join(' ')
-  const url = ch.embed_url || `${WEB}/embed/channel/${ch.id}`
+  const safeCh = safeRemoteId(ch.id)
+  const url = ch.embed_url || (safeCh ? `${WEB}/embed/channel/${safeCh}` : '')
   // embed_url viene de la API remota: gate SSRF antes de entregar al WebView.
-  if (!isFetchableUrl(url)) return null
+  if (!url || !isFetchableUrl(url)) return null
   return {
     name: `Matchora ${label || ch.name || 'Web'}`,
     title: `Matchora · ${eventLabel || 'Web'}`,
@@ -285,12 +313,12 @@ export function matchoraFactory(config = {}) {
         let channels = (e.channels || []).filter(c => !c.dead)
         // Evento no-live (o payload sin canales): el picker de la página
         // embed/match los lista server-rendered.
-        if (!channels.length && e.id) {
+        if (!channels.length && safeRemoteId(e.id)) {
           try {
-            const html = await httpGetText(`${WEB}/embed/match/${e.id}`, UA_HTML, shortSignal(signal, 12000))
+            const html = await httpGetText(`${WEB}/embed/match/${safeRemoteId(e.id)}`, UA_HTML, shortSignal(signal, 12000))
             channels = parseMatchPicker(html).map(c => ({
               id: c.id, name: c.name, quality: c.quality, lang: c.lang, dead: false,
-              embed_url: `${WEB}/embed/channel/${c.id}`,
+              embed_url: safeRemoteId(c.id) ? `${WEB}/embed/channel/${safeRemoteId(c.id)}` : null,
             }))
           } catch (err) {
             logWarn('[Matchora] picker fetch failed:', String(err?.message || err))

@@ -425,8 +425,14 @@ export async function resolveServerRoute(base, server, channelId, signal) {
   const referer = `${base}/watch.php?id=${channelId}`
   const pageHtml = await fetchWithReferer(pageUrl, referer, signal)
   if (!pageHtml) return null
-  const embedUrl = extractEmbedUrl(pageHtml)
-  if (!embedUrl) return null
+  const embedUrlRaw = extractEmbedUrl(pageHtml)
+  if (!embedUrlRaw) return null
+  let embedUrl
+  try { embedUrl = new URL(embedUrlRaw, pageUrl).href } catch { return null }
+  // El src del iframe es contenido remoto: sin resolver contra la página y
+  // sin gate, un player hostil podía apuntar la cadena a loopback/LAN (SSRF)
+  // o morir silenciosamente con src protocol-relative/relativo.
+  if (!isFetchableUrl(embedUrl)) return null
   const firstEmbedHtml = await fetchWithReferer(embedUrl, pageUrl, signal)
   if (!firstEmbedHtml) return null
   const { html, referer: finalReferer } = await fetchEmbedHtmlChain(embedUrl, firstEmbedHtml, signal)
@@ -449,8 +455,15 @@ export async function resolveServerRoute(base, server, channelId, signal) {
 // Turnstile pero se dejan al final por si el proveedor lo revierte. El primer
 // resultado útil gana; si ninguna resuelve, null.
 export async function resolveChannelStream(base, channelId, signal, routes = SERVER_ROUTES) {
+  // Cancelación solidaria: cuando una ruta gana, las perdedoras dejan de
+  // encadenar fetches hasta su propio timeout (antes seguían ~20s en segundo
+  // plano quemando túnel y tokens).
+  const ctl = new AbortController()
+  const abortJobs = () => ctl.abort(signal?.reason || new Error('aborted'))
+  if (signal?.aborted) abortJobs()
+  else signal?.addEventListener('abort', abortJobs, { once: true })
   const jobs = routes.map((server) =>
-    resolveServerRoute(base, server, channelId, signal).catch(() => null),
+    resolveServerRoute(base, server, channelId, ctl.signal).catch(() => null),
   )
   // Primer éxito NO-dembed gana — una ruta caída agota sus timeouts (decenas
   // de segundos en cadena) y no debe retener a las demás. Los resultados de
@@ -462,15 +475,25 @@ export async function resolveChannelStream(base, channelId, signal, routes = SER
     let done = false
     let dembedFallback = null
     if (!pending) return resolve(null)
+    const cleanup = () => {
+      signal?.removeEventListener('abort', abortJobs)
+      if (!ctl.signal.aborted) ctl.abort()
+    }
     const finish = () => {
       if (done) return
       done = true
+      cleanup()
       resolve(dembedFallback)
     }
     for (const j of jobs) {
       j.then((r) => {
         if (done) return
-        if (r && r.family !== 'dembed') { done = true; resolve(r); return }
+        if (r && r.family !== 'dembed') {
+          done = true
+          cleanup()
+          resolve(r)
+          return
+        }
         if (r && !dembedFallback) dembedFallback = r
         if (--pending === 0) finish()
       })

@@ -138,6 +138,23 @@ describe('PluginManager', () => {
     expect(plugin.getStreams).toHaveBeenCalledTimes(2)
   })
 
+  it.each(['getStreams', 'getStreamsProgressive'])('queries only the stream plugin owner in %s', async method => {
+    const stream = { url: 'https://cdn.example/live.m3u8', streamType: 'hls', isLive: true }
+    const owner = { id: 'fctv', name: 'FCTV', manifest: { types: ['channel'] }, getStreams: vi.fn().mockResolvedValue([stream]) }
+    const unrelated = { id: 'tdtspain', name: 'TDT', manifest: { types: ['channel'] }, getStreams: vi.fn().mockResolvedValue([stream]) }
+    const manager = new PluginManager([], [])
+    manager.plugins = [unrelated, owner]
+    manager._readyPromise = Promise.resolve()
+
+    const result = method === 'getStreams'
+      ? await manager.getStreams('channel', 'fctv:1', 'Match')
+      : await manager.getStreamsProgressive('channel', 'fctv:1', 'Match')
+
+    expect(result.map(s => s.url)).toEqual([stream.url])
+    expect(owner.getStreams).toHaveBeenCalledOnce()
+    expect(unrelated.getStreams).not.toHaveBeenCalled()
+  })
+
   it.each(['getStreams', 'getStreamsProgressive'])('hides unresolved VOD embeds in %s and cached results', async method => {
     for (const type of ['movie', 'series', 'anime', 'dorama']) {
       PluginManager.clearStreamCache()

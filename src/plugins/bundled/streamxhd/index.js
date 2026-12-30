@@ -31,7 +31,7 @@ let eventsCache = null // { ts, events }
 let eventsInflight = null
 let eventsHost = null // último mirror oficial que respondió
 
-const UA = { 'User-Agent': 'Mozilla/5.0 (Linux; Android 10) OctoStream/1.0', 'Accept': 'application/json' }
+const UA = { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36', 'Accept': 'application/json' }
 
 const SPORT_LABEL = {
   football: 'Fútbol', basketball: 'Baloncesto', nfl: 'Fútbol americano',
@@ -154,14 +154,12 @@ const escapeRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 //   JG.forEach(e=>playbackURL+=String.fromCharCode(parseInt(atob(v).replace(/\D/g,''))-k))
 //   function hvKsF(){return 52802;} function Txkth(){return 780370;}
 // Se parsea sin evaluar nada — el HTML también carga adware/popunders.
-function decodePlaybackUrl(html) {
+function decodePackedPayload(html, varName) {
   const src = String(html || '')
-  const startM = /\bvar\s+playbackURL\s*=\s*""/.exec(src)
+  const startM = new RegExp('\\bvar\\s+' + escapeRe(varName) + '\\s*=\\s*""').exec(src)
   if (!startM) return null
-  const start = startM.index
-  const end = src.indexOf('var adsPayload', start)
-  const seg = src.slice(start, end > start ? end : start + 20000)
-  const vm = seg.match(/var\s+playbackURL\s*=\s*"",\s*([A-Za-z_$][\w$]*)\s*=\s*\[\s*\]/)
+  const seg = src.slice(startM.index, startM.index + 30000)
+  const vm = seg.match(new RegExp('var\\s+' + escapeRe(varName) + '\\s*=\\s*"",\\s*([A-Za-z_$][\\w$]*)\\s*=\\s*\\[\\s*\\]'))
   if (!vm) return null
   const am = seg.match(new RegExp(escapeRe(vm[1]) + '\\s*=\\s*(\\[\\[[\\s\\S]*?\\]\\])\\s*;'))
   if (!am) return null
@@ -185,7 +183,24 @@ function decodePlaybackUrl(html) {
     if (!Number.isFinite(code) || code < 0 || code > 0x10ffff) return null
     out += String.fromCharCode(code)
   }
-  return /^https?:\/\//i.test(out) ? out : null
+  return out
+}
+
+// Formato legacy: playbackURL era la URL final. Formato actual (dic/2026):
+// cdnpeerPayload es un JSON de configuración de Clappr/cdnpeer cuyo campo
+// `src` lleva el m3u8 firmado. Se parsean ambos sin evaluar nada — el HTML
+// también carga adware/popunders.
+export function decodePlaybackUrl(html) {
+  const legacy = decodePackedPayload(html, 'playbackURL')
+  if (/^https?:\/\//i.test(legacy || '')) return legacy
+  const packed = decodePackedPayload(html, 'cdnpeerPayload')
+  if (!packed) return null
+  try {
+    const cfg = JSON.parse(packed)
+    return /^https?:\/\//i.test(cfg?.src || '') ? cfg.src : null
+  } catch {
+    return null
+  }
 }
 
 // Extrae el HLS sin ejecutar el embed (el player manual tiene autoPlay:false
@@ -201,7 +216,7 @@ async function resolveDirectHls(url, signal) {
       Referer: referer,
     }, shortSignal(signal, 6500))
     const direct = decodePlaybackUrl(html)
-    return direct && isFetchableUrl(direct) ? direct : null
+    return direct && /\.m3u8?([?#]|$)/i.test(direct) && isFetchableUrl(direct) ? direct : null
   } catch (e) {
     // El AbortError puede venir del deadline interno de 6.5s (un mirror
     // colgado no debe tirar todos los streams) o de la señal del caller.
@@ -258,13 +273,20 @@ async function fetchAllEvents(signal) {
   // El fetch compartido NO hereda el signal del primer caller: si ese caller
   // aborta (cambio de pestaña/zap), el AbortError no debe caer sobre todos
   // los consumidores concurrentes. Ellos sí cancelan su espera con la carrera.
-  const wait = () => signal
-    ? Promise.race([eventsInflight, new Promise((_, rej) => {
-        if (signal.aborted) return rej(signal.reason || new Error('aborted'))
-        signal.addEventListener('abort',
-          () => rej(signal.reason || new Error('aborted')), { once: true })
-      })])
-    : eventsInflight
+  const wait = () => {
+    if (!signal) return eventsInflight
+    const abortError = () => {
+      const err = signal.reason instanceof Error ? signal.reason : new Error('aborted')
+      if (!err.name || err.name === 'Error') err.name = 'AbortError'
+      return err
+    }
+    return Promise.race([eventsInflight, new Promise((_, rej) => {
+      if (signal.aborted) return rej(abortError())
+      const onAbort = () => rej(abortError())
+      signal.addEventListener('abort', onAbort, { once: true })
+      eventsInflight.finally(() => signal.removeEventListener('abort', onAbort)).catch(() => {})
+    })])
+  }
   if (eventsInflight) return wait()
   eventsInflight = (async () => {
     try {
@@ -272,6 +294,12 @@ async function fetchAllEvents(signal) {
       const events = flattenEvents(json)
       eventsCache = { ts: Date.now(), events }
       return events
+    } catch (e) {
+      // Stale-on-failure: con WARP/ISP en un blip la agenda no debe desaparecer
+      // si había datos de hace unos minutos. El primer arranque sin caché sí
+      // propaga el error.
+      if (eventsCache?.events?.length) return eventsCache.events
+      throw e
     } finally {
       eventsInflight = null
     }
@@ -282,23 +310,16 @@ async function fetchAllEvents(signal) {
 const catalogFor = (sportId) => SPORT_CAT[sportId] || 'sxhd-others'
 
 // live1/live2 descifran al mismo master cambiando solo el token de la query:
-// la variante duplicada aparecía como otro "mirror" y el autoplay quemaba un
-// reintento en una URL idéntica. Dedupe del HLS por URL base normalizada.
-const hlsBaseKey = (url) => {
-  try {
-    const u = new URL(url)
-    u.search = ''
-    u.hash = ''
-    return u.href.toLowerCase()
-  } catch {
-    return String(url || '').split(/[?#]/)[0].toLowerCase()
-  }
-}
+// no se deduplica por path â€” cada token es una credencial independiente y
+// descartar uno podÃ­a tirar el Ãºnico mirror vivo. Solo se eliminan copias
+// exactas de la misma URL firmada.
 const dedupeDirectStreams = (streams) => {
   const seenHls = new Set()
   return streams.filter(s => {
     if (s.streamType !== 'hls') return true
-    const key = hlsBaseKey(s.url)
+    // No se recorta la query: live1/live2 comparten master pero llevan tokens
+    // independientes. Descartar por path podÃ­a tirar el Ãºnico token vivo.
+    const key = String(s.url || '').toLowerCase()
     if (seenHls.has(key)) return false
     seenHls.add(key)
     return true
@@ -310,7 +331,8 @@ function toItem(e) {
   const end = eventEnd(e, kickoff)
   const now = Date.now()
   const finished = eventFinished(e, kickoff)
-  const isLive = !finished && (e.status === 'live' || (kickoff && now >= kickoff && (!end || now <= end)))
+  const statusLive = String(e.status || '').toLowerCase() === 'live'
+  const isLive = !finished && ((statusLive && (!kickoff || kickoff - now <= LIVE_GRACE_MIN * 60000)) || (kickoff && now >= kickoff && (!end || now <= end)))
   const localTime = kickoff
     ? new Date(kickoff).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' })
     : ''
@@ -391,16 +413,24 @@ export function streamxhdFactory(config = {}) {
         const embeds = []
         for (const srv of e.servers || []) {
           if (srv.active === false || !srv.url) continue
-          const url = rewritePlayerHost(srv.url.startsWith('//') ? 'https:' + srv.url : srv.url)
+          let url
+          try {
+            url = new URL(srv.url, eventsHost || HOST).href
+          } catch { continue }
+          url = rewritePlayerHost(url)
+          const srvType = String(srv.type || '').toLowerCase()
+          const directType = /\.m3u8?([?#]|$)/i.test(url) || srvType === 'hls' || srvType === 'm3u8'
           // live1.php (manual) y live2.php ("automática") sirven el mismo
           // stream con players distintos — se emiten ambos como mirrors.
           const variants = [url]
-          if (/live1\.php/.test(url)) variants.push(url.replace('live1.php', 'live2.php'))
-          else if (/live2\.php/.test(url)) variants.push(url.replace('live2.php', 'live1.php'))
+          if (!directType) {
+            if (/live1\.php/.test(url)) variants.push(url.replace('live1.php', 'live2.php'))
+            else if (/live2\.php/.test(url)) variants.push(url.replace('live2.php', 'live1.php'))
+          }
           for (const v of variants) {
             if (seen.has(v) || !isFetchableUrl(v)) continue
             seen.add(v)
-            embeds.push({ srv, url: v, auto: /live2\.php/.test(v) })
+            embeds.push({ srv, url: v, auto: /live2\.php/.test(v), directUrl: directType ? v : null })
           }
         }
 
@@ -408,7 +438,7 @@ export function streamxhdFactory(config = {}) {
         // ofuscado pero no requiere login ni ejecución del player: si se
         // descifra se reproduce directo en ExoPlayer/mpv; si no, queda el
         // embed original para el resolver WebView de la app.
-        const directUrls = await Promise.all(embeds.map(x => resolveDirectHls(x.url, signal)))
+        const directUrls = await Promise.all(embeds.map(x => x.directUrl || resolveDirectHls(x.url, signal)))
         const streams = embeds.map(({ srv, url, auto }, i) => {
           const name = `StreamXHD ${srv.name || 'Web'}${auto ? ' (auto)' : ''}`
           const direct = directUrls[i]

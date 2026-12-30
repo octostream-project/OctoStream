@@ -370,6 +370,58 @@ export function parseStreamDetail(buf) {
   return out
 }
 
+// /api/common/bs: material de firma por código (0x64-0x69). Cada entrada es
+// { f1: code (varint), f2: suffix hex } dentro de los chunks f10 del envelope.
+export function parseSignatureEntries(buf) {
+  const entries = []
+  let pos = 0
+  while (pos < buf.length) {
+    const [fnum, wt, next] = readKey(buf, pos)
+    pos = next
+    if (wt === 0) { const [, n] = readVarint(buf, pos); pos = n; continue }
+    if (wt === 5) { pos += 4; continue }
+    if (wt === 1) { pos += 8; continue }
+    if (wt !== 2) break
+    const [ln, n] = readLen(buf, pos)
+    pos = n
+    const raw = buf.slice(pos, pos + ln)
+    pos += ln
+    if (fnum !== 10) continue
+    let j = 0
+    while (j < raw.length) {
+      const [, w2, n2] = readKey(raw, j)
+      j = n2
+      if (w2 === 0) { const [, n3] = readVarint(raw, j); j = n3; continue }
+      if (w2 === 5) { j += 4; continue }
+      if (w2 === 1) { j += 8; continue }
+      if (w2 !== 2) break
+      const [l2, n3] = readLen(raw, j)
+      j = n3
+      const inner = raw.slice(j, j + l2)
+      j += l2
+      let code = 0, value = '', k = 0
+      while (k < inner.length) {
+        const [f3, w3, n4] = readKey(inner, k)
+        k = n4
+        if (w3 === 0) {
+          const [v, n5] = readVarint(inner, k)
+          k = n5
+          if (f3 === 1) code = v
+        } else if (w3 === 2) {
+          const [l3, n5] = readLen(inner, k)
+          k = n5
+          if (f3 === 2) value = str(inner.slice(k, k + l3))
+          k += l3
+        } else if (w3 === 5) k += 4
+        else if (w3 === 1) k += 8
+        else break
+      }
+      if (code && /^[a-f0-9]{16,64}$/i.test(value)) entries.push({ code, value })
+    }
+  }
+  return entries
+}
+
 // /api/user/info: f10 → { f1: ip, f2: country, f3: continent }
 export function parseUserInfo(buf) {
   const data = parseNestedField(buf, 10)

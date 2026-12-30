@@ -3602,3 +3602,58 @@ ventanas Electron visibles ni WebViews visibles “solo para captcha”.
   relay. YouTube va siempre por extractor, incluido el tráiler (sin iframe).
 - Verificación mínima tras tocar esta ruta: `npm test`, `npm run build` y
   `android/gradlew.bat :octostream-exo-player:compileDebugJavaWithJavac`.
+
+## Auditoría complementos de deportes (dic/2026, 6 agentes + verificación en vivo)
+
+Cambios aplicados tras auditar fctv/dlive/streamxhd/offside/matchora y la página
+Sports. Verificado en vivo con catálogos y resoluciones reales; suite completa
+490+ tests y build web correctos.
+
+- **FCTV vuelve a resolver directos**: `/api/stream/detail` ya no acepta
+  `usls=rbp`/`withOriginal=true` (403). Hay que mandar `digit=foth|seth` según
+  `/api/common/params` y geo (`country`/`continent` de `/api/user/info`). Con geo
+  correcto el ROT47 descifra hosts `fhlsport*` reales; sin geo devuelve hosts
+  `sx-ts*` muertos/ACL. El detalle se resuelve en paralelo (máx. 4 entradas) con
+  deadline propio y los embeds/directos llevan `_noCache` para no envenenar la
+  caché de 4/60min. Las URLs decodificadas pasan `isFetchableUrl`.
+- **FCTV firmado `/sfver`**: `/sfver000000` ya da 423. El path correcto es
+  `/sfver<md5(JSON.stringify(paramsOrdenados))[0:6]><suffix>/api/…`, con suffix
+  de `/api/common/bs` (`0x64` live, `0x66` match/detail). Parser en
+  `fctv/proto.js::parseSignatureEntries`. No volver al prefijo fijo.
+- **DLive**: los `src` de iframes se resuelven con `new URL(src,pageUrl)` y se
+  gatean con `isFetchableUrl` antes de seguir la cadena (también dembed); un
+  player hostil ya no puede apuntar el resolver a LAN/loopback ni romper src
+  relativos/protocol-relative. La carrera de rutas aborta las perdedoras cuando
+  una gana (antes seguían quemando red/tokens hasta su timeout). No sondear
+  masters firmados antes de reproducir: puede consumir/rotar tokens. Referers
+  remotos de tvnow se validan. Máximo 10 enlaces por evento para acotar fan-out.
+- **StreamXHD**: el payload vigente puede ser `cdnpeerPayload` JSON con `src`,
+  no solo `playbackURL`; la URL final debe ser `.m3u8` y pasar netguard. La
+  agenda usa stale-on-failure, acepta `srv.url` relativa, `status` live en
+  minúsculas y no descarta mirrors por path si la query lleva tokens distintos:
+  live1/live2 comparten master pero sus tokens son credenciales independientes.
+- **Offside/Matchora**: ambos sirven caché stale ante fallo transitorio. Offside
+  clasifica `soccer` como fútbol, acota waves sin `ends_at` a 4h desde inicio y
+  sanea/valida `src.referer`. Matchora solo marca `_isLive` cuando hay cobertura
+  real (`_liveApi`, canales no muertos o `channel_count`); los ids remotos que
+  acaban en paths (`embed/match`, `embed/channel`) pasan whitelist
+  `[A-Za-z0-9_-]{1,32}`. El picker se parsea por anchors en orden de documento:
+  la versión por `<div>` se truncaba en nested divs y dependía de `data-lang`.
+- **PluginManager**: `getStreams` y `getStreamsProgressive` usan
+  `matchingPlugins(type,id)` y lo incluyen en la cache key. Un `fctv:`/`sxhd:`/
+  `offside:`/`matchora:` ya no hace fan-out a tdtspain/teleonline/otros plugins;
+  ids sin dueño explícito siguen usando todos los compatibles (VOD TMDB/etc.).
+- **Sports.jsx**: `_isLive` se propaga desde fuentes fusionadas
+  (`_dliveItem/_offsideItem/_matchoraItem/_sxhdItem`) para no bloquear partidos
+  como “no iniciados”. `finishedMatches` ya no es pegajoso contra la realidad:
+  si el partido vuelve live en cualquier proveedor, el sello FINALIZADO se borra.
+  `scoreKey` incluye equipos+liga+día (ida/vuelta/competiciones no comparten
+  marcador pegajoso). `findFctvItem` solo acepta `pluginId==='fctv'` — antes un
+  item offside/matchora/sxhd podía usarse como si fuera la fuente FCTV. El panel
+  de zapping pasa `channelIndex` real calculado por canal+proveedor; sin él el
+  OSD nativo zapeaba siempre desde -1.
+
+Pendientes documentados: redirects por hop en algunas rutas DLive, validación
+profunda de playlists extensionless de StreamXHD y mediciones de latencia real en
+Android TV. No afirmar reproducción de todos los canales: la auditoría verifica
+resolución/HLS, no cada CDN en cada ISP.
