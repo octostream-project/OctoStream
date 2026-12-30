@@ -17,6 +17,7 @@ import { fetchJson, fetchText, httpPostJson, httpPostText } from './http.js'
 import { getRtveHls, getU7d } from './data.js'
 import { logWarn } from '../../../utils/logger.js'
 import { resolveYouTubeStream } from '../../../utils/youtube.js'
+import { isFetchableUrl } from '../../netguard.js'
 
 function resolveRtveHls(ch, rtveMap) {
   const chid = String(ch.id || '')
@@ -283,7 +284,7 @@ async function resolvePostUrl(ch, signal) {
   }
 }
 
-export async function resolveLiveStream(ch, cache, signal) {
+async function resolveLiveStreamUnchecked(ch, cache, signal) {
   const st = String(ch.streamtype || '')
   const url = String(ch.url || '')
 
@@ -336,7 +337,7 @@ export async function resolveLiveStream(ch, cache, signal) {
         const refresh = async () => {
           try {
             const f = await resolveYouTubeStream(url, { force: true })
-            if (!f?.url) return null
+            if (!f?.url || !isFetchableUrl(f.url)) return null
             return { url: f.url, streamType: f.streamType || 'hls', quality: f.quality || 'LIVE', subtitles: f.subtitles }
           } catch { return null }
         }
@@ -382,7 +383,21 @@ export async function resolveLiveStream(ch, cache, signal) {
   return null
 }
 
+export async function resolveLiveStream(ch, cache, signal) {
+  const stream = await resolveLiveStreamUnchecked(ch, cache, signal)
+  // La URL final también viene del feed o de una página scrapeada: nunca
+  // debe convertirse en una petición del player hacia LAN/loopback.
+  if (!stream?.url || !isFetchableUrl(stream.url)) return null
+  return stream
+}
+
 export async function resolveU7dStream(itemId, cache, signal) {
+  const stream = await resolveU7dStreamUnchecked(itemId, cache, signal)
+  if (!stream?.url || !isFetchableUrl(stream.url)) return null
+  return stream
+}
+
+async function resolveU7dStreamUnchecked(itemId, cache, signal) {
   // (.+) greedy: un chKey con '-N' dentro no debe cortar la clave antes de
   // tiempo — el timestamp es el último tramo numérico.
   const parts = itemId.match(/^u7d-(.+)-(\d+(?:\.\d+)?)(?:-([A-Za-z0-9_]+|NOGUID))?$/)
@@ -526,6 +541,9 @@ async function resolveU7dMediaset(chKey, startTs, chData, cache, embeddedGuid, s
         if (guid) break
       }
       if (!guid) return null
+      // Sin hasVod el programa no tiene VOD publicado: antes se seguía con
+      // login+check+SMIL para un contenido imposible de reproducir.
+      if (!hasVod) return null
     }
     if (!isFree && hasVod) return null
 

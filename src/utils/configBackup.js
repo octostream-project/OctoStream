@@ -14,6 +14,9 @@ import { invalidateLangPriority } from './streamMeta.js'
 const PREFIX = 'octostream_'
 const BACKUP_NAME = 'octostream-backup.json'
 const PROFILE_REGISTRY_KEY = 'octostream_profiles'
+// Cachés grandes regenerables: no son configuración del usuario y copiarlas
+// entre dispositivos arrastraba EPG/URLs firmadas caducadas.
+const EXCLUDED_CACHE_KEYS = new Set(['octostream_tdspain_cache'])
 const PROFILE_DATA_SUFFIXES = [
   'favorites', 'watchlist', 'history', 'watched_episodes',
   'youtube_search_history', 'youtube_live_search_history',
@@ -96,7 +99,7 @@ export function collectSettings(categories, excludedKeys = null, includeProfiles
   const wanted = categories ? new Set(categories) : null
   const settings = {}
   for (const k of storageKeys()) {
-    if (!k?.startsWith(PREFIX) || excludedKeys?.has(k)) continue
+    if (!k?.startsWith(PREFIX) || excludedKeys?.has(k) || EXCLUDED_CACHE_KEYS.has(k)) continue
     if (k === 'octostream_active_profile') continue
     const profileData = k.startsWith('octostream_profile_')
     if ((profileData || k === PROFILE_REGISTRY_KEY) && !includeProfiles) continue
@@ -203,7 +206,7 @@ export async function importSettings(categories = null) {
     // Caps defensivos: un backup manipulado con miles de claves o valores
     // gigantes hinchaba el storage hasta reventar la cuota.
     if (count >= 500) break
-    if (!k.startsWith(PREFIX) || typeof v !== 'string' || v.length > 4 * 1024 * 1024) continue
+    if (!k.startsWith(PREFIX) || EXCLUDED_CACHE_KEYS.has(k) || typeof v !== 'string' || v.length > 4 * 1024 * 1024) continue
     const profileRegistryNeeded = k === PROFILE_REGISTRY_KEY
       && (!wanted || wanted.has('lists') || wanted.has('history') || wanted.has('settings'))
     if (wanted && !wanted.has(categoryOf(k)) && !profileRegistryNeeded) continue

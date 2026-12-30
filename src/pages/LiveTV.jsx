@@ -26,6 +26,16 @@ function normalizeChannelName(name) {
     .replace(/\s+(hd|fhd|4k|full hd)$/i, '')
 }
 
+function catalogKey(cat) {
+  return `${cat?.pluginId || ''}:${cat?.id || ''}`
+}
+
+function selectPlayableStream(streams) {
+  const usable = (streams || []).filter(s => s?.url && /^https?:\/\//i.test(s.url))
+  const stream = usable.find(s => s.streamType !== 'embed' && s.streamType !== 'iframe') || usable[0] || null
+  return { stream, usable }
+}
+
 export default function LiveTV() {
   const { t } = useTranslation()
   const navigate = useNavigate()
@@ -54,6 +64,7 @@ export default function LiveTV() {
   const [u7dSelectedChannel, setU7dSelectedChannel] = useState(savedState.u7dSelectedChannel || null)
   const [u7dSelectedDay, setU7dSelectedDay] = useState(savedState.u7dSelectedDay || null)
   const [u7dChannels, setU7dChannels] = useState([])
+  const [u7dLoading, setU7dLoading] = useState(false)
 
   // Persist view state to sessionStorage
   useEffect(() => {
@@ -66,15 +77,21 @@ export default function LiveTV() {
     } catch { /* ignore */ }
   }, [viewMode, u7dSelectedChannel, u7dSelectedDay])
 
-  // Restore scroll position on mount
+  // Restore scroll position once the first channel grid exists — al hacerlo
+  // en el mount inicial el contenedor aún no tenía altura y el navegador
+  // clampaba la posición guardada.
+  const scrollRestoredRef = useRef(false)
   useEffect(() => {
+    if (scrollRestoredRef.current || channels.length === 0) return
     const savedScroll = sessionStorage.getItem('livetv_scroll')
     if (!savedScroll) return
-    requestAnimationFrame(() => {
+    scrollRestoredRef.current = true
+    const raf = requestAnimationFrame(() => {
       const main = document.querySelector('main')
       if (main) main.scrollTop = parseInt(savedScroll, 10)
     })
-  }, [])
+    return () => cancelAnimationFrame(raf)
+  }, [channels.length])
 
   // Save scroll position — pagehide no dispara en navegación SPA
   // (ir a una ficha y volver perdía la posición). Scroll throttled.
@@ -133,14 +150,15 @@ export default function LiveTV() {
         // Marcar ANTES de setActiveCat: el efecto [activeCat] corre en el
         // siguiente render (mientras el await sigue pendiente) y, si la
         // marca llega después, repite el mismo fetch del primer catálogo.
-        loadedCatRef.current = firstCat.id
+        loadedCatRef.current = catalogKey(firstCat)
         setActiveCat(firstCat)
         const firstItems = await pluginManager.getCatalogContent(firstCat.pluginId, firstCat.id, firstCat.type, 0, 500)
         if (cancelled) return
-        const loadedAll = firstItems.map(item => ({ ...item, pluginId: firstCat.pluginId }))
-        setAllChannels(loadedAll)
+        const loadedItems = firstItems.map(item => ({ ...item, pluginId: firstCat.pluginId }))
+        const initialZapChannels = loadedItems.filter(item => !item.isGroup)
+        setAllChannels(initialZapChannels)
         // La grid del primer catálogo ya tiene datos en el fetch anterior.
-        setChannels(loadedAll)
+        setChannels(loadedItems)
         setLoading(false) // TDT Spain visible, stop loading spinner
 
         // Load remaining catalogs in parallel
@@ -153,10 +171,11 @@ export default function LiveTV() {
           )).then(results => {
             if (cancelled) return
             const more = []
-            const existingNames = new Set(loadedAll.map(item => normalizeChannelName(item.name)))
+            const existingNames = new Set(initialZapChannels.map(item => normalizeChannelName(item.name)))
             for (const r of results) {
               if (!r) continue
               for (const item of r.items) {
+                if (item.isGroup) continue
                 const n = normalizeChannelName(item.name)
                 if (existingNames.has(n)) continue
                 existingNames.add(n)
@@ -187,7 +206,7 @@ export default function LiveTV() {
     // El primer catálogo ya cargó en el efecto de montaje (su contenido
     // alimenta allChannels y channels) — sin este guard se fetcheaba dos
     // veces y se re-pinteaba la página tras el primer render.
-    if (loadedCatRef.current === activeCat.id) return
+    if (loadedCatRef.current === catalogKey(activeCat)) return
     let cancelled = false
     const load = async () => {
       // Vaciar al cambiar de catálogo: los canales en state son del catálogo
@@ -198,7 +217,7 @@ export default function LiveTV() {
         const items = await pluginManager.getCatalogContent(activeCat.pluginId, activeCat.id, activeCat.type, 0, 500)
         if (!cancelled) {
           setChannels(items.map(item => ({ ...item, pluginId: activeCat.pluginId })))
-          loadedCatRef.current = activeCat.id
+          loadedCatRef.current = catalogKey(activeCat)
         }
       } catch (e) {
         if (cancelled) return
@@ -216,7 +235,10 @@ export default function LiveTV() {
   useEffect(() => {
     if (viewMode !== 'epg') return
     let cancelled = false
+    let inFlight = false
     const load = async () => {
+      if (inFlight) return
+      inFlight = true
       try {
         console.log('[LiveTV] Loading EPG for', selectedDate)
         const epgPrograms = await pluginManager.getEpg(selectedDate)
@@ -224,37 +246,44 @@ export default function LiveTV() {
         if (!cancelled) setPrograms(epgPrograms)
       } catch (e) {
         if (!cancelled) console.error('[LiveTV] EPG error', e)
+      } finally {
+        inFlight = false
       }
     }
     load()
-    return () => { cancelled = true }
+    // La parrilla puede quedar abierta largo rato en TV; se refresca sin
+    // esperar a cambiar de día o de pestaña.
+    const refresh = setInterval(load, 5 * 60 * 1000)
+    return () => { cancelled = true; clearInterval(refresh) }
   }, [viewMode, selectedDate])
 
   useEffect(() => {
     if (viewMode !== 'u7d') return
+    let cancelled = false
     // Load U7D channel list from the catalog
     const load = async () => {
-      setLoading(true)
+      setU7dLoading(true)
       try {
         if (u7dCatalogs.length > 0) {
           const cat = u7dCatalogs[0]
           const channels = await pluginManager.getCatalogContent(cat.pluginId, cat.id, cat.type, 0, 200)
-          setU7dChannels(channels)
+          if (!cancelled) setU7dChannels(channels)
         }
       } catch (e) {
-        console.error('[LiveTV] U7D channel list error', e)
+        if (!cancelled) console.error('[LiveTV] U7D channel list error', e)
       } finally {
-        setLoading(false)
+        if (!cancelled) setU7dLoading(false)
       }
     }
     load()
+    return () => { cancelled = true }
   }, [viewMode, u7dCatalogs])
 
   useEffect(() => {
     if (viewMode !== 'u7d' || !u7dSelectedChannel || !u7dSelectedDay) return
     let cancelled = false
     const load = async () => {
-      setLoading(true)
+      setU7dLoading(true)
       try {
         // Load programs for the selected channel only
         if (u7dCatalogs.length > 0) {
@@ -276,7 +305,7 @@ export default function LiveTV() {
         console.error('[LiveTV] U7D error', e)
         setU7dItems([])
       } finally {
-        if (!cancelled) setLoading(false)
+        if (!cancelled) setU7dLoading(false)
       }
     }
     load()
@@ -300,6 +329,23 @@ export default function LiveTV() {
         if (cancelled) return
         const fresh = items.map(item => ({ ...item, pluginId: activeCat.pluginId }))
         setChannels(fresh)
+        // Mantener también el universo de zapping agregado: si el canal se
+        // abrió desde otra lista, su now/next no se actualizaba nunca.
+        const playableFresh = fresh.filter(item => !item.isGroup)
+        if (playableFresh.length) {
+          const keyOf = c => `${c.pluginId || ''}:${String(c.id || '')}`
+          const freshByKey = new Map(playableFresh.map(item => [keyOf(item), item]))
+          setAllChannels(prev => {
+            const seen = new Set()
+            const merged = prev.map(item => {
+              const replacement = freshByKey.get(keyOf(item))
+              if (replacement) seen.add(keyOf(item))
+              return replacement || item
+            })
+            for (const item of playableFresh) if (!seen.has(keyOf(item))) merged.push(item)
+            return merged
+          })
+        }
         // El canal que suena también lleva su EPG en meta (OSD del fallback
         // web y arranques posteriores) — actualizarlo con la lista fresca.
         setPlaying(p => {
@@ -339,8 +385,10 @@ export default function LiveTV() {
         PluginManager.invalidateStreamCache(ch.type, ch.id)
         const fresh = await pluginManager.getStreams(ch.type, ch.id, ch.name)
         // Stream completo, no solo la URL: si el ganador cambia de tipo,
-        // los headers/DRM/flags del stream nuevo deben acompañarlo.
-        return fresh?.[0] || null
+        // los headers/DRM/flags del stream nuevo deben acompañarlo. La
+        // re-resolución usa la misma preferencia directa que la reproducción
+        // inicial — no debe retroceder a un embed solo por venir primero.
+        return selectPlayableStream(fresh).stream
       } catch { return null }
     }
     return refreshed
@@ -349,6 +397,9 @@ export default function LiveTV() {
   useEffect(() => () => {
     playRequestRef.current++
     playAbortRef.current?.abort()
+    pendingZapRef.current = null
+    zapAbortRef.current?.abort()
+    cancelEmbedResolve().catch?.(() => {})
   }, [])
 
   const [resolvingChannel, setResolvingChannel] = useState(null)
@@ -378,8 +429,7 @@ export default function LiveTV() {
       if (requestId !== playRequestRef.current || ctrl.signal.aborted) return
       // Preferir streams directos sobre embeds: un twitch/iframe delante
       // del m3u8 abría el flujo embed teniendo HLS directo disponible.
-      const usable = (streams || []).filter(s => s?.url)
-      const stream = usable.find(s => s.streamType !== 'embed' && s.streamType !== 'iframe') || usable[0]
+      const { stream, usable } = selectPlayableStream(streams)
       if (stream) {
         // No guardar en historial aquí — solo se guarda al cerrar el player.
         console.log('[LiveTV] setPlaying called for:', channel.name)
@@ -430,9 +480,19 @@ export default function LiveTV() {
     // EPG reordenó el array JS justo antes del zap, el índice apunta a otro
     // canal. event.name delata el desfase: en ese caso se busca por nombre.
     let ch = channelsRef.current[event.index]
-    if (event.name && ch && (ch.name || ch.title) !== event.name) {
-      const byName = channelsRef.current.find(c => (c.name || c.title) === event.name)
-      if (byName) ch = byName
+    if (event.name) {
+      const wanted = normalizeChannelName(event.name)
+      const indexedName = normalizeChannelName(ch?.name || ch?.title)
+      if (ch && indexedName !== wanted) {
+        const byName = channelsRef.current.find(c => normalizeChannelName(c.name || c.title) === wanted)
+        // Índice y nombre contradictorios significan que la lista nativa y
+        // la de JS se desincronizaron: usar el índice viejo reproduciría otro canal.
+        if (!byName) {
+          console.warn('[LiveTV] Zap descartado por índice/nombre desincronizado:', event.name)
+          return
+        }
+        ch = byName
+      }
     }
     if (!ch) {
       console.warn('[LiveTV] No channel at index', event.index, 'channels:', channelsRef.current.length)
@@ -456,7 +516,9 @@ export default function LiveTV() {
           console.log('[LiveTV] Resolving stream for channel:', target.name, 'type:', target.type, 'id:', target.id)
           const streams = await pluginManager.getStreams(target.type, target.id, target.name, ctrl.signal)
           if (ctrl.signal.aborted) continue
-          let stream = streams?.[0]
+          const initialPick = selectPlayableStream(streams)
+          let stream = initialPick.stream
+          const usable = initialPick.usable
           let relayPlayback = null
           if (stream && (stream.streamType === 'embed' || stream.streamType === 'iframe')) {
             // El nativo no puede parsear una página embed como media — un zap
@@ -496,7 +558,8 @@ export default function LiveTV() {
             if (isAndroidNative()) {
               // channelIndex en el array JS actual — tras un desfase de
               // orden puede diferir del índice nativo del evento.
-              const resolvedIdx = channelsRef.current.indexOf(target)
+              const resolvedIdx = channelsRef.current.findIndex(c =>
+                c.id === target.id && (!target.pluginId || !c.pluginId || c.pluginId === target.pluginId))
               console.log('[LiveTV] switchChannel to:', urlHost(stream.url))
               if (relayPlayback) {
                 // CDNs ligados al documento (DLive/tiestep/matchora): la URL
@@ -513,9 +576,10 @@ export default function LiveTV() {
                   // Sello de resolve-time del plugin manager (IP-bound).
                   warpBound: stream.warpBound,
                   headers: stream.headers || {},
-                  licenseUrl: stream.licenseUrl || null,
-                  clearKeys: stream.drm?.clearKeys || stream.clearKeys || null,
-                  drmHeaders: stream.drm?.headers || stream.drmHeaders || null,
+                  licenseUrl: stream.licenseUrl || stream.drm?.licenseUrl || null,
+                  clearKeys: stream.clearKeys || stream.drm?.clearKeys
+                    || (stream.drm?.type === 'clearkey' ? stream.drm.keys : null) || null,
+                  drmHeaders: stream.drmHeaders || stream.drm?.headers || null,
                   title: target.name,
                   channelIndex: resolvedIdx >= 0 ? resolvedIdx : index,
                   epgNow: target.nowPlaying || '',
@@ -527,11 +591,24 @@ export default function LiveTV() {
               // El canal que suena solo se actualiza tras un switch OK: un
               // zap fallido no debe mover el índice ni quedar en historial.
               currentChannelRef.current = target
+              // Sincronizar React sin sustituir `prev.stream` — cambiar ese
+              // objeto reabriría el player. Así el fallback usa mirrors del
+              // canal zapeado, no los del canal anterior.
+              setPlaying(prev => prev ? {
+                ...prev,
+                channel: target,
+                alternatives: usable.filter(s => s !== initialPick.stream),
+              } : prev)
             } else {
               // Player web/Electron: switchChannel no existe — se recarga el
               // stream cambiando el estado (mismo efecto que elegir el canal).
               console.log('[LiveTV] web zap to:', target.name, urlHost(stream.url))
-              setPlaying(prev => ({ stream: attachStreamRefresh(stream), channel: target, isU7d: prev?.isU7d }))
+              setPlaying(prev => ({
+                stream: attachStreamRefresh(stream),
+                alternatives: usable.filter(s => s !== initialPick.stream),
+                channel: target,
+                isU7d: prev?.isU7d,
+              }))
               currentChannelRef.current = target
             }
           } else {
@@ -712,11 +789,11 @@ export default function LiveTV() {
           <div data-tv-row className="flex items-center gap-2 overflow-x-auto pb-2 scrollbar-thin">
             {tvCatalogs.map(cat => (
               <button
-                key={cat.id}
+                key={catalogKey(cat)}
                 tabIndex={0}
                 data-tv-card
                 onClick={() => setActiveCat(cat)}
-                className={`px-3 py-1.5 rounded-full text-sm whitespace-nowrap transition-colors ${activeCat?.id === cat.id ? 'bg-primary-600 text-white' : 'bg-dark-800 text-dark-300 hover:bg-dark-700'}`}
+                className={`px-3 py-1.5 rounded-full text-sm whitespace-nowrap transition-colors ${catalogKey(activeCat) === catalogKey(cat) ? 'bg-primary-600 text-white' : 'bg-dark-800 text-dark-300 hover:bg-dark-700'}`}
               >
                 {cat.name}
               </button>
@@ -876,7 +953,7 @@ export default function LiveTV() {
                 </div>
               </div>
 
-              {loading ? (
+              {u7dLoading ? (
                 <div className="flex items-center justify-center min-h-[40vh]">
                   <LogoLoader size={80} />
                 </div>

@@ -5,6 +5,7 @@ import { tlog } from './constants.js'
 import { fetchJson } from './http.js'
 import { getU7d } from './data.js'
 import { logWarn } from '../../../utils/logger.js'
+import { isFetchableUrl } from '../../netguard.js'
 
 // Cache de listings U7D por canal y día natural: evita relanzar ~70
 // peticiones HTTP en cada búsqueda. El contenido de un día apenas cambia.
@@ -12,7 +13,7 @@ const u7dFeedCache = new Map()
 const U7D_FEED_TTL = 30 * 60 * 1000
 const ONE_DAY = 24 * 60 * 60 * 1000
 
-async function fetchU7dDay(callSign, dayStart, signal) {
+export async function fetchU7dDay(callSign, dayStart, signal) {
   const key = `${callSign}|${dayStart}`
   const hit = u7dFeedCache.get(key)
   if (hit && Date.now() - hit.ts < U7D_FEED_TTL) return hit.listings
@@ -25,7 +26,9 @@ async function fetchU7dDay(callSign, dayStart, signal) {
 
   // Guardar solo los campos necesarios para el filtrado y la tarjeta.
   const listings = []
-  for (const entry of (data?.response?.entries || [])) {
+  // entry puede venir como objeto suelto cuando solo hay uno — [].concat
+  // cubre array y objeto; iterar el objeto lanzaba TypeError.
+  for (const entry of [].concat(data?.response?.entries || data?.entry || [])) {
     for (const l of (entry.listings || [])) {
       const prog = l.program || {}
       listings.push({
@@ -62,7 +65,7 @@ export async function searchU7d(query, cache, signal) {
     const mediasetChannels = []
     for (const [chKey, chData] of Object.entries(u7dConf)) {
       const u7dUrl = chData.u7ddata || ''
-      if (!u7dUrl || !/^https?:\/\//.test(u7dUrl)) continue
+      if (!u7dUrl || !/^https?:\/\//.test(u7dUrl) || !isFetchableUrl(u7dUrl)) continue
       if (!/mediaset/.test(u7dUrl)) continue
       const callSignMatch = u7dUrl.match(/byCallSign=([^&]+)/)
       const callSign = callSignMatch ? callSignMatch[1] : ''

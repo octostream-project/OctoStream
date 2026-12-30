@@ -410,6 +410,17 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
       playerOpenTimerRef.current = null
     }
 
+    // La app queda oculta (root display:none) mientras ExoPlayer está al
+    // frente. Cualquier fallo después de ocultarla dejaba el error
+    // renderizado en un DOM invisible → pantalla negra permanente. Debe ser
+    // visible para TODO el efecto: el stall watchdog se arma antes del play().
+    const restoreAppDom = () => {
+      try {
+        const root = document.getElementById('root')
+        if (root) root.style.display = ''
+      } catch { /* noop */ }
+    }
+
     // Sustituye al setError de los caminos fatales: primero ofrece al padre
     // cambiar a otra fuente; si devuelve false (no quedan / límite), se
     // muestra el error como antes. Una sola petición por stream.
@@ -432,6 +443,23 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
         .catch(() => { if (!cancelled && !closedRef.current) setError(msg) })
     }
 
+    const armStallWatchdog = () => {
+      if (stallWatchdogRef.current) clearTimeout(stallWatchdogRef.current)
+      // Embeds exentos del watchdog de 30s: el flujo nativo tiene sus propios
+      // deadlines (waitUntil de pre-partido FCTV = kickoff+90min) — aquí no
+      // llegan estados de playback durante la espera.
+      if (['embed', 'iframe', 'torrent'].includes(stream.streamType)) return
+      stallWatchdogRef.current = setTimeout(() => {
+        stallWatchdogRef.current = null
+        if (cancelled || closedRef.current || !playerStalledRef.current) return
+        console.warn('[Player] stall watchdog: el enlace no respondió en ' + STALL_WATCHDOG_MS / 1000 + 's')
+        restoreAppDom()
+        setPlayerOpen(false)
+        tryAlternativeOrFail('El enlace no responde — prueba con otro servidor')
+        stopPlayback().catch(() => {})
+      }, STALL_WATCHDOG_MS)
+    }
+
     const streamChanged = lastStreamRef.current !== stream
     if (streamChanged) {
       lastStreamRef.current = stream
@@ -442,22 +470,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
       closedRef.current = false
       endedRef.current = false
       openedAtRef.current = Date.now()
-      if (stallWatchdogRef.current) clearTimeout(stallWatchdogRef.current)
-      // Embeds exentos del watchdog de 30s: el flujo nativo tiene sus propios
-      // deadlines (waitUntil de pre-partido FCTV = kickoff+90min) — aquí no
-      // llegan estados de playback durante la espera
-      // y el watchdog mataba el embed en uso a los 30s.
-      if (!['embed', 'iframe', 'torrent'].includes(stream.streamType)) {
-        stallWatchdogRef.current = setTimeout(() => {
-          stallWatchdogRef.current = null
-          if (cancelled || closedRef.current || !playerStalledRef.current) return
-          console.warn('[Player] stall watchdog: el enlace no respondió en ' + STALL_WATCHDOG_MS / 1000 + 's')
-          restoreAppDom()
-          setPlayerOpen(false)
-          tryAlternativeOrFail('El enlace no responde — prueba con otro servidor')
-          stopPlayback().catch(() => {})
-        }, STALL_WATCHDOG_MS)
-      }
+      armStallWatchdog()
       // currentMetaRef solo se actualiza con stream nuevo (no cuando
       // onPlayNext adelanta meta del siguiente episodio).
       lastStreamForMetaRef.current = stream
@@ -852,16 +865,6 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
       }
       if (window.gc) { try { window.gc() } catch { /* noop */ } }
 
-      // La app queda oculta (root display:none) mientras ExoPlayer está al
-      // frente. Cualquier fallo después de ocultarla dejaba el error
-      // renderizado en un DOM invisible → pantalla negra permanente.
-      const restoreAppDom = () => {
-        try {
-          const root = document.getElementById('root')
-          if (root) root.style.display = ''
-        } catch { /* noop */ }
-      }
-
       let streamUrl = sanitizeUrl(stream.url)
       if (!streamUrl) {
         restoreAppDom()
@@ -1177,8 +1180,9 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
                 // headers/DRM/flags de la fuente ganadora actual.
                 if (freshObj?._full) {
                   if (freshObj.headers) playArgs.headers = freshObj.headers
-                  playArgs.licenseUrl = freshObj.licenseUrl || null
-                  playArgs.clearKeys = freshObj.clearKeys || freshObj.drm?.clearKeys || null
+                  playArgs.licenseUrl = freshObj.licenseUrl || freshObj.drm?.licenseUrl || null
+                  playArgs.clearKeys = freshObj.clearKeys || freshObj.drm?.clearKeys
+                    || (freshObj.drm?.type === 'clearkey' ? freshObj.drm.keys : null) || null
                   playArgs.drmHeaders = freshObj.drmHeaders || freshObj.drm?.headers || null
                   playArgs.direct = freshObj.direct === true
                   playArgs.bypassVpn = freshObj.bypassVpn === true
@@ -1187,6 +1191,10 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
                 // La URL vieja caducó: reanudar en la posición actual, no
                 // en el startTime original (que volvería al inicio).
                 if (currentTimeRef.current > 0) playArgs.startTime = currentTimeRef.current
+                // La URL renovada vuelve a buffering: si nunca arranca debe
+                // existir el mismo watchdog que en la reproducción inicial.
+                playerStalledRef.current = true
+                armStallWatchdog()
                 // Respeta el camino relay para streams _viaRelay (FCTV CSL).
                 launchPlayback().catch(e => {
                   console.warn('[Player] retry after re-resolve failed:', e?.message)

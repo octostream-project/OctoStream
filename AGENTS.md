@@ -3365,11 +3365,12 @@ Fix:
 
 Lección: cualquier CDN con tokens IP-bound necesita que la re-resolución de
 emergencia pase por alto la caché — la entrada cacheada es exactamente la
-URL que acaba de fallar. La resolución tdtspain siempre va por la red física
-(bypassVpn/directFetch) y el playback también, así que en red estable no hay
-mismatch; el 492 solo aparece cuando la IP pública cambia entre resolver y
-reproducir. No hay forma de evitar el flap en sí — la cura es la
-re-resolución rápida.
+URL que acaba de fallar. No hay forma de evitar el flap en sí — la cura es la
+re-resolución rápida. OJO: la frase histórica "tdtspain siempre va por la red
+física" quedó SUPERADA por la auditoría TDT posterior — ver «Auditoría TDT
+multi-agente» al final de esta sección: la regla actual es resolver y
+reproducir por la MISMA ruta (WARP si la intención/plano WARP está activo;
+física solo si el usuario continúa sin WARP).
 
 ## Auditoría masiva multi-agente (dic/2026, 8ª tanda — embed/TDT492/teleonline/deportes/plurtasko/núcleo)
 
@@ -3461,6 +3462,44 @@ común, y la tanda completa de la re-auditoría de canales.
 - LiveTV: preferencia de streams directos sobre embeds + TODAS las fuentes
   conservadas como alternativas (`onRequestAlternative` prueba el siguiente
   mirror en vez de cerrar el directo).
+
+### Auditoría TDT multi-agente — decisión final de ruta (dic/2026)
+
+La regla correcta para tokens IP-bound NO es «TDT siempre directo» ni
+«TDT siempre WARP»: es **resolver y reproducir por la misma ruta**. En el
+modelo actual WARP es la ruta normal cuando la intención del usuario está
+activa; por tanto:
+
+- `tdtSpain/http.js`: `usesDirectNetwork()` devuelve física solo cuando el
+  usuario eligió continuar sin WARP (`netIntent` apagado en Android) o el
+  plano WARP no está armado en desktop. Las resoluciones intermedias usan
+  esa misma decisión y todo URL remoto pasa `isFetchableUrl` antes de
+  GET/POST. Con intención WARP activa una caída debe esperar/reconectar;
+  no se filtra la IP real para «salvar» un canal.
+- `tdtSpain` y el fallback Teleonline solo añaden `direct/bypassVpn` cuando
+  realmente se resolvió por física. `PluginManager._tagStream` ya no fuerza
+  esos flags por `plugin.id === 'tdtspain'` — eso mandaba el playback a la
+  IP física mientras el token se había mintido por WARP y recreaba 492/403.
+- `warpBound` se sella cuando cada plugin emite/termina el batch, no antes
+  de una resolución que puede esperar varios segundos al gate de WARP.
+- SSRF: `unproxied()` solo desenvuelve el proxy local de la sesión y nunca
+  una URL interna LAN/loopback; las URLs finales de live/U7D también se
+  validan antes de devolverse al player.
+- Datos TDT: in-flight guards en radio/U7D/RTVE, listeners abort sin fuga,
+  carga canales+EPG paralela, U7D stale conservado, claves EPG de radio
+  explícitas, parser M3U cierra cualquier URL aunque no sea RTVE, y el feed
+  `ocultar:'"1"'` se interpreta como oculto. U7D Mediaset sin `hasVod` no
+  sigue login/SMIL; la vista de programas reutiliza la caché de búsqueda y
+  acepta `entry` como objeto suelto además de `response.entries`.
+- Zap LiveTV/Details: se prefieren URLs http(s) directas, se sincroniza
+  `playing.channel`/alternativas tras un zap nativo o relay, se descartan
+  zaps índice/nombre contradictorios, los pseudo-items `isGroup` y deportes
+  no entran en el zapping TDT, y Details aborta el resolve viejo cuando el
+  usuario zapea de nuevo. La re-resolución `_refreshUrl` y el propio zap
+  conservan el stream completo y DRM (`drm.licenseUrl`, `drm.keys` para
+  clearkey) — no solo la URL.
+- Backup: `octostream_tdspain_cache` queda excluida por ser una caché
+  regenerable con EPG/URLs firmadas, no configuración del usuario.
 
 ### Embed player (2ª tanda, ya documentada arriba pero sin commit hasta hoy)
 

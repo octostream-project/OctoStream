@@ -6,15 +6,18 @@
 import { createPlugin, PluginManifest, CONTENT_TYPES } from '../../base.js'
 import { logWarn } from '../../../utils/logger.js'
 import { supportsProductionWidevine } from '../../../utils/platform.js'
+import { isFetchableUrl } from '../../netguard.js'
 import { RESOLVABLE_TYPES, normKey, tlog, twarn, safeUrlLog } from './constants.js'
 import { getSharedCache } from './cache.js'
 import { getChannels, getChannelsAndEpg, getEpg, getU7d, getRadioChannels, getRadioEpg } from './data.js'
-import { fetchJson } from './http.js'
+import { fetchJson, usesDirectNetwork } from './http.js'
 import { resolveLiveStream, resolveU7dStream } from './resolve.js'
 import { normalizeChannel } from './normalize.js'
-import { searchU7d } from './search.js'
+import { fetchU7dDay, searchU7d } from './search.js'
 
-const isHidden = channel => ['1', 'true', 'yes'].includes(String(channel?.ocultar || '').toLowerCase())
+const isHidden = channel => ['1', 'true', 'yes'].includes(
+  // El feed serializa algunos booleanos como '"1"' (comillas literales).
+  String(channel?.ocultar || '').trim().replace(/^["']+|["']+$/g, '').toLowerCase())
   // Canal muerto que la app solo muestra para el msgerror ("ha dejado de
   // emitir", p.ej. DMAX): no tiene sentido listarlo si no va a reproducir.
   || (channel?.solomostrar && !!channel?.msgerror)
@@ -108,7 +111,7 @@ export const tdtSpainFactory = (config) => {
             if (!['stream1', 'stream11', 'stream10'].includes(String(chData.u7dtype || ''))) continue
             const chName = chData.idchannel || chKey
             const u7dUrl = chData.u7ddata || ''
-            if (u7dUrl && /^https?:\/\//.test(u7dUrl)) {
+            if (u7dUrl && /^https?:\/\//.test(u7dUrl) && isFetchableUrl(u7dUrl)) {
               const chMatch = cache.channels?.find(c => String(c.id) === String(chKey) || String(c.epgid) === String(chKey))
               items.push({
                 id: `u7d-channel-${chKey}`,
@@ -205,7 +208,8 @@ export const tdtSpainFactory = (config) => {
           // Solo origin+path: la URL firmada lleva tokens/sid en query.
           tlog('[TDT Spain] U7D stream result:', stream ? safeUrlLog(stream.url) : 'NULL')
           if (stream) {
-            return [{ name: stream.name || 'U7D', url: stream.url, streamType: stream.streamType || 'hls', quality: stream.quality || 'VOD', lang: 'Esp', headers: stream.headers, drm: stream.drm }]
+            const routeFlags = usesDirectNetwork() ? { direct: true, bypassVpn: true } : {}
+            return [{ name: stream.name || 'U7D', url: stream.url, streamType: stream.streamType || 'hls', quality: stream.quality || 'VOD', lang: 'Esp', headers: stream.headers, drm: stream.drm, ...routeFlags }]
           }
           return []
         }
@@ -216,6 +220,7 @@ export const tdtSpainFactory = (config) => {
         if (!ch) return []
         const stream = await resolveLiveStream(ch, cache, signal)
         if (!stream) return []
+        const routeFlags = usesDirectNetwork() ? { direct: true, bypassVpn: true } : {}
         return [{
           name: ch.name || 'TDT Spain',
           url: stream.url,
@@ -225,6 +230,7 @@ export const tdtSpainFactory = (config) => {
           headers: stream.headers,
           drm: stream.drm,
           subtitles: stream.subtitles,
+          ...routeFlags,
         }]
       } catch (e) {
         logWarn('TDT Spain getStreams failed', String(e?.message || e))
@@ -321,6 +327,7 @@ export const tdtSpainFactory = (config) => {
             })
           }
         }
+        programs.sort((a, b) => (a.startTimestamp || 0) - (b.startTimestamp || 0))
         return programs
       } catch (e) {
         logWarn('TDT Spain getEpg failed', String(e?.message || e))
@@ -340,7 +347,7 @@ async function getU7dPrograms(id, cache, skip, top, signal) {
   const chData = u7dConf[chKey]
   if (!chData || (chData.u7dtype === 'stream10' && !supportsProductionWidevine())) return []
   const u7dUrl = chData.u7ddata || ''
-  if (!u7dUrl || !/^https?:\/\//.test(u7dUrl)) return []
+  if (!u7dUrl || !/^https?:\/\//.test(u7dUrl) || !isFetchableUrl(u7dUrl)) return []
   const chName = chData.idchannel || chKey
   const chMatch = cache.channels?.find(c => String(c.id) === String(chKey) || String(c.epgid) === String(chKey))
   try {
@@ -353,56 +360,42 @@ async function getU7dPrograms(id, cache, skip, top, signal) {
       const callSignMatch = u7dUrl.match(/byCallSign=([^&]+)/)
       const callSign = callSignMatch ? callSignMatch[1] : ''
       if (callSign) {
-        const now = Date.now()
+        // Mismas ventanas de día natural y misma caché que searchU7d: antes
+        // esta vista relanzaba siempre las 7 peticiones aunque la búsqueda
+        // acabara de descargar exactamente los mismos listings.
         const ONE_DAY = 24 * 60 * 60 * 1000
-        const dayFetches = []
-        for (let d = 0; d < 7; d++) {
-          const end = now - d * ONE_DAY
-          const start = end - ONE_DAY
-          // byListingTime requiere formato ISO 8601 (no epoch)
-          const dayUrl = `https://services-ott-prod-fe.mediaset.net/esp/feed/v3.0/allListingFeedEpg?byCallSign=${callSign}&byListingTime=${new Date(start).toISOString()}~${new Date(end).toISOString()}`
-          dayFetches.push(fetchJson(dayUrl, {}, signal).catch(() => null))
-        }
-        const dayResults = await Promise.all(dayFetches)
-        for (const mediasetData of dayResults) {
-          if (!mediasetData) continue
-          // entry puede venir como objeto suelto (no array) → [].concat
-          // cubre ambos; un for..of sobre objeto lanzaba TypeError y se
-          // perdían los 7 días de programas de ese canal.
-          const entries = [].concat(mediasetData.response?.entries || mediasetData.entry || [])
-          for (const entry of entries) {
-            const listings = entry.listings || []
-            for (const listing of listings) {
-              const prog = listing.program || {}
-              const startMs = listing.startTime || 0
-              const endMs = listing.endTime || 0
-              const startTs = Math.floor(startMs / 1000)
-              const hasVod = !!prog['mediasetprogram$hasVod']
-              const guid = prog.guid || ''
-              const rights = prog['mediasetprogram$channelsRights'] || []
-              const isFree = hasVod && rights.includes('AVOD')
-              if (!isFree) continue
-              const thumbs = prog.thumbnails || {}
-              const poster = thumbs['image_keyframe_poster']?.url || thumbs['image_horizontal_cover']?.url || ''
-              items.push({
-                id: `u7d-${chKey}-${startTs || stableU7dNum(guid, chKey)}-${guid || 'NOGUID'}`,
-                type: CONTENT_TYPES.LIVE,
-                name: listing['mediasetlisting$epgTitle'] || listing.title || 'Sin título',
-                title: listing['mediasetlisting$epgTitle'] || listing.title || 'Sin título',
-                description: listing.description || prog.description || '',
-                poster,
-                channelName: chMatch?.name || chName,
-                channelId: chKey,
-                startTimestamp: startTs,
-                startTime: startTs ? new Date(startTs * 1000).toISOString() : '',
-                endTimestamp: Math.floor(endMs / 1000),
-                hasVod,
-                isFree,
-                playable: true,
-                guid,
-                _raw: listing,
-              })
-            }
+        const todayStart = new Date()
+        todayStart.setHours(0, 0, 0, 0)
+        const dayResults = await Promise.all(
+          Array.from({ length: 7 }, (_, d) => fetchU7dDay(callSign, todayStart.getTime() - d * ONE_DAY, signal))
+        )
+        for (const listings of dayResults) {
+          for (const listing of listings || []) {
+            const startMs = listing.startTime || 0
+            const endMs = listing.endTime || 0
+            const startTs = Math.floor(startMs / 1000)
+            const hasVod = !!listing.hasVod
+            const guid = listing.guid || ''
+            const isFree = hasVod && (listing.rights || []).includes('AVOD')
+            if (!isFree) continue
+            items.push({
+              id: `u7d-${chKey}-${startTs || stableU7dNum(guid, chKey)}-${guid || 'NOGUID'}`,
+              type: CONTENT_TYPES.LIVE,
+              name: listing.title || 'Sin título',
+              title: listing.title || 'Sin título',
+              description: listing.desc || '',
+              poster: listing.poster || '',
+              channelName: chMatch?.name || chName,
+              channelId: chKey,
+              startTimestamp: startTs,
+              startTime: startTs ? new Date(startTs * 1000).toISOString() : '',
+              endTimestamp: Math.floor(endMs / 1000),
+              hasVod,
+              isFree,
+              playable: true,
+              guid,
+              _raw: listing,
+            })
           }
         }
       }

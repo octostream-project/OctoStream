@@ -99,7 +99,18 @@ export function proxied(url) {
 // Hay que desenvolver antes de persistir o reproducir.
 export function unproxied(url) {
   const u = String(url || '')
-  const m = u.match(/^https?:\/\/[^/]+\/proxy\?[^#]*[?&]url=([^&#]+)/)
-  if (!m) return u
-  try { return decodeURIComponent(m[1]) } catch { return u }
+  const prefix = typeof window !== 'undefined' ? window.octostream?.proxyUrl : ''
+  if (!prefix) return u
+  try {
+    // Solo desenvolver URLs de NUESTRO proxy local. El token rota en cada
+    // arranque (por eso no se compara el prefijo completo), pero origin+path
+    // sí deben coincidir — antes cualquier host ajeno con /proxy?url= podía
+    // hacer que decodificáramos una URL LAN y la devolviéramos como stream.
+    const base = new URL(prefix)
+    const wrapped = new URL(u)
+    if (wrapped.origin !== base.origin || wrapped.pathname !== base.pathname) return u
+    const inner = wrapped.searchParams.get('url')
+    if (!inner) return u
+    return isFetchableUrl(inner) ? inner : u
+  } catch { return u }
 }

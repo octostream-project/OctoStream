@@ -82,6 +82,7 @@ export default function Details() {
   const [selectedEpisode, setSelectedEpisode] = useState(null)
   // Lista de canales para zapping nativo cuando se reproduce un canal en directo
   const [liveChannels, setLiveChannels] = useState([])
+  const [activeLiveChannel, setActiveLiveChannel] = useState(null)
   const liveChannelsRef = useRef([])
   liveChannelsRef.current = liveChannels
   // Canal actual para guardar al cerrar el player (igual que LiveTV.jsx)
@@ -108,6 +109,10 @@ export default function Details() {
   // Chip de progreso de descarga offline (torrent → carpeta Descargas).
   const [dlStatus, setDlStatus] = useState(null)
   const dlJobIdRef = useRef('')
+
+  // Si la ficha cambia sin desmontar el componente, el canal zapeado de la
+  // reproducción anterior no debe contaminar el índice/meta del nuevo item.
+  useEffect(() => { setActiveLiveChannel(null) }, [id, type])
 
   useEffect(() => subscribeDownloadQueue(jobs => {
     const job = jobs.find(entry => entry.id === dlJobIdRef.current)
@@ -399,7 +404,13 @@ export default function Details() {
           if (!isU7d) (async () => {
             try {
               const allCatalogs = await pluginManager.getAllCatalogs()
-              const cats = allCatalogs.filter(c => (c.type === 'live' || c.type === 'channel') && !c.id?.startsWith('u7d-'))
+              const cats = allCatalogs.filter(c =>
+                (c.type === 'live' || c.type === 'channel') &&
+                !c.id?.startsWith('u7d-') &&
+                // Mismo universo que LiveTV: los deportes tienen su página y
+                // no deben aparecer en el zapping TDT.
+                c.pluginId !== 'fctv' && c.pluginId !== 'dlive' && c.pluginId !== 'offside' &&
+                c.pluginId !== 'matchora' && c.pluginId !== 'streamxhd')
               const results = await Promise.all(cats.map(cat =>
                 pluginManager.getCatalogContent(cat.pluginId, cat.id, cat.type, 0, 500)
                   .then(items => items.map(i => ({ ...i, pluginId: cat.pluginId })))
@@ -410,6 +421,7 @@ export default function Details() {
               const list = []
               const seen = new Set()
               for (const ch of results.flat()) {
+                if (ch.isGroup) continue
                 const n = String(ch.name || '').trim().toLowerCase().replace(/\s+/g, ' ').replace(/\s+(hd|fhd|4k|full hd)$/i, '')
                 if (seen.has(n)) continue
                 seen.add(n)
@@ -420,9 +432,14 @@ export default function Details() {
           })()
           const streams = await pluginManager.getStreams(type, id, m?.name || '')
           if (cancelled) return
+          const usableStreams = (streams || []).filter(s => s?.url && /^https?:\/\//i.test(s.url))
+          // Preferir directo sobre embed igual que LiveTV y conservar el pool
+          // para el fallback automático si la primera fuente muere.
+          const preferred = usableStreams.find(s => s.streamType !== 'embed' && s.streamType !== 'iframe') || usableStreams[0]
+          setStreams(usableStreams)
           // Clonar antes de enganchar _refreshUrl: los objetos del plugin
           // manager se persisten en caché y mutarlos contamina hits futuros.
-          const stream = streams?.[0] ? { ...streams[0] } : null
+          const stream = preferred ? { ...preferred } : null
           if (stream) {
             // Los enlaces de directo caducan a mitad de sesion (492
             // atresmedia / 403 hdnea) — mismo hook que LiveTV: re-resolver
@@ -433,7 +450,8 @@ export default function Details() {
               try {
                 PluginManager.invalidateStreamCache(ch.type || type, ch.id)
                 const fresh = await pluginManager.getStreams(ch.type || type, ch.id, ch.name)
-                return fresh?.[0] || null
+                const usable = (fresh || []).filter(s => s?.url && /^https?:\/\//i.test(s.url))
+                return usable.find(s => s.streamType !== 'embed' && s.streamType !== 'iframe') || usable[0] || null
               } catch { return null }
             }
             // Meta mínimo si getMeta falló — VideoPlayer usa meta.name/type/id.
@@ -1138,20 +1156,23 @@ export default function Details() {
     const ch = liveChannelsRef.current[event.index]
     if (!ch) return
     pendingZapRef.current = { ch, index: event.index }
-    if (zappingLockRef.current) return
+    if (zappingLockRef.current) {
+      // Último zap gana también durante la resolución: sin este abort el
+      // canal lento anterior podía aplicarse después del destino pedido.
+      zapAbortRef.current?.abort()
+      return
+    }
     zappingLockRef.current = true
     try {
       while (pendingZapRef.current) {
         const { ch: target, index } = pendingZapRef.current
         pendingZapRef.current = null
-        // Guardar el canal actual para que onClose lo añada al historial
-        // (solo el último canal, no cada canal por el que se pasa)
-        currentChannelRef.current = target
         try {
           const signal = zapAbortNew()
           const streams = await pluginManager.getStreams(target.type || 'live', target.id, target.name, signal)
           if (signal.aborted) continue
-          let stream = streams?.[0]
+          const usableZapStreams = (streams || []).filter(s => s?.url && /^https?:\/\//i.test(s.url))
+          let stream = usableZapStreams.find(s => s.streamType !== 'embed' && s.streamType !== 'iframe') || usableZapStreams[0]
           let relayPlayback = null
           if (stream && (stream.streamType === 'embed' || stream.streamType === 'iframe')) {
             // El zap nativo no puede parsear HTML: se prefiere una fuente
@@ -1201,9 +1222,10 @@ export default function Details() {
                 // ficha perdía la ruta del túnel en streams firmados por IP.
                 warpBound: stream.warpBound,
                 headers: stream.headers || {},
-                licenseUrl: stream.licenseUrl || null,
-                clearKeys: stream.drm?.clearKeys || stream.clearKeys || null,
-                drmHeaders: stream.drm?.headers || stream.drmHeaders || null,
+                licenseUrl: stream.licenseUrl || stream.drm?.licenseUrl || null,
+                clearKeys: stream.clearKeys || stream.drm?.clearKeys
+                  || (stream.drm?.type === 'clearkey' ? stream.drm.keys : null) || null,
+                drmHeaders: stream.drmHeaders || stream.drm?.headers || null,
                 title: target.name,
                 channelIndex: index,
                 epgNow: target.nowPlaying || '',
@@ -1212,6 +1234,10 @@ export default function Details() {
                 epgEnd: target.nowPlayingEnd || 0,
               })
             }
+            // Solo tras un switch/relay exitoso: un zap fallido no debe
+            // cambiar el canal que onClose guarda ni el que _refreshUrl resuelve.
+            currentChannelRef.current = target
+            setActiveLiveChannel(target)
             // No guardar al historial en cada zap — solo se guarda el último
             // canal al cerrar el player (onClose abajo), igual que en LiveTV.
           } else {
@@ -1426,12 +1452,17 @@ export default function Details() {
     // Canales en directo: la entrada del historial no guarda EPG/logo — se
     // completa desde la lista de zapping cuando termina de cargar.
     if (base && (base.type === 'live' || base.type === 'channel') && liveChannels?.length) {
-      const ch = liveChannels.find(c => c.id === base.id)
+      const zapped = activeLiveChannel?.id
+        ? liveChannels.find(c => c.id === activeLiveChannel.id) || activeLiveChannel
+        : null
+      const ch = zapped
+        || liveChannels.find(c => c.id === base.id)
         || liveChannels.find(c => (c.name || '').toLowerCase() === (base.name || '').toLowerCase())
       if (ch) {
         return {
           ...base,
-          poster: base.poster || ch.logo || ch.poster || '',
+          name: ch.name || base.name,
+          poster: ch.logo || ch.poster || base.poster || '',
           epgNow: ch.nowPlaying || '',
           epgNext: ch.nextPlaying || '',
           epgStart: ch.nowPlayingStart || 0,
@@ -1440,7 +1471,7 @@ export default function Details() {
       }
     }
     return base
-  }, [meta, selectedEpisode, liveChannels])
+  }, [meta, selectedEpisode, liveChannels, activeLiveChannel])
 
   const playerEpisodes = useMemo(() => episodeList?.map(ep => ({
     ...ep,
@@ -1632,7 +1663,7 @@ export default function Details() {
           meta={playerMeta}
           startTime={resumeTime}
           channels={playerMeta?.isU7d ? null : liveChannels}
-          channelIndex={playerMeta?.isU7d ? -1 : liveChannels.findIndex(c => c.id === id)}
+          channelIndex={playerMeta?.isU7d ? -1 : liveChannels.findIndex(c => c.id === (activeLiveChannel?.id || id))}
           onZapChannel={playerMeta?.isU7d ? null : handleZapChannel}
           nextEpisode={nextEpisode}
           episodes={playerEpisodes}

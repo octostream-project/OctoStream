@@ -186,7 +186,7 @@ describe('PluginManager', () => {
     expect(result.map(s => s.url)).toEqual([embed.url])
   })
 
-  it('marks TDT streams as direct in progressive batches too', async () => {
+  it('does not force TDT streams direct in progressive batches', async () => {
     const stream = { url: 'https://cdn.example/live.m3u8' }
     const tdtPlugin = {
       id: 'tdtspain',
@@ -206,7 +206,11 @@ describe('PluginManager', () => {
       'live', 'tdtspain:la1', 'La 1', undefined, batch => batches.push(batch),
     )
 
-    expect(result[0]).toMatchObject({ direct: true, bypassVpn: true })
-    expect(batches[0][0]).toMatchObject({ direct: true, bypassVpn: true })
+    // TDT debe seguir la misma ruta WARP con la que se mintió su token;
+    // forzar bypass físico aquí recreaba el mismatch HTTP 492/403.
+    expect(result[0].direct).not.toBe(true)
+    expect(result[0].bypassVpn).not.toBe(true)
+    expect(batches[0][0].direct).not.toBe(true)
+    expect(batches[0][0].bypassVpn).not.toBe(true)
   })
 })

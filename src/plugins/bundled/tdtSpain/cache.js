@@ -37,6 +37,7 @@ function loadCache() {
       rtveHlsTs: parsed.rtveHlsTs || 0,
       radioChannelsTs: parsed.radioChannelsTs || 0,
       epgRadioTs: parsed.epgRadioTs || 0,
+      radioEpgKeys: Array.isArray(parsed.radioEpgKeys) ? parsed.radioEpgKeys : [],
     }
   } catch {
     return { channels: null, streamTypes: {}, epg: {}, u7d: null, rtveHls: null, radioChannels: null, ts: 0, epgTs: 0, channelsTs: 0, u7dTs: 0, rtveHlsTs: 0, radioChannelsTs: 0, epgRadioTs: 0 }

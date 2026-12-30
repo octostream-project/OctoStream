@@ -551,6 +551,10 @@ class MpvSession {
     }
     try { this.sock?.destroy() } catch {}
     if (this.sockPath && process.platform !== 'win32') { try { fs.unlinkSync(this.sockPath) } catch {} }
+    // El cierre voluntario marca `closing` antes de que llegue el exit del
+    // proceso, y `_die` no emite nada en ese caso. Sin este evento el botón
+    // ✕/stop del OSC dejaba el overlay de VideoPlayer cubriendo la app.
+    this._emit({ state: 'closed' })
     this.onExit()
   }
 }

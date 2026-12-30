@@ -550,8 +550,8 @@ export class PluginManager {
   // igualmente (y viceversa). Ser property del stream hace que sobreviva
   // (correctamente) a la caché: la marca es del momento en que se mintió.
   static _tagStream(s, plugin, resolvedViaWarp) {
-    const direct = s.direct === true || plugin.id === 'tdtspain'
-    const bypassVpn = s.bypassVpn === true || plugin.id === 'tdtspain'
+    const direct = s.direct === true
+    const bypassVpn = s.bypassVpn === true
     return {
       ...s,
       pluginId: plugin.id,
@@ -611,9 +611,8 @@ export class PluginManager {
     )
     // Sello por RUTA REAL: durante un swap/reconnect connected=false pero
     // el plano sigue armado — las peticiones van al proxy igualmente y la
-    // URL queda ligada al túnel. Con isWarpConnected() aquí esas URLs se
-    // sellaban "directas" y el recovery nativo las sacaba por la IP real.
-    const resolvedViaWarp = isWarpPlaneHeld()
+    // URL queda ligada al túnel. Se evalúa cuando cada plugin TERMINA de
+    // resolver, no antes de esperar gates WARP/scrapes de varios segundos.
     // Streams en paralelo en todos los plugins a la vez (multihilo).
     const promises = candidates.map(async plugin => {
       const t0 = Date.now()
@@ -625,7 +624,7 @@ export class PluginManager {
         recordPluginPerf('getStreams', plugin.id, duration, streams?.length || 0)
         console.log(`[PM perf] getStreams ${plugin.id}: ${duration}ms (${streams?.length || 0})`)
         if (streams && streams.length > 0) {
-          return streams.map(s => PluginManager._tagStream(s, plugin, resolvedViaWarp))
+          return streams.map(s => PluginManager._tagStream(s, plugin, isWarpPlaneHeld()))
         }
         return []
       } catch (e) {
@@ -683,7 +682,6 @@ export class PluginManager {
     const candidates = this.plugins.filter(p =>
       !p.manifest?.types || p.manifest.types.includes(type)
     )
-    const resolvedViaWarp = isWarpPlaneHeld()
     let allStreams = []
     // Ajuste "Búsquedas torrent" (Settings) — también en carga progresiva.
     const torrentsOff = getItemSync('octostream_torrent_search') === 'false'
@@ -698,7 +696,7 @@ export class PluginManager {
           // Un batch tardío de un plugin abortado no debe reintroducir fuentes
           // después de que el usuario zapeó/cerró la ficha.
           if (signal?.aborted) return
-          const tagged = batch.map(s => PluginManager._tagStream(s, plugin, resolvedViaWarp)).filter(keep)
+          const tagged = batch.map(s => PluginManager._tagStream(s, plugin, isWarpPlaneHeld())).filter(keep)
           allStreams = allStreams.filter(s => s.pluginId !== plugin.id)
           allStreams = allStreams.concat(tagged)
           onBatch(allStreams)
@@ -710,7 +708,7 @@ export class PluginManager {
         recordPluginPerf('getStreams*', plugin.id, duration, streams?.length || 0)
         console.log(`[PM perf] getStreams* ${plugin.id}: ${duration}ms (${streams?.length || 0})`)
         if (streams && streams.length > 0) {
-          const tagged = streams.map(s => PluginManager._tagStream(s, plugin, resolvedViaWarp)).filter(keep)
+          const tagged = streams.map(s => PluginManager._tagStream(s, plugin, isWarpPlaneHeld())).filter(keep)
           allStreams = allStreams.filter(s => s.pluginId !== plugin.id)
           allStreams = allStreams.concat(tagged)
           if (onBatch) onBatch(allStreams)

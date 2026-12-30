@@ -14,12 +14,37 @@ import {
 } from '../../../utils/httpClient.js'
 import { logWarn } from '../../../utils/logger.js'
 import { isAndroidNative } from '../../../utils/platform.js'
+import { isWarpPlaneHeld } from '../../../utils/warpStatus.js'
+import { netIntentOn } from '../../../utils/cloudProxy.js'
+import { isFetchableUrl } from '../../netguard.js'
 import { proxied } from './constants.js'
 
+// Las URLs intermedias vienen del JSON remoto o de respuestas encadenadas
+// de APIs externas. Sin este gate un feed comprometido podía hacer que el
+// resolver pidiera LAN/loopback incluso sin pasar por el proxy local.
+function guardedUrl(url) {
+  if (!isFetchableUrl(String(url || ''))) throw new Error('URL remota no permitida')
+  return proxied(url)
+}
+
+// La resolución sigue la misma ruta que tendrá el playback: con el plano
+// WARP armado sale por el túnel; si el usuario eligió continuar sin WARP
+// usa la red física. Mezclar ambas rompe los tokens IP-bound de
+// Atresmedia/Mediaset. En Android NO basta con mirar el plano: mientras la
+// intención sigue encendida, una caída transitoria debe esperar/reconectar
+// en vez de filtrar la IP real.
+export function usesDirectNetwork() {
+  return isAndroidNative() ? !netIntentOn() : !isWarpPlaneHeld()
+}
+
+function directWhenNoWarpPlane() {
+  return usesDirectNetwork()
+}
+
 export async function fetchGzJson(url, signal) {
-  const fetchUrl = proxied(url)
+  const fetchUrl = guardedUrl(url)
   try {
-    return await httpGetJson(fetchUrl, { 'Accept-Encoding': 'gzip' }, signal, false)
+    return await httpGetJson(fetchUrl, { 'Accept-Encoding': 'gzip' }, signal, directWhenNoWarpPlane())
   } catch (e) {
     if (typeof DecompressionStream !== 'undefined' && !isAndroidNative()) {
       try {
@@ -40,17 +65,19 @@ export async function fetchGzJson(url, signal) {
 }
 
 export async function fetchJson(url, headers = {}, signal) {
-  return httpGetJson(proxied(url), headers, signal, false)
+  return httpGetJson(guardedUrl(url), headers, signal, directWhenNoWarpPlane())
 }
 
 export async function fetchText(url, headers = {}, signal) {
-  return httpGetText(proxied(url), headers, signal, false)
+  return httpGetText(guardedUrl(url), headers, signal, directWhenNoWarpPlane())
 }
 
 export function httpPostJson(url, body, headers = {}, form = false, signal) {
-  return httpPostJsonImpl(url, body, headers, form, signal, false)
+  if (!isFetchableUrl(String(url || ''))) return Promise.reject(new Error('URL remota no permitida'))
+  return httpPostJsonImpl(url, body, headers, form, signal, directWhenNoWarpPlane())
 }
 
 export function httpPostText(url, body, headers = {}, signal) {
-  return httpPostTextImpl(url, body, headers, signal, false)
+  if (!isFetchableUrl(String(url || ''))) return Promise.reject(new Error('URL remota no permitida'))
+  return httpPostTextImpl(url, body, headers, signal, directWhenNoWarpPlane())
 }

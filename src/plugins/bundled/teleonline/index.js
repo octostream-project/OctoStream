@@ -24,6 +24,7 @@ import { langFromChannelLabel } from '../../../utils/streamMeta.js'
 import { isFetchableUrl } from '../../netguard.js'
 import { getChannels as getTdtChannels } from '../tdtSpain/data.js'
 import { resolveLiveStream } from '../tdtSpain/resolve.js'
+import { usesDirectNetwork } from '../tdtSpain/http.js'
 
 const HOST = 'https://teleonline.org'
 const TV_JSON = 'https://teleonline.github.io/listas/tv.json'
@@ -427,6 +428,15 @@ async function optionToStream(ch, opt, signal, country = '') {
 //   var _d = [int…]      — ClearKeys JSON, XOR igual empezando en data-idx
 //   <iframe id="repro-iframe" data-src="…"> — respaldo (YouTube oficial…)
 const siteStreamsCache = new Map()
+const SITE_STREAMS_CACHE_MAX = 256
+function rememberSiteStreams(cacheKey, value) {
+  if (!siteStreamsCache.has(cacheKey) && siteStreamsCache.size >= SITE_STREAMS_CACHE_MAX) {
+    // Map conserva orden de inserción: se evicta la entrada más vieja y la
+    // caché no crece sin límite al recorrer catálogos internacionales.
+    siteStreamsCache.delete(siteStreamsCache.keys().next().value)
+  }
+  siteStreamsCache.set(cacheKey, value)
+}
 
 function decodeXortArray(arr, key) {
   return arr.map(n => String.fromCharCode(n ^ key)).join('')
@@ -473,7 +483,7 @@ async function resolveSiteEmissions(ch, signal, country = '') {
     html = await fetchSiteChannelHtml(slug, signal)
   } catch { /* html null → cache corta de fallo */ }
   if (!html || signal?.aborted) {
-    if (!signal?.aborted) siteStreamsCache.set(cacheKey, { out: null, ts: Date.now() })
+    if (!signal?.aborted) rememberSiteStreams(cacheKey, { out: null, ts: Date.now() })
     return null
   }
 
@@ -517,7 +527,7 @@ async function resolveSiteEmissions(ch, signal, country = '') {
   // Un parseo sin ninguna URL válida cuenta como fallo (TTL corto), no como
   // resultado cacheable durante media hora.
   const finalOut = out?.emissions?.length ? out : null
-  siteStreamsCache.set(cacheKey, { out: finalOut, ts: Date.now() })
+  rememberSiteStreams(cacheKey, { out: finalOut, ts: Date.now() })
   return finalOut
 }
 
@@ -604,11 +614,10 @@ async function resolveTdtFallback(name, signal) {
       quality: 'LIVE',
       lang: langFor('🇪🇸 España', ch),
       headers: s.headers,
-      // La resolución salió por la red física (bypassVpn) — el token va
-      // ligado a esa IP; reproducir por WARP lo rompe con HTTP 492. Los
-      // streams de tdtSpain juegan directos por la misma razón.
-      direct: true,
-      bypassVpn: true,
+      // Misma ruta que usó la resolución TDT: directa solo cuando el
+      // usuario va sin WARP; por el túnel cuando el plano WARP está armado.
+      // Mezclar ambas rompe los tokens IP-bound con HTTP 492/403.
+      ...(usesDirectNetwork() ? { direct: true, bypassVpn: true } : {}),
       pluginName: 'Teleonline',
       pluginId: 'teleonline',
     }

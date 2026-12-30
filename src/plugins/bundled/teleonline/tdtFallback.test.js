@@ -16,10 +16,11 @@ describe.runIf(LIVE)('teleonline → fallback TDT para tvup cbcs (live)', () => 
     // El primero debe ser una fuente nativa (HLS), no el mpd cbcs.
     expect(streams[0].streamType).not.toBe('dash')
     expect(streams[0].drm).toBeFalsy()
-    // La resolución sale por la red física → el stream juega directo
-    // (por WARP el token firmado por IP da HTTP 492).
-    expect(streams[0].direct).toBe(true)
-    expect(streams[0].bypassVpn).toBe(true)
+    // La resolución TDT y la reproducción deben usar la misma ruta: si WARP
+    // está activo el token se firma y se reproduce por la misma IP de salida.
+    // No se fuerza bypass físico — eso recreaba el HTTP 492 de Atresmedia.
+    expect(streams[0].direct).not.toBe(true)
+    expect(streams[0].bypassVpn).not.toBe(true)
   }, 90000)
 
   it('La Sexta: fallback idéntico', async () => {

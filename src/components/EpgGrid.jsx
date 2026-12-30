@@ -23,6 +23,7 @@ export default function EpgGrid({ channels, programs, onPlayChannel, selectedDat
   const [now, setNow] = useState(new Date())
   const [notice, setNotice] = useState(null) // { text, loading }
   const noticeTimer = useRef(null)
+  const mountedRef = useRef(true)
 
   const showNotice = (text, ms = 3500) => {
     if (noticeTimer.current) clearTimeout(noticeTimer.current)
@@ -56,6 +57,7 @@ export default function EpgGrid({ channels, programs, onPlayChannel, selectedDat
       const rawEpgid = String(channel._raw?.epgid || program.channelId || '')
 
       const u7dChannels = await pluginManager.getCatalogContent(pluginId, 'u7d-tdtspain', 'live', 0, 200)
+      if (!mountedRef.current) return
       const u7dCh = (u7dChannels || []).find(u => u.channelId === rawId || (rawEpgid && u.channelId === rawEpgid))
       if (!u7dCh) {
         showNotice('Contenido no disponible')
@@ -63,6 +65,7 @@ export default function EpgGrid({ channels, programs, onPlayChannel, selectedDat
       }
 
       const progs = await pluginManager.getCatalogContent(pluginId, `u7d-programs-${u7dCh.channelId}`, 'live', 0, 500)
+      if (!mountedRef.current) return
       const epgTs = start.getTime() / 1000
 
       // Coincidencia por hora de inicio (±15 min por desfases entre EPG y U7D)
@@ -106,6 +109,7 @@ export default function EpgGrid({ channels, programs, onPlayChannel, selectedDat
   }, [])
 
   useEffect(() => () => {
+    mountedRef.current = false
     if (noticeTimer.current) clearTimeout(noticeTimer.current)
   }, [])
 
@@ -121,6 +125,9 @@ export default function EpgGrid({ channels, programs, onPlayChannel, selectedDat
 
   const dayStart = new Date(selectedDate)
   dayStart.setHours(0, 0, 0, 0)
+  const todayStart = new Date()
+  todayStart.setHours(0, 0, 0, 0)
+  const isSelectedToday = dayStart.getTime() === todayStart.getTime()
   const startHour = 0
   const endHour = 24
   const totalMinutes = (endHour - startHour) * 60
@@ -217,15 +224,17 @@ export default function EpgGrid({ channels, programs, onPlayChannel, selectedDat
             })}
           </div>
 
-          {/* Current time indicator */}
-          <div
-            className="absolute top-0 bottom-0 w-px bg-primary-500 z-20"
-            style={{ left: 160 + timeToMinutes(now, dayStart) * MINUTE_WIDTH }}
-          >
-            <div className="bg-primary-500 text-white text-xs px-1.5 py-0.5 rounded -translate-x-1/2 -mt-6 whitespace-nowrap">
-              Ahora
+          {/* Current time indicator — solo tiene sentido en el día natural actual */}
+          {isSelectedToday && (
+            <div
+              className="absolute top-0 bottom-0 w-px bg-primary-500 z-20"
+              style={{ left: 160 + timeToMinutes(now, dayStart) * MINUTE_WIDTH }}
+            >
+              <div className="bg-primary-500 text-white text-xs px-1.5 py-0.5 rounded -translate-x-1/2 -mt-6 whitespace-nowrap">
+                Ahora
+              </div>
             </div>
-          </div>
+          )}
 
           {/* Channels and programs — ventana vertical progresiva */}
           <div data-tv-list onFocus={rowsWindow.onFocusNearEnd}>
