@@ -8,11 +8,12 @@ import { searchYouTubeFull, resolveYouTubeStream, resolveYouTubeDownload, prefet
 import { enqueueDownload } from '../utils/downloadQueue.js'
 import { getTorrentEngine } from '../utils/torrentEngine.js'
 import { toast } from '../components/ui/Toast.jsx'
-import { isAndroidNative, isElectron } from '../utils/platform.js'
+import { isAndroidNative, isAndroidTv, isElectron } from '../utils/platform.js'
 import { useStore } from '../store/useStore.js'
 import OctoLoader from '../components/OctoLoader.jsx'
 import LogoLoader from '../components/LogoLoader.jsx'
 import EmptyState from '../components/ui/EmptyState.jsx'
+import { ExoPlayer } from '@octostream/exo-player'
 
 function formatDuration(seconds) {
   if (!seconds || seconds < 0) return 'LIVE'
@@ -95,6 +96,7 @@ export default function YouTube() {
   const [plModal, setPlModal] = useState(null) // {mode:'add', item} | {mode:'manage'}
   const [dlModal, setDlModal] = useState(null) // {item} — elegir vídeo o solo audio
   const [dlBusy, setDlBusy] = useState(false)  // resolviendo streams para descarga
+  const dlBusyRef = useRef(false)              // guarda síncrona ante doble OK del mando
   // Playlist destino del "+" de un toque: la última usada (o la primera).
   const [plTarget, setPlTarget] = useState(null)
   const [newPlaylistName, setNewPlaylistName] = useState('')
@@ -392,6 +394,19 @@ export default function YouTube() {
             return fresh?.url || null
           },
           meta: { id: videoId, type: 'youtube', name: item.name },
+          // Datos mínimos para ejecutar desde el player nativo las acciones
+          // que antes eran iconos superpuestos en la tarjeta.
+          _youtubeItem: { ...item },
+          youtubeActions: {
+            favorite: favIds.has(`youtube:${videoId}`),
+            watchlist: listIds.has(`youtube:${videoId}`),
+            download: true,
+            playlists: youtubePlaylists.map(pl => ({
+              id: pl.id,
+              name: pl.name,
+              contains: pl.items.some(i => i.url === item.url),
+            })),
+          },
         })
       } else {
         setError('No se pudo resolver el vídeo de YouTube')
@@ -432,23 +447,36 @@ export default function YouTube() {
 
   const clearQueue = useCallback(() => { queueRef.current = null; setQueue(null) }, [])
 
+  // Con ExoPlayer al frente el WebView (y sus toasts) queda oculto. Las
+  // acciones lanzadas desde el player confirman con un Toast nativo sobre el
+  // diálogo; fuera de reproducción se mantiene el toast habitual de la app.
+  const notifyUser = useCallback((type, message) => {
+    if (isAndroidNative() && playing) {
+      ExoPlayer.osdMessage({ text: message }).catch(() => {})
+      return
+    }
+    if (type === 'error') toast.error(message)
+    else toast.success(message)
+  }, [playing])
+
   // Descarga (vídeo mp4 progresivo o solo audio m4a): se resuelve al pulsar
   // para fallar rápido con toast; el job re-resuelve en cada start/retry —
   // las URLs de googlevideo caducan ~6h y el descriptor persistido guarda
   // solo la watch URL + flag audioOnly (nunca la firmada).
   const queueYoutubeDownload = async (item, audioOnly, maxHeight = 1080) => {
-    if (dlBusy) return
+    if (dlBusyRef.current) return false
+    dlBusyRef.current = true
     setDlBusy(true)
     try {
       const engine = await getTorrentEngine()
       if (!engine?.downloadHttp) {
-        toast.error('Descargas no disponibles en esta plataforma')
-        return
+        notifyUser('error', 'Descargas no disponibles en esta plataforma')
+        return false
       }
       const resolved = await resolveYouTubeDownload(item.url, { audioOnly, maxHeight })
       if (!resolved?.url) {
-        toast.error('No se pudieron obtener los streams del vídeo')
-        return
+        notifyUser('error', 'No se pudieron obtener los streams del vídeo')
+        return false
       }
       let fresh = resolved
       const startFn = async downloadEngine => {
@@ -465,11 +493,74 @@ export default function YouTube() {
         start: startFn,
       })
       setDlModal(null)
-      toast.success(audioOnly ? 'Audio añadido a la cola de descargas' : 'Vídeo añadido a la cola de descargas')
+      notifyUser('success', audioOnly ? 'Audio añadido a la cola de descargas' : 'Vídeo añadido a la cola de descargas')
+      return true
     } catch (e) {
-      toast.error(`Error al descargar: ${e?.message || 'fallo desconocido'}`)
+      notifyUser('error', `Error al descargar: ${e?.message || 'fallo desconocido'}`)
+      return false
     } finally {
+      dlBusyRef.current = false
       setDlBusy(false)
+    }
+  }
+
+  // Acciones YouTube emitidas por la UI nativa de ExoPlayer. La parte nativa
+  // solo presenta el menú; favoritos/listas/descargas siguen viviendo en el
+  // store y en la cola JS para compartir sincronización y backup de perfiles.
+  const handleYoutubePlayerAction = (event) => {
+    const item = playing?._youtubeItem
+    if (!item?.url || !event?.action) return
+    const osd = message => ExoPlayer.osdMessage({ text: message }).catch(() => {})
+    const videoId = `yt:${youtubeVideoId(item.url) || item.url}`
+    const entry = { id: videoId, type: 'youtube', name: item.name, poster: item.thumbnailUrl }
+
+    if (event.action === 'favorite') {
+      const exists = useStore.getState().favorites.some(f => f.id === videoId && f.type === 'youtube')
+      toggleFavorite(entry)
+      osd(exists ? 'Quitado de favoritos' : 'Añadido a favoritos')
+      return
+    }
+    if (event.action === 'watchlist') {
+      const exists = useStore.getState().watchlist.some(w => w.id === videoId && w.type === 'youtube')
+      toggleWatchlist(entry)
+      osd(exists ? 'Quitado de Mi lista' : 'Añadido a Mi lista')
+      return
+    }
+    if (event.action === 'playlist') {
+      const state = useStore.getState()
+      const lists = state.youtubePlaylists || []
+      let target = event.createPlaylist
+        ? null
+        : lists.find(p => p.id === event.playlistId)
+          || lists.find(p => p.name === event.playlistName)
+      if (!target) {
+        const name = lists.some(p => p.name === 'Mi playlist') ? `Playlist ${lists.length + 1}` : 'Mi playlist'
+        target = createYoutubePlaylist(name)
+      }
+      if (!target?.id) {
+        osd('No se pudo crear la playlist')
+        return
+      }
+      // La copia devuelta por createYoutubePlaylist queda vacía; releer el
+      // store para conocer si el vídeo ya estaba en una playlist existente.
+      const fresh = useStore.getState().youtubePlaylists.find(p => p.id === target.id) || target
+      const contains = fresh.items?.some(i => i.url === item.url)
+      if (contains) removeFromYoutubePlaylist(fresh.id, item.url)
+      else {
+        addToYoutubePlaylist(fresh.id, item)
+        setPlTarget(fresh.id)
+      }
+      osd(contains ? `Quitado de ${fresh.name}` : `Añadido a ${fresh.name}`)
+      return
+    }
+    if (event.action === 'download') {
+      if (dlBusyRef.current) {
+        osd('Ya se está preparando otra descarga')
+        return
+      }
+      const kind = event.downloadKind || 'video'
+      osd('Preparando descarga…')
+      queueYoutubeDownload(item, kind === 'audio', kind === 'video480' ? 480 : 1080)
     }
   }
 
@@ -514,7 +605,7 @@ export default function YouTube() {
               <Youtube size={32} className="text-dark-600" />
             </div>
           )}
-          {(() => {
+          {!isAndroidTv() && (() => {
             const fav = favIds.has(`youtube:${videoId}`)
             const toggle = (e) => {
               e.stopPropagation()
@@ -534,7 +625,7 @@ export default function YouTube() {
               </button>
             )
           })()}
-          {(() => {
+          {!isAndroidTv() && (() => {
             // Un solo golpe como el corazón: si el vídeo no está en ninguna
             // playlist, un toque lo añade al destino (última usada / primera /
             // "Mi playlist" autocreada). Si ya está en alguna, el toque abre
@@ -575,7 +666,7 @@ export default function YouTube() {
               </button>
             )
           })()}
-          {(() => {
+          {!isAndroidTv() && (() => {
             const listed = listIds.has(`youtube:${videoId}`)
             const toggleList = (e) => {
               e.stopPropagation()
@@ -595,18 +686,20 @@ export default function YouTube() {
               </button>
             )
           })()}
-          <button
-            type="button"
-            data-tv-item
-            tabIndex={0}
-            title="Descargar (vídeo o solo audio)"
-            onClick={e => { e.stopPropagation(); setDlModal({ item }) }}
-            onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); setDlModal({ item }) } }}
-            className="absolute top-1 right-[6.5rem] z-10 p-1.5 rounded-full bg-black/70 backdrop-blur transition-colors hover:bg-black/90"
-          >
-            <Download size={14} className="text-white" />
-          </button>
-          {inPlaylist && (
+          {!isAndroidTv() && (
+            <button
+              type="button"
+              data-tv-item
+              tabIndex={0}
+              title="Descargar (vídeo o solo audio)"
+              onClick={e => { e.stopPropagation(); setDlModal({ item }) }}
+              onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); setDlModal({ item }) } }}
+              className="absolute top-1 right-[6.5rem] z-10 p-1.5 rounded-full bg-black/70 backdrop-blur transition-colors hover:bg-black/90"
+            >
+              <Download size={14} className="text-white" />
+            </button>
+          )}
+          {inPlaylist && !isAndroidTv() && (
             <button
               type="button"
               data-tv-item
@@ -1163,6 +1256,7 @@ export default function YouTube() {
           startTime={playing.startTime}
           onEnded={queue ? advanceQueue : undefined}
           onClose={() => { setPlaying(null); clearQueue() }}
+          onYoutubeAction={handleYoutubePlayerAction}
         />
       )}
     </div>

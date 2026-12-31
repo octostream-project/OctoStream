@@ -411,6 +411,8 @@
             android:layout_marginStart="4dp"
             android:background="@android:color/transparent"
             android:contentDescription="Ajustes de reproducción"
+            android:clickable="true"
+            android:focusable="true"
             android:src="@drawable/ic_settings" />
 
         <!-- Canales en directo: junto al engranaje de ajustes. -->

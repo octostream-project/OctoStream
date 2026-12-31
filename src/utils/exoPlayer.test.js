@@ -107,7 +107,21 @@ describe('playStream', () => {
       longBuffering: false,
       fastStart: false,
       loadingText: null,
+      youtubeActions: null,
     })
+  })
+
+  it('forwards YouTube action state to the native player', async () => {
+    isAndroidNative.mockReturnValue(true)
+    ExoPlayer.play.mockResolvedValue({ status: 'ok' })
+    const youtubeActions = {
+      favorite: true,
+      watchlist: false,
+      download: true,
+      playlists: [{ id: 'pl1', name: 'Mi playlist', contains: false }],
+    }
+    await playStream({ url: 'https://example.com/video.m3u8', youtubeActions })
+    expect(ExoPlayer.play).toHaveBeenCalledWith(expect.objectContaining({ youtubeActions }))
   })
 
 })

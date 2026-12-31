@@ -60,6 +60,17 @@ OctoStream: media center multiplataforma (web, Electron, Android) con sistema de
 
 ## Mejoras aplicadas recientemente
 
+- Android TV / YouTube en ExoPlayer (dic/2026):
+  - Las acciones de tarjetas YouTube (favorito, Mi lista, playlist, descargar)
+    se ocultan en Android TV porque los botones superpuestos eran inalcanzables
+    con D-pad. En el player nativo viven en Ajustes → YouTube; nativo solo
+    presenta el menú y emite `youtubeActionRequested`, mientras JS ejecuta el
+    store/cola de descargas. El estado inicial viaja en `PlayOptions.youtubeActions`.
+  - Los menús overlay de ExoPlayer tienen navegación direccional explícita con
+    `FocusFinder`: el Dialog intercepta los keyevents antes de la jerarquía y
+    `super.onKeyDown` no garantizaba foco dentro del panel. ↑/↓/←/→ mueven foco,
+    ←/→ ajustan SeekBars, OK hace `performClick`, Back cierra primero el panel y
+    solo después el player. No devolver estas teclas a `super` sin probar en TV.
 - Auditoría reproductor embed 2ª tanda (dic/2026, 4 agentes) — aplicado:
   - **SSRF relay nativo**: los filtros isLanUrl/isLoopbackUrl solo miraban
     literales — hosts DNS que resuelven a loopback/LAN (127.0.0.1.nip.io,

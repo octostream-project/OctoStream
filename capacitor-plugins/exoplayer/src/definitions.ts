@@ -44,6 +44,15 @@ export interface PlayOptions {
   longBuffering?: boolean
   /** Texto de la pantalla de carga inicial (por defecto "Cargando enlace…") */
   loadingText?: string
+  /** Arranque con buffer reducido para CDNs adaptativos rápidos (YouTube). */
+  fastStart?: boolean
+  /** Estado inicial de las acciones YouTube integradas en Ajustes del player. */
+  youtubeActions?: {
+    favorite?: boolean
+    watchlist?: boolean
+    download?: boolean
+    playlists?: Array<{ id?: string; name?: string; contains?: boolean }>
+  }
   /**
    * Permite URIs locales (content://, file://) — solo lo activa la opción
    * "abrir archivo" de la app; las URLs de plugins siguen limitadas a http(s).
@@ -112,6 +121,14 @@ export interface SetEpisodesOptions {
 export interface CastRequestedEvent {
   url?: string
   title?: string
+}
+
+export interface YoutubeActionEvent {
+  action: 'favorite' | 'watchlist' | 'playlist' | 'download' | string
+  playlistId?: string
+  playlistName?: string
+  createPlaylist?: boolean
+  downloadKind?: 'video' | 'video480' | 'audio' | string
 }
 
 export interface SeekOptions {
@@ -314,6 +331,10 @@ export interface ExoPlayerPlugin {
     remove: () => void
   }> | { remove: () => void }
   addListener(eventName: 'castRequested', listener: (event: CastRequestedEvent) => void): Promise<{
+    remove: () => void
+  }> | { remove: () => void }
+  /** Acción elegida en Ajustes → YouTube del player nativo. */
+  addListener(eventName: 'youtubeActionRequested', listener: (event: YoutubeActionEvent) => void): Promise<{
     remove: () => void
   }> | { remove: () => void }
   /** El usuario eligió "Subtítulos IA…" en el menú nativo de subtítulos. */

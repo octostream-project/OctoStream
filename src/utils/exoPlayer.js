@@ -46,6 +46,8 @@ export function mpvKey(name) { mpvApi()?.key?.(name) }
 let castRequestListener = null
 // El menú nativo "Guardar marcador" delega en el almacén JS (perfilado).
 let bookmarkRequestListener = null
+// Acciones de YouTube mostradas dentro del player nativo (Ajustes → YouTube).
+let youtubeActionListener = null
 
 // Listen for playback state events from native ExoPlayer
 if (isAndroidNative()) {
@@ -77,6 +79,9 @@ if (isAndroidNative()) {
   })
   ExoPlayer.addListener('bookmarkRequested', (event) => {
     if (bookmarkRequestListener) bookmarkRequestListener(event)
+  })
+  ExoPlayer.addListener('youtubeActionRequested', (event) => {
+    if (youtubeActionListener) youtubeActionListener(event)
   })
 }
 
@@ -151,6 +156,7 @@ export async function playStream(options, onStateChange) {
   if ('onZap' in options) zapListener = options.onZap || null
   episodeSelectListener = options.onEpisodeSelect || null
   seasonSelectListener = options.onSeasonSelect || null
+  youtubeActionListener = options.onYoutubeAction || null
   return ExoPlayer.play({
     url,
     streamType: options.streamType || 'hls',
@@ -198,6 +204,7 @@ export async function playStream(options, onStateChange) {
     longBuffering: options.longBuffering === true,
     fastStart: options.fastStart === true,
     loadingText: options.loadingText || null,
+    youtubeActions: options.youtubeActions || null,
   }).then(r => {
     pushSubStyle()
     // Audio no-español → subtítulos en español automáticos (OpenSubtitles

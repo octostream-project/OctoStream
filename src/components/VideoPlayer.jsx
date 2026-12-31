@@ -67,7 +67,7 @@ function torrentStatusText(ev) {
   return `Descargando torrent… ${pct}%\n${parts.join(' · ')}`
 }
 
-function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta, startTime = 0, channels = null, channelIndex = -1, onZapChannel = null, nextEpisode = null, onPlayNext = null, episodes = null, onPlayEpisode = null, onLoadSeason = null, partyId = '', onRequestAlternative = null }) {
+function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta, startTime = 0, channels = null, channelIndex = -1, onZapChannel = null, nextEpisode = null, onPlayNext = null, episodes = null, onPlayEpisode = null, onLoadSeason = null, partyId = '', onRequestAlternative = null, onYoutubeAction = null }) {
   const updateProgress = useStore(s => s.updateProgress)
   const [loading, setLoading] = useState(true)
   const [resolvingEmbed, setResolvingEmbed] = useState(false)
@@ -194,6 +194,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
   const onPlayNextRef = useRef(onPlayNext)
   const onEndedRef = useRef(onEnded)
   const onCloseRef = useRef(onClose)
+  const onYoutubeActionRef = useRef(onYoutubeAction)
   // Reintento automático con otra fuente: el padre decide el siguiente
   // enlace no probado y lo asigna a su estado → la prop stream cambia y el
   // efecto principal re-inicia la reproducción sin salir del player.
@@ -211,6 +212,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
     onPlayNextRef.current = onPlayNext
     onEndedRef.current = onEnded
     onCloseRef.current = onClose
+    onYoutubeActionRef.current = onYoutubeAction
     // Si la prop episodes sigue correspondiendo a la temporada en pantalla,
     // sincroniza la vista del panel (watched marks, lista reordenada…).
     if (panelEpsRef.current.season === (meta?.season ?? 0)) {
@@ -1008,6 +1010,10 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
         logo: currentChannel?.logo || currentChannel?.poster || meta?.poster || '',
         onZap: (...a) => onZapRef.current?.(...a),
         mode,
+        // Acciones de la tarjeta YouTube trasladadas al player nativo en
+        // Android TV: Ajustes → YouTube emite eventos que la página ejecuta.
+        youtubeActions: stream.youtubeActions || null,
+        onYoutubeAction: (...a) => onYoutubeActionRef.current?.(...a),
         // Idioma detectado del stream — el player lo usa para lanzar los
         // subtítulos en español automáticos cuando no es ESP/LAT.
         lang: parseStreamLang(stream) || '',

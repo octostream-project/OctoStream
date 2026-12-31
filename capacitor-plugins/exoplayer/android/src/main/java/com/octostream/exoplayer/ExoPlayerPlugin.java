@@ -24,6 +24,7 @@ import android.os.Looper;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.GestureDetector;
+import android.view.FocusFinder;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
@@ -324,6 +325,13 @@ public class ExoPlayerPlugin extends Plugin {
     private String epgNext = null;
     // Explicit playback mode: live, vod, or youtube.
     private String playerMode = "vod";
+    // Acciones de vídeos YouTube integradas en Ajustes del player. El estado
+    // inicial lo envía JS; nativo solo presenta la UI y emite la acción.
+    private boolean youtubeActionsEnabled = false;
+    private boolean youtubeFavorite = false;
+    private boolean youtubeWatchlist = false;
+    private boolean youtubeDownloadEnabled = false;
+    private JSONArray youtubePlaylists = null;
     private long epgNowStart = 0;  // epoch s — barra de progreso del programa
     private long epgNowEnd = 0;
     // Debounce del evento channelZap: al zapping rápido, el overlay se
@@ -4511,6 +4519,7 @@ public class ExoPlayerPlugin extends Plugin {
         String mode = call.getString("mode", "vod");
         if (!mode.equals("live") && !mode.equals("vod") && !mode.equals("youtube")) mode = "vod";
         final String playerModeForCall = mode;
+        final JSONObject youtubeActionsJson = call.getObject("youtubeActions", null);
         double startTimeSec = call.getDouble("startTime", 0.0);
 
         // Live TV zapping: lista de canales (nombres) + índice actual + EPG
@@ -4630,6 +4639,11 @@ public class ExoPlayerPlugin extends Plugin {
                 if (startTimeSec > 0) {
                     pendingSeekMs = (long) (startTimeSec * 1000);
                 }
+                youtubeActionsEnabled = "youtube".equals(playerModeForCall) && youtubeActionsJson != null;
+                youtubeFavorite = youtubeActionsEnabled && youtubeActionsJson.optBoolean("favorite", false);
+                youtubeWatchlist = youtubeActionsEnabled && youtubeActionsJson.optBoolean("watchlist", false);
+                youtubeDownloadEnabled = youtubeActionsEnabled && youtubeActionsJson.optBoolean("download", true);
+                youtubePlaylists = youtubeActionsEnabled ? youtubeActionsJson.optJSONArray("playlists") : null;
                 openPlayer(url, streamType, directFinal, licenseUrlFinal, headersJson, drmHeadersJson, title,
                            playerModeForCall, channels, chanIndex, epgNowStr, epgNextStr, epgStart, epgEnd,
                            logo, imdbId, mediaSeason, mediaEpisode, episodes, epIndex, seasons);
@@ -5404,6 +5418,14 @@ public class ExoPlayerPlugin extends Plugin {
                     }
                     return super.onKeyDown(keyCode, event);
                 }
+                // Con un menú overlay abierto, Back debe cerrar solo ese panel;
+                // el siguiente Back ya cierra la reproducción. Antes se evaluaba
+                // después del Back genérico y salía del player de golpe.
+                if (overlayView != null
+                        && (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_ESCAPE)) {
+                    dismissOverlay();
+                    return true;
+                }
                 if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_ESCAPE) {
                     return handlePlayerBack();
                 }
@@ -5421,18 +5443,45 @@ public class ExoPlayerPlugin extends Plugin {
                     adjustVolume(keyCode == KeyEvent.KEYCODE_VOLUME_UP ? AudioManager.ADJUST_RAISE : AudioManager.ADJUST_LOWER);
                     return true;
                 }
-                // Menú overlay abierto: ↑/↓ navega, →/OK selecciona, ←/BACK cierra
+                // Menú overlay abierto: navegación explícita del foco. Este
+                // Dialog intercepta los keyevents del mando, así que delegar
+                // ↑/↓ en super.onKeyDown no movía nada dentro del panel.
                 if (overlayView != null) {
-                    if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_DPAD_LEFT
-                            || keyCode == KeyEvent.KEYCODE_ESCAPE) {
-                        dismissOverlay();
+                    if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
+                        View focused = getCurrentFocus();
+                        if (focused != null && overlayContains(focused)) {
+                            focused.performClick();
+                        } else {
+                            moveOverlayFocus(View.FOCUS_DOWN);
+                        }
                         return true;
                     }
-                    if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
-                            || keyCode == KeyEvent.KEYCODE_DPAD_CENTER
-                            || keyCode == KeyEvent.KEYCODE_ENTER) {
+                    if (keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_DPAD_DOWN
+                            || keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                        int direction = keyCode == KeyEvent.KEYCODE_DPAD_UP ? View.FOCUS_UP
+                                : keyCode == KeyEvent.KEYCODE_DPAD_DOWN ? View.FOCUS_DOWN
+                                : keyCode == KeyEvent.KEYCODE_DPAD_LEFT ? View.FOCUS_LEFT
+                                : View.FOCUS_RIGHT;
                         View focused = getCurrentFocus();
-                        if (focused != null) focused.performClick();
+                        if (focused instanceof SeekBar
+                                && (keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT)) {
+                            SeekBar seek = (SeekBar) focused;
+                            int delta = keyCode == KeyEvent.KEYCODE_DPAD_RIGHT ? 5 : -5;
+                            seek.setProgress(Math.max(0, Math.min(seek.getMax(), seek.getProgress() + delta)));
+                            armMenuAutoHide();
+                            return true;
+                        }
+                        if (moveOverlayFocus(direction)) return true;
+                        // Compatibilidad flystream: en menús verticales →
+                        // selecciona y ← cierra. En el grid de Ajustes esas
+                        // flechas primero sirven para cambiar de tile/fila.
+                        if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT) {
+                            dismissOverlay();
+                        } else if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
+                                && "menu".equals(overlayView.getTag())
+                                && focused != null && overlayContains(focused)) {
+                            focused.performClick();
+                        }
                         return true;
                     }
                     return super.onKeyDown(keyCode, event);
@@ -9335,6 +9384,7 @@ public class ExoPlayerPlugin extends Plugin {
         backdrop.setBackgroundColor(0x66000000);
         backdrop.setFocusable(false);
         backdrop.setClickable(true);
+        backdrop.setTag("menu");
         backdrop.setOnClickListener(v -> dismissOverlay());
 
         // Panel lateral derecho estilo flystream: tarjeta navy redondeada
@@ -9470,6 +9520,49 @@ public class ExoPlayerPlugin extends Plugin {
         mainHandler.postDelayed(menuHideRunnable, 12000);
     }
 
+    // El Dialog intercepta las teclas del mando antes de la jerarquía de
+    // vistas. Por eso los paneles no pueden depender de super.onKeyDown para
+    // mover el foco: hay que resolver la navegación direccional aquí.
+    private boolean overlayContains(View view) {
+        View v = view;
+        while (v != null) {
+            if (v == overlayView) return true;
+            if (!(v.getParent() instanceof View)) return false;
+            v = (View) v.getParent();
+        }
+        return false;
+    }
+
+    private View firstFocusableIn(View root) {
+        if (root == null || root.getVisibility() != View.VISIBLE) return null;
+        if (root.isFocusable() && root.isEnabled()) return root;
+        if (root instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) root;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                View found = firstFocusableIn(group.getChildAt(i));
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+
+    private boolean moveOverlayFocus(int direction) {
+        if (overlayView == null || dialog == null) return false;
+        View focused = dialog.getCurrentFocus();
+        View next = null;
+        if (focused != null && overlayContains(focused)) {
+            next = FocusFinder.getInstance().findNextFocus((ViewGroup) overlayView, focused, direction);
+            if (next != null && !overlayContains(next)) next = null;
+        }
+        if (next == null && (focused == null || !overlayContains(focused))) {
+            next = firstFocusableIn(overlayView);
+        }
+        if (next == null || next == focused) return false;
+        next.requestFocus();
+        armMenuAutoHide();
+        return true;
+    }
+
     interface OnMenuSelect {
         void onSelect(int index);
     }
@@ -9487,6 +9580,7 @@ public class ExoPlayerPlugin extends Plugin {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         backdrop.setBackgroundColor(0x66000000);
         backdrop.setClickable(true);
+        backdrop.setTag("settings");
         backdrop.setOnClickListener(v -> dismissOverlay());
 
         LinearLayout panel = new LinearLayout(context);
@@ -9546,6 +9640,35 @@ public class ExoPlayerPlugin extends Plugin {
         // Filas: ajustes menos frecuentes con icono + chevron (estilo flystream)
         LinearLayout rows = new LinearLayout(context);
         rows.setOrientation(LinearLayout.VERTICAL);
+
+        // YouTube: las acciones rápidas no viven en las tarjetas en Android
+        // TV porque los botones superpuestos eran inaccesibles con el D-pad.
+        // Van inmediatamente después del grid para que sean visibles al abrir
+        // Ajustes; la operación real se delega en JS mediante un evento.
+        if ("youtube".equals(playerMode) && youtubeActionsEnabled) {
+            TextView ytSection = new TextView(context);
+            ytSection.setText("YouTube");
+            ytSection.setTextColor(0xFFA8A0D8);
+            ytSection.setTextSize(12);
+            ytSection.setTypeface(null, android.graphics.Typeface.BOLD);
+            ytSection.setPadding(dp(8), dp(4), dp(8), dp(2));
+            rows.addView(ytSection);
+            rows.addView(settingsRow(context, R.drawable.ic_heart,
+                    youtubeFavorite ? "Quitar de favoritos" : "Añadir a favoritos", () -> {
+                        emitYoutubeAction("favorite", null);
+                        youtubeFavorite = !youtubeFavorite;
+                    }));
+            rows.addView(settingsRow(context, R.drawable.ic_bookmark,
+                    youtubeWatchlist ? "Quitar de Mi lista" : "Añadir a Mi lista", () -> {
+                        emitYoutubeAction("watchlist", null);
+                        youtubeWatchlist = !youtubeWatchlist;
+                    }));
+            rows.addView(settingsRow(context, R.drawable.ic_playlist, "Playlist de YouTube", this::showYoutubePlaylistMenu));
+            if (youtubeDownloadEnabled) {
+                rows.addView(settingsRow(context, R.drawable.ic_download, "Descargar", this::showYoutubeDownloadMenu));
+            }
+        }
+
         SeekBar volSlider = new SeekBar(context);
         volSlider.setMax(100);
         volSlider.setProgress(player != null ? Math.round(player.getVolume() * 100f) : 100);
@@ -9583,6 +9706,7 @@ public class ExoPlayerPlugin extends Plugin {
         rows.addView(settingsRow(context, R.drawable.ic_volume_boost, "Amplificador de volumen", this::showBoostMenu));
         rows.addView(settingsRow(context, R.drawable.ic_sleep, "Temporizador de apagado", this::showSleepTimerMenu));
         rows.addView(settingsRow(context, R.drawable.ic_bookmark, "Guardar marcador", this::saveBookmarkHere));
+
         ScrollView scroll = new ScrollView(context);
         scroll.setVerticalScrollBarEnabled(false);
         scroll.addView(rows);
@@ -9727,6 +9851,56 @@ public class ExoPlayerPlugin extends Plugin {
         }
         row.addView(seek, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         return row;
+    }
+
+    // Emite una acción de la sección YouTube hacia la página JS. El nativo no
+    // modifica favoritos/playlists ni descarga: eso pertenece al store y a la
+    // cola de descargas compartida de la app.
+    private void emitYoutubeAction(String action, JSObject extra) {
+        JSObject ev = extra != null ? extra : new JSObject();
+        ev.put("action", action);
+        notifyListeners("youtubeActionRequested", ev);
+    }
+
+    private void showYoutubePlaylistMenu() {
+        int count = youtubePlaylists != null ? youtubePlaylists.length() : 0;
+        String[] labels = new String[count + 1];
+        for (int i = 0; i < count; i++) {
+            JSONObject pl = youtubePlaylists.optJSONObject(i);
+            String name = pl != null ? pl.optString("name", "Playlist") : "Playlist";
+            boolean contains = pl != null && pl.optBoolean("contains", false);
+            labels[i] = (contains ? "✓ " : "") + name;
+        }
+        labels[count] = "+ Nueva playlist";
+        showInPlayerMenu("Playlist de YouTube", labels, 0, which -> {
+            JSObject extra = new JSObject();
+            if (which < count) {
+                JSONObject pl = youtubePlaylists.optJSONObject(which);
+                if (pl == null) return;
+                boolean contains = pl.optBoolean("contains", false);
+                extra.put("playlistId", pl.optString("id", ""));
+                extra.put("playlistName", pl.optString("name", ""));
+                // Marca optimista para que al reabrir el menú durante esta
+                // reproducción el check refleje el toggle que ejecutará JS.
+                try { pl.put("contains", !contains); } catch (Exception ignored) {}
+            } else {
+                extra.put("createPlaylist", true);
+            }
+            emitYoutubeAction("playlist", extra);
+        });
+    }
+
+    private void showYoutubeDownloadMenu() {
+        String[] labels = new String[]{
+                "Vídeo HD (hasta 1080p)",
+                "Vídeo ligero (hasta 480p)",
+                "Solo audio (m4a)",
+        };
+        showInPlayerMenu("Descargar vídeo de YouTube", labels, 0, which -> {
+            JSObject extra = new JSObject();
+            extra.put("downloadKind", which == 0 ? "video" : which == 1 ? "video480" : "audio");
+            emitYoutubeAction("download", extra);
+        });
     }
 
     // Etiqueta de la pista seleccionada de un tipo (video/audio/texto) —
