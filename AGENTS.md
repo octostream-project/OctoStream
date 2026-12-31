@@ -3653,7 +3653,59 @@ Sports. Verificado en vivo con catálogos y resoluciones reales; suite completa
   de zapping pasa `channelIndex` real calculado por canal+proveedor; sin él el
   OSD nativo zapeaba siempre desde -1.
 
-Pendientes documentados: redirects por hop en algunas rutas DLive, validación
-profunda de playlists extensionless de StreamXHD y mediciones de latencia real en
+Pendiente documentado tras la segunda ronda: mediciones de latencia real en
 Android TV. No afirmar reproducción de todos los canales: la auditoría verifica
 resolución/HLS, no cada CDN en cada ISP.
+
+## Segunda ronda de deportes (dic/2026, fallos de auditoría aplicados)
+
+Los pendientes de redirects por hop y playlists extensionless de la ronda
+anterior ya están aplicados. Verificado con `npm test` (551 pasados, 163
+omitidos), `npm run build`, pruebas estáticas de los plugins y sondeos en vivo
+de catálogo/resolución/HLS.
+
+- **`src/utils/httpClient.js`** expone `httpGetTextRedirectChecked` y
+  `httpGetBlobWithHeadersRedirectChecked`. Las rutas nativas hacen seguimiento
+  manual de redirects (`disableRedirects:true`) revalidando cada hop con
+  `isFetchableUrl` y cap de redirecciones. Limitación estructural del renderer:
+  Chromium responde `opaqueredirect` en `redirect:'manual'` para URLs externas,
+  así que en web/Electron solo puede validarse el `response.url` final tras el
+  follow; no prometer validación por hop en ese plano.
+- **DLive**: la cadena multi-player, tvnow, dembed y watchlivelive usan los
+  helpers redirect-checked. El probe nativo/js corre en paralelo y la primera
+  familia ganadora aborta las perdedoras. El fan-out final de enlaces está
+  limitado con `mapLimit(…, 6, …)`; no quitarlo, porque 10 enlaces × rutas/
+  tvnow/dembed saturaba el túnel. La deduplicación de streams es por URL exacta
+  sin fragmento: no recortar query ni pasar a minúsculas, porque esos tokens
+  son credenciales.
+- **FCTV**: config/params, sitemap, bootstrap firmado, `/api/stream/detail` y
+  sondas de playlists usan redirect-checked helpers. Las URLs finales firmadas
+  y backups pasan `isFetchableUrl`. El embed referer se completa con el origen
+  de la página cuando la fuente no lo trae.
+- **StreamXHD**: reconoce directos `.m3u8`, `.mpd` y vídeo progresivo. Las URL
+  extensionless se sondean con una petición `Range` corta y se clasifican por
+  cuerpo/content-type como HLS/DASH/MP4 o se rechazan. Las reescrituras
+  `/liveN.php` entre hosts solo se permiten en hosts oficiales StreamXHD; no
+  extenderlo a dominios aprendidos de markup. Resolución deduplicada entre
+  live1/live2 y concurrencia acotada.
+- **Offside/Matchora**: los inflight compartidos usan `_waitShared`; un abort
+  del waiter desbloquea al caller sin cancelar la petición compartida. Los ids
+  remotos se validan/escapan antes de entrar en paths, timestamps `_unixMs`
+  aceptan número/string ISO/epoch y la fusión live/schedule no deja que un
+  valor null pise datos válidos.
+- **PluginManager**: `matchingPlugins(type,id,purpose)` distingue `meta` de
+  `streams`. Para `purpose:'streams'`, ids `tmdb`/`anilist`/`trakt` no quedan
+  bloqueados al plugin de metadatos y pueden fan-out a resolvers; ids de
+  deportes con dueño (`fctv:`/`dlive:`/`offside:`/`matchora:`/`sxhd:`) siguen
+  restringidos a su plugin.
+- **Sports.jsx**: los índices de candidatos (`createMatchCandidateIndex`) son
+  una optimización de búsqueda por ventana horaria, no una reimplementación del
+  matcher. Cualquier cambio debe conservar el caso circular de DLive (misma
+  hora en días distintos) y nunca descartar candidatos que la puerta temporal
+  original aceptaría. Los catálogos se cargan con AbortController;
+  `markStreamTried` solo se llama tras fallo/stall real, no al seleccionar.
+- **VideoPlayer.jsx**: `embedWaitUntilFor()` centraliza kickoff+90min para
+  countdowns pre-partido. `_refreshUrl` y la re-resolución deportiva devuelven
+  el contrato completo del stream (`headers`, DRM, flags `_viaRelay`/ruta),
+  no una URL suelta; cambiar eso reintroduce 403/DRM tras renovar tokens.
+  `headerValue()` debe ser case-insensitive porque los plugins mezclan casing.

@@ -138,6 +138,37 @@ describe('PluginManager', () => {
     expect(plugin.getStreams).toHaveBeenCalledTimes(2)
   })
 
+  it.each(['getStreams', 'getStreamsProgressive'])('fans out generic TMDB VOD ids in %s instead of locking them to metadata', async method => {
+    const stream = { url: 'https://cdn.example/movie.m3u8', streamType: 'hls' }
+    const metadata = { id: 'tmdb', name: 'TMDB', manifest: { types: ['movie'] }, getStreams: vi.fn().mockResolvedValue([]) }
+    const resolver = { id: 'plurtasko', name: 'Resolver', manifest: { types: ['movie'] }, getStreams: vi.fn().mockResolvedValue([stream]) }
+    const manager = new PluginManager([], [])
+    manager.plugins = [metadata, resolver]
+    manager._readyPromise = Promise.resolve()
+
+    const result = method === 'getStreams'
+      ? await manager.getStreams('movie', 'tmdb-movie-123', 'Movie')
+      : await manager.getStreamsProgressive('movie', 'tmdb-movie-123', 'Movie')
+
+    expect(result.map(s => s.url)).toEqual([stream.url])
+    expect(resolver.getStreams).toHaveBeenCalledOnce()
+    // El fan-out incluye todos los compatibles; el proveedor de metadatos no
+    // actúa como dueño exclusivo del id aunque su nombre sea el prefijo.
+    expect(metadata.getStreams).toHaveBeenCalledOnce()
+  })
+
+  it('still uses only TMDB for metadata of a TMDB id', async () => {
+    const metadata = { id: 'tmdb', name: 'TMDB', manifest: { types: ['movie'] }, getMeta: vi.fn().mockResolvedValue({ id: 'tmdb-movie-123' }) }
+    const resolver = { id: 'plurtasko', name: 'Resolver', manifest: { types: ['movie'] }, getMeta: vi.fn().mockResolvedValue(null) }
+    const manager = new PluginManager([], [])
+    manager.plugins = [resolver, metadata]
+    manager._readyPromise = Promise.resolve()
+
+    await expect(manager.getMeta('movie', 'tmdb-movie-123')).resolves.toMatchObject({ pluginId: 'tmdb' })
+    expect(metadata.getMeta).toHaveBeenCalledOnce()
+    expect(resolver.getMeta).not.toHaveBeenCalled()
+  })
+
   it.each(['getStreams', 'getStreamsProgressive'])('queries only the stream plugin owner in %s', async method => {
     const stream = { url: 'https://cdn.example/live.m3u8', streamType: 'hls', isLive: true }
     const owner = { id: 'fctv', name: 'FCTV', manifest: { types: ['channel'] }, getStreams: vi.fn().mockResolvedValue([stream]) }

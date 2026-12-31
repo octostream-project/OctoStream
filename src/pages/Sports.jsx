@@ -22,6 +22,15 @@ const OFFSIDE_PLUGIN = 'offside'
 const MATCHORA_PLUGIN = 'matchora'
 const SXHD_PLUGIN = 'streamxhd'
 
+// Referer mínimo de un enlace scrapeado cuando la fuente no lo declara:
+// el origen del documento del player (con slash, como envía un navegador).
+const originReferer = (u) => {
+  try {
+    const origin = new URL(u).origin
+    return origin && origin !== 'null' ? `${origin}/` : ''
+  } catch { return '' }
+}
+
 // Un partido finalizado permanece 5 min marcado FINALIZADO en su liga y
 // luego se retira de la lista. Se detecta por transición: era live en la
 // carga anterior y ahora ya no lo está (la API lo quita o pierde el stream).
@@ -99,7 +108,7 @@ function closeInTime(a, b) {
   return circ <= 3 * H
 }
 
-function sameMatch(a, b) {
+function sameMatchUncached(a, b) {
   const ah = a._home?.name, aa = a._away?.name, bh = b._home?.name, ba = b._away?.name
   if (!ah || !aa || !bh || !ba) return false
   // Descalificadores baratos primero: la mayor�a de los pares de un cat�logo
@@ -128,15 +137,114 @@ function sameMatch(a, b) {
   return true
 }
 
+// Memoización por ENTRADAS relevantes, no por objeto: mergeAll reconstruye
+// copias en cada pintado progresivo, así que un WeakMap no servía. No se usa
+// un índice por pairKey exacto porque la lógica admite substrings, orden
+// local/visitante invertido, Levenshtein y el fallback de un solo equipo —
+// cualquier índice de ese tipo dejaría fuera candidatos reales. La caché de
+// pares elimina el coste repetido de regex/Levenshtein en cada repintado sin
+// cambiar ni una sola decisión de matching.
+const SAME_MATCH_CACHE_MAX = 12000
+const sameMatchCache = new Map()
+const matchInputKey = (i) => JSON.stringify([
+  i._home?.name || '', i._away?.name || '', i._matchDate || 0,
+  i.pluginId || '', i._league?.name || '',
+])
+export function sameMatch(a, b) {
+  const ka = matchInputKey(a)
+  const kb = matchInputKey(b)
+  const key = ka < kb ? `${ka}\u001e${kb}` : `${kb}\u001e${ka}`
+  const hit = sameMatchCache.get(key)
+  if (hit !== undefined) return hit
+  const out = sameMatchUncached(a, b)
+  if (sameMatchCache.size >= SAME_MATCH_CACHE_MAX) sameMatchCache.clear()
+  sameMatchCache.set(key, out)
+  return out
+}
+
+// Índice de candidatos por horario. closeInTime es una condición necesaria
+// de sameMatch, así que podemos descartar sin evaluar fuzzy/strings cualquier
+// par que la incumpla. No se indexa por equipos: substrings, orden invertido,
+// Levenshtein y fallback de un equipo harían incompleto un pairKey exacto.
+const DAY_MS = 24 * 3600 * 1000
+const MATCH_CLOCK_WINDOW_MS = 3 * 3600 * 1000
+const MATCH_ABS_WINDOW_MS = 6 * 3600 * 1000
+const todMs = (ts) => ((ts % DAY_MS) + DAY_MS) % DAY_MS
+const lowerBound = (arr, value, key) => {
+  let lo = 0, hi = arr.length
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (arr[mid][key] < value) lo = mid + 1
+    else hi = mid
+  }
+  return lo
+}
+const insertSorted = (arr, entry, key) => {
+  arr.splice(lowerBound(arr, entry[key], key), 0, entry)
+}
+const collectRange = (arr, lo, hi, key, out) => {
+  for (let i = lowerBound(arr, lo, key); i < arr.length && arr[i][key] <= hi; i++) out.add(arr[i].item)
+}
+const collectCircularRange = (arr, center, radius, out) => {
+  const c = todMs(center)
+  const lo = c - radius
+  const hi = c + radius
+  if (lo < 0) {
+    collectRange(arr, lo + DAY_MS, DAY_MS - 1, 'tod', out)
+    collectRange(arr, 0, hi, 'tod', out)
+  } else if (hi >= DAY_MS) {
+    collectRange(arr, lo, DAY_MS - 1, 'tod', out)
+    collectRange(arr, 0, hi - DAY_MS, 'tod', out)
+  } else {
+    collectRange(arr, lo, hi, 'tod', out)
+  }
+}
+export function createMatchCandidateIndex() {
+  const groups = {
+    non: { byTime: [], byTod: [] },
+    dlive: { byTime: [], byTod: [] },
+  }
+  const undated = []
+  const all = []
+  const addToGroup = (g, item) => {
+    const entry = { item, ts: item._matchDate, tod: todMs(item._matchDate) }
+    insertSorted(g.byTime, entry, 'ts')
+    insertSorted(g.byTod, entry, 'tod')
+  }
+  const collectGroup = (g, center, circular, out) => {
+    collectRange(g.byTime, center - MATCH_ABS_WINDOW_MS, center + MATCH_ABS_WINDOW_MS, 'ts', out)
+    if (circular) collectCircularRange(g.byTod, center, MATCH_CLOCK_WINDOW_MS, out)
+  }
+  return {
+    add(item) {
+      all.push(item)
+      if (!item._matchDate) undated.push(item)
+      else addToGroup(item.pluginId === DLIVE_PLUGIN ? groups.dlive : groups.non, item)
+    },
+    candidates(item) {
+      if (!item._matchDate) return all.slice()
+      const out = new Set(undated)
+      const itemIsDlive = item.pluginId === DLIVE_PLUGIN
+      // non↔non exige ventana absoluta de 6h. Si uno de los lados es DLive
+      // también vale la hora circular (DLive fabrica "hoy" para partidos de
+      // mañana), reproducida exactamente por el índice de hora-del-día.
+      collectGroup(groups.non, item._matchDate, itemIsDlive, out)
+      collectGroup(groups.dlive, item._matchDate, true, out)
+      return [...out]
+    },
+  }
+}
+
 // Quita duplicados del mismo partido dentro de la lista final (pueden venir
 // del propio FCTV con distinto matchId, o de DLive con nombres que casan por
 // includes en un sentido pero no en el otro). Gana el primero —FCTV va antes
 // que DLive—, heredando lo que el duplicado aporte (links DLive, escudos).
-function dedupeMatches(items) {
+export function dedupeMatches(items) {
   const out = []
+  const index = createMatchCandidateIndex()
   for (const item of items) {
-    const dup = out.find(o => sameMatch(o, item))
-    if (!dup) { out.push(item); continue }
+    const dup = index.candidates(item).find(o => sameMatch(o, item))
+    if (!dup) { out.push(item); index.add(item); continue }
     // El duplicado aporta sus links DLive al item que se queda (puede ser el
     // propio item DLive o un FCTV con _dliveItem ya asignado).
     const dItem = item.pluginId === DLIVE_PLUGIN ? item : item._dliveItem
@@ -725,6 +833,8 @@ export default function Sports() {
   useEffect(() => {
     if (!activeCat) return
     let cancelled = false
+    const loadCtl = new AbortController()
+    const loadSignal = loadCtl.signal
     // Sin solape: una pasada silenciosa lenta (>60s por red lenta o un
     // plugin con timeout largo) que termina tras la siguiente escribía
     // datos VIEJOS encima (setItems, snapshot y finishedMatches fantasma).
@@ -767,8 +877,12 @@ export default function Sports() {
         let sxhdItems = []
         const mergeAll = () => {
           const merged = (fctvItems || []).map(i => ({ ...i, pluginId: activeCat.pluginId }))
+          const matchIndex = createMatchCandidateIndex()
+          for (const i of merged) matchIndex.add(i)
+          const mergeCandidate = (candidate) => matchIndex.candidates(candidate).find(i => sameMatch(i, candidate))
+          const addMerged = (item) => { merged.push(item); matchIndex.add(item) }
           for (const d of dliveItems) {
-            const f = merged.find(i => sameMatch(i, d))
+            const f = mergeCandidate(d)
             if (f) {
               f._dliveItem = d
               if (!f._isLive && d._isLive) f._isLive = true
@@ -778,14 +892,14 @@ export default function Sports() {
               }
               if (f._league && !f._league.logo && d._league?.logo) f._league.logo = d._league.logo
             } else {
-              merged.push({ ...d, pluginId: DLIVE_PLUGIN })
+              addMerged({ ...d, pluginId: DLIVE_PLUGIN })
             }
           }
           // Offside se funde igual: adjunto al item equivalente si casa por
           // equipos, item propio si no (sus escudos/fecha real también
           // enriquecen tarjetas pobres de las otras fuentes).
           for (const o of offsideItems) {
-            const f = merged.find(i => sameMatch(i, o))
+            const f = mergeCandidate(o)
             if (f) {
               f._offsideItem = o
               if (!f._isLive && o._isLive) f._isLive = true
@@ -795,13 +909,13 @@ export default function Sports() {
               if (f._league && !f._league.logo && o._league?.logo) f._league.logo = o._league.logo
               if (!f._score && o._score) f._score = o._score
             } else {
-              merged.push({ ...o, pluginId: OFFSIDE_PLUGIN })
+              addMerged({ ...o, pluginId: OFFSIDE_PLUGIN })
             }
           }
           // Matchora se funde igual: marcador/minuto en vivo y escudos
           // propios; lo que no casa entra como cobertura extra.
           for (const mo of matchoraItems) {
-            const f = merged.find(i => sameMatch(i, mo))
+            const f = mergeCandidate(mo)
             if (f) {
               f._matchoraItem = mo
               if (!f._isLive && mo._isLive) f._isLive = true
@@ -811,13 +925,13 @@ export default function Sports() {
               if (f._league && !f._league.logo && mo._league?.logo) f._league.logo = mo._league.logo
               if (!f._score && mo._score) f._score = mo._score
             } else {
-              merged.push({ ...mo, pluginId: MATCHORA_PLUGIN })
+              addMerged({ ...mo, pluginId: MATCHORA_PLUGIN })
             }
           }
           // StreamXHD se funde igual: sus servidores (live1/live2) son
           // fuentes embed extra; lo que no casa aporta cobertura propia.
           for (const sx of sxhdItems) {
-            const f = merged.find(i => sameMatch(i, sx))
+            const f = mergeCandidate(sx)
             if (f) {
               f._sxhdItem = sx
               if (!f._isLive && sx._isLive) f._isLive = true
@@ -826,7 +940,7 @@ export default function Sports() {
               }
               if (f._league && !f._league.logo && sx._league?.logo) f._league.logo = sx._league.logo
             } else {
-              merged.push({ ...sx, pluginId: SXHD_PLUGIN })
+              addMerged({ ...sx, pluginId: SXHD_PLUGIN })
             }
           }
           // Matchora primero en las listas: es la fuente principal.
@@ -845,27 +959,31 @@ export default function Sports() {
           setLoading(false)
         }
         await Promise.all([
-          pluginManager.getCatalogContent(activeCat.pluginId, activeCat.id, activeCat.type, 0, 500)
+          pluginManager.getCatalogContent(activeCat.pluginId, activeCat.id, activeCat.type, 0, 500, loadSignal)
             .then(r => { fctvItems = r; paint() })
             .catch(() => { fctvItems = []; paint() }),
-          pluginManager.getCatalogContent(DLIVE_PLUGIN, dliveCat, 'channel', 0, 500)
+          pluginManager.getCatalogContent(DLIVE_PLUGIN, dliveCat, 'channel', 0, 500, loadSignal)
             .then(r => { dliveItems = r; paint() })
             .catch(() => { dliveItems = []; paint() }),
-          pluginManager.getCatalogContent(OFFSIDE_PLUGIN, offsideCat, 'channel', 0, 500)
+          pluginManager.getCatalogContent(OFFSIDE_PLUGIN, offsideCat, 'channel', 0, 500, loadSignal)
             .then(r => { offsideItems = r; paint() })
             .catch(() => { offsideItems = []; paint() }),
-          pluginManager.getCatalogContent(MATCHORA_PLUGIN, matchoraCat, 'channel', 0, 500)
+          pluginManager.getCatalogContent(MATCHORA_PLUGIN, matchoraCat, 'channel', 0, 500, loadSignal)
             .then(r => { matchoraItems = r; paint() })
             .catch(() => { matchoraItems = []; paint() }),
-          pluginManager.getCatalogContent(SXHD_PLUGIN, sxhdCat, 'channel', 0, 500)
+          pluginManager.getCatalogContent(SXHD_PLUGIN, sxhdCat, 'channel', 0, 500, loadSignal)
             .then(r => { sxhdItems = r; paint() })
             .catch(() => { sxhdItems = []; paint() }),
           // Índice sitemap de FCTV: /api/match/live va tras un challenge de
           // Cloudflare que no se puede resolver — los sitemaps del dominio
           // web publican los matchIds del mes. Al cargar, el re-render
           // adjunta _fctvItem a las tarjetas (enlaces FCTV junto a DLive).
-          fctvWarmupSitemap().then(ok => {
-            if (ok && !cancelled) setSitemapTick(tk => tk + 1)
+          // La señal pertenece a ESTA pasada. Si el sitemap ya estaba en
+          // vuelo (plan de carga en background), el plugin comparte esa
+          // promise y no la cancela; si esta vista es quien lo inició, salir
+          // de la pestaña sí corta la descarga por WARP.
+          fctvWarmupSitemap(loadSignal).then(ok => {
+            if (ok && !cancelled && !loadSignal.aborted) setSitemapTick(tk => tk + 1)
           }).catch(() => {}),
         ])
         // Enriquecimiento profundo de escudos: una sola pasada tras asentar
@@ -874,7 +992,7 @@ export default function Sports() {
         // muertos cada minuto). Objetos nuevos para romper el memo.
         if (!silent && !cancelled) {
           const merged = mergeAll()
-          enrichLogos(merged).then(() => {
+          enrichLogos(merged, loadSignal).then(() => {
             // Generación: si el intervalo ya corrió otra pasada, este
             // setItems restauraría el merge viejo encima del nuevo.
             if (!cancelled && myGen === loadGen) setItems(merged.map(i => ({ ...i })))
@@ -893,7 +1011,7 @@ export default function Sports() {
     // Refresco silencioso cada 60s: actualiza marcadores, mete nuevos directos
     // y retira los finalizados cuando expira su periodo de gracia.
     const iv = setInterval(() => load(true), 60000)
-    return () => { cancelled = true; clearInterval(iv) }
+    return () => { cancelled = true; loadCtl.abort(); clearInterval(iv) }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeCat])
 
@@ -1119,10 +1237,11 @@ export default function Sports() {
     ...esFirst(list.filter(s => !isMatchoraSrc(s) && !isDliveSrc(s) && embTier(s))),
   ]
 
-  // Streams ya probados por partido: al volver a pulsar tras un fallo, el
+  // Streams que ya FALLARON de verdad por partido: al volver a pulsar, el
   // autoplay salta al siguiente canal sin obligar al usuario a abrir la
-  // lista — zapping autocurativo. Caducan: un canal caído al mediodía no
-  // puede quedar vetado para toda la sesión (el edge suele volver).
+  // lista — zapping autocurativo. No se marcan al elegirlos: abortar una
+  // resolución o zapear antes del primer intento no puede vetar un canal
+  // sano durante 30 min. Caducan porque un edge caído suele volver.
   const triedStreamsRef = useRef(new Map()) // itemId → Map(url → ts)
   const triedUrlsFor = (itemId, create = false) => {
     const now = Date.now()
@@ -1189,7 +1308,6 @@ export default function Sports() {
     }
     if (!target) return
     const item = cl.item
-    markStreamTried(item.id, target.url)
     setPlaying({ stream: target, item: target._fctvItem || item, startedAt: Date.now() })
   }
 
@@ -1207,10 +1325,15 @@ export default function Sports() {
       channelBaseName(s.name) === base && provOf(s) === prov))
     if (!variants.length) return false
     const id = cl.item.id
+    // Este callback solo se invoca tras un fallo/stall real del stream que
+    // suena. Aquí es donde se veta — no al elegirlo — así cancelar antes de
+    // la primera reproducción no castiga el canal. En Electron `stream.url`
+    // puede ser la media ya extraída; `_candidateUrl` conserva el candidato.
+    const failedUrl = stream?._candidateUrl || stream?.url
+    if (failedUrl) markStreamTried(id, failedUrl)
     const tried = triedUrlsFor(id)
-    const next = variants.find(s => !tried?.has(s.url))
+    const next = variants.find(s => !tried?.has(s._candidateUrl || s.url))
     if (!next) return false
-    markStreamTried(id, next.url)
     setPlaying({ stream: next, item: next._fctvItem || cl.item, startedAt: Date.now() })
     return true
   }
@@ -1247,7 +1370,6 @@ export default function Sports() {
     let started = false
     const startPlayback = (stream) => {
       started = true
-      markStreamTried(item.id, stream.url)
       // Marca items resuelven el partido FCTV equivalente: reproducir con
       // los metadatos del item real para que el historial quede consistente.
       setPlaying({ stream, item: stream._fctvItem || item, startedAt: Date.now() })
@@ -1262,7 +1384,7 @@ export default function Sports() {
       if (!ordered.length) return
       if (!allDone && expectPrimary() && !ordered.some(isMatchoraSrc)) return
       const tried = triedUrlsFor(item.id)
-      const pick = (tried && ordered.find(s => !tried.has(s.url))) || ordered[0]
+      const pick = (tried && ordered.find(s => !tried.has(s._candidateUrl || s.url))) || ordered[0]
       startPlayback(pick)
     }
     const flush = () => {
@@ -1288,7 +1410,10 @@ export default function Sports() {
                   name: isGenericLabel(l.label) ? `DLive · Enlace ${++genericIdx}` : `DLive ${l.label || 'Web'}`,
                   title: 'DLive · Web',
                   url: playerUrl,
-                  referer: l.referer,
+                  // El CDN del player valida Referer aunque el schedule no
+                  // lo serialice en _links: sin este fallback el embed caía
+                  // en 403 antes de que el resolver pudiera capturar media.
+                  referer: l.referer || originReferer(playerUrl) || originReferer(l.url) || undefined,
                   streamType: 'embed',
                   isLive: true,
                   _noCache: true,
@@ -1303,7 +1428,10 @@ export default function Sports() {
             if (!list.length && /^fctv:/.test(src.id || '')) {
               list = fctvEmbedFallbacks(src).map(s => ({ ...s, _noCache: true }))
             }
-            for (const s of list) acc.push({ ...s, _fctvItem: src })
+            // `_candidateUrl` sobrevive cuando el resolver Electron reescribe
+            // `url` al medio extraído: al fallar hay que vetar el candidato
+            // elegido (embed original), no la URL firmada efímera derivada.
+            for (const s of list) acc.push({ ...s, _fctvItem: src, _candidateUrl: s.url })
             flush()
           })))
       if (requestId !== playRequestRef.current || ctrl.signal.aborted) return
@@ -1324,7 +1452,6 @@ export default function Sports() {
     // Click residual del OK que abrió el picker (keyup tras refocus).
     if (Date.now() - pickerOpenedAtRef.current < 400) return
     setStreamPicker(null)
-    markStreamTried(item.id, stream.url)
     setPlaying({ stream, item: stream._fctvItem || item, startedAt: Date.now() })
   }
 

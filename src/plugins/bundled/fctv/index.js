@@ -12,7 +12,7 @@ import {
   parseLiveResponse, parseDetailStreams, parseStreamDetail, parseUserInfo, parseSignatureEntries, rot47,
 } from './proto.js'
 import { enrichLogos } from '../../../utils/sofascore.js'
-import { httpGetBlob, httpGetBlobWithHeaders, httpGetText, shortSignal } from '../../../utils/httpClient.js'
+import { httpGetBlobWithHeadersRedirectChecked, httpGetTextRedirectChecked, shortSignal } from '../../../utils/httpClient.js'
 import { retryWithExitRotation } from '../../../utils/warpStatus.js'
 import { canonTeam } from '../../../utils/teamMatch.js'
 import { parseMasterQuality } from '../../../utils/streamProbe.js'
@@ -21,7 +21,11 @@ import { isMatchInLiveWindow } from '../../../utils/sportsMatch.js'
 import { md5Hex } from '../../../utils/hash.js'
 import { isFetchableUrl } from '../../netguard.js'
 
-// slug → API sportType (values reverse-engineered from the official app)
+// slug → API sportType (values reverse-engineered from the official app).
+// El hueco 5 es real pero NO existe en la plataforma: /api/match/live
+// firmado con sportType=5 devuelve 400 (sonda dic 2026) y el índice de
+// sitemaps no publica slug alguno fuera de esta tabla — no hay naming que
+// mapear y añadir uno inventado clasificaría mal las URLs de partido.
 const SPORT_TYPES = {
   football: 1, basketball: 2, tennis: 3, baseball: 4, cricket: 6,
   motorsport: 7, rugby: 8, 'american-football': 9, 'aussie-rules': 10,
@@ -95,13 +99,36 @@ const fixLogoCdn = (u) =>
 const API_UA = 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36'
 
 async function fetchParams(apiHost, signal) {
-  const raw = await httpGetText(`${apiHost}/api/common/params`, {
+  const raw = (await httpGetTextRedirectChecked(`${apiHost}/api/common/params`, {
     'User-Agent': API_UA,
     'Referer': WEB_DOMAIN_FALLBACKS[0] + '/',
     'Accept': 'application/octet-stream, */*',
-  }, signal)
+  }, signal, isFetchableUrl, 5)).data
   if (!raw || raw.length > 2_000_000) throw new Error('params: bad response')
   return JSON.parse(rot47(raw))
+}
+
+// Host DNS público bien formado (etiquetas de 1-63, TLD alfabético). Los
+// dominios de params los controla el operador remoto y NO solo se fetchean:
+// también se firman con ellos, van de Referer hacia CDN y acaban en el
+// relay/embed del WebView — un host inválido o privado no debe colarse aunque
+// el JSON pase el parse.
+const DNS_HOST_RE = /^(?!-)[a-z0-9-]{1,63}(?<!-)(\.(?!-)[a-z0-9-]{1,63}(?<!-))+$/i
+function isPublicDnsHost(host) {
+  return typeof host === 'string' && host.length <= 253
+    && DNS_HOST_RE.test(host) && /\.[a-z]{2,}$/i.test(host)
+}
+// URL https construible sobre host DNS público que además pasa el gate SSRF
+// canónico (sin IPs literales privadas/loopback ni wildcard DNS conocidos).
+function validPublicBase(u) {
+  if (typeof u !== 'string' || !u.startsWith('https://')) return null
+  try {
+    const p = new URL(u)
+    if (!isPublicDnsHost(p.hostname)) return null
+    // Solo el origen: estos dominios son BASES sobre las que se construyen
+    // paths (match pages, Referer) — un path colado en params lo rompería.
+    return isFetchableUrl(p.origin + '/') ? p.origin : null
+  } catch { return null }
 }
 
 function parseConfig(params, apiHost) {
@@ -109,18 +136,18 @@ function parseConfig(params, apiHost) {
   const digitBlock = targets?.[0]?.digit || {}
   const digit = digitBlock.foth ? 'foth' : digitBlock.seth ? 'seth' : 'foth'
   const foth = digitBlock[digit] || digitBlock.foth || digitBlock.seth
-  const webDomain = foth?.main?.startsWith('https://') ? foth.main : WEB_DOMAIN_FALLBACKS[0]
+  const webDomain = validPublicBase(foth?.main) || WEB_DOMAIN_FALLBACKS[0]
 
   const pd = safeJson(params['g_player_domains'])
   const playerDomains = (pd?.foth || pd?.seth || [])
-    .filter(d => typeof d === 'string' && d.startsWith('https://'))
-    .map(d => d.replace(/\/+$/, ''))
+    .map(validPublicBase)
+    .filter(Boolean)
 
   // Iframe player hosts live under common:web:client.<brand>.iframePlayerDomains
   const client = safeJson(params['common:web:client']) || {}
   const iframeDomains = Object.values(client)
     .flatMap(v => v?.iframePlayerDomains || [])
-    .filter(d => typeof d === 'string' && /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(d))
+    .filter(d => isPublicDnsHost(d) && isFetchableUrl(`https://${d}/`))
 
   return {
     ts: Date.now(),
@@ -132,9 +159,45 @@ function parseConfig(params, apiHost) {
   }
 }
 
+// Carrera abortable sobre una promesa compartida: el probe compartido NO
+// hereda el aborto de ningún caller (un Back de una vista no mata la
+// resolución para las demás), pero cada caller sale en cuanto SU señal
+// dispara.
+function raceAbort(promise, signal) {
+  if (!signal) return promise
+  if (signal.aborted) {
+    const err = new Error('aborted'); err.name = 'AbortError'
+    return Promise.reject(err)
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      const err = new Error('aborted'); err.name = 'AbortError'
+      reject(err)
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      v => { signal.removeEventListener('abort', onAbort); resolve(v) },
+      e => { signal.removeEventListener('abort', onAbort); reject(e) },
+    )
+  })
+}
+
 // Resolve { apiHost, webDomain, playerDomains }. Order: cached → params on
 // known API hosts → sonda de los web domains de respaldo → fallbacks.
+// Single-flight: getCatalog/getStreams/fctvWarmupSitemap entran a la vez al
+// arrancar Deportes y sin dedupe cada uno lanzaba su propia tanda de sondas
+// de params (4 hosts × N callers). El probe compartido se lanza sin señal de
+// caller; el aborto de cada uno se aplica solo a su espera (raceAbort).
+let configInflight = null
 async function resolveConfig(signal) {
+  if (cache && Date.now() - cache.ts < CONFIG_TTL) return cache
+  if (!configInflight) {
+    configInflight = probeConfig(null).finally(() => { configInflight = null })
+  }
+  return raceAbort(configInflight, signal)
+}
+
+async function probeConfig(signal) {
   if (cache && Date.now() - cache.ts < CONFIG_TTL) return cache
 
   // 1. Params on the known API hosts also yields web domain + player domains.
@@ -164,7 +227,8 @@ async function resolveConfig(signal) {
   let webDomain = null
   for (const cand of WEB_DOMAIN_FALLBACKS) {
     try {
-      const xml = await httpGetText(`${cand}/sitemap/es/index.xml`, {}, shortSignal(signal, 8000))
+      const xml = (await httpGetTextRedirectChecked(
+        `${cand}/sitemap/es/index.xml`, {}, shortSignal(signal, 8000), isFetchableUrl, 5)).data
       if (xml && xml.includes('<loc>')) { webDomain = cand; break }
     } catch (e) {
       // AbortError no es "dominio no encontrado": no degrada al fallback ni
@@ -211,6 +275,11 @@ function blobToBuffer(data) {
 
 // apiHost failover: si el host cacheado muere (los dominios rotan), invalidar
 // la config y reintentar una vez con el siguiente candidato.
+// Un 4xx NO es host muerto: es rechazo del endpoint (firma incorrecta, digit
+// inválido, geo bloqueada, 429) y rotar/invalidar la config global por él
+// tiraba la resolución entera de params para TODAS las llamadas concurrentes
+// (invalidación global ante un 4xx). Solo rota ante fallo de red/DNS/timeout
+// (sin httpStatus) o 5xx del host.
 async function apiCall(cfg0, fn, signal) {
   let cfg = cfg0
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -218,6 +287,7 @@ async function apiCall(cfg0, fn, signal) {
       return await fn(cfg)
     } catch (e) {
       if (e?.name === 'AbortError') throw e
+      if (e?.httpStatus && e.httpStatus < 500) throw e
       if (attempt === 0) {
         cache = null // forzar re-resolución (itera los hosts API candidatos)
         try { cfg = await resolveConfig(signal) } catch { throw e }
@@ -230,14 +300,8 @@ async function apiCall(cfg0, fn, signal) {
 async function apiGet(cfg, path, params, signal) {
   const qs = new URLSearchParams(params).toString()
   return apiCall(cfg, async (c) => {
-    const data = await httpGetBlob(`${c.apiHost}${path}?${qs}`, {
-      'User-Agent': API_UA,
-      'Referer': c.webDomain + '/',
-      // fetch() descarta Referer (prohibido): en Electron lo re-inyecta
-      // onBeforeSendHeaders leyendo este header puente.
-      'X-Octo-Referer': c.webDomain + '/',
-      'Accept': 'application/octet-stream, */*',
-    }, signal)
+    const { data } = await httpGetBlobWithHeadersRedirectChecked(
+      `${c.apiHost}${path}?${qs}`, apiRequestHeaders(c), signal, isFetchableUrl, 5)
     return blobToBuffer(data)
   }, signal)
 }
@@ -246,11 +310,11 @@ async function apiGet(cfg, path, params, signal) {
 async function apiGetRaw(cfg, path, params, signal) {
   const qs = new URLSearchParams(params).toString()
   return apiCall(cfg, async (c) => {
-    const { data, headers } = await httpGetBlobWithHeaders(`${c.apiHost}${path}?${qs}`, {
-      'User-Agent': API_UA,
-      'Referer': c.webDomain + '/',
-      'Accept': 'application/octet-stream, */*',
-    }, signal)
+    // Mismas cabeceras anti-renderer que apiGet (apiRequestHeaders) — sin el
+    // puente X-Octo-Referer Electron no re-inyectaba el Referer y stream/detail
+    // iba pelado (el CDN valida Referer en algunos hosts).
+    const { data, headers } = await httpGetBlobWithHeadersRedirectChecked(
+      `${c.apiHost}${path}?${qs}`, apiRequestHeaders(c), signal, isFetchableUrl, 5)
     const hdrs = {}
     for (const [k, v] of Object.entries(headers || {})) hdrs[k.toLowerCase()] = v
     return { buf: await blobToBuffer(data), headers: hdrs }
@@ -269,7 +333,15 @@ const SIGNATURE_CODES = [0x64, 0x65, 0x66, 0x67, 0x68, 0x69]
 const SIG_LIVE = 0x64
 const SIG_MATCH_DETAIL = 0x66
 const REQUEST_PARAM_ORDER = ['matchId', 'sportType', 'language', 'stream']
-const signatureCache = new Map() // `${matchId}:${sportType}` → Map(code,suffix)
+// Los suffix son material de arranque por código de endpoint. Cachear por
+// matchId generaba una llamada /common/bs EXTRA por cada partido abierto
+// (N partidos = N round-trips). Verificado en vivo (dic 2026): /common/bs
+// devuelve los mismos suffix de 0x64/0x65 para cualquier matchId; los de
+// 0x66+ varían en la respuesta pero el servidor acepta un suffix bootstrap
+// de matchId=0 firmando el detalle de OTRO partido (incluso sufijos a cero
+// dan 200 — validación laxa hoy). Se cachea por sportType y, si una llamada
+// firmada falla, se descarta para re-bootstrap antes del fallback plano.
+const signatureCache = new Map() // `st:${sportType}` → Map(code,suffix)
 
 function sortRequestParams(params) {
   const order = new Map(REQUEST_PARAM_ORDER.map((k, i) => [k, i]))
@@ -288,6 +360,9 @@ function requestHashPrefix(params) {
   return md5Hex(JSON.stringify(sortRequestParams(params))).slice(0, 6)
 }
 
+// Cabeceras de la API firmada y plana. fetch() descarta Referer (prohibido):
+// en Electron lo re-inyecta onBeforeSendHeaders leyendo el puente
+// X-Octo-Referer — TODA petición API debe llevarlo, no solo las firmadas.
 function apiRequestHeaders(c) {
   return {
     'User-Agent': API_UA,
@@ -298,7 +373,7 @@ function apiRequestHeaders(c) {
 }
 
 async function loadSignatures(cfg, matchId, sportType, signal) {
-  const cacheKey = `${matchId || 0}:${sportType}`
+  const cacheKey = `st:${sportType}`
   if (signatureCache.get(cacheKey)?.size) return
   const qs = new URLSearchParams()
   qs.set('stream', 'true')
@@ -306,7 +381,8 @@ async function loadSignatures(cfg, matchId, sportType, signal) {
   qs.set('matchId', String(matchId || 0))
   for (const code of SIGNATURE_CODES) qs.append('code', String(code))
   await apiCall(cfg, async (c) => {
-    const data = await httpGetBlob(`${c.apiHost}/api/common/bs?${qs}`, apiRequestHeaders(c), signal)
+    const { data } = await httpGetBlobWithHeadersRedirectChecked(
+      `${c.apiHost}/api/common/bs?${qs}`, apiRequestHeaders(c), signal, isFetchableUrl, 5)
     const entries = parseSignatureEntries(new Uint8Array(await blobToBuffer(data)))
     if (!entries.length) throw new Error('signature bootstrap empty')
     signatureCache.set(cacheKey, new Map(entries.map(e => [e.code, e.value])))
@@ -317,13 +393,21 @@ async function signedApiGet(cfg, path, params, code, signal) {
   const matchId = params.matchId || 0
   await loadSignatures(cfg, matchId, params.sportType, signal)
   return apiCall(cfg, async (c) => {
-    const suffix = signatureCache.get(`${matchId}:${params.sportType}`)?.get(code)
-    if (!suffix) throw new Error(`missing signature ${code}`)
+    const cacheKey = `st:${params.sportType}`
+    const suffix = signatureCache.get(cacheKey)?.get(code)
+    // Sin suffix para este código: descartar el material cacheado (puede
+    // estar incompleto tras una rotación) para que el próximo intento
+    // vuelva a pedir /common/bs en vez de fallar siempre igual.
+    if (!suffix) {
+      signatureCache.delete(cacheKey)
+      throw new Error(`missing signature ${code}`)
+    }
     const ordered = sortRequestParams(params)
     const qs = new URLSearchParams()
     for (const [k, v] of Object.entries(ordered)) qs.set(k, String(v))
     const signedPath = `/sfver${requestHashPrefix(params)}${suffix}${path}`
-    const data = await httpGetBlob(`${c.apiHost}${signedPath}?${qs}`, apiRequestHeaders(c), signal)
+    const { data } = await httpGetBlobWithHeadersRedirectChecked(
+      `${c.apiHost}${signedPath}?${qs}`, apiRequestHeaders(c), signal, isFetchableUrl, 5)
     return blobToBuffer(data)
   }, signal)
 }
@@ -447,7 +531,19 @@ export function fctvEmbedFallbacks(item) {
 const SITEMAP_TTL = 6 * 60 * 60 * 1000
 const SITEMAP_EMPTY_TTL = 5 * 60 * 1000
 const SITEMAP_PAGE_RE = /<loc>(https?:\/\/[^<]+)<\/loc>\s*<lastmod>([^<]+)<\/lastmod>/g
-const SITEMAP_MATCH_RE = /\/(football|basketball|tennis|motorsport|american-football|hockey|volleyball|fighting|baseball|others)\/([a-z0-9-]+?)-match-(\d+)\/([a-z0-9-]+?)-\d{2}-\d{4}\.html$/
+// Alternancia de slugs derivada de SPORT_TYPES (estáticos, charset [a-z-]
+// seguro — sin regex remoto). Antes la lista era fija y quedaron fuera
+// rugby/cricket/béisbol/bádminton/ciclismo/balonmano/aussie… al agregarlos
+// en fctv-others: sus partidos no entraban al índice y fctvLookupItem no
+// podía fusionarlos. Ordenados por longitud desc para que 'american-football'
+// case antes que 'football'.
+const SITEMAP_MATCH_RE = new RegExp(
+  `\\/(${Object.keys(SPORT_TYPES).sort((a, b) => b.length - a.length).join('|')})`
+  + `\\/([a-z0-9-]+?)-match-(\\d+)\\/([a-z0-9-]+?)-\\d{2}-\\d{4}\\.html$`)
+// Los 4 catálogos propios descargan más páginas/mes; el resto (agregados en
+// fctv-others) tienen mucho menos volumen — 2 páginas cubren sus directos
+// sin multiplicar el ancho de banda del índice (~650KB por página).
+const PRIMARY_SITEMAP_SPORTS = new Set(['football', 'basketball', 'tennis', 'motorsport'])
 
 let sitemapIdx = null      // { ts, entries: [{matchId, sportType, leagueSlug, slug, home, away, dateMs}] }
 let sitemapPromise = null
@@ -455,8 +551,9 @@ let sitemapPromise = null
 async function loadSitemapIndex(signal) {
   if (sitemapIdx) {
     // Un índice vacío suele ser caída transitoria de la red/regex roto en un
-    // batch — no puede quedar congelado las 6h del TTL normal.
-    const ttl = sitemapIdx.entries.length ? SITEMAP_TTL : SITEMAP_EMPTY_TTL
+    // batch — no puede quedar congelado las 6h del TTL normal. Tampoco un
+    // índice parcial por aborto (le faltan páginas): TTL corto de recarga.
+    const ttl = sitemapIdx.entries.length && !sitemapIdx.partial ? SITEMAP_TTL : SITEMAP_EMPTY_TTL
     if (Date.now() - sitemapIdx.ts < ttl) return sitemapIdx.entries
   }
   if (sitemapPromise) return sitemapPromise
@@ -466,9 +563,13 @@ async function loadSitemapIndex(signal) {
     // El sitemap index lista los ficheros por deporte-mes-página; las
     // páginas van en orden cronológico, así que las últimas cubren las
     // fechas recientes — las únicas que pueden tener directos.
-    const idxXml = await httpGetText(`${cfg.webDomain}/sitemap/es/index.xml`, {}, shortSignal(signal, 10000))
+    const idxXml = (await httpGetTextRedirectChecked(
+      `${cfg.webDomain}/sitemap/es/index.xml`, {}, shortSignal(signal, 10000), isFetchableUrl, 5)).data
     if (!idxXml || !idxXml.includes('<loc>')) throw new Error('sitemap index empty')
-    const wanted = new Set(['football', 'basketball', 'tennis', 'motorsport'])
+    // Todos los deportes que la plataforma publica (el índice alimenta el
+    // lookup de las tarjetas agregadas de fctv-others, no solo los 4
+    // catálogos propios).
+    const wanted = new Set(Object.keys(SPORT_TYPES))
     const files = []
     for (const m of idxXml.matchAll(/<loc>[^<]*\/sitemap\/es\/([a-z-]+)-(\d{4}-\d{2})-(\d{3})\.xml<\/loc>/g)) {
       if (wanted.has(m[1])) files.push({ sport: m[1], ym: m[2], page: Number(m[3]), file: m[0].slice(5, -6) })
@@ -485,7 +586,8 @@ async function loadSitemapIndex(signal) {
     // ~650KB por página → 4 páginas ≈ 2.5MB por deporte.
     const picked = []
     for (const sport of wanted) {
-      const cur = files.filter(f => f.sport === sport && f.ym === ym).sort((a, b) => b.page - a.page).slice(0, 4)
+      const cap = PRIMARY_SITEMAP_SPORTS.has(sport) ? 4 : 2
+      const cur = files.filter(f => f.sport === sport && f.ym === ym).sort((a, b) => b.page - a.page).slice(0, cap)
       picked.push(...cur)
       if (now.getDate() <= 7) {
         picked.push(...files.filter(f => f.sport === sport && f.ym === ymPrev)
@@ -493,7 +595,7 @@ async function loadSitemapIndex(signal) {
       }
       if (now.getDate() >= 25) {
         picked.push(...files.filter(f => f.sport === sport && f.ym === ymNext)
-          .sort((a, b) => a.page - b.page).slice(0, 2))
+          .sort((a, b) => a.page - b.page).slice(0, cap === 4 ? 2 : 1))
       }
     }
     // Hasta ~20 ficheros de ~650KB cada uno: descargarlos uno a uno tardaba
@@ -503,11 +605,23 @@ async function loadSitemapIndex(signal) {
     const entries = []
     const CONCURRENCY = 6
     let next = 0
+    let sawAbort = false
     const worker = async () => {
       while (next < picked.length) {
+        if (signal?.aborted) { sawAbort = true; return }
         const f = picked[next++]
         let xml = null
-        try { xml = await httpGetText(f.file, {}, shortSignal(signal, 10000)) } catch { continue }
+        // AbortError no es "este fichero falló": tragárselo con `continue`
+        // hacía que los workers consumieran todas las páginas en aborto y
+        // el índice quedara cacheado vacío/incompleto como si fuera real.
+        try {
+          xml = (await httpGetTextRedirectChecked(
+            f.file, {}, shortSignal(signal, 10000), isFetchableUrl, 5)).data
+        }
+        catch (e) {
+          if (e?.name === 'AbortError' || signal?.aborted) { sawAbort = true; return }
+          continue
+        }
         if (!xml || !xml.includes('<urlset')) continue
         for (const m of xml.matchAll(SITEMAP_PAGE_RE)) {
           const mm = m[1].match(SITEMAP_MATCH_RE)
@@ -545,6 +659,17 @@ async function loadSitemapIndex(signal) {
       e._w = f.w
       e._b = f.b
     }
+    if (sawAbort) {
+      // Aborto a mitad de descarga: conservar lo reunido como índice PARCIAL
+      // (TTL corto — le faltan páginas y no debe congelarse 6h) pero propagar
+      // el aborto al caller: su flujo murió y no debe seguir trabajando.
+      if (entries.length) {
+        sitemapIdx = { ts: Date.now(), entries, partial: true }
+        lookupCache.clear()
+      }
+      const err = new Error('aborted'); err.name = 'AbortError'
+      throw err
+    }
     sitemapIdx = { ts: Date.now(), entries }
     lookupCache.clear()
     return entries
@@ -562,7 +687,12 @@ export async function fctvWarmupSitemap(signal) {
 // matching añade dos relajados sobre el canon: esqueleto consonántico y
 // subconjunto de tokens. Los filtros mujeres/filial siguen separando.
 const SM_WOMEN_RE = /femenin|feminine|women|ladies|\bw\b|liga f\b/i
-const SM_BTEAM_RE = /(?:\s|-)b$|\breserv|\bu2[0-3]\b|\bjuvenil|\bcastilla\b|\batletic\b|\bii{1,2}\b|cantera/i
+// 'atletic' solo marca filial cuando NO encabeza el nombre: "Barcelona
+// Atlètic" (filial real del Barça) lo lleva de sufijo, pero "Atlètic Club
+// d'Escaldes" / "Atlètic Saguntino" son PRIMEROS equipos con el catalanismo
+// delante — `\batletic\b` a secas los marcaba como filial y sus tarjetas
+// nunca fusionaban. También se excluye "atletic club" en cualquier posición.
+const SM_BTEAM_RE = /(?:\s|-)b$|\breserv|\bu2[0-3]\b|\bjuvenil|\bcastilla\b|[\s-]atletic\b(?![\s-]+club)|\bii{1,2}\b|cantera/i
 const smFlags = (home, away, league) => {
   const t = `${home || ''} ${away || ''} ${league || ''}`
   return { w: SM_WOMEN_RE.test(t), b: SM_BTEAM_RE.test(t) }
@@ -580,7 +710,18 @@ function smTeamishPre(qc, qs, qt, qts, ec, es, et, ets) {
 // Caché de resultados por tarjeta: la misma pareja equipo-equipo aparece en
 // muchas jornadas; el índice es inmutable entre recargas, así que el
 // resultado se puede reutilizar hasta que el sitemap se regenere.
+// Cap LRU: la clave incluye la fecha y cada jornada regenera entradas — sin
+// tope crecía sin límite durante la sesión (se vacía al recargar el índice,
+// pero el índice dura 6h).
+const LOOKUP_CACHE_CAP = 500
 const lookupCache = new Map()
+function lookupCacheSet(key, value) {
+  if (lookupCache.has(key)) lookupCache.delete(key) // reinsertar al final (MRU)
+  else if (lookupCache.size >= LOOKUP_CACHE_CAP) {
+    lookupCache.delete(lookupCache.keys().next().value) // evict LRU
+  }
+  lookupCache.set(key, value)
+}
 
 // Busca el partido FCTV equivalente a una tarjeta ({_home,_away,_matchDate,
 // _league}) en el índice del sitemap. Devuelve un item sintético con el
@@ -647,7 +788,7 @@ export function fctvLookupItem(item) {
       if (!best || Math.abs(p.e.dateMs - (qd || Date.now())) < Math.abs(best.dateMs - (qd || Date.now()))) best = p.e
     }
   }
-  if (!best) { lookupCache.set(cacheKey, null); return null }
+  if (!best) { lookupCacheSet(cacheKey, null); return null }
   // dateMs del sitemap es el <lastmod> de la página (lotes de partidos
   // comparten el mismo instante de regeneración — NO es el saque). La
   // fecha real de la tarjeta (Marca/Sofascore, qd) es la única válida;
@@ -673,7 +814,7 @@ export function fctvLookupItem(item) {
     _league: { name: best.leagueSlug.replace(/-/g, ' '), logo: null },
     _sportName: SPORT_NAMES[best.sportType] || 'Deporte',
   }
-  lookupCache.set(cacheKey, result)
+  lookupCacheSet(cacheKey, result)
   return result
 }
 
@@ -782,6 +923,10 @@ async function fetchStreamEntries(cfg, m, signal) {
     }, SIG_MATCH_DETAIL, signal)
   } catch (e) {
     if (e?.name === 'AbortError' || signal?.aborted) throw e
+    // La firma cacheada (por sportType) puede haber quedado inválida si el
+    // servidor endurece la validación — descartarla para re-bootstrap en el
+    // próximo intento antes de caer al path plano.
+    signatureCache.delete(`st:${m.sportType}`)
     detBuf = await apiGet(cfg, '/api/match/detail', {
       matchId: m.matchId, sportType: m.sportType, stream: 'true', usls: 'rbp',
     }, signal)
@@ -878,7 +1023,11 @@ async function resolveDirectStreams(cfg, m, entries, signal) {
   // endpoint HLS regional) el stream se descarta: ExoPlayer no lo abriría.
   await Promise.allSettled(streams.slice(0, 8).map(async (s) => {
     try {
-      const text = await httpGetText(s.url, s.headers, shortSignal(signal, 5000))
+      // Las playlists firmadas pueden responder con 30x de rotación regional:
+      // cada hop se revalida para que un CDN/hoster no redirija al player a
+      // loopback/LAN después de pasar el gate de la URL inicial.
+      const text = (await httpGetTextRedirectChecked(
+        s.url, s.headers, shortSignal(signal, 5000), isFetchableUrl, 5)).data
       if (!text.includes('#EXT')) { s._dead = true; return }
       const q = parseMasterQuality(text)
       if (q) s.quality = q
@@ -942,16 +1091,18 @@ async function fetchLive(cfg, sportType, signal) {
 
 async function fetchLiveUncached(cfg, sportType, signal) {
   const cacheKey = `live:${sportType}`
-  // La app oficial firma el path /sfver<md6(qs)[0:6]><ver>/api/match/live —
-  // el prefijo /sfver…/ esquiva el challenge de Cloudflare que devuelve el
-  // path plano (verificado: la firma no se valida server-side). Fallback al
-  // path plano por si el hueco se cierra en algún host.
+  // La app oficial firma el path /sfver<md6(qs)[0:6]><suffix>/api/match/live.
+  // El path plano cae tras el challenge de Cloudflare (403 HTML) mientras el
+  // prefijado lo esquiva; la validación de la firma es laxa en la práctica
+  // (sonda dic 2026: sufijos cruzados e incluso a cero devuelven 200 válido),
+  // pero se firma como el cliente oficial por si la endurecen.
   // language=4 (PBLanguage.L_ES) — la app lo manda siempre.
   let buf
   try {
     buf = await signedApiGet(cfg, '/api/match/live', { language: 4, sportType, stream: true }, SIG_LIVE, signal)
   } catch (e) {
     if (e?.name === 'AbortError' || signal?.aborted) throw e
+    signatureCache.delete(`st:${sportType}`) // re-bootstrap en el próximo intento
     buf = await apiGet(cfg, '/api/match/live', { sportType }, signal)
   }
   // Un cuerpo de error 200 (HTML/JSON) parsea como protobuf vacío y se
@@ -1064,11 +1215,15 @@ export const fctvFactory = (config) => {
       const parts = String(id).replace(/^fctv:/, '').split(':')
       const matchId = parts[0]
       if (!/^\d+$/.test(matchId)) return []
+      // Parciales en ámbito externo: un aborto (propio o del caller) tras
+      // construir embeds/directos no debe perderlos — el catch los devuelve.
+      let embeds = []
+      let direct = []
       try {
         // Config con presupuesto propio de 10s: si los hosts API van lentos
         // se usan los dominios de respaldo — el total (config + directos)
-        // debe quedar siempre por debajo del timeout del manager (25s) o los
-        // embeds se pierden con el rechazo.
+        // debe quedar por debajo del timeout del plugin (streamsTimeoutMs,
+        // 30s). Si aun así se corta, el catch externo devuelve los parciales.
         let cfg
         try {
           cfg = await resolveConfig(shortSignal(signal, 10000))
@@ -1105,10 +1260,9 @@ export const fctvFactory = (config) => {
           if (!signal?.aborted) logWarn('[FCTV] match detail failed:', String(e?.message || e))
         }
 
-        const embeds = buildEmbedStreams(cfg, m, matchId, entries.map(e => e.name))
+        embeds = buildEmbedStreams(cfg, m, matchId, entries.map(e => e.name))
 
         // Direct HLS: stream/detail → ROT47 + rb-session token.
-        let direct = []
         try {
           direct = await resolveDirectStreams(cfg, m, entries, signal)
         } catch (e) {
@@ -1118,7 +1272,16 @@ export const fctvFactory = (config) => {
         }
         return [...direct, ...embeds]
       } catch (e) {
-        if (e?.name === 'AbortError') throw e
+        if (e?.name === 'AbortError') {
+          // Aborto con trabajo útil ya construido (típicamente un presupuesto
+          // interno shortSignal que expira con los embeds listos): devolverlo
+          // es seguro — todo lleva _noCache y el caller descarta lo que no
+          // quiera. Solo se pierde si no hay NADA que aprovechar. Los
+          // parciales no se cachean: _noCache está en cada stream.
+          const partial = [...direct, ...embeds]
+          if (partial.length) return partial
+          throw e
+        }
         logWarn('[FCTV] getStreams failed:', String(e?.message || e))
         return []
       }

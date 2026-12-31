@@ -440,7 +440,7 @@ export class PluginManager {
     }
   }
 
-  matchingPlugins(type, id) {
+  matchingPlugins(type, id, purpose = 'meta') {
     const compatible = this.plugins.filter(p =>
       !p.manifest?.types || p.manifest.types.includes(type)
     )
@@ -452,7 +452,12 @@ export class PluginManager {
       : null
     // Los ids de StreamXHD son sxhd:<...>; su plugin registrado es streamxhd.
     const normalizedExplicitId = rawExplicitId?.toLowerCase()
-    const explicitId = normalizedExplicitId === 'sxhd' ? 'streamxhd' : normalizedExplicitId
+    let explicitId = normalizedExplicitId === 'sxhd' ? 'streamxhd' : normalizedExplicitId
+    // TMDB/AniList/Trakt son proveedores de METADATOS, no dueños de streams:
+    // sus ids identifican la obra para los resolvers VOD (plurtasko busca por
+    // título/año/episodio). Limitarlos al plugin de metadatos dejaba las
+    // fichas sin una sola fuente. En getMeta sí siguen acotando al proveedor.
+    if (purpose === 'streams' && ['tmdb', 'anilist', 'trakt'].includes(explicitId)) explicitId = null
     if (!explicitId) return compatible
     const owner = compatible.find(plugin => plugin.id === explicitId)
     return owner ? [owner] : compatible
@@ -599,7 +604,7 @@ export class PluginManager {
     // Check cache first - avoids re-fetching when navigating back.
     // S/E siempre explícitos: `season ? …` colisionaba episodios sueltos
     // (season=0/sin season) con la entrada sin sufijo.
-    const candidates = this.matchingPlugins(type, id)
+    const candidates = this.matchingPlugins(type, id, 'streams')
     const cacheKey = `${type}:${id}:S${season ?? ''}E${episode ?? ''}:P${PluginManager._pluginSetKey(candidates)}`
     PluginManager._loadDiskCache()
     const cached = PluginManager.streamCache.get(cacheKey)
@@ -668,7 +673,7 @@ export class PluginManager {
 
     await this.ensureReady()
     // Check cache first
-    const candidates = this.matchingPlugins(type, id)
+    const candidates = this.matchingPlugins(type, id, 'streams')
     const cacheKey = `${type}:${id}:S${season ?? ''}E${episode ?? ''}:P${PluginManager._pluginSetKey(candidates)}`
     PluginManager._loadDiskCache()
     const cached = PluginManager.streamCache.get(cacheKey)

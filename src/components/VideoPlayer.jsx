@@ -33,6 +33,19 @@ import { getItemSync } from '../utils/storage.js'
 
 // Log solo host — las URLs de stream llevan tokens firmados.
 const urlHost = (u) => { try { return new URL(u).host } catch { return 'unknown' } }
+// Cuenta atrás pre-emisión de deportes (FCTV): kickoff + 90 min como tope
+// para el resolver/relay oculto. Centralizado para que Android y escritorio
+// calculen exactamente la misma ventana.
+const embedWaitUntilFor = (s) => {
+  const kickoff = s?._fctvItem?._matchDate || 0
+  return kickoff > Date.now() ? kickoff + 90 * 60 * 1000 : 0
+}
+const headerValue = (headers, name) => {
+  if (!headers) return ''
+  const lower = String(name).toLowerCase()
+  for (const [k, v] of Object.entries(headers)) if (k.toLowerCase() === lower) return v
+  return ''
+}
 
 const fmtBytes = b => b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(b / 1e6))} MB`
 const fmtRate = b => b >= 1e6 ? `${(b / 1e6).toFixed(1)} MB/s` : `${Math.round(b / 1e3)} KB/s`
@@ -513,11 +526,10 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
       let relayCtx = null
       let lastPlayAt = 0
       let suppressClosedUntil = 0
-      const embedReferer = stream.referer || stream.headers?.Referer || ''
+      const embedReferer = stream.referer || headerValue(stream.headers, 'Referer') || ''
       // Embeds de deportes con cuenta atrás pre-emisión (FCTV): el resolver
       // oculto puede esperar el vídeo hasta kickoff+90min.
-      const kickoff = stream._fctvItem?._matchDate || 0
-      const embedWaitUntil = kickoff > Date.now() ? kickoff + 90 * 60 * 1000 : 0
+      const embedWaitUntil = embedWaitUntilFor(stream)
 
       const failEmbed = (msg) => {
         if (embedCancelled || cancelled) return
@@ -596,7 +608,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
         lastPlayAt = Date.now()
         setPlaybackStateListener(onEmbedState)
         setZapListener((...a) => onZapRef.current?.(...a))
-        return playRelay(ctx.url, ctx.referer || '', title || '', mode === 'live' ? 'live' : 'vod')
+        return playRelay(ctx.url, ctx.referer || '', title || '', mode === 'live' ? 'live' : 'vod', embedWaitUntil)
           .then(r => {
             if (embedCancelled || cancelled) return
             if (r?.status !== 'playing') failEmbed('La fuente no se pudo reproducir directamente')
@@ -762,7 +774,12 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
         const list = await pluginManager.getStreams(src.type, src.id, src.name)
         const direct = (list || []).filter(s => s.streamType !== 'embed' && s.streamType !== 'iframe' && /^https?:/i.test(s.url || ''))
         const pick = direct.find(s => s.name === stream.name && s.url !== stream.url) || direct.find(s => s.url !== stream.url)
-        if (pick) return sanitizeUrl(pick.url)
+        const freshUrl = pick ? sanitizeUrl(pick.url) : null
+        // Contrato completo igual que _refreshUrl: la fuente deportiva
+        // re-resuelta puede cambiar headers, flags de ruta (_viaRelay,
+        // warpBound/direct) o DRM. Devolver solo la URL heredaba el sobre
+        // del stream caducado y convertía la renovación en otro 403/3002.
+        if (pick && freshUrl) return { ...pick, url: freshUrl, _fctvItem: pick._fctvItem || src, _full: true }
       }
       return null
     }
@@ -1055,6 +1072,11 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
           }
         },
       }
+      // Estado mutable del camino relay: una re-resolución completa puede
+      // cambiar la variante ganadora (directo ↔ CSL/_viaRelay) y su Referer.
+      let relayPlayback = stream._viaRelay === true
+      let relayReferer = stream.referer || headerValue(stream.headers, 'Referer') || ''
+      let relayWaitUntil = embedWaitUntilFor(stream)
       // ¿Salía este enlace por el túnel? Mismo criterio que el sello que
       // gobierna el play (exoPlayer.js): stream.warpBound resuelto en
       // RESOLUCIÓN, fallback a isWarpPlaneHeld() — isWarpConnected()
@@ -1179,14 +1201,23 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
                 // Swap completo cuando el hook devuelve el stream nuevo:
                 // headers/DRM/flags de la fuente ganadora actual.
                 if (freshObj?._full) {
-                  if (freshObj.headers) playArgs.headers = freshObj.headers
+                  // El stream nuevo es autoritativo también cuando OMITE un
+                  // campo: conservar headers/Referer del token caducado podía
+                  // firmar la URL renovada con credenciales de la variante vieja.
+                  playArgs.headers = freshObj.headers || {}
                   playArgs.licenseUrl = freshObj.licenseUrl || freshObj.drm?.licenseUrl || null
                   playArgs.clearKeys = freshObj.clearKeys || freshObj.drm?.clearKeys
                     || (freshObj.drm?.type === 'clearkey' ? freshObj.drm.keys : null) || null
                   playArgs.drmHeaders = freshObj.drmHeaders || freshObj.drm?.headers || null
                   playArgs.direct = freshObj.direct === true
                   playArgs.bypassVpn = freshObj.bypassVpn === true
-                  if (typeof freshObj.warpBound === 'boolean') playArgs.warpBound = freshObj.warpBound
+                  if (typeof freshObj.warpBound === 'boolean') {
+                    playArgs.warpBound = freshObj.warpBound
+                    warpBoundRef.current = freshObj.warpBound
+                  }
+                  relayPlayback = freshObj._viaRelay === true
+                  relayReferer = freshObj.referer || headerValue(freshObj.headers, 'Referer') || ''
+                  relayWaitUntil = embedWaitUntilFor(freshObj)
                 }
                 // La URL vieja caducó: reanudar en la posición actual, no
                 // en el startTime original (que volvería al inicio).
@@ -1337,12 +1368,12 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
       // relay local los descifra a hosts espejo firmados como hace la app
       // oficial; si el relay no arranca se intenta el nativo normal.
       const launchPlayback = async () => {
-        if (android && stream._viaRelay) {
+        if (android && relayPlayback) {
           setPlaybackStateListener(onPlaybackState)
           setZapListener((...a) => onZapRef.current?.(...a))
           const rr = await playRelay(
-            playArgs.url, stream.headers?.Referer || stream.referer || '',
-            title || '', mode === 'live' ? 'live' : 'vod').catch(() => null)
+            playArgs.url, relayReferer || headerValue(playArgs.headers, 'Referer') || '',
+            title || '', mode === 'live' ? 'live' : 'vod', relayWaitUntil).catch(() => null)
           if (cancelled) return
           if (rr?.status === 'playing') return
         }
@@ -2061,10 +2092,9 @@ export default function VideoPlayer(props) {
     if (!canResolve) return undefined
     let cancelled = false
     const url = sanitizeUrl(stream.url)
-    const referer = stream.referer || stream.headers?.Referer || ''
+    const referer = stream.referer || headerValue(stream.headers, 'Referer') || ''
     // Embeds con cuenta atrás pre-emisión (FCTV): esperar hasta kickoff+90min.
-    const kickoff = stream._fctvItem?._matchDate || 0
-    const waitUntil = kickoff > Date.now() ? kickoff + 90 * 60 * 1000 : 0
+    const waitUntil = embedWaitUntilFor(stream)
 
     ;(async () => {
       // 0) YouTube por extractor — la única vía permitida para youtube.com.

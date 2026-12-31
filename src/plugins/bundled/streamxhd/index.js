@@ -5,9 +5,9 @@
 // servers: [{ name, url, type, active }] }] }] }] }. Los servers son
 // iframes a streamxhd1.com/liveN.php?stream=X — página con player Clappr
 // (playbackURL ofuscada + swarmcloud P2P). Se descifra esa URL sin ejecutar
-// el documento (lleva adware/secuencias de clicks) y se emite como HLS
-// directo; si el descifrado falla, el embed original queda como fallback
-// para el resolver headless/WebView de la app.
+// el documento (lleva adware/secuencias de clicks) y se emite como medio
+// directo (HLS/DASH/progresivo según validación); si el descifrado falla, el
+// embed original queda como fallback para el resolver headless/WebView.
 //
 // La hora llega en dos formatos mezclados: ISO con offset propio
 // ("2026-12-21T15:00:00-05:00") o "YYYY-MM-DD HH:mm" naive acompañada del
@@ -15,7 +15,7 @@
 
 import { createPlugin } from '../../base.js'
 import { logWarn } from '../../../utils/logger.js'
-import { httpGetJson, httpGetText, shortSignal } from '../../../utils/httpClient.js'
+import { httpGetTextRedirectChecked, shortSignal } from '../../../utils/httpClient.js'
 import { isFetchableUrl } from '../../netguard.js'
 
 // Verificador oficial (streamveri.xyz, dic/2026): streamxhd1.com es el
@@ -32,6 +32,101 @@ let eventsInflight = null
 let eventsHost = null // último mirror oficial que respondió
 
 const UA = { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36', 'Accept': 'application/json' }
+
+const HLS_URL_RE = /\.m3u8?([?#]|$)/i
+const DASH_URL_RE = /\.mpd([?#]|$)/i
+const FILE_URL_RE = /\.(mp4|m4v|webm|mkv|mov|ts|m2ts|mpg|mpeg)([?#]|$)/i
+const STATIC_OR_TRACKING_RE = /\.(?:js|css|png|jpe?g|gif|webp|svg|ico|woff2?|txt|json|html?)([?#]|$)|(?:^|\/)(?:pixel|beacon|analytics|impression|tracking?)(?:[/?.#]|$)/i
+const headerValue = (headers, name) => {
+  const wanted = String(name).toLowerCase()
+  for (const [k, v] of Object.entries(headers || {})) {
+    if (String(k).toLowerCase() === wanted) return Array.isArray(v) ? v[0] : v
+  }
+  return ''
+}
+
+// Tipo de medio reconocible por la extensión del path real. La query no se
+// inspecciona: tokens/parámetros de embeds (`stream`, `src`, `next`…) pueden
+// contener nombres de archivo ajenos y no convierten una página en directo.
+export function mediaTypeFromUrl(url) {
+  const u = String(url || '')
+  if (!u) return null
+  try {
+    const path = new URL(u).pathname
+    if (HLS_URL_RE.test(path)) return 'hls'
+    if (DASH_URL_RE.test(path)) return 'dash'
+    if (FILE_URL_RE.test(path)) return 'mp4'
+    return null
+  } catch {
+    if (HLS_URL_RE.test(u)) return 'hls'
+    if (DASH_URL_RE.test(u)) return 'dash'
+    if (FILE_URL_RE.test(u)) return 'mp4'
+    return null
+  }
+}
+
+// servers[].type del feed. Los tipos directos razonables no deben entrar en
+// el flujo de página embed/liveN.php. `direct`/`stream` sin extensión quedan
+// como "unknown" y se validan con un sniff ligero antes de emitirse.
+export function directTypeForServer(url, srvType = '') {
+  const byUrl = mediaTypeFromUrl(url)
+  if (byUrl) return byUrl
+  const t = String(srvType || '').toLowerCase().trim()
+  if (['hls', 'm3u8', 'application/vnd.apple.mpegurl', 'application/x-mpegurl', 'application/mpegurl'].includes(t)) return 'hls'
+  if (['dash', 'mpd', 'application/dash+xml'].includes(t)) return 'dash'
+  if (['mp4', 'file', 'video', 'mpegts', 'ts', 'm2ts'].includes(t) || /^video\//.test(t)) return 'mp4'
+  if (['direct', 'stream'].includes(t)) return 'unknown'
+  return null
+}
+
+export const isDefinitelyNonMediaUrl = (url) => STATIC_OR_TRACKING_RE.test(String(url || ''))
+
+// GET con redirects revalidados por hop mediante el cliente compartido ya
+// existente (Android/CapacitorHttp incluido: usa disableRedirects allí). El
+// recorte se aplica al texto devuelto; el sniff además pide Range y usa un
+// deadline corto para no convertir un progresivo extensionless en descarga.
+async function fetchTextValidated(url, headers = {}, signal, { maxBytes = 400000 } = {}) {
+  const response = await httpGetTextRedirectChecked(url, headers, signal, isFetchableUrl, 5)
+  return {
+    ...response,
+    data: String(response.data || '').slice(0, maxBytes),
+  }
+}
+
+// Sniff acotado para medios extensionless. Range ayuda en servidores que lo
+// honran y el deadline corto acota los que no; el texto inspeccionado queda
+// capado a 8 KiB tras el fetch validado.
+export async function sniffMediaType(url, headers, signal) {
+  const { data, headers: rh } = await fetchTextValidated(url, {
+    ...headers,
+    Accept: 'application/vnd.apple.mpegurl,application/x-mpegURL,application/dash+xml,video/mp4,*/*',
+    Range: 'bytes=0-8191',
+  }, shortSignal(signal, 2500), { maxBytes: 8192 })
+  const text = String(data || '')
+  const body = text.replace(/^\uFEFF/, '').trimStart()
+  const ct = String(headerValue(rh, 'content-type') || '').toLowerCase()
+  if (body.startsWith('#EXTM3U')) return 'hls'
+  if (/^(?:<\?xml[^>]*>\s*)?<MPD[\s>]/i.test(body)) return 'dash'
+  if (text.slice(4, 8) === 'ftyp') return 'mp4'
+  if (/^</.test(body) || /text\/html|javascript|css|image\//.test(ct)) return null
+  if (/mpegurl|x-mpegurl|vnd\.apple/.test(ct)) return 'hls'
+  if (/dash\+xml/.test(ct)) return 'dash'
+  if (/^video\/(?:mp4|webm|x-matroska|quicktime|mp2t)/.test(ct)) return 'mp4'
+  return null
+}
+
+export async function mapLimit(items, limit, worker) {
+  const out = new Array(items.length)
+  let next = 0
+  const width = Math.max(1, Math.min(limit, items.length))
+  await Promise.all(Array.from({ length: width }, async () => {
+    while (next < items.length) {
+      const i = next++
+      out[i] = await worker(items[i], i)
+    }
+  }))
+  return out
+}
 
 const SPORT_LABEL = {
   football: 'Fútbol', basketball: 'Baloncesto', nfl: 'Fútbol americano',
@@ -173,11 +268,13 @@ function decodePackedPayload(html, varName) {
     if (!fm) return null
     key += +fm[1]
   }
+  if (!Array.isArray(rows) || rows.some(row => !Array.isArray(row) || !Number.isFinite(row[0]) || typeof row[1] !== 'string')) return null
   rows.sort((a, b) => a[0] - b[0])
   let out = ''
   for (const row of rows) {
-    if (!Array.isArray(row) || typeof row[1] !== 'string') return null
-    const digits = atob(row[1]).replace(/\D/g, '')
+    let decodedRow
+    try { decodedRow = atob(row[1]) } catch { return null }
+    const digits = decodedRow.replace(/\D/g, '')
     if (!digits) return null
     const code = parseInt(digits, 10) - key
     if (!Number.isFinite(code) || code < 0 || code > 0x10ffff) return null
@@ -203,23 +300,87 @@ export function decodePlaybackUrl(html) {
   }
 }
 
-// Extrae el HLS sin ejecutar el embed (el player manual tiene autoPlay:false
+let decodeFormatWarned = false
+function warnDecodeFormatOnce() {
+  if (decodeFormatWarned) return
+  decodeFormatWarned = true
+  logWarn('[StreamXHD] no se pudo extraer playbackURL/cdnpeerPayload del player oficial; se usará el embed como fallback')
+}
+
+// Extrae el medio sin ejecutar el embed (el player manual tiene autoPlay:false
 // y ambos documentos inyectan adware/secuencias de clicks). Si el formato
-// cambia o la red falla, el caller conserva el embed como fallback.
-async function resolveDirectHls(url, signal) {
+// cambia o la red falla, el caller conserva el embed como fallback. Las URLs
+// extensionless se sniffan de forma acotada: nunca se etiquetan HLS por fe.
+async function resolveDirectMedia(url, signal) {
   try {
     let referer = `${HOST}/`
     try { referer = `${new URL(url).origin}/` } catch { /* canonical */ }
-    const html = await httpGetText(url, {
+    const pageHeaders = {
       ...UA,
       Accept: 'text/html,application/xhtml+xml',
       Referer: referer,
-    }, shortSignal(signal, 6500))
+    }
+    const { data: html } = await fetchTextValidated(url, pageHeaders, shortSignal(signal, 6500), { maxBytes: 400000 })
     const direct = decodePlaybackUrl(html)
-    return direct && /\.m3u8?([?#]|$)/i.test(direct) && isFetchableUrl(direct) ? direct : null
+    if (!direct) {
+      warnDecodeFormatOnce()
+      return null
+    }
+    if (!isFetchableUrl(direct)) return null
+    let type = mediaTypeFromUrl(direct)
+    if (!type && !isDefinitelyNonMediaUrl(direct)) {
+      try {
+        type = await sniffMediaType(direct, {
+          'User-Agent': UA['User-Agent'],
+          Referer: referer,
+          Origin: referer.replace(/\/$/, ''),
+        }, signal)
+      } catch (e) {
+        if (e?.name === 'AbortError' && signal?.aborted) throw e
+      }
+    }
+    return type ? { url: direct, type, referer } : null
   } catch (e) {
     // El AbortError puede venir del deadline interno de 6.5s (un mirror
     // colgado no debe tirar todos los streams) o de la señal del caller.
+    if (e?.name === 'AbortError' && signal?.aborted) throw e
+    return null
+  }
+}
+
+// live1/live2 son dos players del mismo server, no dos mirrors independientes:
+// se prueban en orden y en cuanto uno descifra un medio válido no se descarga
+// la otra variante. Esa variante sí puede quedar como fallback embed sin
+// resolver (live2/auto y live1/manual no son equivalentes ante captcha/adware).
+export async function resolveVariantGroup(variants, signal, resolver = resolveDirectMedia) {
+  for (let i = 0; i < variants.length; i++) {
+    const direct = await resolver(variants[i].url, signal)
+    if (direct) {
+      // El resto no se descarga, pero sí queda como fallback embed para que un
+      // token directo caducado/403 no deje el evento sin alternativa.
+      return [
+        { ...variants[i], direct },
+        ...variants.filter((_, j) => j !== i).map(variant => ({ ...variant, direct: null })),
+      ]
+    }
+  }
+  return variants.map(variant => ({ ...variant, direct: null }))
+}
+
+// servers[] puede declarar un directo final (no una página liveN). Los tipos
+// con extensión/metadata inequívoca se respetan; un `type=direct` extensionless
+// solo se emite si el sniff identifica HLS/DASH/progresivo.
+async function resolveServerDirect(url, declaredType, referer, signal) {
+  if (declaredType !== 'unknown') return { url, type: declaredType, referer }
+  if (isDefinitelyNonMediaUrl(url)) return null
+  try {
+    const type = await sniffMediaType(url, {
+      'User-Agent': UA['User-Agent'],
+      Referer: referer,
+      Origin: referer.replace(/\/$/, ''),
+    }, signal)
+    return type ? { url, type, referer } : null
+  } catch (e) {
     if (e?.name === 'AbortError' && signal?.aborted) throw e
     return null
   }
@@ -236,11 +397,19 @@ async function fetchEventsJson(signal) {
   let lastErr = null
   for (const host of ordered) {
     try {
-      const json = await httpGetJson(`${host}/eventos.json?v=${Date.now()}`, UA, shortSignal(signal, 6500))
+      const { data, finalUrl } = await fetchTextValidated(`${host}/eventos.json?v=${Date.now()}`, UA, shortSignal(signal, 6500), { maxBytes: 2 * 1024 * 1024 })
+      let json
+      try { json = JSON.parse(data) } catch { throw new Error('eventos.json no es JSON válido') }
       if (!Array.isArray(json?.sports)) throw new Error('eventos.json sin sports[]')
       const count = json.sports.reduce((n, s) => n + (s.leagues || []).reduce((m, l) => m + (l.events?.length || 0), 0), 0)
       if (!count) throw new Error('eventos.json sin eventos')
-      eventsHost = host
+      // Si el mirror redirige a otro mirror oficial, ese origen final es el
+      // activo para reescribir liveN.php/referer; si no es oficial se conserva
+      // el host candidato que produjo el JSON (no se amplía la lista por un redirect).
+      try {
+        const finalOrigin = new URL(finalUrl).origin
+        eventsHost = HOSTS.includes(finalOrigin) ? finalOrigin : host
+      } catch { eventsHost = host }
       return json
     } catch (e) {
       if (signal?.aborted || e?.code === 'WARP_NOT_CONNECTED') throw e
@@ -250,21 +419,44 @@ async function fetchEventsJson(signal) {
   throw lastErr || new Error('Ningún mirror oficial de StreamXHD respondió')
 }
 
-// Los mirrors oficiales también sirven liveN.php. Si streamxhd1.com está
-// bloqueado y la agenda vino de .click/.st, los embeds deben reescribirse al
-// mismo mirror — de nada sirve caer al mirror para el JSON si el player sigue
-// apuntando al dominio principal bloqueado.
-function rewritePlayerHost(url) {
+const OFFICIAL_HOSTNAMES = HOSTS.map(h => new URL(h).hostname)
+const isOfficialStreamHost = (hostname) => {
+  const h = String(hostname || '').toLowerCase().replace(/\.+$/, '')
+  return OFFICIAL_HOSTNAMES.some(base => h === base || h === `www.${base}`)
+}
+
+export function isOfficialPlayerUrl(url) {
   try {
     const u = new URL(url)
-    const mirror = new URL(eventsHost || HOST)
-    if (u.hostname === 'streamxhd1.com' && /^\/live[12]\.php$/i.test(u.pathname)) {
+    return isOfficialStreamHost(u.hostname) && /^\/live\d+\.php$/i.test(u.pathname)
+  } catch { return false }
+}
+
+// Los mirrors oficiales también sirven liveN.php. Si la agenda vino de un
+// mirror alternativo, cualquier liveN.php oficial del feed (no solo el
+// dominio canonical) debe reescribirse al mirror activo.
+export function rewritePlayerHost(url, activeMirror = eventsHost || HOST) {
+  try {
+    const u = new URL(url)
+    const mirror = new URL(activeMirror || HOST)
+    if (isOfficialStreamHost(u.hostname) && /^\/live\d+\.php$/i.test(u.pathname)) {
       u.protocol = mirror.protocol
       u.host = mirror.host
       return u.href
     }
   } catch { /* URL ajena/malformada: se deja igual */ }
   return url
+}
+
+// En un embed/directo de terceros el Referer real es la página padre de
+// StreamXHD que lo carga, no el origen del propio iframe/CDN. Para liveN.php
+// ambos coinciden; para CDNs/iframes externos se usa el mirror activo.
+export function refererForServerUrl(url, activeMirror = eventsHost || HOST) {
+  try {
+    const u = new URL(url)
+    if (isOfficialStreamHost(u.hostname)) return `${u.origin}/`
+  } catch { /* cae al mirror activo */ }
+  return `${activeMirror || HOST}/`
 }
 
 async function fetchAllEvents(signal) {
@@ -313,15 +505,15 @@ const catalogFor = (sportId) => SPORT_CAT[sportId] || 'sxhd-others'
 // no se deduplica por path â€” cada token es una credencial independiente y
 // descartar uno podÃ­a tirar el Ãºnico mirror vivo. Solo se eliminan copias
 // exactas de la misma URL firmada.
-const dedupeDirectStreams = (streams) => {
-  const seenHls = new Set()
+export const dedupeDirectStreams = (streams) => {
+  const seenDirect = new Set()
   return streams.filter(s => {
-    if (s.streamType !== 'hls') return true
+    if (!['hls', 'dash', 'mp4'].includes(s.streamType)) return true
     // No se recorta la query: live1/live2 comparten master pero llevan tokens
-    // independientes. Descartar por path podÃ­a tirar el Ãºnico token vivo.
-    const key = String(s.url || '').toLowerCase()
-    if (seenHls.has(key)) return false
-    seenHls.add(key)
+    // independientes. Descartar por path podía tirar el único token vivo.
+    const key = String(s.url || '')
+    if (seenDirect.has(key)) return false
+    seenDirect.add(key)
     return true
   })
 }
@@ -410,7 +602,7 @@ export function streamxhdFactory(config = {}) {
         const e = events.find(ev => eventId(ev) === id)
         if (!e || eventFinished(e)) return []
         const seen = new Set()
-        const embeds = []
+        const jobs = []
         for (const srv of e.servers || []) {
           if (srv.active === false || !srv.url) continue
           let url
@@ -418,44 +610,58 @@ export function streamxhdFactory(config = {}) {
             url = new URL(srv.url, eventsHost || HOST).href
           } catch { continue }
           url = rewritePlayerHost(url)
-          const srvType = String(srv.type || '').toLowerCase()
-          const directType = /\.m3u8?([?#]|$)/i.test(url) || srvType === 'hls' || srvType === 'm3u8'
-          // live1.php (manual) y live2.php ("automática") sirven el mismo
-          // stream con players distintos — se emiten ambos como mirrors.
-          const variants = [url]
-          if (!directType) {
-            if (/live1\.php/.test(url)) variants.push(url.replace('live1.php', 'live2.php'))
-            else if (/live2\.php/.test(url)) variants.push(url.replace('live2.php', 'live1.php'))
+          const directType = directTypeForServer(url, srv.type)
+          const officialPlayer = !directType && isOfficialPlayerUrl(url)
+          const variantUrls = [url]
+          if (officialPlayer) {
+            // live1.php (manual) y live2.php ("automática") son dos players del
+            // mismo server. Se prueban en orden dentro de resolveVariantGroup,
+            // no en paralelo: una variante válida hace innecesaria la otra.
+            if (/live1\.php/i.test(url)) variantUrls.push(url.replace(/live1\.php/i, 'live2.php'))
+            else if (/live2\.php/i.test(url)) variantUrls.push(url.replace(/live2\.php/i, 'live1.php'))
           }
-          for (const v of variants) {
+          const variants = []
+          for (const v of variantUrls) {
             if (seen.has(v) || !isFetchableUrl(v)) continue
             seen.add(v)
-            embeds.push({ srv, url: v, auto: /live2\.php/.test(v), directUrl: directType ? v : null })
+            variants.push({ srv, url: v, auto: /live2\.php/i.test(v) })
           }
+          if (variants.length) jobs.push({ directType, embedOnly: !directType && !officialPlayer, variants })
         }
 
-        // Resolver todos los mirrors en paralelo. El HTML trae el m3u8
-        // ofuscado pero no requiere login ni ejecución del player: si se
-        // descifra se reproduce directo en ExoPlayer/mpv; si no, queda el
-        // embed original para el resolver WebView de la app.
-        const directUrls = await Promise.all(embeds.map(x => x.directUrl || resolveDirectHls(x.url, signal)))
-        const streams = embeds.map(({ srv, url, auto }, i) => {
+        // Resolver servers en paralelo con cap acotado. Dentro de cada server
+        // las variantes live1/live2 son secuenciales para no duplicar trabajo.
+        // Las no descifradas quedan como fallback embed sin haberse descargado;
+        // los embeds externos no pasan por el decoder propio de liveN.php.
+        const groups = await mapLimit(jobs, 6, async (job) => {
+          if (job.directType) {
+            const variant = job.variants[0]
+            const referer = refererForServerUrl(variant.url)
+            const direct = await resolveServerDirect(variant.url, job.directType, referer, signal)
+            return direct ? [{ ...variant, direct }] : []
+          }
+          if (job.embedOnly) return job.variants.map(variant => ({ ...variant, direct: null }))
+          return resolveVariantGroup(job.variants, signal)
+        })
+        const resolved = groups.flat()
+
+        const streams = resolved.map(({ srv, url, auto, direct }) => {
           const name = `StreamXHD ${srv.name || 'Web'}${auto ? ' (auto)' : ''}`
-          const direct = directUrls[i]
-          let embedOrigin = `${HOST}/`
-          try { embedOrigin = `${new URL(url).origin}/` } catch { /* HOST */ }
+          const embedReferer = refererForServerUrl(url)
           if (direct) {
+            const mediaReferer = direct.referer || embedReferer
+            const typeLabel = direct.type === 'dash' ? 'DASH' : direct.type === 'mp4' ? 'Vídeo' : 'HLS'
             return {
               name,
-              title: 'StreamXHD · HLS',
-              url: direct,
-              referer: embedOrigin,
+              title: `StreamXHD · ${typeLabel}`,
+              url: direct.url,
+              referer: mediaReferer,
               headers: {
                 'User-Agent': UA['User-Agent'],
-                Referer: embedOrigin,
-                Origin: embedOrigin.replace(/\/$/, ''),
+                Referer: mediaReferer,
+                Origin: mediaReferer.replace(/\/$/, ''),
               },
-              streamType: 'hls',
+              streamType: direct.type,
               quality: srv.quality || undefined,
               isLive: true,
               _noCache: true,
@@ -465,10 +671,14 @@ export function streamxhdFactory(config = {}) {
             name,
             title: 'StreamXHD · Web',
             url,
-            referer: embedOrigin,
+            referer: embedReferer,
             streamType: 'embed',
             quality: srv.quality || undefined,
             isLive: true,
+            // El CDN de estos players suele ir ligado al documento origen:
+            // cuando el resolver oculto capture la media debe reproducirse
+            // por relay, no como URL pelada que devolvería 403 en ExoPlayer.
+            _wvPlayback: true,
             _noCache: true,
           }
         })

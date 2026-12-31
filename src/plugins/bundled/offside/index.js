@@ -30,6 +30,68 @@ let eventsInflight = null
 
 const UA = { 'User-Agent': 'Mozilla/5.0 (Linux; Android 10) OctoStream/1.0', 'Accept': 'application/json' }
 
+// Fechas UNIX en segundos o milisegundos (las APIs mezclan ambos según el
+// endpoint). Devuelve ms o null — jamás NaN, para que las ventanas live no
+// se vuelvan indecidibles con payloads sucios.
+export function _unixMs(value) {
+  if (value === undefined || value === null || value === '') return null
+  let n = typeof value === 'number' ? value : NaN
+  if (!Number.isFinite(n) && typeof value === 'string') {
+    const trimmed = value.trim()
+    if (/^[+-]?\d+(?:\.\d+)?$/.test(trimmed)) n = Number(trimmed)
+    else {
+      const parsed = Date.parse(trimmed)
+      if (Number.isFinite(parsed)) n = parsed
+    }
+  }
+  if (!Number.isFinite(n) || n <= 0) return null
+  // 1e11 separa epoch-segundos actuales (~1.7e9) de epoch-ms (~1.7e12).
+  if (n < 1e11) n *= 1000
+  return Math.round(n)
+}
+
+const _abortError = (signal) => {
+  const reason = signal?.reason
+  if (reason && typeof reason === 'object' && reason.name === 'AbortError') return reason
+  return new DOMException('Aborted', 'AbortError')
+}
+
+// Suscripción a una petición compartida: el abort del waiter lo desbloquea
+// de inmediato, pero NO aborta la petición (otros callers la siguen usando)
+// y siempre retira su listener tanto al abortar como al resolverse.
+export function _waitShared(promise, signal) {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.reject(_abortError(signal))
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const cleanup = () => signal.removeEventListener('abort', onAbort)
+    const onAbort = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(_abortError(signal))
+    }
+    const finish = (fn, value) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      fn(value)
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(value => finish(resolve, value), err => finish(reject, err))
+  })
+}
+
+const _stableHash = (s) => {
+  let h = 0
+  for (let i = 0; i < s.length; i++) h = ((h * 31) + s.charCodeAt(i)) >>> 0
+  return h.toString(36)
+}
+
+// Dedupe por URL sin fragmento: `#player=clappr` y la URL cruda son el mismo
+// embed, pero la query se conserva porque distingue fuentes/tokens reales.
+const _urlDedupeKey = (url) => String(url || '').split('#')[0]
+
 const SPORT_LABEL = {
   'offside-football': 'Fútbol', 'offside-basketball': 'Baloncesto',
   'offside-tennis': 'Tenis', 'offside-motor': 'Motor', 'offside-others': 'Otros',
@@ -56,10 +118,11 @@ function flattenEvents(json) {
       const key = e.clean_slug || e.slug || JSON.stringify([e.home, e.away, e.time])
       const prev = bySlug.get(key)
       if (!prev) { bySlug.set(key, e); continue }
-      const seen = new Set((prev.sources || []).map(x => x.url))
+      const seen = new Set((prev.sources || []).map(x => _urlDedupeKey(x.url)))
       for (const src of e.sources || []) {
         // prev.sources puede venir undefined del JSON — ??= evita el crash.
-        if (src.url && !seen.has(src.url)) { (prev.sources ??= []).push(src); seen.add(src.url) }
+        const key = _urlDedupeKey(src.url)
+        if (src.url && !seen.has(key)) { (prev.sources ??= []).push(src); seen.add(key) }
       }
     }
   }
@@ -81,23 +144,41 @@ const splitTeams = (name) => {
 const pairKey = (home, away) => [normTeam(home), normTeam(away)].sort().join('|')
 
 function normalizeWave(s) {
+  const startMs = _unixMs(s.starts_at)
+  const endMs = _unixMs(s.ends_at)
+  const rawId = [s.uri_name, s.id]
+    .map(v => String(v ?? '').trim())
+    .find(Boolean)
+  let slug = rawId ? `w${rawId}` : null
+  if (!slug && s.name && startMs) slug = `w${_stableHash(`${String(s.name).trim()}|${startMs}`)}`
+  // Sin uri/id ni una combinación nombre+fecha estable no hay identidad
+  // razonable: mejor descartarlo que crear slugs `wundefined` imposibles de
+  // deduplicar o de resolver después.
+  if (!slug) return null
+
   const teams = splitTeams(s.name)
   const sources = []
-  if (s.iframe) sources.push({ name: s.source_tag || s.tag || 'Web', ppvLabel: s.source_tag, url: s.iframe + '#player=clappr', referer: 'https://www.1waves.gd/' })
-  for (const sub of s.substreams || []) {
-    if (sub.iframe && sub.iframe !== s.iframe) {
-      sources.push({ name: sub.source_tag || 'Web', ppvLabel: sub.source_tag, url: sub.iframe + '#player=clappr', referer: 'https://www.1waves.gd/' })
-    }
+  const seen = new Set()
+  const addSource = (obj, fallbackName) => {
+    if (!obj?.iframe) return
+    const url = obj.iframe + '#player=clappr'
+    const key = _urlDedupeKey(url)
+    if (seen.has(key)) return
+    seen.add(key)
+    sources.push({ name: obj.source_tag || fallbackName || 'Web', ppvLabel: obj.source_tag, url, referer: 'https://www.1waves.gd/' })
   }
+  addSource(s, s.tag)
+  for (const sub of s.substreams || []) addSource(sub, 'Web')
+
   return {
-    clean_slug: `w${s.uri_name || s.id}`,
+    clean_slug: slug,
     event: s.name,
     home: teams?.home || null,
     away: teams?.away || null,
     league: s.tag || null,
     category: s.category_name,
-    time: s.starts_at || null,
-    live_until: s.ends_at ? s.ends_at * 1000 : null,
+    time: startMs ? Math.round(startMs / 1000) : null,
+    live_until: endMs,
     event_stage: s.always_live ? 'LIVE' : null,
     poster: s.poster || null,
     sources,
@@ -121,7 +202,8 @@ function mergeWaves(events, wavesJson) {
     if (!/24\/7/i.test(cat.category)) {
       for (const s of cat.streams || []) {
         if (s.always_live || /24\/7/i.test(s.tag || '') || /24\/7/i.test(s.name || '')) continue
-        waves.push(normalizeWave(s))
+        const wave = normalizeWave(s)
+        if (wave) waves.push(wave)
       }
     }
   }
@@ -135,20 +217,23 @@ function mergeWaves(events, wavesJson) {
     const key = w.home && w.away ? pairKey(w.home, w.away) : null
     const match = key ? byPair.get(key) : null
     if (match) {
-      const seen = new Set((match.sources || []).map(x => x.url))
+      const seen = new Set((match.sources || []).map(x => _urlDedupeKey(x.url)))
       for (const src of w.sources) {
-        if (!seen.has(src.url)) {
+        const srcKey = _urlDedupeKey(src.url)
+        if (!seen.has(srcKey)) {
           // al final: el player taifood exige WebRTC-P2P (fatal en WebView)
+          // ??=: un evento offside puede venir sin array sources.
+          match.sources ??= []
           match.sources.push(src)
-          seen.add(src.url)
+          seen.add(srcKey)
         }
       }
     } else {
       // solo en directo o por empezar hoy — la API de waves mezcla mucho.
       // Sin ends_at se acota a 4h desde el inicio: antes un evento liveish
       // huérfano quedaba visible indefinidamente.
-      const t = w.time ? w.time * 1000 : null
-      const end = w.live_until || (t ? t + 4 * 3600 * 1000 : null)
+      const t = _unixMs(w.time)
+      const end = _unixMs(w.live_until) || (t ? t + 4 * 3600 * 1000 : null)
       const inWindow = !!(t && end && now >= t - 30 * 60000 && now <= end)
       if (inWindow) extra.push(w)
     }
@@ -159,7 +244,7 @@ function mergeWaves(events, wavesJson) {
 async function fetchAllEvents(signal) {
   const now = Date.now()
   if (eventsCache && now - eventsCache.ts < EVENTS_TTL) return eventsCache.events
-  if (eventsInflight) return eventsInflight
+  if (eventsInflight) return _waitShared(eventsInflight, signal)
   eventsInflight = (async () => {
     try {
       // El fetch compartido va solo con su timeout — si se atara al signal
@@ -182,7 +267,7 @@ async function fetchAllEvents(signal) {
       eventsInflight = null
     }
   })()
-  return eventsInflight
+  return _waitShared(eventsInflight, signal)
 }
 
 const parseScore = (score) => {
@@ -193,14 +278,20 @@ const parseScore = (score) => {
 const eventId = (e) => `offside:${e.clean_slug || e.slug || e.id || e.event}`
 
 function toItem(e, catId) {
-  // time va en segundos UNIX; display_start_time en ms — fecha autoritativa,
-  // nada de adivinanza circular como en DLive.
-  const kickoff = e.time ? e.time * 1000 : (e.display_start_time || null)
+  // time puede venir en segundos o ms según el frontal; display_start_time
+  // es el fallback. Todo se normaliza a ms sin producir NaN.
+  const kickoff = _unixMs(e.time) || _unixMs(e.display_start_time)
   const localTime = kickoff
     ? new Date(kickoff).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' })
     : ''
-  const isLive = e.event_stage === 'LIVE' ||
-    (kickoff && Date.now() >= kickoff && (!e.live_until || Date.now() <= e.live_until))
+  // Sin live_until la vida de un partido se acota a 4h desde el inicio;
+  // antes el fallback `!live_until` dejaba _isLive activo eternamente.
+  const now = Date.now()
+  const liveUntil = _unixMs(e.live_until)
+  const liveEnd = liveUntil || (kickoff ? kickoff + 4 * 3600 * 1000 : null)
+  const withinCap = !liveEnd || now <= liveEnd
+  const isLive = (e.event_stage === 'LIVE' && withinCap) ||
+    !!(kickoff && liveEnd && now >= kickoff && now <= liveEnd)
   return {
     id: eventId(e),
     type: 'channel',
@@ -229,6 +320,16 @@ function buildCatalogs() {
     { id: 'offside-motor', name: 'Offside: Motor', type: 'channel' },
     { id: 'offside-others', name: 'Offside: Otros', type: 'channel' },
   ]
+}
+
+// Helpers internos expuestos solo para tests unitarios estáticos.
+export const _offsideTest = {
+  flattenEvents,
+  normalizeWave,
+  mergeWaves,
+  toItem,
+  eventId,
+  urlDedupeKey: _urlDedupeKey,
 }
 
 export function offsideFactory(config = {}) {
@@ -275,8 +376,7 @@ export function offsideFactory(config = {}) {
         const seen = new Set()
         const streams = []
         for (const src of e.sources) {
-          if (!src.url || seen.has(src.url)) continue
-          seen.add(src.url)
+          if (!src.url) continue
           // Las fuentes son iframes a hosters pirata encadenados — el
           // resolver headless/WebView de la app los abre y extrae el HLS.
           // Cada familia publica el canal en su propio campo: sin echo/tim
@@ -288,6 +388,9 @@ export function offsideFactory(config = {}) {
           // La API es contenido remoto no confiable: sin el gate un embed
           // podía apuntar a loopback/LAN (SSRF hacia el WebView del player).
           if (!isFetchableUrl(url)) continue
+          const dedupeKey = _urlDedupeKey(url)
+          if (seen.has(dedupeKey)) continue
+          seen.add(dedupeKey)
           streams.push({
             name: `Offside ${label || 'Web'}`,
             title: 'Offside · Web',

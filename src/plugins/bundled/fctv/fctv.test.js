@@ -190,34 +190,46 @@ const SM_XML = (locs) =>
 
 vi.mock('../../../utils/httpClient.js', async (importOriginal) => {
   const orig = await importOriginal()
+  // httpGetText devuelve el cuerpo como string; la variante redirect-checked
+  // devuelve {data,headers,finalUrl}. Replicar ambas firmas para que el test
+  // no oculte desestructuraciones incorrectas ni caiga a red real.
+  const textBody = async (url) => {
+    if (url.includes('/api/common/params')) {
+      // ROT47 de un JSON mínimo — parseConfig cae a los dominios fallback.
+      return rot47('{}')
+    }
+    if (url.includes('/sitemap/')) {
+      const d = new Date()
+      const ym = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
+      if (url.includes('/index.xml')) {
+        const f = (s) => `<loc>https://www.fctv33hd.digital/sitemap/es/${s}-${ym}-001.xml</loc>`
+        return `<?xml version="1.0"?><locs>${f('football')}${f('basketball')}${f('tennis')}${f('motorsport')}${f('rugby')}${f('hockey')}</locs>`
+      }
+      if (!url.includes('-001.xml')) return '<html>spa fallback</html>'
+      const now = Date.now()
+      return SM_XML([
+        ['https://www.fctv33hd.digital/es/football/spanish-la-liga-match-4432824/real-sociedad-vs-rc-celta-09-2026.html', new Date(now).toISOString()],
+        ['https://www.fctv33hd.digital/es/football/argentine-division-1-match-4398422/instituto-de-crdoba-vs-ca-san-lorenzo-09-2026.html', new Date(now + 3600e3).toISOString()],
+        ['https://www.fctv33hd.digital/es/football/spanish-la-liga-match-4432592/real-madrid-vs-barcelona-09-2026.html', new Date(now + 7200e3).toISOString()],
+        ['https://www.fctv33hd.digital/es/football/spanish-primera-divisin-de-la-liga-de-ftbol-femenino-match-4468313/real-madrid-women-vs-barcelona-women-09-2026.html', new Date(now + 7200e3).toISOString()],
+        ['https://www.fctv33hd.digital/es/basketball/acb-match-1/fcb-vs-rmb-09-2026.html', new Date(now).toISOString()],
+        // Deportes agregados en fctv-others: antes no entraban al índice
+        // porque la lista `wanted` y el regex de partido eran cerrados.
+        ['https://www.fctv33hd.digital/es/rugby/united-rugby-championship-match-5500001/leinster-vs-munster-09-2026.html', new Date(now + 3600e3).toISOString()],
+        ['https://www.fctv33hd.digital/es/hockey/nhl-match-5500002/boston-bruins-vs-toronto-maple-leafs-09-2026.html', new Date(now + 3600e3).toISOString()],
+        // Primer equipo andorrano con catalanismo — NO es filial; el regex
+        // `\batletic\b` a secas lo marcaba como tal y nunca fusionaba.
+        ['https://www.fctv33hd.digital/es/football/andorran-primera-divisio-match-5500003/atletic-club-d-escaldes-vs-fc-santa-coloma-09-2026.html', new Date(now + 3600e3).toISOString()],
+      ])
+    }
+    throw new Error('HTTP 404')
+  }
   return {
     ...orig,
-    // httpGetText devuelve el cuerpo como string (no {data}) — replicar la
-    // firma real para que el test no oculte desestructuraciones incorrectas.
-    httpGetText: async (url) => {
-      if (url.includes('/api/common/params')) {
-        // ROT47 de un JSON mínimo — parseConfig cae a los dominios fallback.
-        return rot47('{}')
-      }
-      if (url.includes('/sitemap/')) {
-        const d = new Date()
-        const ym = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
-        if (url.includes('/index.xml')) {
-          const f = (s) => `<loc>https://www.fctv33hd.digital/sitemap/es/${s}-${ym}-001.xml</loc>`
-          return `<?xml version="1.0"?><locs>${f('football')}${f('basketball')}${f('tennis')}${f('motorsport')}</locs>`
-        }
-        if (!url.includes('-001.xml')) return '<html>spa fallback</html>'
-        const now = Date.now()
-        return SM_XML([
-          ['https://www.fctv33hd.digital/es/football/spanish-la-liga-match-4432824/real-sociedad-vs-rc-celta-09-2026.html', new Date(now).toISOString()],
-          ['https://www.fctv33hd.digital/es/football/argentine-division-1-match-4398422/instituto-de-crdoba-vs-ca-san-lorenzo-09-2026.html', new Date(now + 3600e3).toISOString()],
-          ['https://www.fctv33hd.digital/es/football/spanish-la-liga-match-4432592/real-madrid-vs-barcelona-09-2026.html', new Date(now + 7200e3).toISOString()],
-          ['https://www.fctv33hd.digital/es/football/spanish-primera-divisin-de-la-liga-de-ftbol-femenino-match-4468313/real-madrid-women-vs-barcelona-women-09-2026.html', new Date(now + 7200e3).toISOString()],
-          ['https://www.fctv33hd.digital/es/basketball/acb-match-1/fcb-vs-rmb-09-2026.html', new Date(now).toISOString()],
-        ])
-      }
-      throw new Error('HTTP 404')
-    },
+    httpGetText: textBody,
+    httpGetTextRedirectChecked: async (url) => ({
+      data: await textBody(url), headers: {}, finalUrl: url,
+    }),
   }
 })
 
@@ -268,6 +280,35 @@ describe('fctvLookupItem (índice sitemap)', () => {
       _league: { name: 'LaLiga' },
     })
     expect(m?.id).toContain('fctv:4432592:1')
+  })
+
+  it('indexa deportes agregados en fctv-others (rugby, hockey)', async () => {
+    const { fctvLookupItem } = await import('./index.js')
+    const rugby = fctvLookupItem({
+      _home: { name: 'Leinster' },
+      _away: { name: 'Munster' },
+      _matchDate: Date.now() + 3600e3,
+    })
+    expect(rugby?.id).toContain('fctv:5500001:8')
+    expect(rugby?._sportType).toBe(8)
+    const hockey = fctvLookupItem({
+      _home: { name: 'Boston Bruins' },
+      _away: { name: 'Toronto Maple Leafs' },
+      _matchDate: Date.now() + 3600e3,
+    })
+    expect(hockey?.id).toContain('fctv:5500002:11')
+  })
+
+  it('no marca Atlètic Club d\'Escaldes (primer equipo) como filial', async () => {
+    const { fctvLookupItem } = await import('./index.js')
+    // Con `\batletic\b` a secas la entrada quedaba flaggeada como filial y
+    // la tarjeta (sin marca de filial) nunca fusionaba.
+    const item = fctvLookupItem({
+      _home: { name: "Atlètic Club d'Escaldes" },
+      _away: { name: 'FC Santa Coloma' },
+      _matchDate: Date.now() + 3600e3,
+    })
+    expect(item?.id).toContain('fctv:5500003:1')
   })
 
   it('devuelve null sin índice cargado o sin coincidencia', async () => {

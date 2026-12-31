@@ -11,12 +11,12 @@
 
 import { createPlugin, PluginManifest, CONTENT_TYPES } from '../../base.js'
 import { logWarn } from '../../../utils/logger.js'
-import { httpGetText, httpGetJson, shortSignal } from '../../../utils/httpClient.js'
+import { shortSignal } from '../../../utils/httpClient.js'
 import { retryWithExitRotation } from '../../../utils/warpStatus.js'
 import { isAndroidNative } from '../../../utils/platform.js'
 import { parseSchedule, extractLiveLiveUrl, catalogFor, eventId, eventKeyNoLeague, sofaSportFor, sortLinks, isGenericLabel, usableLinks, stripIcons, circularKickoffUtc, rewriteToPlayer } from './parse.js'
-import { resolveChannelStream, channelIdFromUrl, RESOLVER_UA } from './resolvechain.js'
-import { probeHlsQuality } from '../../../utils/streamProbe.js'
+import { resolveChannelStream, channelIdFromUrl, RESOLVER_UA, NON_DEMBED_SERVER_ROUTES, extractIframeSrcById, dliveGetTextRedirectChecked } from './resolvechain.js'
+import { parseMasterQuality } from '../../../utils/streamProbe.js'
 import { langFromChannelLabel } from '../../../utils/streamMeta.js'
 import { isFetchableUrl } from '../../netguard.js'
 import { enrichLogos } from '../../../utils/sofascore.js'
@@ -111,10 +111,18 @@ let wvFirstUntil = 0
 const WV_FIRST_TTL = 30 * 60 * 1000
 
 async function probeNative(base, signal) {
-  const html = await withHardTimeout(
-    httpGetText(`${base}/`, UA, shortSignal(signal, 8000)),
+  const page = await withHardTimeout(
+    dliveGetTextRedirectChecked(`${base}/`, UA, shortSignal(signal, 8000), isFetchableUrl, 5),
     9000, signal)
+  const html = page?.data || ''
   if (!html || !html.includes('schedule__')) throw new Error('no schedule markup')
+  // La mayoría de mirrors son cadenas 301 hacia el canónico (ver comentario
+  // de BASE_CANDIDATES): cachear el origen final evita pagar esos redirects
+  // en cada schedule-api posterior. Cada hop ya pasó isFetchableUrl.
+  try {
+    const finalBase = new URL(page.finalUrl || `${base}/`).origin
+    if (isFetchableUrl(`${finalBase}/`)) return finalBase
+  } catch { /* conservar candidato */ }
   return base
 }
 
@@ -125,11 +133,31 @@ async function probeWebView(base, signal) {
   return base
 }
 
+// Promise.any no cancela a los hermanos: sin una señal solidaria, cuando un
+// dominio ganaba los demás candidatos seguían hasta su timeout de 8s en
+// segundo plano. Al resolver el ganador se aborta el resto; el listener del
+// signal padre siempre se suelta al settle.
+async function promiseAnyCancel(tasks, signal) {
+  const ctl = new AbortController()
+  const onAbort = () => ctl.abort(signal.reason || new Error('aborted'))
+  if (signal?.aborted) ctl.abort(signal.reason || new Error('aborted'))
+  else signal?.addEventListener('abort', onAbort, { once: true })
+  try {
+    const winner = await Promise.any(tasks.map((task) => task(ctl.signal)))
+    if (!ctl.signal.aborted) ctl.abort(new Error('probe winner'))
+    return winner
+  } finally {
+    signal?.removeEventListener('abort', onAbort)
+    if (!ctl.signal.aborted) ctl.abort(new Error('probe settled'))
+  }
+}
+
 async function resolveBase(signal) {
   if (baseCache && Date.now() - baseCache.ts < BASE_TTL) return baseCache.base
   // Sonda paralela con timeout corto: un dominio bloqueado por el ISP ya no
   // puede comerse 20s en serie antes de probar el siguiente.
-  const tryNative = () => Promise.any(BASE_CANDIDATES.map(b => probeNative(b, signal)))
+  const tryNative = () => promiseAnyCancel(
+    BASE_CANDIDATES.map((base) => (probeSignal) => probeNative(base, probeSignal)), signal)
   // WebView serializado (uno a la vez) sobre los candidatos más probables —
   // solo se usa cuando el transporte nativo falla entero.
   const tryWebView = async () => {
@@ -171,6 +199,30 @@ async function resolveBase(signal) {
   }
 }
 
+// Espera cancelable de una promesa compartida sin dejar el listener de abort
+// registrado cuando la promesa gana la carrera. Exportada para tests unitarios
+// del cleanup; no forma parte de la API del plugin.
+export function waitForSharedPromise(promise, signal) {
+  if (!signal) return promise
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const cleanup = () => signal.removeEventListener('abort', onAbort)
+    const finish = (fn, value) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      fn(value)
+    }
+    const onAbort = () => finish(reject, signal.reason || new Error('aborted'))
+    if (signal.aborted) return onAbort()
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => finish(resolve, value),
+      (err) => finish(reject, err),
+    )
+  })
+}
+
 async function fetchAllEvents(signal) {
   const hit = scheduleCache.get('all')
   if (hit && Date.now() - hit.ts < SCHEDULE_TTL) return hit.events
@@ -180,13 +232,7 @@ async function fetchAllEvents(signal) {
   // aborta (zap rápido), la petición moriría para todos los que la esperan.
   // Pero el caller que solo ESPERA la inflight sí debe poder cancelar su
   // espera — de ahí la carrera con el abort.
-  const wait = () => signal
-    ? Promise.race([scheduleInflight, new Promise((_, rej) => {
-        if (signal.aborted) return rej(signal.reason || new Error('aborted'))
-        signal.addEventListener('abort',
-          () => rej(signal.reason || new Error('aborted')), { once: true })
-      })])
-    : scheduleInflight
+  const wait = () => waitForSharedPromise(scheduleInflight, signal)
   if (scheduleInflight) return wait()
   scheduleInflight = fetchAllEventsUncached(null)
     .finally(() => { scheduleInflight = null })
@@ -213,16 +259,26 @@ async function fetchAllEventsUncached(signal) {
           if (!h || !h.includes('schedule__')) throw new Error('wv schedule empty')
           return h
         })
-      : httpGetText(`${base}/`, UA, signal).then(h => {
+      : dliveGetTextRedirectChecked(`${base}/`, UA, signal, isFetchableUrl, 5).then(res => {
           // El dominio cacheado puede degradar a un interstitial de CF entre
           // sonda y refresco: sin esta validación (la rama WebView ya la tenía)
           // scheduleCache guardaba la agenda vacía durante 5 min.
+          const h = res?.data || ''
           if (!h || !h.includes('schedule__')) throw new Error('native schedule empty')
           return h
         }),
     ...liveExtras.map(src =>
-      httpGetJson(`${base}/schedule-api.php?source=${src}`, UA, signal)
-        .then(j => {
+      // Durante la ventana WebView-first el transporte nativo ya ha fallado
+      // por fingerprint/bloqueo en este mismo host: dejar los extras en
+      // httpGetJson quemaba 6 timeouts inútiles por refresco. Se omiten de
+      // forma coherente hasta que expire wvFirstUntil (la agenda principal sí
+      // va por WebView). Hoy estas fuentes responden vacías la mayor parte
+      // del tiempo, así que el coste de serializar 6 cargas JSON adicionales
+      // en el WebView no compensa.
+      (wvMode ? Promise.resolve('') :
+      dliveGetTextRedirectChecked(`${base}/schedule-api.php?source=${src}`, UA, signal, isFetchableUrl, 5)
+        .then(res => {
+          const j = JSON.parse(res.data || '{}')
           const html = j?.html || ''
           // Body vacío = fallo transitorio, NO se memoriza (suprimiría la
           // fuente 30 min por un solo viaje WARP fallido). Solo el texto
@@ -234,7 +290,7 @@ async function fetchAllEventsUncached(signal) {
           }
           return html
         })
-        .catch(() => '')),
+        .catch(() => ''))),
   ])
 
   const byKey = new Map()
@@ -356,7 +412,9 @@ function toItem(e, catId) {
 const DEMBED_SRC_RE = /const\s+SRC\s*=\s*"(https?:\/\/[^"\s]+\.m3u8)"/
 const DEMBED_EDGE_RE = /const\s+EDGE\s*=\s*"(https?:\/\/[^"\s]+)"/
 const DEMBED_CHANNEL_RE = /const\s+CHANNEL\s*=\s*"([^"\s]+)"/
-const IFRAME_RE = /<iframe[^>]+id="thatframe"[^>]+src="([^"]+)"|<iframe[^>]+src="([^"]+)"[^>]*>/i
+// El iframe thatframe se extrae con extractIframeSrcById (resolvechain):
+// insensible al orden de atributos y a comillas simples/dobles. La regex
+// anterior casaba cualquier iframe con src en su segunda alternativa.
 
 // Mirror tvnow247 (port del fork pkwesi709/daddylive-stream-resolver):
 // GET /api/resolve-dlstream/<channelId> → { m3u8, proxyPlaylistUrl,
@@ -371,8 +429,10 @@ const TVNOW_RESOLVE = 'https://chat.cfbu247.sbs/api/resolve-dlstream/'
 
 async function resolveTvnow(chanId, signal) {
   try {
-    const res = await httpGetText(TVNOW_RESOLVE + encodeURIComponent(chanId), UA, shortSignal(signal, 8000))
-    const data = JSON.parse(res)
+    const res = await dliveGetTextRedirectChecked(
+      TVNOW_RESOLVE + encodeURIComponent(chanId), UA,
+      shortSignal(signal, 8000), isFetchableUrl, 5)
+    const data = JSON.parse(res.data)
     const url = data?.m3u8 || data?.proxyPlaylistUrl
     if (!url || !isFetchableUrl(url)) return null
     // playerUrl va al WebView de playback — mismo gate.
@@ -389,37 +449,94 @@ async function resolveTvnow(chanId, signal) {
   }
 }
 
-async function resolveDembedChain(playerUrl, signal) {
+export async function resolveDembedChain(playerUrl, signal) {
   try {
-    const pageHtml = await httpGetText(playerUrl, UA, shortSignal(signal, 8000))
-    if (!pageHtml) return null
-    const im = pageHtml.match(IFRAME_RE)
-    const embedRaw = im?.[1] || im?.[2]
+    // Mismo UA de navegador del resolver multi-player: dembed/premiumtv sirve
+    // markup distinto (o interstitial anti-bot) con el UA genérico de app.
+    const dembedHeaders = { 'User-Agent': RESOLVER_UA }
+    const page = await dliveGetTextRedirectChecked(
+      playerUrl, dembedHeaders, shortSignal(signal, 8000), isFetchableUrl, 5)
+    if (!page.data) return null
+    const finalPlayerUrl = page.finalUrl || playerUrl
+    // Order-independent: el provider alterna id/src y a veces pone otros
+    // iframes de ads antes que el player. La regex vieja casaba esos ads.
+    const embedRaw = extractIframeSrcById(page.data, 'thatframe')
     if (!embedRaw) return null
     let embedUrl
-    try { embedUrl = new URL(embedRaw, playerUrl).href } catch { return null }
+    try { embedUrl = new URL(embedRaw, finalPlayerUrl).href } catch { return null }
     if (!isFetchableUrl(embedUrl)) return null
-    const embedHtml = await httpGetText(embedUrl, { ...UA, Referer: playerUrl }, shortSignal(signal, 8000))
-    if (!embedHtml) return null
-    const src = embedHtml.match(DEMBED_SRC_RE)?.[1]
-    const edge = embedHtml.match(DEMBED_EDGE_RE)?.[1]
-    const slug = embedHtml.match(DEMBED_CHANNEL_RE)?.[1]
+    const embed = await dliveGetTextRedirectChecked(
+      embedUrl, { ...dembedHeaders, Referer: finalPlayerUrl },
+      shortSignal(signal, 8000), isFetchableUrl, 5)
+    if (!embed.data) return null
+    const finalEmbedUrl = embed.finalUrl || embedUrl
+    const src = embed.data.match(DEMBED_SRC_RE)?.[1]
+    const edge = embed.data.match(DEMBED_EDGE_RE)?.[1]
+    const slug = embed.data.match(DEMBED_CHANNEL_RE)?.[1]
     if (!src || !edge || !slug || !isFetchableUrl(src) || !isFetchableUrl(edge)) return null
     try {
       if (new URL(src).hostname !== new URL(edge).hostname) return null
     } catch { return null }
-    return { url: src, edge, slug, referer: embedUrl }
+    return { url: src, edge, slug, referer: finalEmbedUrl }
   } catch (e) {
     if (e?.name === 'AbortError') throw e
     return null
   }
 }
 
+function canonicalUrlKey(url) {
+  try {
+    const u = new URL(url)
+    u.hash = ''
+    return u.href
+  } catch { return String(url || '') }
+}
+
+// Dedupe de entrada por el documento de player real. La agenda mezcla a
+// veces watch.php?id=N con /stream/stream-N.php (mismo player tras
+// rewriteToPlayer) o repite el mismo enlace entre fuentes: antes lanzaban
+// dos carreras multi-player idénticas en paralelo. Exportado para tests.
+export function uniqueResolutionLinks(input, cap = 10) {
+  const out = []
+  const seen = new Set()
+  for (const link of input || []) {
+    const key = canonicalUrlKey(rewriteToPlayer(link?.url))
+    if (!key || seen.has(key)) continue
+    seen.add(key)
+    out.push(link)
+    if (out.length >= cap) break
+  }
+  return out
+}
+
+// Dedupe final por URL reproducible. El primer stream gana porque slots ya
+// vienen ordenados por calidad/nombre y los extras son fallback; si el
+// duplicado trae metadatos que el primero no tenía (quality/lang/referer),
+// se completan sin crear otra entrada en el picker.
+export function dedupeStreams(streams) {
+  const out = []
+  const byUrl = new Map()
+  for (const stream of streams || []) {
+    const key = canonicalUrlKey(stream?.url)
+    if (!key) continue
+    const prev = byUrl.get(key)
+    if (prev) {
+      for (const k of ['quality', 'lang', 'referer', 'headers']) {
+        if (prev[k] === undefined && stream[k] !== undefined) prev[k] = stream[k]
+      }
+      continue
+    }
+    byUrl.set(key, stream)
+    out.push(stream)
+  }
+  return out
+}
+
 async function resolveEventStreams(item, signal) {
   // Solo canales con nombre real: los códigos genéricos de respaldo
   // (admin/delta/foxtrot… Stream) se ocultan cuando hay al menos un canal
   // nombrado — usableLinks los conserva solo si TODOS lo son.
-  const links = usableLinks(item._links).slice(0, 10)
+  const links = uniqueResolutionLinks(usableLinks(item._links), 10)
   // Los jobs corren en paralelo pero el resultado se coloca en el índice
   // original: sortLinks ya puso los canales con nombre real antes que los
   // códigos genéricos de respaldo (admin/delta/foxtrot…) — si se empujara al
@@ -430,6 +547,12 @@ async function resolveEventStreams(item, signal) {
   // usuario conserva una alternativa visible en el picker.
   // Van al final para no competir con los directos.
   const embedExtras = []
+  // Dos wrappers distintos (watchextra/watchplus/watch) pueden llevar el
+  // mismo channelId. El embed fallback sí depende del wrapper, así que el
+  // enlace se conserva; lo que se comparte es el trabajo idéntico y caro
+  // (tvnow y la carrera multi-player) para no lanzarlo N veces en paralelo.
+  const sharedTvnowJobs = new Map()
+  const sharedChannelJobs = new Map()
   let genericIdx = 0
   const jobs = links.map(async (link, i) => {
     // Idioma declarado en la etiqueta (bandera 🇪🇸, "(ES)", "… Arabic")
@@ -438,14 +561,26 @@ async function resolveEventStreams(item, signal) {
     const cleanLabel = stripIcons(link.label) || link.label
     if (/watchlivelive\.php/.test(link.url)) {
       try {
-        const html = await httpGetText(link.url, UA, shortSignal(signal, 8000))
-        const r = extractLiveLiveUrl(html, link.url)
+        const page = await dliveGetTextRedirectChecked(
+          link.url, UA, shortSignal(signal, 8000), isFetchableUrl, 5)
+        // Los iframes/params relativos se resuelven contra la URL final tras
+        // redirects; cada hop ya pasó el gate SSRF en el helper.
+        const r = extractLiveLiveUrl(page.data, page.finalUrl || link.url)
         if (r) {
           // Los m3u8 firmados no se sondean: la descarga previa puede
           // consumir/rotar el token antes de que el usuario reproduzca.
           const signed = /[?&](txSecret|token|expires|wsSecret)=/i.test(r.url)
-          const quality = signed ? null : await probeHlsQuality(r.url,
-            r.referer ? { Referer: r.referer } : UA, signal)
+          let quality = null
+          if (!signed) {
+            try {
+              // Sonda con redirects revalidados: la playlist sale de markup
+              // hostil y probeHlsQuality seguiría un 30x a LAN/loopback.
+              const playlist = await dliveGetTextRedirectChecked(r.url,
+                r.referer ? { Referer: r.referer } : UA,
+                shortSignal(signal, 6000), isFetchableUrl, 3)
+              quality = parseMasterQuality(playlist.data)
+            } catch { /* sonda best-effort */ }
+          }
           slots[i] = {
             name: cleanLabel,
             title: 'Directo',
@@ -478,7 +613,8 @@ async function resolveEventStreams(item, signal) {
     // palabra en crudo ("admin Stream" → "DLive · Enlace 1").
     const name = isGenericLabel(link.label) ? null : cleanLabel
     // Extracción multi-player (port del resolver Lunatic16): cada canal tiene
-    // 7 rutas /{cast,plus,casting,player,hub,stream,watch}/stream-N.php y solo
+    // 7 rutas /{cast,plus,casting,player,hub,stream,watch}/stream-N.php; aquí
+    // se cubren 6 ('watch' es duplicado exacto de 'stream') y solo
     // la familia dembed exige Turnstile. Se disparan todas en paralelo y gana
     // la primera NO-dembed que produzca stream reproducible; un dembed queda
     // como último recurso vía relay. Presupuesto total ~25s (la cadena más
@@ -492,19 +628,34 @@ async function resolveEventStreams(item, signal) {
     // Mirror tvnow247: una sola llamada → HLS proxy del feed DaddyLive
     // (ver cabecera de resolveTvnow). Corre en paralelo a la cadena
     // multi-player — resuelve en ~1s frente a los ~25s de la cadena.
-    const tvnowJob = chanId ? resolveTvnow(chanId, jobSignal).catch(() => null)
-      : Promise.resolve(null)
+    let tvnowJob = Promise.resolve(null)
+    if (chanId) {
+      const sharedKey = String(chanId).toLowerCase()
+      if (!sharedTvnowJobs.has(sharedKey)) {
+        sharedTvnowJobs.set(sharedKey, resolveTvnow(chanId, jobSignal).catch(() => null))
+      }
+      tvnowJob = sharedTvnowJobs.get(sharedKey)
+    }
     // La cadena dembed corre en paralelo desde el inicio: en hosts muertos
-    // falla rápido y en vivos está lista cuando la carrera acaba.
-    const dembedJob = /watch\.php|\/stream\/|watchextra|watchplus|\/plus\b/i.test(playerUrl)
+    // falla rápido y en vivos está lista cuando la carrera acaba. Cuando está
+    // activa, la carrera multi-player usa rutas reducidas sin 'stream': esa
+    // ruta acaba en el mismo thatframe/dembed y recorrerla aquí duplicaba
+    // exactamente los dos fetches de resolveDembedChain.
+    const hasDembedJob = /watch\.php|\/stream\/|watchextra|watchplus|\/plus\b/i.test(playerUrl)
+    const dembedJob = hasDembedJob
       ? resolveDembedChain(playerUrl, jobSignal).catch(() => null)
       : Promise.resolve(null)
     let resolved = null
     if (chanId && baseCache?.base) {
       try {
-        resolved = await withHardTimeout(
-          resolveChannelStream(baseCache.base, chanId, shortSignal(jobSignal, 25000)),
-          27000, jobSignal)
+        const routesKey = `${String(chanId).toLowerCase()}|${hasDembedJob ? 'non-dembed' : 'all'}`
+        if (!sharedChannelJobs.has(routesKey)) {
+          sharedChannelJobs.set(routesKey, resolveChannelStream(
+            baseCache.base, chanId, shortSignal(jobSignal, 25000),
+            hasDembedJob ? NON_DEMBED_SERVER_ROUTES : undefined,
+          ))
+        }
+        resolved = await withHardTimeout(sharedChannelJobs.get(routesKey), 27000, jobSignal)
       } catch (e) {
         if (e?.name === 'AbortError') throw e
         resolved = null
@@ -516,7 +667,13 @@ async function resolveEventStreams(item, signal) {
       title: 'Directo',
       url: tvnow.url,
       referer: tvnow.referer || undefined,
-      headers: tvnow.referer ? { Referer: tvnow.referer } : undefined,
+      headers: {
+        ...(tvnow.referer ? { Referer: tvnow.referer } : {}),
+        // El proxy/CDN de tvnow clasifica por UA igual que el CDN original;
+        // sin él la reproducción heredaba el UA genérico del motor y algunos
+        // segmentos devolvían 403 aunque el playlist hubiera resuelto.
+        'User-Agent': RESOLVER_UA,
+      },
       streamType: 'hls',
       lang,
       isLive: true,
@@ -601,7 +758,7 @@ async function resolveEventStreams(item, signal) {
   // allSettled: un enlace abortado por su propio presupuesto (o por el abort
   // del manager) no debe arrastrar los resultados ya colocados de los demás.
   await Promise.allSettled(jobs)
-  const streams = [...slots.filter(Boolean), ...embedExtras]
+  const streams = dedupeStreams([...slots.filter(Boolean), ...embedExtras])
   for (const s of streams) {
     if (s.name === null) s.name = `DLive · Enlace ${++genericIdx}`
   }

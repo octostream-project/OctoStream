@@ -31,7 +31,7 @@
 
 import { createPlugin } from '../../base.js'
 import { logWarn } from '../../../utils/logger.js'
-import { httpGetJson, httpGetText, shortSignal } from '../../../utils/httpClient.js'
+import { httpGetJson, httpGetTextRedirectChecked, shortSignal } from '../../../utils/httpClient.js'
 import { isFetchableUrl } from '../../netguard.js'
 
 const API = 'https://matchora.st/api/v1'
@@ -50,6 +50,57 @@ const UA = {
 }
 const UA_HTML = { ...UA, 'Accept': 'text/html,application/xhtml+xml' }
 
+// Fechas UNIX en segundos o milisegundos (la API ha mezclado ambos en
+// distintas versiones). Devuelve ms o null — jamás NaN.
+export function _unixMs(value) {
+  if (value === undefined || value === null || value === '') return null
+  let n = typeof value === 'number' ? value : NaN
+  if (!Number.isFinite(n) && typeof value === 'string') {
+    const trimmed = value.trim()
+    if (/^[+-]?\d+(?:\.\d+)?$/.test(trimmed)) n = Number(trimmed)
+    else {
+      const parsed = Date.parse(trimmed)
+      if (Number.isFinite(parsed)) n = parsed
+    }
+  }
+  if (!Number.isFinite(n) || n <= 0) return null
+  // 1e11 separa epoch-segundos actuales (~1.7e9) de epoch-ms (~1.7e12).
+  if (n < 1e11) n *= 1000
+  return Math.round(n)
+}
+
+const _abortError = (signal) => {
+  const reason = signal?.reason
+  if (reason && typeof reason === 'object' && reason.name === 'AbortError') return reason
+  return new DOMException('Aborted', 'AbortError')
+}
+
+// Espera una petición compartida sin atarla al signal del waiter: abortar
+// desuscribe y desbloquea al caller de inmediato, retira el listener y deja
+// viva la petición para el resto de consumidores.
+export function _waitShared(promise, signal) {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.reject(_abortError(signal))
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const cleanup = () => signal.removeEventListener('abort', onAbort)
+    const onAbort = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(_abortError(signal))
+    }
+    const finish = (fn, value) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      fn(value)
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(value => finish(resolve, value), err => finish(reject, err))
+  })
+}
+
 const SPORT_LABEL = {
   'matchora-football': 'Fútbol', 'matchora-basketball': 'Baloncesto',
   'matchora-tennis': 'Tenis', 'matchora-motor': 'Motor', 'matchora-others': 'Otros',
@@ -67,7 +118,7 @@ const catFor = (sport) => {
 async function fetchLive(signal) {
   const now = Date.now()
   if (liveCache && now - liveCache.ts < LIVE_TTL) return liveCache.events
-  if (liveInflight) return liveInflight
+  if (liveInflight) return _waitShared(liveInflight, signal)
   liveInflight = (async () => {
     try {
       // Timeout solo (sin signal del caller): petición compartida — el aborto
@@ -83,13 +134,13 @@ async function fetchLive(signal) {
       liveInflight = null
     }
   })()
-  return liveInflight
+  return _waitShared(liveInflight, signal)
 }
 
 async function fetchSchedule(signal) {
   const now = Date.now()
   if (schedCache && now - schedCache.ts < SCHED_TTL) return schedCache.events
-  if (schedInflight) return schedInflight
+  if (schedInflight) return _waitShared(schedInflight, signal)
   schedInflight = (async () => {
     try {
       // Timeout solo (sin signal del caller): petición compartida.
@@ -102,7 +153,28 @@ async function fetchSchedule(signal) {
       schedInflight = null
     }
   })()
-  return schedInflight
+  return _waitShared(schedInflight, signal)
+}
+
+// Merge schedule+live sin pisar datos buenos con huecos del payload live:
+// null/undefined significan "sin dato" en esta API y no deben borrar equipos,
+// fecha, escudos o canales ya conocidos. Valores deliberados como false o []
+// sí se respetan porque cambian el estado real del evento.
+export function _mergeLiveIntoSchedule(sched = {}, live = {}) {
+  const out = { ...(sched || {}) }
+  for (const [key, value] of Object.entries(live || {})) {
+    // Null/undefined solo rellenan huecos; nunca sustituyen un valor schedule
+    // presente. False, 0 o [] sí pasan porque son estados deliberados.
+    if ((value === undefined || value === null) && out[key] !== undefined && out[key] !== null) continue
+    out[key] = value
+  }
+  out._liveApi = true
+  return out
+}
+
+const _rethrowAbort = (err) => {
+  if (err?.name === 'AbortError') throw err
+  return []
 }
 
 // Agenda + live fusionados por id: el live aporta canales/marcador; la
@@ -110,19 +182,19 @@ async function fetchSchedule(signal) {
 // recientes — el schedule completo mezcla jornadas muy futuras.
 async function fetchAllEvents(signal) {
   const [live, sched] = await Promise.all([
-    fetchLive(signal).catch(() => []),
-    fetchSchedule(signal).catch(() => []),
+    fetchLive(signal).catch(_rethrowAbort),
+    fetchSchedule(signal).catch(_rethrowAbort),
   ])
   const byId = new Map()
   for (const e of sched) byId.set(String(e.id), e)
   // _liveApi marca presencia en /live: el endpoint solo lista partidos con
   // canales reales — es el criterio del propio sitio para "watchable en directo".
-  for (const e of live) byId.set(String(e.id), { ...byId.get(String(e.id)), ...e, _liveApi: true })
+  for (const e of live) byId.set(String(e.id), _mergeLiveIntoSchedule(byId.get(String(e.id)), e))
   const now = Date.now()
   const horizon = now + 24 * 3600 * 1000
   const pastGrace = now - 5 * 3600 * 1000 // los recién acabados aguantan unas horas
   return [...byId.values()].filter(e => {
-    const t = e.kickoff ? e.kickoff * 1000 : null
+    const t = _unixMs(e.kickoff)
     if (!t) return !!e.live
     if (e.live) return true
     return t >= pastGrace && t <= horizon
@@ -134,6 +206,12 @@ async function fetchAllEvents(signal) {
 const safeRemoteId = (v) => {
   const s = String(v ?? '')
   return /^[A-Za-z0-9_-]{1,32}$/.test(s) ? s : null
+}
+// La whitelist ya hace el encoding inocuo, pero se aplica igualmente como
+// defensa en profundidad en cualquier interpolación a URL.
+const encodedRemoteId = (v) => {
+  const safe = safeRemoteId(v)
+  return safe ? encodeURIComponent(safe) : null
 }
 // fallback estable para ids corruptos sin exponer el valor remoto en paths
 const md5ish = (s) => {
@@ -152,15 +230,34 @@ function parseScore(e) {
   return m ? { home: parseInt(m[1], 10), away: parseInt(m[2], 10) } : null
 }
 
+// Cobertura live real. Si hay lista detallada de canales manda sobre
+// channel_count: ese contador puede incluir canales dead o quedar stale. Solo
+// sin lista se usa como fallback; channel_count solo nunca basta para
+// contradecir una lista presente pero muerta.
+const _usableChannel = (c) => !!(c && !c.dead && (
+  safeRemoteId(c.id) || (typeof c.embed_url === 'string' && isFetchableUrl(c.embed_url))
+))
+
+export function _hasRealCoverage(e) {
+  const channels = Array.isArray(e.channels) ? e.channels : null
+  if (channels) {
+    if (!channels.length) return false
+    return channels.some(_usableChannel)
+  }
+  if (e._liveApi) return true
+  const count = Number(e.channel_count)
+  return Number.isFinite(count) && count > 0
+}
+
 function toItem(e, catId) {
-  const kickoff = e.kickoff ? e.kickoff * 1000 : null
+  const kickoff = _unixMs(e.kickoff)
   const localTime = kickoff
     ? new Date(kickoff).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' })
     : ''
   // Para la UI "live" debe significar reproducible: schedule marca live a
   // partidos sin cobertura alguna (phantom-live). Los catÃ¡logos por deporte
   // usan el mismo criterio que el rail En directo.
-  const hasCoverage = !!e._liveApi || (e.channels || []).some(c => !c.dead) || e.channel_count > 0
+  const hasCoverage = _hasRealCoverage(e)
   const isLive = (!!e.live || e.status === 'LIVE') && hasCoverage
   const minute = e.minute ? `${e.minute}'` : ''
   return {
@@ -179,7 +276,6 @@ function toItem(e, catId) {
     genre: SPORT_LABEL[catId] || 'Otros',
     poster: null,
     _channels: e.channels || null, // presentes solo en payload live
-    _embedMatch: safeRemoteId(e.id) ? `${WEB}/embed/match/${safeRemoteId(e.id)}` : null,
   }
 }
 
@@ -240,7 +336,7 @@ function parseMatchPicker(html) {
 function channelToStream(ch, eventLabel) {
   const langTag = COUNTRY_LANG[ch.country] || (/spanish/i.test(ch.lang) ? 'Esp' : /english/i.test(ch.lang) ? 'Eng' : '')
   const label = [ch.name, ch.quality].filter(Boolean).join(' ')
-  const safeCh = safeRemoteId(ch.id)
+  const safeCh = encodedRemoteId(ch.id)
   const url = ch.embed_url || (safeCh ? `${WEB}/embed/channel/${safeCh}` : '')
   // embed_url viene de la API remota: gate SSRF antes de entregar al WebView.
   if (!url || !isFetchableUrl(url)) return null
@@ -260,6 +356,17 @@ function channelToStream(ch, eventLabel) {
     _wvPlayback: true,
     _wvOnly: true,
   }
+}
+
+// Helpers internos expuestos solo para tests unitarios estáticos.
+export const _matchoraTest = {
+  parseMatchPicker,
+  toItem,
+  eventId,
+  safeRemoteId,
+  encodedRemoteId,
+  channelToStream,
+  catFor,
 }
 
 export function matchoraFactory(config = {}) {
@@ -290,8 +397,7 @@ export function matchoraFactory(config = {}) {
             // juego SIN ningún canal (phantom live — clicarles da 0 streams
             // siempre). Se admiten live-api, o schedule-live con canales no
             // muertos por si el endpoint omitiera alguno.
-            ? ((e.live || e.status === 'LIVE') &&
-               (e._liveApi || (e.channels || []).some(c => !c.dead) || e.channel_count > 0))
+            ? ((e.live || e.status === 'LIVE') && _hasRealCoverage(e))
             : catFor(e.sport) === id)
           .map(e => toItem(e, id === 'matchora-live' ? catFor(e.sport) : id))
           .sort((a, b) => (b._isLive ? 1 : 0) - (a._isLive ? 1 : 0) || (a._matchDate || 0) - (b._matchDate || 0))
@@ -310,16 +416,23 @@ export function matchoraFactory(config = {}) {
         const e = events.find(ev => eventId(ev) === id)
         if (!e) return []
         const label = e.league || e.sport || ''
-        let channels = (e.channels || []).filter(c => !c.dead)
+        let channels = (e.channels || []).filter(_usableChannel)
         // Evento no-live (o payload sin canales): el picker de la página
         // embed/match los lista server-rendered.
-        if (!channels.length && safeRemoteId(e.id)) {
+        const matchId = encodedRemoteId(e.id)
+        if (!channels.length && matchId) {
           try {
-            const html = await httpGetText(`${WEB}/embed/match/${safeRemoteId(e.id)}`, UA_HTML, shortSignal(signal, 12000))
-            channels = parseMatchPicker(html).map(c => ({
-              id: c.id, name: c.name, quality: c.quality, lang: c.lang, dead: false,
-              embed_url: safeRemoteId(c.id) ? `${WEB}/embed/channel/${safeRemoteId(c.id)}` : null,
-            }))
+            const page = await httpGetTextRedirectChecked(
+              `${WEB}/embed/match/${matchId}`, UA_HTML,
+              shortSignal(signal, 12000), isFetchableUrl, 5)
+            const html = page.data
+            channels = parseMatchPicker(html).map(c => {
+              const channelId = encodedRemoteId(c.id)
+              return {
+                id: c.id, name: c.name, quality: c.quality, lang: c.lang, dead: false,
+                embed_url: channelId ? `${WEB}/embed/channel/${channelId}` : null,
+              }
+            })
           } catch (err) {
             logWarn('[Matchora] picker fetch failed:', String(err?.message || err))
           }

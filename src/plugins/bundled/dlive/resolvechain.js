@@ -23,8 +23,78 @@
 // (wikisport fid → igniteandship wiki.php, blogger zdec base64). Se sigue la
 // cadena hasta 6 niveles como hace el resolver.
 
-import { httpGetText, httpGetBlobWithHeaders, shortSignal } from '../../../utils/httpClient.js'
+import { httpGetTextRedirectChecked, httpGetBlobWithHeadersRedirectChecked, shortSignal } from '../../../utils/httpClient.js'
 import { isFetchableUrl } from '../../netguard.js'
+
+// Pool de red del plugin: una tarjeta puede lanzar varias carreras de
+// player ×6 rutas y sin backpressure se abrían ~90 fetches simultáneos por
+// WARP/ISP. 12 concurrentes bastan para paralelizar sin ahogar el túnel.
+const DLIVE_FETCH_CAP = 12
+let dliveFetchActive = 0
+const dliveFetchQueue = []
+
+const abortLike = (signal) => {
+  const err = signal?.reason instanceof Error ? signal.reason : new Error('aborted')
+  if (err.name !== 'AbortError') err.name = 'AbortError'
+  return err
+}
+
+function pumpDliveFetchQueue() {
+  while (dliveFetchActive < DLIVE_FETCH_CAP && dliveFetchQueue.length) {
+    const entry = dliveFetchQueue.shift()
+    if (entry.signal?.aborted) { entry.reject(abortLike(entry.signal)); continue }
+    dliveFetchActive++
+    entry.cleanup()
+    entry.resolve()
+  }
+}
+
+function acquireDliveFetchSlot(signal) {
+  if (signal?.aborted) return Promise.reject(abortLike(signal))
+  if (dliveFetchActive < DLIVE_FETCH_CAP && !dliveFetchQueue.length) {
+    dliveFetchActive++
+    return Promise.resolve()
+  }
+  return new Promise((resolve, reject) => {
+    const entry = {
+      signal,
+      resolve: null,
+      reject: null,
+      cleanup: null,
+    }
+    const onAbort = () => {
+      const idx = dliveFetchQueue.indexOf(entry)
+      if (idx >= 0) dliveFetchQueue.splice(idx, 1)
+      entry.cleanup()
+      reject(abortLike(signal))
+    }
+    entry.cleanup = () => signal?.removeEventListener('abort', onAbort)
+    entry.resolve = () => { entry.cleanup(); resolve() }
+    entry.reject = (err) => { entry.cleanup(); reject(err) }
+    dliveFetchQueue.push(entry)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+function releaseDliveFetchSlot() {
+  dliveFetchActive = Math.max(0, dliveFetchActive - 1)
+  pumpDliveFetchQueue()
+}
+
+async function withDliveFetchSlot(signal, fn) {
+  await acquireDliveFetchSlot(signal)
+  try { return await fn() } finally { releaseDliveFetchSlot() }
+}
+
+export function dliveGetTextRedirectChecked(url, headers, signal, validateUrl, maxRedirects = 5) {
+  return withDliveFetchSlot(signal, () =>
+    httpGetTextRedirectChecked(url, headers, signal, validateUrl, maxRedirects))
+}
+
+export function dliveGetBlobWithHeadersRedirectChecked(url, headers, signal, validateUrl, maxRedirects = 5) {
+  return withDliveFetchSlot(signal, () =>
+    httpGetBlobWithHeadersRedirectChecked(url, headers, signal, validateUrl, maxRedirects))
+}
 
 // UA de navegador desktop real — las páginas de player sirven markup distinto
 // (o rechazan) según UA; el resolver usa exactamente este.
@@ -35,6 +105,9 @@ export const RESOLVER_UA =
 // serían dos cadenas idénticas compitiendo por lo mismo. 'stream' se mantiene
 // solo como fuente del fallback dembed-via-relay.
 const SERVER_ROUTES = ['cast', 'plus', 'casting', 'player', 'hub', 'stream']
+// Cuando el caller ya está resolviendo la cadena dembed aparte, recorrer la
+// ruta 'stream' aquí repite exactamente los mismos fetches y quema presupuesto.
+export const NON_DEMBED_SERVER_ROUTES = SERVER_ROUTES.filter((s) => s !== 'stream')
 
 function b64decode(b64) {
   try { return atob(b64) } catch { return '' }
@@ -46,22 +119,39 @@ function b64decodeBinary(b64) {
 
 // ─── Extracción del iframe en la página del player ──────────────────────────
 
-const THATFRAME_RE =
-  /<iframe[^>]+id="thatframe"[^>]+src="([^"]+)"|<iframe[^>]+src="([^"]+)"[^>]+id="thatframe"/i
-const VIDEO_IFRAME_RE =
-  /<iframe[^>]+class="[^"]*video[^"]*"[^>]+src="([^"]+)"|<iframe[^>]+src="([^"]+)"[^>]+class="[^"]*video[^"]*"/gi
+// Parser ligero de tags iframe. Los players cambian el orden de id/src/class
+// y alternan comillas simples/dobles; una regex con orden fijo dejaba de
+// extraer el embed o, peor, casaba cualquier iframe como si fuera thatframe.
+function parseIframes(html) {
+  const out = []
+  for (const tm of String(html || '').matchAll(/<iframe\b[^>]*>/gi)) {
+    const attrs = {}
+    for (const am of tm[0].matchAll(/([a-zA-Z_:][\w:.-]*)\s*=\s*("[^"]*"|'[^']*'|[^\s"'=<>`]+)/g)) {
+      let v = am[2]
+      if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1)
+      attrs[am[1].toLowerCase()] = v.replace(/&amp;/g, '&').trim()
+    }
+    out.push(attrs)
+  }
+  return out
+}
+
+export function extractIframeSrcById(html, id) {
+  const wanted = String(id || '')
+  if (!wanted) return null
+  return parseIframes(html).find((f) => f.id === wanted)?.src || null
+}
 
 export function extractEmbedUrl(html) {
-  const m = html.match(THATFRAME_RE)
-  if (m) return m[1] || m[2] || null
-  const videos = [...html.matchAll(VIDEO_IFRAME_RE)]
-  if (!videos.length) return null
-  const last = videos[videos.length - 1]
-  return last[1] || last[2] || null
+  const frames = parseIframes(html)
+  const thatframe = frames.find((f) => f.id === 'thatframe')?.src
+  if (thatframe) return thatframe
+  const videos = frames.filter((f) => f.src && /video/i.test(f.class || ''))
+  return videos.length ? videos[videos.length - 1].src : null
 }
 
 export function extractInnerFrameUrl(html, baseUrl) {
-  const src = html.match(/<iframe[^>]+src="([^"]+)"/i)?.[1]?.trim()
+  const src = parseIframes(html)[0]?.src
   if (!src || /'|window\.|javascript:|about:|data:/i.test(src)) return null
   try {
     // La página del player es contenido hostil: el siguiente salto debe ser
@@ -287,12 +377,14 @@ async function extractMatchoraPlayable(html, embedUrl, signal) {
   if (!ch) return null
   for (const host of ['https://matchora.to', 'https://matchora.pro']) {
     try {
-      const res = await httpGetText(
+      const res = await dliveGetTextRedirectChecked(
         `${host}/api/play/${encodeURIComponent(ch)}?pp=${encodeURIComponent(pp)}`,
         { 'User-Agent': RESOLVER_UA, Referer: embedUrl, Origin: host },
         shortSignal(signal, 6000),
+        isFetchableUrl,
+        3,
       )
-      const data = JSON.parse(res)
+      const data = JSON.parse(res.data)
       if (data?.ready && data?.url && isFetchableUrl(data.url)) return { url: data.url, family: 'matchora' }
     } catch { /* siguiente host */ }
   }
@@ -320,9 +412,9 @@ async function extractEhgembxePlayable(html, embedUrl, signal) {
   const ticketUrl = decoded.match(/"ticketUrl"\s*:\s*"([^"]+)"/)?.[1]
   if (!ticketUrl || !isFetchableUrl(ticketUrl)) return null
   try {
-    const { data } = await httpGetBlobWithHeaders(ticketUrl,
+    const { data } = await dliveGetBlobWithHeadersRedirectChecked(ticketUrl,
       { 'User-Agent': RESOLVER_UA, Referer: embedUrl || 'https://ehgembxe.cfd/' },
-      shortSignal(signal, 6000))
+      shortSignal(signal, 6000), isFetchableUrl, 3)
     // CapacitorHttp devuelve el blob como base64; en web/Electron es un Blob.
     let b
     if (typeof data === 'string') {
@@ -366,23 +458,42 @@ export async function extractPlayableFromHtml(html, embedUrl, signal) {
   if (sync) return sync
   const hub = await extractHubConfig(html)
   if (hub) return hub
-  // Async: los que piden red
-  const matchora = await extractMatchoraPlayable(html, embedUrl, signal)
-  if (matchora) return matchora
-  return extractEhgembxePlayable(html, embedUrl, signal)
+  // Async: los que piden red. Son familias mutuamente excluyentes en la
+  // práctica y ambos salen en O(1) si su firma no está en el HTML; se corren
+  // en paralelo (cada petición sigue capada a 6s), pero la preferencia sigue
+  // siendo matchora > ehgembxe: un ticket ehgembxe rápido no puede adelantar
+  // a una respuesta matchora válida que llegue un poco después.
+  const ctl = new AbortController()
+  const abortJobs = () => ctl.abort(signal?.reason || new Error('aborted'))
+  if (signal?.aborted) abortJobs()
+  else signal?.addEventListener('abort', abortJobs, { once: true })
+  try {
+    const [matchora, ehgembxe] = await Promise.all([
+      extractMatchoraPlayable(html, embedUrl, ctl.signal).catch(() => null),
+      extractEhgembxePlayable(html, embedUrl, ctl.signal).catch(() => null),
+    ])
+    return matchora || ehgembxe || null
+  } finally {
+    signal?.removeEventListener('abort', abortJobs)
+    if (!ctl.signal.aborted) ctl.abort()
+  }
 }
 
 // ─── Chain follower: iframes anidados + transiciones scripteadas ─────────────
 
+// Devuelve `{ data, finalUrl }`: el documento puede venir tras una cadena de
+// 30x y los iframes relativos/Referer siguientes deben anclarse a la URL
+// final, no a la primera. El helper valida cada hop con isFetchableUrl antes
+// de pedirlo; en Android CapacitorHttp se usa con disableRedirects.
 async function fetchWithReferer(url, referer, signal, timeoutMs = 7000) {
   const headers = { 'User-Agent': RESOLVER_UA, Accept: 'text/html,application/xhtml+xml' }
   if (referer) headers.Referer = referer
-  return httpGetText(url, headers, shortSignal(signal, timeoutMs))
+  return dliveGetTextRedirectChecked(url, headers, shortSignal(signal, timeoutMs), isFetchableUrl, 5)
 }
 
-export async function fetchEmbedHtmlChain(embedUrl, firstHtml, signal) {
+export async function fetchEmbedHtmlChain(embedUrl, firstHtml, signal, firstFinalUrl = embedUrl) {
   let html = firstHtml
-  let referer = embedUrl
+  let referer = firstFinalUrl
   for (let depth = 0; depth < 6; depth++) {
     if (signal?.aborted) throw new Error('aborted')
     if (htmlMayContainPlayable(html)) return { html, referer }
@@ -390,16 +501,18 @@ export async function fetchEmbedHtmlChain(embedUrl, firstHtml, signal) {
     if (frame) {
       // Iframe auto-referente: consumiría los 6 niveles re-fetcheando lo mismo.
       if (frame === referer) break
-      html = await fetchWithReferer(frame, referer, signal)
-      if (!html) return { html: '', referer }
-      referer = frame
+      const page = await fetchWithReferer(frame, referer, signal)
+      if (!page.data) return { html: '', referer }
+      html = page.data
+      referer = page.finalUrl || frame
       continue
     }
     const scripted = nextScriptedUrl(html, referer)
     if (!scripted || scripted === referer) break
-    html = await fetchWithReferer(scripted, referer, signal)
-    if (!html) return { html: '', referer }
-    referer = scripted
+    const page = await fetchWithReferer(scripted, referer, signal)
+    if (!page.data) return { html: '', referer }
+    html = page.data
+    referer = page.finalUrl || scripted
   }
   return { html, referer }
 }
@@ -423,19 +536,22 @@ export function channelIdFromUrl(url) {
 export async function resolveServerRoute(base, server, channelId, signal) {
   const pageUrl = playerPageUrl(base, server, channelId)
   const referer = `${base}/watch.php?id=${channelId}`
-  const pageHtml = await fetchWithReferer(pageUrl, referer, signal)
-  if (!pageHtml) return null
-  const embedUrlRaw = extractEmbedUrl(pageHtml)
+  const page = await fetchWithReferer(pageUrl, referer, signal)
+  if (!page.data) return null
+  const finalPageUrl = page.finalUrl || pageUrl
+  const embedUrlRaw = extractEmbedUrl(page.data)
   if (!embedUrlRaw) return null
   let embedUrl
-  try { embedUrl = new URL(embedUrlRaw, pageUrl).href } catch { return null }
+  try { embedUrl = new URL(embedUrlRaw, finalPageUrl).href } catch { return null }
   // El src del iframe es contenido remoto: sin resolver contra la página y
   // sin gate, un player hostil podía apuntar la cadena a loopback/LAN (SSRF)
   // o morir silenciosamente con src protocol-relative/relativo.
   if (!isFetchableUrl(embedUrl)) return null
-  const firstEmbedHtml = await fetchWithReferer(embedUrl, pageUrl, signal)
-  if (!firstEmbedHtml) return null
-  const { html, referer: finalReferer } = await fetchEmbedHtmlChain(embedUrl, firstEmbedHtml, signal)
+  const firstEmbed = await fetchWithReferer(embedUrl, finalPageUrl, signal)
+  if (!firstEmbed.data) return null
+  const finalEmbedUrl = firstEmbed.finalUrl || embedUrl
+  const { html, referer: finalReferer } = await fetchEmbedHtmlChain(
+    embedUrl, firstEmbed.data, signal, finalEmbedUrl)
   if (!html) return null
   const playable = await extractPlayableFromHtml(html, finalReferer, signal)
   // Red de seguridad: ningún extractor emite URL sin pasar el gate SSRF.
@@ -474,7 +590,10 @@ export async function resolveChannelStream(base, channelId, signal, routes = SER
     let pending = jobs.length
     let done = false
     let dembedFallback = null
-    if (!pending) return resolve(null)
+    if (!pending) {
+      signal?.removeEventListener('abort', abortJobs)
+      return resolve(null)
+    }
     const cleanup = () => {
       signal?.removeEventListener('abort', abortJobs)
       if (!ctl.signal.aborted) ctl.abort()

@@ -4,6 +4,7 @@
 import { describe, it, expect } from 'vitest'
 import {
   extractEmbedUrl,
+  extractIframeSrcById,
   extractInnerFrameUrl,
   decryptEconfig,
   extractPlayableFromHtml,
@@ -24,6 +25,15 @@ describe('extractEmbedUrl', () => {
   it('cae al último iframe clase video si no hay thatframe', () => {
     const html = '<iframe class="video-player" src="https://a.net/1"></iframe><iframe class="video" src="https://b.net/2"></iframe>'
     expect(extractEmbedUrl(html)).toBe('https://b.net/2')
+  })
+  it('thatframe con atributos intermedios y comillas simples', () => {
+    const html = `<iframe width="100%" src='https://x.net/e/2?a=1&amp;b=2' data-x="1" id="thatframe" height="100%"></iframe>`
+    expect(extractIframeSrcById(html, 'thatframe')).toBe('https://x.net/e/2?a=1&b=2')
+    expect(extractEmbedUrl(html)).toBe('https://x.net/e/2?a=1&b=2')
+  })
+  it('no confunde un iframe de ads con thatframe', () => {
+    const html = '<iframe src="https://ads.net/pop"></iframe><iframe width="1" id="thatframe" data-y="2" src="https://player.net/e/9"></iframe>'
+    expect(extractIframeSrcById(html, 'thatframe')).toBe('https://player.net/e/9')
   })
   it('null sin iframes', () => {
     expect(extractEmbedUrl('<div>no frames</div>')).toBeNull()
@@ -210,25 +220,26 @@ vi.mock('../../../utils/httpClient.js', async (importOriginal) => {
   const orig = await importOriginal()
   return {
     ...orig,
-    httpGetText: vi.fn(),
+    httpGetTextRedirectChecked: vi.fn(),
   }
 })
 
-const { httpGetText } = await import('../../../utils/httpClient.js')
+const { httpGetTextRedirectChecked } = await import('../../../utils/httpClient.js')
 const { resolveChannelStream } = await import('./resolvechain.js')
+const mockPage = (url, data) => ({ data, headers: {}, finalUrl: url })
 
 describe('resolveChannelStream — cadena cast completa (mock)', () => {
   it('cast → waterera iframe → window._econfig → HLS directo', async () => {
     const ECONFIG = 'VFhaWGhWelZyV2xobmRXSlVUakZQUkRsc1VGUkZNMDE2VlRKUFJHc3lUVVJCWlhsWEtlbVJJU214WlZ6Rm1aRmhLYzBscWIybGhTRkl3WTBoTk5reDVPV3BhYVV4WERTbmROYmtGcFQyMWFhR0pJVG14TVEwcG1ZMGRHYTBscWIybEpiakE5UnpSWDFXbGhvYUdKWVFuTmFVelZxWWpJd2RtSkhiREphVXpsb1dXMU5lRTFx'
-    httpGetText.mockImplementation(async (url) => {
+    httpGetTextRedirectChecked.mockImplementation(async (url) => {
       if (url.includes('/cast/stream-61.php')) {
-        return '<html><iframe id="thatframe" src="https://waterera.net/e/abc"></iframe></html>'
+        return mockPage(url, '<html><iframe id="thatframe" src="https://waterera.net/e/abc"></iframe></html>')
       }
       if (url.includes('waterera.net')) {
-        return `<html><script>window._econfig = '${ECONFIG}';</script></html>`
+        return mockPage(url, `<html><script>window._econfig = '${ECONFIG}';</script></html>`)
       }
       // las demás rutas: páginas sin iframe extraíble
-      return '<html>adware</html>'
+      return mockPage(url, '<html>adware</html>')
     })
     const r = await resolveChannelStream('https://thedaddy.li', 61, null)
     expect(r).toBeTruthy()
@@ -238,24 +249,24 @@ describe('resolveChannelStream — cadena cast completa (mock)', () => {
   })
 
   it('devuelve null cuando ninguna ruta produce playable', async () => {
-    httpGetText.mockImplementation(async () => '<html>solo anuncios</html>')
+    httpGetTextRedirectChecked.mockImplementation(async (url) => mockPage(url, '<html>solo anuncios</html>'))
     const r = await resolveChannelStream('https://thedaddy.li', 61, null)
     expect(r).toBeNull()
   })
 
   it('dembed queda como fallback si no hay familia viva', async () => {
-    httpGetText.mockImplementation(async (url) => {
+    httpGetTextRedirectChecked.mockImplementation(async (url) => {
       if (url.includes('/stream/stream-61.php')) {
-        return '<html><iframe id="thatframe" src="https://dembed.st/premiumtv/daddy.php?id=61"></iframe></html>'
+        return mockPage(url, '<html><iframe id="thatframe" src="https://dembed.st/premiumtv/daddy.php?id=61"></iframe></html>')
       }
       if (url.includes('dembed.st')) {
-        return `<script>
+        return mockPage(url, `<script>
           const SRC = "https://dembed.st/premium61/index.m3u8";
           const EDGE = "https://dembed.st";
           const CHANNEL = "premium61";
-        </script>`
+        </script>`)
       }
-      return '<html>nada</html>'
+      return mockPage(url, '<html>nada</html>')
     })
     const r = await resolveChannelStream('https://thedaddy.li', 61, null)
     expect(r?.family).toBe('dembed')
@@ -263,17 +274,17 @@ describe('resolveChannelStream — cadena cast completa (mock)', () => {
 
   it('iframe anidado intermedio se sigue hasta el playable', async () => {
     const ECONFIG = 'VFhaWGhWelZyV2xobmRXSlVUakZQUkRsc1VGUkZNMDE2VlRKUFJHc3lUVVJCWlhsWEtlbVJJU214WlZ6Rm1aRmhLYzBscWIybGhTRkl3WTBoTk5reDVPV3BhYVV4WERTbmROYmtGcFQyMWFhR0pJVG14TVEwcG1ZMGRHYTBscWIybEpiakE5UnpSWDFXbGhvYUdKWVFuTmFVelZxWWpJd2RtSkhiREphVXpsb1dXMU5lRTFx'
-    httpGetText.mockImplementation(async (url) => {
+    httpGetTextRedirectChecked.mockImplementation(async (url) => {
       if (url.includes('/cast/stream-61.php')) {
-        return '<iframe id="thatframe" src="https://waterera.net/e/abc">'
+        return mockPage(url, '<iframe id="thatframe" src="https://waterera.net/e/abc">')
       }
       if (url.includes('waterera.net')) {
-        return '<html><iframe src="https://tossequip.net/embed/deep"></iframe></html>'
+        return mockPage(url, '<html><iframe src="https://tossequip.net/embed/deep"></iframe></html>')
       }
       if (url.includes('tossequip.net')) {
-        return `<script>window._econfig = '${ECONFIG}';</script>`
+        return mockPage(url, `<script>window._econfig = '${ECONFIG}';</script>`)
       }
-      return '<html>x</html>'
+      return mockPage(url, '<html>x</html>')
     })
     const r = await resolveChannelStream('https://thedaddy.li', 61, null)
     expect(r?.family).toBe('tiestep')

@@ -324,6 +324,202 @@ async function _httpGetWithHeaders(url, headers = {}, signal, bypassVpn = false)
   return { data: text, headers: hdrs }
 }
 
+// ─── GET con redirects revalidados por hop (opt-in) ─────────────────────────
+// CapacitorHttp sí expone `disableRedirects` (ver typings de @capacitor/core),
+// así que en Android el seguimiento es manual de verdad. En Node el 30x llega
+// con Location; en un renderer Chromium (web y, según configuración de
+// webSecurity, también Electron) la spec puede entregar `opaqueredirect` sin
+// Location. En ese caso se reintenta en modo follow y solo se puede validar
+// `response.url` final: los hops intermedios ya los siguió el navegador, así
+// que la protección SSRF en esa plataforma es post-mortem (limitación de la
+// arquitectura renderer-fetch; no existe hoy un IPC genérico al net.fetch del
+// main de Electron). La validación es de la URL literal (isFetchableUrl en
+// callers): no puede resolver DNS ni detectar rebinding de un host público.
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
+
+function headerValue(headers, name) {
+  if (!headers) return null
+  const wanted = name.toLowerCase()
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === wanted) return Array.isArray(v) ? v[0] : v
+  }
+  return null
+}
+
+function assertUrlAllowed(url, validateUrl) {
+  if (!validateUrl(url)) {
+    const err = new Error('redirect target blocked by URL policy')
+    err.code = 'URL_BLOCKED'
+    throw err
+  }
+}
+
+function redirectResponseError(status) {
+  const err = new Error(`HTTP ${status} redirect without Location`)
+  err.httpStatus = status
+  return err
+}
+
+function collectFetchHeaders(res) {
+  const hdrs = {}
+  res.headers?.forEach?.((v, k) => { hdrs[k] = v })
+  if (typeof res.headers?.getSetCookie === 'function') {
+    const all = res.headers.getSetCookie()
+    if (all.length) hdrs['set-cookie-all'] = all
+  }
+  return hdrs
+}
+
+async function fetchResourceRedirectChecked(startUrl, headers, signal, validateUrl, maxRedirects, responseType = 'text') {
+  let current = startUrl
+  let redirects = 0
+  for (;;) {
+    assertUrlAllowed(current, validateUrl)
+    const res = await fetch(current, {
+      headers: { 'User-Agent': DEFAULT_UA, ...headers },
+      signal,
+      redirect: 'manual',
+    })
+    // Renderer Chromium: la spec puede ocultar Location en redirect manual.
+    // No hay forma segura de inspeccionar los hops desde aquí; repetir en
+    // modo follow y al menos rechazar si la URL final ya no es fetchable.
+    // En Node el 30x sí llega con status+Location y no se entra en esta rama.
+    if (res.type === 'opaqueredirect') {
+      const followed = await fetch(current, {
+        headers: { 'User-Agent': DEFAULT_UA, ...headers },
+        signal,
+      })
+      const finalUrl = followed.url || current
+      assertUrlAllowed(finalUrl, validateUrl)
+      if (!followed.ok) {
+        throw httpError({ status: followed.status, data: await followed.text().catch(() => '') })
+      }
+      const data = responseType === 'blob' ? await followed.blob() : await followed.text()
+      return { data, headers: collectFetchHeaders(followed), finalUrl }
+    }
+    if (REDIRECT_STATUSES.has(res.status)) {
+      if (++redirects > maxRedirects) throw new Error(`too many redirects (${maxRedirects})`)
+      const loc = res.headers.get('location')
+      if (!loc) throw redirectResponseError(res.status)
+      let next
+      try { next = new URL(loc, current).href } catch { throw new Error('invalid redirect Location') }
+      assertUrlAllowed(next, validateUrl)
+      try { await res.body?.cancel?.() } catch { /* best-effort */ }
+      current = next
+      continue
+    }
+    if (!res.ok) {
+      throw httpError({ status: res.status, data: await res.text().catch(() => '') })
+    }
+    const finalUrl = res.url || current
+    // Si una implementación ignorara redirect:'manual' y siguiera sola, la
+    // URL final igualmente debe pasar el gate antes de devolver el body.
+    assertUrlAllowed(finalUrl, validateUrl)
+    const data = responseType === 'blob' ? await res.blob() : await res.text()
+    return { data, headers: collectFetchHeaders(res), finalUrl }
+  }
+}
+
+async function nativeResourceRedirectChecked(startUrl, headers, signal, validateUrl, maxRedirects, bypassVpn, responseType = 'text') {
+  let current = startUrl
+  let redirects = 0
+  for (;;) {
+    assertUrlAllowed(current, validateUrl)
+    let response
+    try {
+      response = await nativeRequest({
+        ...NATIVE_TIMEOUTS,
+        method: 'GET',
+        url: current,
+        headers: { 'User-Agent': DEFAULT_UA, ...headers },
+        responseType,
+        disableRedirects: true,
+        bypassVpn,
+      }, signal)
+    } catch (e) {
+      if (bypassVpn || e?.name === 'AbortError' || e?.code === 'WARP_NOT_CONNECTED' || e?.httpStatus) throw e
+      if (!(await fetchFallbackAllowed())) throw e
+      // Mismo fallback controlado que httpGetText: solo cuando WARP está
+      // confirmado caído. Continúa desde el hop actual, no desde la URL inicial.
+      return fetchResourceRedirectChecked(current, headers, signal, validateUrl, maxRedirects - redirects, responseType)
+    }
+    if (REDIRECT_STATUSES.has(response.status)) {
+      if (++redirects > maxRedirects) throw new Error(`too many redirects (${maxRedirects})`)
+      const loc = headerValue(response.headers, 'location')
+      if (!loc) throw redirectResponseError(response.status)
+      let next
+      try { next = new URL(loc, current).href } catch { throw new Error('invalid redirect Location') }
+      assertUrlAllowed(next, validateUrl)
+      current = next
+      continue
+    }
+    if (response.status >= 400) throw httpError(response)
+    const finalUrl = response.url || current
+    assertUrlAllowed(finalUrl, validateUrl)
+    // CapacitorHttp puede decodificar binario como UTF-8 cuando el servidor
+    // miente el Content-Type. Conservar el fallback controlado de
+    // httpGetBlobWithHeaders, pero siguiendo también redirects con gate.
+    if (responseType === 'blob' && !isBase64(response.data)) {
+      try {
+        if (await fetchFallbackAllowed()) {
+          const fallback = await fetchResourceRedirectChecked(
+            current, headers, signal, validateUrl, maxRedirects - redirects, 'blob')
+          return {
+            data: fallback.data,
+            headers: { ...(response.headers || {}), ...(fallback.headers || {}) },
+            finalUrl: fallback.finalUrl,
+          }
+        }
+      } catch (fe) {
+        if (fe?.name === 'AbortError') throw fe
+      }
+    }
+    return {
+      data: responseType === 'blob' ? response.data : toText(response.data),
+      headers: response.headers || {},
+      finalUrl,
+    }
+  }
+}
+
+/**
+ * GET text following redirects manually and validating every hop.
+ * `validateUrl` is mandatory and receives each absolute URL before fetching it.
+ * Returns `{ data, headers, finalUrl }`. Opt-in: use it for URLs derived from
+ * remote/hostile markup; regular callers keep the lighter platform client.
+ */
+export function httpGetTextRedirectChecked(url, headers = {}, signal, validateUrl, maxRedirects = 5, bypassVpn = false) {
+  signal = effectiveSignal(signal)
+  return _httpGetTextRedirectChecked(url, headers, signal, validateUrl, maxRedirects, bypassVpn)
+    .finally(() => releaseShortSignal(signal))
+}
+
+async function _httpGetTextRedirectChecked(url, headers, signal, validateUrl, maxRedirects, bypassVpn) {
+  if (typeof validateUrl !== 'function') throw new TypeError('httpGetTextRedirectChecked requires validateUrl')
+  if (isAndroidNative()) {
+    return nativeResourceRedirectChecked(url, headers, signal, validateUrl, maxRedirects, bypassVpn, 'text')
+  }
+  return fetchResourceRedirectChecked(url, headers, signal, validateUrl, maxRedirects, 'text')
+}
+
+/**
+ * Blob variant of httpGetTextRedirectChecked for small binary tokens/payloads
+ * derived from hostile markup. Same redirect validation and return shape.
+ */
+export function httpGetBlobWithHeadersRedirectChecked(url, headers = {}, signal, validateUrl, maxRedirects = 5, bypassVpn = false) {
+  signal = effectiveSignal(signal)
+  return _httpGetBlobWithHeadersRedirectChecked(url, headers, signal, validateUrl, maxRedirects, bypassVpn)
+    .finally(() => releaseShortSignal(signal))
+}
+
+async function _httpGetBlobWithHeadersRedirectChecked(url, headers, signal, validateUrl, maxRedirects, bypassVpn) {
+  if (typeof validateUrl !== 'function') throw new TypeError('httpGetBlobWithHeadersRedirectChecked requires validateUrl')
+  if (isAndroidNative()) {
+    return nativeResourceRedirectChecked(url, headers, signal, validateUrl, maxRedirects, bypassVpn, 'blob')
+  }
+  return fetchResourceRedirectChecked(url, headers, signal, validateUrl, maxRedirects, 'blob')
+}
+
 /**
  * POST text/form with platform-aware HTTP client. Returns text response.
  */
