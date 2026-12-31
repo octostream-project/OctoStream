@@ -121,6 +121,11 @@ export async function playStream(options, onStateChange) {
     if (!safeUrl) throw new Error('URL de stream no válida')
     stateListener = onStateChange
     if ('onZap' in options) zapListener = options.onZap || null
+    // Panel de episodios inicial de la sesión (series) — setEpisodes lo
+    // actualiza después al cambiar de temporada sin reabrir el player.
+    mpvEpisodesState = options.episodes?.length
+      ? { season: options.season || 0, episodes: options.episodes, episodeIndex: options.episodeIndex ?? -1 }
+      : null
     ensureMpvEvents()
     const arg = {
       url: safeUrl,
@@ -214,20 +219,55 @@ export async function playStream(options, onStateChange) {
   })
 }
 
-/**
- * Abre el picker de documentos del sistema (SAF) filtrado a vídeo: lista
- * USB/OTG, SD y providers cloud. Devuelve {uri, name, size} — la URI es
- * content:// con permiso persistible, lista para playLocalFile.
- */
-export async function pickLocalVideo() {
-  if (!isAndroidNative()) throw new Error('Solo disponible en Android')
-  return ExoPlayer.pickVideo()
+function desktopFilePicker(name) {
+  if (typeof window === 'undefined') return null
+  const fn = window.octostream?.[name]
+  return typeof fn === 'function' ? fn : null
 }
 
-/** Picker SAF para subtítulos externos (.srt/.vtt). */
+function normalizePickedFile(file) {
+  if (!file) return null
+  if (Array.isArray(file.files)) {
+    return { ...file, files: file.files.map(normalizePickedFile).filter(f => f?.uri) }
+  }
+  const uri = file.uri || file.path || ''
+  const fallbackName = String(file.path || uri || '').split(/[\\/]/).pop()
+  return {
+    ...file,
+    uri,
+    name: file.name || fallbackName || 'archivo',
+    size: Number.isFinite(file.size) ? file.size : 0,
+  }
+}
+
+/** Picker de vídeo local disponible (SAF en Android, diálogo nativo en Electron). */
+export function canPickLocalVideo() {
+  return isAndroidNative() || !!desktopFilePicker('pickVideoFile')
+}
+
+/** Picker de subtítulo local disponible. */
+export function canPickLocalSubtitle() {
+  return isAndroidNative() || !!desktopFilePicker('pickSubtitleFile')
+}
+
+/**
+ * Abre el picker de documentos del sistema filtrado a vídeo.
+ * Android: SAF (USB/OTG, SD y providers cloud), content:// persistible.
+ * Electron: window.octostream.pickVideoFile() → {uri,path,name,size}|null.
+ */
+export async function pickLocalVideo() {
+  if (isAndroidNative()) return ExoPlayer.pickVideo()
+  const pick = desktopFilePicker('pickVideoFile')
+  if (pick) return normalizePickedFile(await pick())
+  throw new Error('Solo disponible en Android o la app de escritorio')
+}
+
+/** Picker para subtítulos externos (.srt/.vtt), SAF en Android e IPC en Electron. */
 export async function pickLocalSubtitle() {
-  if (!isAndroidNative()) throw new Error('Solo disponible en Android')
-  return ExoPlayer.pickSubtitle()
+  if (isAndroidNative()) return ExoPlayer.pickSubtitle()
+  const pick = desktopFilePicker('pickSubtitleFile')
+  if (pick) return normalizePickedFile(await pick())
+  throw new Error('Solo disponible en Android o la app de escritorio')
 }
 
 /**
@@ -249,8 +289,11 @@ export async function pickDownloadFolder() {
  */
 const localPosKey = (uri) => 'octostream_localpos_' + uri
 
-export async function playLocalFile({ uri, title, startTime, subtitles }, onStateChange) {
-  const key = localPosKey(uri)
+export async function playLocalFile({ uri, path: filePath, title, startTime, subtitles }, onStateChange) {
+  // En Electron el path de disco es lo que mpv consume mejor; la URI del
+  // picker queda como identidad portable/fallback. En Android solo hay SAF uri.
+  const playbackUri = filePath || uri
+  const key = localPosKey(playbackUri)
   let resumeAt = startTime || 0
   if (!resumeAt) {
     try {
@@ -287,12 +330,15 @@ export async function playLocalFile({ uri, title, startTime, subtitles }, onStat
     stateListener = wrappedListener
     zapListener = null
     ensureMpvEvents()
+    const desktopSubtitles = Array.isArray(subtitles)
+      ? subtitles.map(s => (s?.path ? { ...s, url: s.path } : s))
+      : subtitles
     const arg = {
-      url: uri,
+      url: playbackUri,
       headers: {},
       title: title || '',
       startSec: resumeAt,
-      subtitles: subtitles || null,
+      subtitles: desktopSubtitles || null,
     }
     let r = mpvActive ? await p.switch(arg) : null
     if (r?.status !== 'playing') r = await p.open(arg)
@@ -387,13 +433,35 @@ export async function setChannels(options) {
   })
 }
 
+// Panel de episodios en Electron/mpv: la lista la renderiza el menú del OSC
+// vía VideoPlayer, pero el estado se conserva aquí (misma semántica que el
+// panel nativo de Android) y se empuja al OSC para los indicadores.
+let mpvEpisodesState = null
+export function getMpvEpisodesState() { return mpvEpisodesState }
+
 /**
  * Update the season episode list in the native player without reopening it.
  * Powers the "episodes" side panel (episode zapping for series) and answers
  * 'seasonSelected' — `season` tells the panel which chip the list belongs to.
  */
 export async function setEpisodes(options) {
-  if (!isAndroidNative()) return
+  if (!isAndroidNative()) {
+    mpvEpisodesState = {
+      season: options.season || 0,
+      episodes: options.episodes || null,
+      episodeIndex: options.episodeIndex ?? -1,
+    }
+    // Merge parcial de estado al OSC embebido: el menú de episodios lo
+    // construye el renderer, pero el OSC necesita saber que hay episodios,
+    // a qué temporada pertenece la lista y cuál suena.
+    mpvApi()?.oscState?.({
+      hasEps: !!(options.episodes?.length > 1),
+      epSeason: options.season || 0,
+      epIndex: options.episodeIndex ?? -1,
+      epCount: options.episodes?.length || 0,
+    })
+    return
+  }
   return ExoPlayer.setEpisodes({
     episodes: options.episodes || null,
     episodeIndex: options.episodeIndex ?? -1,
@@ -415,7 +483,20 @@ export async function setLoadingText(text) {
 }
 
 export async function setNextEpisode(options) {
-  if (!isAndroidNative()) return
+  if (!isAndroidNative()) {
+    // Electron/mpv: el popup de siguiente episodio lo dibuja el OSC con
+    // estos datos (panel persistente al final del episodio + confirmación
+    // del botón nextep). Título vacío = ocultar, igual que en Android.
+    mpvApi()?.oscState?.({
+      hasNext: !!options.title,
+      nextTitle: options.title || '',
+      nextSeries: options.seriesName || '',
+      nextSeason: options.season || 0,
+      nextEpisode: options.episode || 0,
+      nextAuto: options.autoPlay === true,
+    })
+    return
+  }
   return ExoPlayer.setNextEpisode({
     title: options.title || '',
     seriesName: options.seriesName || '',
@@ -445,7 +526,15 @@ export async function stopPlayback() {
       zapListener = null
       episodeSelectListener = null
       seasonSelectListener = null
+      mpvEpisodesState = null
       window.octostream?.embed?.closeAll?.().catch?.(() => {})
+      // player:stop traga el evento closed hacia el renderer (el listener ya
+      // se anuló para evitar reentrada). La ventana PiP/always-on-top es
+      // estado de la reproducción y debe restaurarse aquí o queda huérfana.
+      try {
+        const pip = await window.octostream?.isPipActive?.()
+        if (pip?.active) await window.octostream?.pipWindow?.(false)
+      } catch { /* restauración best-effort */ }
       if (mpvActive) {
         mpvActive = false
         window.octostream?.player?.stop?.().catch?.(() => {})
@@ -462,7 +551,20 @@ export async function stopPlayback() {
 
 /** Indica si hay un mini-player PiP reproduciendo. */
 export async function isPipActive() {
-  if (!isAndroidNative()) return false
+  if (!isAndroidNative()) {
+    // Electron expone el PiP del reproductor de escritorio por IPC cuando el
+    // preload lo soporta; sin bridge la respuesta honesta es "no activo".
+    const query = typeof window !== 'undefined'
+      ? window.octostream?.isPipActive
+      : null
+    if (typeof query !== 'function') return false
+    try {
+      const r = await query()
+      return r?.active === true
+    } catch {
+      return false
+    }
+  }
   try {
     const r = await ExoPlayer.isPipActive()
     return r?.active === true
@@ -505,6 +607,21 @@ function sanitizeSubtitles(subs) {
   if (!Array.isArray(subs)) return subs || null
   const out = subs.filter(s => s && sanitizeHttpUrl(s.url || s.uri || ''))
   return out.length ? out : null
+}
+
+/**
+ * Mensaje OSD efímero sobre el player nativo. En Android usa el OSD de
+ * ExoPlayer; en Electron/mpv el plugin web de ExoPlayer es un stub (no-op),
+ * así que el texto va por IPC a mpv (show-text). Fuera de ambos, no-op.
+ */
+export async function osdMessage(text) {
+  const msg = String(text || '')
+  if (!msg) return
+  if (!isAndroidNative()) {
+    if (isElectron() && mpvActive) window.octostream?.player?.showText?.(msg)
+    return
+  }
+  try { await ExoPlayer.osdMessage({ text: msg }) } catch { /* noop */ }
 }
 
 export async function seekTo(positionSec) {

@@ -6,9 +6,9 @@
 //
 // Integración (verificada en vivo dic/2026):
 //   login      openInteractiveWebView → el usuario completa el flujo
-//              "Con un enlace" (o password+device) en el WebView; la
-//              cookie seriesly_session (.abalos.eu, 30d) queda en el
-//              CookieManager compartido → fetchViaWebView la siembra al
+//              "Con un enlace" (o password+device) en el WebView/BrowserWindow;
+//              la cookie seriesly_session (.abalos.eu, 30d) queda en el
+//              almacén compartido del scraper → fetchViaWebView la siembra al
 //              jar y los fetches directos van ya autenticados.
 //   sesión     window.userId = 'NNN' en páginas autenticadas,
 //              window.userId = null + id="login-form" en la wall.
@@ -24,8 +24,9 @@
 //              → GET /t/{token} → {"e":"<iframe src=REAL_EMBED>"}
 //              (luplaylu/lulustream, voe, vidmoly, streamtape, firestream…)
 //
-// Solo Android: sin WebViewScraper no hay sesión posible — en desktop el
-// canal devuelve [] silencioso.
+// Android y Electron: ambos exponen el scraper WebView/BrowserWindow con la
+// misma forma. En web sin ese scraper no hay sesión posible y el canal
+// devuelve [] silencioso.
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, postHtml, postJson, decodeEntities, absoluteUrl, fetchViaWebView, openInteractiveWebView } from '../http.js'
@@ -62,11 +63,15 @@ let ensureSessionPromise = null
 
 // --- Cuenta guardada (Ajustes → Cuentas → Cinubo) ---
 // Login programático del formulario Laravel: POST / {_token,email,
-// password} — las cookies de respuesta van al jar (y al CookieManager
-// nativo compartido con el WebView, vía CapacitorHttp). Si el sitio exige
-// verificación de dispositivo (código de 6 dígitos por email), devuelve
-// 'device': el WebView interactivo de abajo abre ya en la pantalla del
-// código — el usuario solo teclea los dígitos, no todo el formulario.
+// password} — las cookies de respuesta van al jar (y en Android al
+// CookieManager nativo compartido con el WebView, vía CapacitorHttp). Si el
+// sitio exige verificación de dispositivo (código de 6 dígitos por email),
+// devuelve 'device': en Android el WebView interactivo de abajo abre ya en la
+// pantalla del código. Dependencia real de plataforma: el fetch renderer de
+// Electron no comparte ese almacén con persist:octo-embed ni expone todas las
+// Set-Cookie, así que allí el salto al paso de verificación puede requerir
+// completar el login manualmente en la ventana interactiva (misma sesión de
+// scraper una vez hecho).
 function storedCredentials() {
   try {
     const email = (getItemSync('octostream_cinubo_email') || '').trim()
@@ -210,7 +215,10 @@ function parseCards(html, fallbackType) {
       || inner.match(/<img[^>]*title="([^"]+)"/)?.[1]
       || ''
     if (!title) continue
-    const poster = inner.match(/<img[^>]*src="([^"]+)"/)?.[1] || null
+    const imgTag = inner.match(/<img\b[^>]*>/i)?.[0] || ''
+    const poster = imgTag.match(/\bdata-src="([^"]+)"/i)?.[1]
+      || imgTag.match(/\bsrc="([^"]+)"/i)?.[1]
+      || null
     const rating = inner.match(/text-2xs[^>]*>\s*([\d.]+)/)?.[1]
     items.push({
       id: `cinubo:${id}`,

@@ -1,7 +1,7 @@
 // Silence Fontconfig warnings (harmless on some Linux distros)
 process.env.FONTCONFIG_PATH = process.env.FONTCONFIG_PATH || '/etc/fonts'
 
-const { app, BrowserWindow, shell, session, ipcMain, components, dialog } = require('electron')
+const { app, BrowserWindow, shell, session, ipcMain, components, dialog, powerSaveBlocker } = require('electron')
 
 // Anti-fuga WebRTC: el UDP de STUN/TURN no pasa por el proxy SOCKS5 —
 // sin esta política cualquier embed con RTCPeerConnection revelaría la IP
@@ -79,11 +79,55 @@ function isPrivateIpv4Parts(p) {
     || (p[0] === 172 && p[1] >= 16 && p[1] <= 31)
     || (p[0] === 100 && p[1] >= 64 && p[1] <= 127) // CGNAT 100.64/10
 }
+function expandIpv6Parts(input) {
+  let v = String(input || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/%.+$/, '')
+  if (!v.includes(':')) return null
+  if (v.includes('.')) {
+    const at = v.lastIndexOf(':')
+    const tail = ipv4Parts(v.slice(at + 1))
+    if (!tail) return null
+    v = v.slice(0, at + 1)
+      + ((tail[0] << 8) | tail[1]).toString(16)
+      + ':' + ((tail[2] << 8) | tail[3]).toString(16)
+  }
+  const sides = v.split('::')
+  if (sides.length > 2) return null
+  const parseSide = (s) => {
+    if (!s) return []
+    const parts = s.split(':')
+    if (parts.some(x => !/^[0-9a-f]{1,4}$/.test(x))) return null
+    return parts.map(x => parseInt(x, 16))
+  }
+  const left = parseSide(sides[0])
+  const right = parseSide(sides[1] || '')
+  if (!left || !right) return null
+  if (sides.length === 1) return left.length === 8 ? left : null
+  const missing = 8 - left.length - right.length
+  if (missing < 1) return null
+  return [...left, ...Array(missing).fill(0), ...right]
+}
+function embeddedIpv4PartsFromV6(input) {
+  const n = expandIpv6Parts(input)
+  if (!n) return null
+  const mapped = n.slice(0, 5).every(x => x === 0) && n[5] === 0xffff
+  const nat64 = n[0] === 0x64 && n[1] === 0xff9b && n.slice(2, 6).every(x => x === 0)
+  if (!mapped && !nat64) return null
+  return [n[6] >> 8, n[6] & 255, n[7] >> 8, n[7] & 255]
+}
 function isLanHost(host) {
   const h = String(host || '').replace(/\.$/, '').toLowerCase()
   if (/^(localhost|0\.0\.0\.0|\[?::1\]?)$/.test(h)) return true
   const p = ipv4Parts(h)
   if (p) return isPrivateIpv4Parts(p)
+  const v6 = h.replace(/^\[|\]$/g, '').replace(/%.+$/, '')
+  if (!v6.includes(':')) return false
+  if (v6 === '::') return true
+  // ULA fc00::/7 y link-local fe80::/10.
+  if (/^f[cd]/.test(v6) || /^fe[89ab]/.test(v6)) return true
+  // IPv4-mapeada ::ffff:a.b.c.d y NAT64 64:ff9b::a.b.c.d — en dotted o en
+  // hextetos hex, comprimidos o no — clasificar por la IPv4 embebida.
+  const ep = embeddedIpv4PartsFromV6(v6)
+  if (ep) return isPrivateIpv4Parts(ep)
   return false
 }
 
@@ -606,19 +650,39 @@ function warpFetch(url, opts = {}, redirects = 0) {
     const req = (isHttps ? https : http).request(u, {
       method: opts.method || 'GET',
       headers: opts.headers,
-      agent: agentFor(u, isHttps),
+      agent: opts.direct === true ? false : agentFor(u, isHttps),
       lookup: opts.antiSsrf ? safeLookup : undefined,
     }, (res) => {
       const loc = res.headers.location
-      if (loc && res.statusCode >= 300 && res.statusCode < 400 && redirects < 5) {
+      if (loc && res.statusCode >= 300 && res.statusCode < 400 && redirects < 5 && opts.disableRedirects !== true) {
         res.resume()
-        warpFetch(new URL(loc, u).href, opts, redirects + 1).then(resolve, reject)
+        const nextOpts = { ...opts }
+        const nextUrl = new URL(loc, u)
+        // Semántica fetch para formularios POST: los 301/302/303 reintentan
+        // como GET sin body; 307/308 sí conservan método y cuerpo.
+        if (res.statusCode !== 307 && res.statusCode !== 308 && String(nextOpts.method || 'GET').toUpperCase() === 'POST') {
+          nextOpts.method = 'GET'
+          delete nextOpts.body
+          // Un GET sin body no debe heredar Content-Length/Type del POST:
+          // el servidor puede quedarse esperando un cuerpo que nunca llega.
+          nextOpts.headers = Object.fromEntries(Object.entries(nextOpts.headers || {})
+            .filter(([k]) => !/^(content-length|content-type)$/i.test(k)))
+        }
+        // Credenciales jamás cruzan de origen en un redirect: un 302 hostil
+        // cosecharía cookies/tokens del resolver en el host de destino.
+        if (nextUrl.origin !== u.origin) {
+          nextOpts.headers = Object.fromEntries(Object.entries(nextOpts.headers || {})
+            .filter(([k]) => !/^(authorization|proxy-authorization|cookie)$/i.test(k)))
+        }
+        warpFetch(nextUrl.href, nextOpts, redirects + 1).then(resolve, reject)
         return
       }
       resolve({
         ok: res.statusCode >= 200 && res.statusCode < 300,
         status: res.statusCode || 0,
+        url: u.href,
         headers: { get: (n) => res.headers[String(n).toLowerCase()] ?? null },
+        rawHeaders: { ...res.headers },
         body: res, // async iterable (descargas)
         async text() { return (await consumeBody(res)).toString('utf8') },
         async json() { return JSON.parse((await consumeBody(res)).toString('utf8')) },
@@ -641,7 +705,7 @@ function warpFetch(url, opts = {}, redirects = 0) {
         req.on('close', () => sig.removeEventListener('abort', onAbort))
       }
     }
-    req.end()
+    req.end(opts.body)
   })
 }
 async function consumeBody(res) {
@@ -742,8 +806,8 @@ function safeLookup(hostname, options, cb) {
       // (NAT64), 6to4 2002:XX:XX:: y Teredo 2001:0:... llevan la IPv4 real
       // dentro — sin desenvolverlas un DNS maligno esquivaba el filtro.
       const v6 = ip.replace(/^\[|\]$/g, '')
-      const mapped = v6.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/) || v6.match(/^64:ff9b::(\d+\.\d+\.\d+\.\d+)$/)
-      if (mapped) ip = mapped[1]
+      const embedded = embeddedIpv4PartsFromV6(v6)
+      if (embedded) ip = embedded.join('.')
       else if (/^2002:/.test(v6) || /^2001:0{0,3}:/.test(v6) || /^::(?:ffff:)?0{0,4}:/.test(v6)) return true
       else if (/^(f[cd]|fe80:)/.test(v6)) return true
       if (/^::1?$/.test(v6)) return true
@@ -1306,31 +1370,6 @@ function startProxyServer() {
       return
     }
 
-    if (req.url.startsWith('/raw/')) {
-      // Raw proxy: everything after /raw/ is the target URL (preserves query params)
-      let targetUrl = req.url.substring(5) // strip '/raw/'
-      // El token de auth puede venir embebido como ?token= dentro de la URL
-      // destino y viajaba íntegro al host remoto. Quitarlo SOLO cuando es
-      // nuestro token — un token= legítimo del CDN firmado se conserva.
-      if (targetUrl.includes(PROXY_TOKEN)) {
-        try {
-          const u = new URL(targetUrl)
-          if (u.searchParams.get('token') === PROXY_TOKEN) { u.searchParams.delete('token'); targetUrl = u.href }
-        } catch {}
-      }
-      if (!targetUrl || !/^https?:\/\//.test(targetUrl)) {
-        res.writeHead(400)
-        res.end('Invalid url')
-        return
-      }
-      console.log('[Proxy] raw:', hostOf(targetUrl))
-      const clientIp = (req.socket.remoteAddress || '').replace(/^::ffff:/, '')
-      const isLocal = clientIp === '127.0.0.1' || clientIp === '::1'
-      const prefix = isLocal ? PROXY_PREFIX_LOCAL : PROXY_PREFIX_LAN
-      proxyFetch(targetUrl, res, prefix, null, req.headers)
-      return
-    }
-
     if (parsed.pathname !== '/proxy') {
       res.writeHead(404)
       res.end('Not found')
@@ -1425,6 +1464,51 @@ ipcMain.handle('cloud:set-remote', (_e, opts) => {
   setWarpRemote(host)
   return { remote: warpRemote() }
 })
+// directFetch de escritorio: mismo contrato que el plugin Android. Sale por
+// la red física a propósito (geo-bypass/direct-first), nunca por el túnel;
+// anti-SSRF en la URL inicial y en cada redirect lo hace warpFetch.
+ipcMain.handle('cloud:direct-fetch', async (_e, opts = {}) => {
+  const method = String(opts.method || 'GET').toUpperCase()
+  if (!['GET', 'POST'].includes(method)) throw new Error('método no permitido')
+  const url = String(opts.url || '')
+  if (!/^https?:\/\//i.test(url) || !validProxyTarget(url)) throw new Error('URL no permitida')
+  const headers = {}
+  for (const [k, v] of Object.entries(opts.headers || {})) {
+    // Host spoofing y framing hop-by-hop no son headers legítimos del resolver;
+    // Content-Length manual puede desincronizar la respuesta del target.
+    if (/^(host|content-length|transfer-encoding|connection|upgrade|te|trailer|expect)$/i.test(k)) continue
+    if (/^[A-Za-z0-9-]+$/.test(k) && typeof v === 'string' && !/[\r\n]/.test(v)) headers[k] = v
+  }
+  let body
+  if (method === 'POST') {
+    body = typeof opts.data === 'string' ? opts.data : (opts.data == null ? undefined : JSON.stringify(opts.data))
+    if (body && Buffer.byteLength(body, 'utf8') > 1024 * 1024) throw new Error('body demasiado grande')
+  }
+  const timeoutMs = Math.max(3000, Math.min(30000, Number(opts.readTimeout || opts.connectTimeout || 15000) || 15000))
+  const resp = await warpFetch(url, {
+    method, headers, body, direct: true, antiSsrf: true, timeoutMs,
+    disableRedirects: opts.disableRedirects === true,
+    signal: AbortSignal.timeout(timeoutMs),
+  })
+  const chunks = []
+  let bytes = 0
+  const MAX_BODY = 4 * 1024 * 1024
+  for await (const chunk of resp.body) {
+    bytes += chunk.length
+    if (bytes > MAX_BODY) throw new Error('respuesta demasiado grande')
+    chunks.push(chunk)
+  }
+  const bodyBuf = Buffer.concat(chunks)
+  const binary = /^(blob|arraybuffer)$/i.test(String(opts.responseType || ''))
+  return {
+    status: resp.status,
+    url: resp.url || url,
+    headers: resp.rawHeaders || {},
+    // Mismo contrato que CapacitorHttp en Android: blob/binario llega al
+    // renderer como base64; text/json permanece UTF-8.
+    data: binary ? bodyBuf.toString('base64') : bodyBuf.toString('utf8'),
+  }
+})
 ipcMain.handle('cloud:disconnect', () => aetherDisconnect(false))
 ipcMain.handle('cloud:disconnect-background', () => aetherDisconnect(true))
 ipcMain.handle('cloud:status', async () => {
@@ -1498,6 +1582,7 @@ async function getTorrentEngine() {
       },
       downloadDir: path.join(app.getPath('temp'), 'octostream-torrent'),
       offlineDir: savedDownloadDir() || path.join(app.getPath('downloads'), 'OctoStream'),
+      downloadRoots: downloadRootHistory(),
       // P2P por el túnel: peers van por SOCKS5 (shim en el bundle), trackers
       // HTTP por estos agentes y trackers UDP por UDP-associate. Con WARP
       // caído el proxy es un puerto muerto → fail-closed (como Android).
@@ -1526,6 +1611,39 @@ function savedDownloadDir() {
   return null
 }
 const defaultDownloadDir = () => path.join(app.getPath('downloads'), 'OctoStream')
+// Historial de raíces de descarga (paridad Android downloadRoots()): al
+// cambiar/resetear la carpeta custom, los ficheros ya bajados deben seguir
+// listándose, reproduciéndose y pudiendo borrarse.
+function downloadRootHistory() {
+  const out = []
+  const seen = new Set()
+  const add = (p) => {
+    if (!p || typeof p !== 'string') return
+    const r = path.resolve(p)
+    const key = process.platform === 'win32' ? r.toLowerCase() : r
+    if (!seen.has(key)) { seen.add(key); out.push(r) }
+  }
+  add(defaultDownloadDir())
+  try {
+    const data = JSON.parse(fs.readFileSync(dlDirFile(), 'utf8'))
+    add(data?.path)
+    for (const p of Array.isArray(data?.roots) ? data.roots : []) add(p)
+  } catch {}
+  return out
+}
+function writeDownloadDirState(activePath) {
+  const roots = downloadRootHistory()
+  const activeKey = activePath
+    ? (process.platform === 'win32' ? path.resolve(activePath).toLowerCase() : path.resolve(activePath))
+    : null
+  if (activePath && !roots.some(r => (process.platform === 'win32' ? path.resolve(r).toLowerCase() : path.resolve(r)) === activeKey)) {
+    roots.unshift(path.resolve(activePath))
+  }
+  try {
+    fs.writeFileSync(dlDirFile(), JSON.stringify({ path: activePath || null, roots }))
+  } catch {}
+  return roots
+}
 ipcMain.handle('torrent:start', async (_e, arg) => (await getTorrentEngine()).start(arg || {}))
 ipcMain.handle('torrent:listFiles', async (_e, arg) => (await getTorrentEngine()).listFiles(arg || {}))
 ipcMain.handle('torrent:download', async (_e, arg) => (await getTorrentEngine()).download(arg || {}))
@@ -1545,15 +1663,17 @@ ipcMain.handle('torrent:pickDownloadDir', async () => {
   })
   if (r.canceled || !r.filePaths?.[0]) return { cancelled: true }
   const p = r.filePaths[0]
-  try { fs.writeFileSync(dlDirFile(), JSON.stringify({ path: p })) } catch {}
+  const roots = writeDownloadDirState(p)
   const e = await getTorrentEngine()
   e.setOfflineDir(p)
+  if (typeof e.setDownloadRoots === 'function') e.setDownloadRoots(roots)
   return { path: p, custom: true }
 })
 ipcMain.handle('torrent:resetDownloadDir', async () => {
-  try { fs.rmSync(dlDirFile(), { force: true }) } catch {}
+  const roots = writeDownloadDirState(null)
   const e = await getTorrentEngine()
   e.setOfflineDir(defaultDownloadDir())
+  if (typeof e.setDownloadRoots === 'function') e.setDownloadRoots(roots)
   return { path: e.offlineDir, custom: false }
 })
 
@@ -1572,22 +1692,50 @@ ipcMain.handle('win:fullscreen-state', (event) => {
 // Mini reproductor (PiP): ventana pequeña siempre-encima mientras mpv sigue
 // embebido en ella — equivalente al PiP del player Android.
 let pipSavedBounds = null
+let pipWasFullscreen = false
+let pipActive = false
+let pipHookedWindowId = 0
 ipcMain.handle('win:pip', (event, on) => {
   const win = BrowserWindow.fromWebContents(event.sender)
   if (!win) return false
   if (on) {
-    if (!pipSavedBounds && !win.isFullScreen()) pipSavedBounds = win.getBounds()
-    if (win.isFullScreen()) win.setFullScreen(false)
-    win.setAlwaysOnTop(true)
-    const sw = 480, sh = 290
-    const area = pipSavedBounds || win.getBounds()
-    win.setBounds({ x: area.x + area.width - sw - 16, y: area.y + area.height - sh - 16, width: sw, height: sh })
+    if (!pipSavedBounds) {
+      pipWasFullscreen = win.isFullScreen()
+      pipSavedBounds = win.getNormalBounds()
+    }
+    const applyPipBounds = () => {
+      if (win.isDestroyed()) return
+      win.setAlwaysOnTop(true)
+      const sw = 480, sh = 290
+      const area = pipSavedBounds || win.getBounds()
+      win.setBounds({ x: area.x + area.width - sw - 16, y: area.y + area.height - sh - 16, width: sw, height: sh })
+    }
+    // Salir de fullscreen es asíncrono en varios WMs: aplicar el resize
+    // pequeño solo después del leave-full-screen o X11/Windows lo ignoran.
+    if (win.isFullScreen()) {
+      win.once('leave-full-screen', () => setTimeout(applyPipBounds, 80))
+      win.setFullScreen(false)
+    } else {
+      applyPipBounds()
+    }
+    pipActive = true
+    if (pipHookedWindowId !== win.id) {
+      pipHookedWindowId = win.id
+      win.once('closed', () => { pipActive = false; pipSavedBounds = null; pipWasFullscreen = false; pipHookedWindowId = 0 })
+    }
     return true
   }
   win.setAlwaysOnTop(false)
-  if (pipSavedBounds) { win.setBounds(pipSavedBounds); pipSavedBounds = null }
+  const restoreBounds = pipSavedBounds
+  const restoreFullscreen = pipWasFullscreen
+  pipSavedBounds = null
+  pipWasFullscreen = false
+  if (restoreBounds) win.setBounds(restoreBounds)
+  if (restoreFullscreen) win.setFullScreen(true)
+  pipActive = false
   return false
 })
+ipcMain.handle('win:pip-state', () => ({ active: pipActive }))
 
 // IPC handler: log messages from renderer to terminal
 // Rate-limit: un renderer roto/hostil podía spamear el log del main.
@@ -1646,10 +1794,15 @@ Embed.init({
   getRouting: () => (aetherState.connected || aetherState.routingHeld || aetherState.connecting)
     ? { proxyRules: `socks5://${proxyHost()}:${AETHER_SOCKS_PORT}`, proxyBypassRules: AETHER_BYPASS_CHROMIUM }
     : null,
+  getMainWindow: () => mainWindow,
 })
 ipcMain.handle('embed:resolve', (_e, arg) => Embed.resolve(arg || {}))
-// Solo existen resolución oculta y relay servido al player propio; no hay
-// endpoint IPC para abrir una ventana visible del proveedor.
+// Resolución oculta, relay servido al player propio y scraping WebView-equivalente.
+// La única ventana visible permitida es login/verificación explícita del usuario
+// (embed:scrape-interactive); no hay endpoint de reproducción visible de embeds.
+ipcMain.handle('embed:scrape', (_e, arg) => Embed.scrape(arg || {}))
+ipcMain.handle('embed:scrape-interactive', (_e, arg) => Embed.openInteractive(arg || {}))
+ipcMain.handle('embed:close-interactive', () => Embed.closeInteractive())
 ipcMain.handle('embed:relay', (_e, arg) => Embed.relay(arg || {}))
 ipcMain.handle('embed:relay-stop', (_e, arg) => Embed.stopRelay(arg?.id || arg))
 ipcMain.handle('embed:close-all', () => Embed.closeAll())
@@ -1682,7 +1835,80 @@ function getMpv() {
   if (mpvSession) { try { mpvSession.close() } catch {} mpvSession = null }
   return null
 }
-const MPV_URL_OK = (u) => /^https?:\/\//i.test(u || '')
+// Entrada reproducible por mpv: http(s), ruta absoluta existente o file://.
+// La validación de archivos vive en mpv.cjs y se repite dentro de MpvSession
+// antes de loadfile — no se acepta javascript:, data:, edl:, smb:, etc.
+function normalizeMpvMediaInput(input) {
+  try { return Mpv.normalizeMpvMediaInput(input) } catch { return null }
+}
+
+// Autorización de archivos locales para mpv. Android solo obtiene acceso por
+// SAF o por sus directorios de descargas; en desktop el picker nativo crea el
+// grant equivalente. Sin esto cualquier JS del renderer podía hacer que mpv
+// leyera rutas arbitrarias del usuario.
+const mpvLocalGrants = new Set()
+function localPathKey(p) {
+  const r = path.resolve(String(p || ''))
+  return process.platform === 'win32' ? r.toLowerCase() : r
+}
+function grantMpvLocalPath(p) {
+  if (!p) return
+  const key = localPathKey(p)
+  mpvLocalGrants.add(key)
+  if (mpvLocalGrants.size > 200) mpvLocalGrants.delete(mpvLocalGrants.values().next().value)
+}
+function pathInside(root, p) {
+  if (!root || !p) return false
+  const rel = path.relative(path.resolve(root), path.resolve(p))
+  return rel === '' || (!!rel && !rel.startsWith('..') && !path.isAbsolute(rel))
+}
+function isAuthorizedMpvLocalPath(p) {
+  if (!p) return false
+  if (mpvLocalGrants.has(localPathKey(p))) return true
+  // Descargas gestionadas por la app en cualquier raíz histórica (como
+  // downloadRoots() de Android) son reproducibles sin picker.
+  return downloadRootHistory().some(root => pathInside(root, p))
+}
+function authorizedMpvSubtitles(subs) {
+  if (!Array.isArray(subs)) return subs
+  return subs.filter(sub => {
+    const u = String(sub?.url || sub?.uri || '')
+    if (!u || /^https?:\/\//i.test(u)) return true
+    const local = Mpv.resolveLocalMediaPath(u)
+    return !local || isAuthorizedMpvLocalPath(local)
+  })
+}
+function mpvLogTarget(media) {
+  return media?.local ? `<archivo ${path.basename(media.url)}>` : hostOf(media?.url || '')
+}
+
+// Mientras haya una sesión mpv activa se bloquean suspensión y apagado de
+// pantalla (paridad con FLAG_KEEP_SCREEN_ON de Android). Se mantiene un set
+// de sesiones para que el cierre tardío de una sesión reemplazada no apague
+// el bloqueo de la sesión nueva.
+const mpvPowerSessions = new Set()
+let mpvPowerBlockerIds = []
+function acquireMpvPowerSave(sessionRef) {
+  if (!sessionRef || mpvPowerSessions.has(sessionRef)) return
+  mpvPowerSessions.add(sessionRef)
+  if (mpvPowerBlockerIds.length) return
+  for (const type of ['prevent-app-suspension', 'prevent-display-sleep']) {
+    try {
+      const id = powerSaveBlocker.start(type)
+      if (Number.isInteger(id)) mpvPowerBlockerIds.push(id)
+    } catch (e) {
+      console.warn('[Mpv] powerSaveBlocker no disponible:', e?.message || e)
+    }
+  }
+}
+function releaseMpvPowerSave(sessionRef) {
+  if (!sessionRef || !mpvPowerSessions.delete(sessionRef)) return
+  if (mpvPowerSessions.size) return
+  for (const id of mpvPowerBlockerIds) {
+    try { if (powerSaveBlocker.isStarted(id)) powerSaveBlocker.stop(id) } catch {}
+  }
+  mpvPowerBlockerIds = []
+}
 
 // mpv embebido en la ventana de la app (--wid): X11 y Windows. En Wayland
 // nativo --wid no existe → ventana flotante (misma UI vía nuestro OSC).
@@ -1710,6 +1936,10 @@ ipcMain.handle('player:status', () => ({
 }))
 
 async function playerNetworkOptions(arg = {}) {
+  // Archivos locales no pasan por WARP ni disparan auto-connect: no hay
+  // tráfico de red que proteger y un player:open local no debe bloquearse
+  // con un handshake de minutos.
+  if (arg.localFile === true) return { ...arg, httpProxy: '' }
   // Host del recurso: LAN/loopback y hosts bypass (geo ligado a la IP
   // física — rtve/atresmedia/… → 403/492 por el túnel) van directos y,
   // sobre todo, SIN auto-conectar WARP: un player:open de una URL local
@@ -1731,33 +1961,79 @@ async function playerNetworkOptions(arg = {}) {
 }
 
 ipcMain.handle('player:open', async (e, arg = {}) => {
-  if (!MPV_URL_OK(arg.url)) return { status: 'error', error: 'URL no válida' }
+  const media = normalizeMpvMediaInput(arg.url)
+  if (!media) return { status: 'error', error: 'URL no válida' }
+  if (media.local && !isAuthorizedMpvLocalPath(media.url)) {
+    return { status: 'error', error: 'archivo local no autorizado' }
+  }
   const exe = Mpv.findMpv()
   if (!exe) return { status: 'unavailable', error: 'mpv no está instalado (instala el paquete mpv o vlc)' }
   const wid = mpvEmbedWid(e)
-  console.log('[Mpv] IPC open', hostOf(arg.url), 'prevSession:', !!mpvSession, 'running:', !!mpvSession?.running, 'wid:', wid || 'no')
+  console.log('[Mpv] IPC open', mpvLogTarget(media), 'prevSession:', !!mpvSession, 'running:', !!mpvSession?.running, 'wid:', wid || 'no')
   // Cerrar SIEMPRE la sesión anterior (viva o muriendo): un doble-open
   // (StrictMode, re-resolve rápido) dejaba dos mpv pegados al mismo --wid.
-  if (mpvSession) { try { mpvSession.close() } catch {} mpvSession = null }
-  const session = new Mpv.MpvSession(exe, mpvSendToRenderer, () => { mpvSession = null })
+  // El cierre por reemplazo no es un cierre de usuario: emitirlo podía
+  // desmontar la UI de la sesión NUEVA durante doble-open/zapping rápido.
+  if (mpvSession) { try { mpvSession.close({ emitClosed: false }) } catch {} mpvSession = null }
+  const session = new Mpv.MpvSession(exe, mpvSendToRenderer, () => {
+    releaseMpvPowerSave(session)
+    if (mpvSession === session) mpvSession = null
+  })
   mpvSession = session
-  const playOptions = await playerNetworkOptions({ ...arg, wid })
-  const r = await session.open(playOptions)
+  let playOptions
+  try {
+    playOptions = await playerNetworkOptions({
+      ...arg, url: media.url, localFile: media.local, wid,
+      subtitles: authorizedMpvSubtitles(arg.subtitles),
+    })
+  } catch (err) {
+    if (mpvSession === session) mpvSession = null
+    return { status: 'error', error: String(err?.message || err), embedded: !!wid }
+  }
+  // Otro player:open pudo reemplazar esta sesión mientras se calculaban las
+  // opciones de red (el handshake WARP puede tardar segundos). No spawnear
+  // mpv en ese caso: quedaría huérfano aunque se cerrara después.
+  if (mpvSession !== session) {
+    try { session.close({ emitClosed: false }) } catch {}
+    return { status: 'error', error: 'superseded', embedded: !!wid }
+  }
+  acquireMpvPowerSave(session)
+  let r
+  try {
+    r = await session.open(playOptions)
+  } catch (err) {
+    try { session.close({ emitClosed: false }) } catch {}
+    return { status: 'error', error: String(err?.message || err), embedded: !!wid }
+  }
   // Race: un segundo player:open durante el await nos reemplazó — esta
   // sesión ya está cerrada/orphan, no devolver 'playing' al caller.
   if (mpvSession !== session) {
-    try { session.close() } catch {}
+    try { session.close({ emitClosed: false }) } catch {}
     return { status: 'error', error: 'superseded', embedded: !!wid }
   }
   return { ...r, embedded: !!wid }
 })
 ipcMain.handle('player:switch', async (_e, arg = {}) => {
-  if (!MPV_URL_OK(arg.url)) return { status: 'error', error: 'URL no válida' }
+  const media = normalizeMpvMediaInput(arg.url)
+  if (!media) return { status: 'error', error: 'URL no válida' }
+  if (media.local && !isAuthorizedMpvLocalPath(media.url)) {
+    return { status: 'error', error: 'archivo local no autorizado' }
+  }
   const s = getMpv()
-  console.log('[Mpv] IPC switch', hostOf(arg.url), 'session:', !!s)
+  console.log('[Mpv] IPC switch', mpvLogTarget(media), 'session:', !!s)
   if (!s) return { status: 'error', error: 'no hay sesión' }
-  const playOptions = await playerNetworkOptions(arg)
+  let playOptions
+  try {
+    playOptions = await playerNetworkOptions({
+      ...arg, url: media.url, localFile: media.local,
+      subtitles: authorizedMpvSubtitles(arg.subtitles),
+    })
+  } catch (err) {
+    return { status: 'error', error: String(err?.message || err) }
+  }
+  if (mpvSession !== s || !s.running) return { status: 'error', error: 'sesión reemplazada' }
   const r = await s.switch(playOptions)
+  if (mpvSession !== s || !s.running) return { status: 'error', error: 'sesión reemplazada' }
   if (r && r.embedded === undefined) r.embedded = !!s.embedWid
   return r
 })
@@ -1782,6 +2058,53 @@ ipcMain.handle('player:key', (_e, arg = {}) => { getMpv()?.key(arg.name) })
 ipcMain.handle('player:osc-state', (_e, arg = {}) => { getMpv()?.oscPush('state', arg) })
 ipcMain.handle('player:osc-menu', (_e, arg = {}) => { getMpv()?.oscPush('menu', arg) })
 ipcMain.handle('player:stop', () => { console.log('[Mpv] IPC stop, session:', !!mpvSession); const s = getMpv(); if (s) { s.close(); mpvSession = null } })
+
+// Pickers nativos de archivo para paridad con Android: el renderer recibe la
+// ruta absoluta en `uri` (mpv la acepta directamente tras la validación de
+// player:open/_loadUrl). Si el usuario cancela se devuelve null.
+const VIDEO_FILE_EXTENSIONS = ['mp4', 'mkv', 'avi', 'mov', 'webm', 'm4v', 'ts', 'm2ts', 'mpg', 'mpeg', 'wmv', 'flv', '3gp', 'ogv', 'ogm', 'rmvb']
+const SUBTITLE_FILE_EXTENSIONS = ['srt', 'vtt', 'ass', 'ssa', 'sub', 'idx']
+async function pickNativeMediaFile({ title, extensions, typeName, multi = false }) {
+  try {
+    const r = await dialog.showOpenDialog({
+      title,
+      properties: ['openFile', ...(multi ? ['multiSelections'] : [])],
+      filters: [
+        { name: typeName, extensions },
+        { name: 'Todos los archivos', extensions: ['*'] },
+      ],
+    })
+    if (r.canceled || !r.filePaths?.[0]) return null
+    const files = []
+    for (const picked of (multi ? r.filePaths : [r.filePaths[0]])) {
+      const filePath = Mpv.resolveLocalMediaPath(picked)
+      if (!filePath) continue
+      try {
+        grantMpvLocalPath(filePath)
+        const st = fs.statSync(filePath)
+        files.push({ uri: filePath, path: filePath, name: path.basename(filePath), size: st.size })
+      } catch { /* archivo ilegible — se omite */ }
+    }
+    if (!files.length) return null
+    return multi ? { files } : files[0]
+  } catch (e) {
+    console.warn('[Mpv] picker de archivo falló:', e?.message || e)
+    return null
+  }
+}
+ipcMain.handle('player:pick-video', () => pickNativeMediaFile({
+  title: 'Abrir vídeo',
+  // Como el picker SAF de Android: vídeo y subtítulo pueden elegirse juntos.
+  extensions: [...VIDEO_FILE_EXTENSIONS, ...SUBTITLE_FILE_EXTENSIONS],
+  typeName: 'Vídeos y subtítulos',
+  multi: true,
+}))
+ipcMain.handle('player:pick-subtitle', () => pickNativeMediaFile({
+  title: 'Elegir subtítulos',
+  extensions: SUBTITLE_FILE_EXTENSIONS,
+  typeName: 'Subtítulos',
+}))
+
 // Búsqueda de subtítulos en el addon público de Stremio
 // (opensubtitles-v3.strem.io): sin API key ni login, indexa por IMDB id.
 // Película: /subtitles/movie/ttXXX.json — Serie: ttXXX:temp:epi. Se hace en
@@ -1824,6 +2147,14 @@ ipcMain.handle('player:add-sub', async (_e, arg = {}) => {
   try {
     let content = typeof arg.content === 'string' && arg.content ? arg.content : null
     if (!content && typeof arg.url === 'string') {
+      // Subtítulo local/file:// (picker nativo): mpv lo lee directamente,
+      // sin copiarlo a temporal ni tratarlo como URL remota.
+      const localSub = Mpv.resolveLocalMediaPath(arg.url)
+      if (localSub) {
+        if (!isAuthorizedMpvLocalPath(localSub)) return { ok: false }
+        s.addSubtitle(localSub, arg.label || 'Subtítulo', arg.lang || '')
+        return { ok: true }
+      }
       const u = new URL(arg.url)
       if (u.protocol !== 'https:' && u.protocol !== 'http:') return { ok: false }
       // antiSsrf: sin esto un renderer comprometido pedía http://169.254.* o
@@ -1863,6 +2194,78 @@ ipcMain.handle('player:add-sub', async (_e, arg = {}) => {
   } catch { return { ok: false } }
 })
 
+// ─── Backup automático de ajustes (paridad con Android) ─────────────────────
+// El renderer envía el backup ya serializado como JSON string. Se escribe en
+// Descargas/OctoStream/octostream-backup-YYYY-MM-DD.json con rename atómico;
+// si Descargas no existe o no es escribible se prueba Documentos y userData.
+function backupDateStamp() {
+  const d = new Date()
+  const mm = String(d.getMonth() + 1).padStart(2, '0')
+  const dd = String(d.getDate()).padStart(2, '0')
+  return `${d.getFullYear()}-${mm}-${dd}`
+}
+function backupBaseDirs() {
+  const dirs = []
+  for (const key of ['downloads', 'documents']) {
+    try {
+      const p = app.getPath(key)
+      if (p && !dirs.includes(p)) dirs.push(p)
+    } catch {}
+  }
+  try {
+    const p = app.getPath('userData')
+    if (p && !dirs.includes(p)) dirs.push(p)
+  } catch {}
+  return dirs
+}
+function pruneAutoBackups(dir, keep = 7) {
+  try {
+    const entries = fs.readdirSync(dir, { withFileTypes: true })
+      .filter(ent => ent.isFile() && /^octostream-auto-\d{4}-\d{2}-\d{2}\.json$/i.test(ent.name))
+      .map(ent => {
+        const p = path.join(dir, ent.name)
+        let mtimeMs = 0
+        try { mtimeMs = fs.statSync(p).mtimeMs } catch { /* best-effort */ }
+        return { path: p, mtimeMs }
+      })
+      .sort((a, b) => b.mtimeMs - a.mtimeMs || a.path.localeCompare(b.path))
+    for (const old of entries.slice(keep)) {
+      try { fs.unlinkSync(old.path) } catch { /* best-effort */ }
+    }
+  } catch { /* la poda nunca debe impedir guardar la copia actual */ }
+}
+
+ipcMain.handle('backup:write', async (_e, json) => {
+  if (typeof json !== 'string' || !json.trim()) {
+    return { ok: false, saved: false, error: 'JSON requerido' }
+  }
+  // Cap defensivo: un renderer roto no debe llenar Descargas con un backup
+  // infinito. Los ajustes reales son de lejos mucho menores.
+  const MAX_BACKUP_BYTES = 64 * 1024 * 1024
+  if (Buffer.byteLength(json, 'utf8') > MAX_BACKUP_BYTES) {
+    return { ok: false, saved: false, error: 'backup demasiado grande' }
+  }
+  try { JSON.parse(json) } catch { return { ok: false, saved: false, error: 'JSON inválido' } }
+  const filename = `octostream-auto-${backupDateStamp()}.json`
+  let lastError = null
+  for (const base of backupBaseDirs()) {
+    const dir = path.join(base, 'OctoStream')
+    const target = path.join(dir, filename)
+    const tmp = path.join(dir, `.${filename}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`)
+    try {
+      fs.mkdirSync(dir, { recursive: true })
+      fs.writeFileSync(tmp, json, { encoding: 'utf8', mode: 0o600 })
+      fs.renameSync(tmp, target) // mismo directorio → reemplazo atómico
+      pruneAutoBackups(dir, 7)
+      return { ok: true, saved: true, path: target, filename }
+    } catch (e) {
+      lastError = e
+      try { fs.unlinkSync(tmp) } catch {}
+    }
+  }
+  return { ok: false, saved: false, error: String(lastError?.message || lastError || 'no writable backup dir') }
+})
+
 // ─── Update escritorio (paridad con appUpdater de Android) ───────────────────
 // Mismo aviso + descarga in-app con progreso: Windows descarga y lanza el
 // Setup NSIS; Linux AppImage se reemplaza a sí mismo (rename atómico — un
@@ -1872,9 +2275,31 @@ ipcMain.handle('player:add-sub', async (_e, arg = {}) => {
 function pickUpdateAsset(assets) {
   const list = Array.isArray(assets) ? assets : []
   const find = (re) => list.find(a => re.test(a.name || '') && a.browser_download_url)
-  if (process.platform === 'win32') return find(/Setup.*\.exe$/i) || find(/\.exe$/i)
-  // AppImage solo puede auto-actualizarse cuando la app corre dentro de uno
-  if (process.platform === 'linux' && process.env.APPIMAGE) return find(/\.AppImage$/i)
+  if (process.platform === 'win32') return find(/Setup.*\.exe$/i)
+  // AppImage solo puede auto-actualizarse cuando la app corre dentro de uno.
+  // En Linux hay builds por arquitectura: nunca instalar un x86_64 en arm64
+  // ni al revés. Si la release publica UN solo AppImage sin marca de arch,
+  // se conserva el comportamiento anterior (asset genérico).
+  if (process.platform === 'linux' && process.env.APPIMAGE) {
+    const appImages = list.filter(a => /\.AppImage$/i.test(a.name || '') && a.browser_download_url)
+    if (!appImages.length) return null
+    const arm = process.arch === 'arm64'
+    const x64 = process.arch === 'x64'
+    const wanted = arm ? ['arm64', 'aarch64'] : ['x86_64', 'x64', 'amd64']
+    const wrong = arm ? ['x86_64', 'x64', 'amd64'] : ['arm64', 'aarch64']
+    const markRe = (m) => new RegExp(`(^|[^a-z0-9])${m.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^a-z0-9]|$)`, 'i')
+    const hasAny = (name, marks) => marks.some(m => markRe(m).test(name))
+    const marked = (arm || x64) ? appImages.find(a => {
+      const name = String(a.name || '').toLowerCase()
+      return hasAny(name, wanted) && !hasAny(name, wrong)
+    }) : null
+    if (marked) return marked
+    const unmarked = appImages.filter(a => {
+      const name = String(a.name || '').toLowerCase()
+      return !hasAny(name, wanted) && !hasAny(name, wrong)
+    })
+    return unmarked.length === 1 ? unmarked[0] : null
+  }
   return null
 }
 
@@ -1893,7 +2318,7 @@ ipcMain.handle('update:check', async () => {
       headers: { 'User-Agent': 'OctoStream', 'Accept': 'application/vnd.github+json' },
       signal: AbortSignal.timeout(10000),
     })
-    if (!resp.ok) return { available: false }
+    if (!resp.ok) return { available: false, error: `HTTP ${resp.status}` }
     const rel = await resp.json()
     const tag = String(rel.tag_name || '').replace(/^v/, '')
     const cur = String(app.getVersion() || '').replace(/^v/, '')
@@ -1923,7 +2348,12 @@ ipcMain.handle('update:check', async () => {
         if (m) sha = m[1].toLowerCase()
       } catch { /* best-effort */ }
     }
-    lastUpdateCheck = asset ? { downloadUrl: asset.browser_download_url, sha256: sha } : null
+    // Solo una release estrictamente más nueva queda autorizada para
+    // descarga/instalación. En dev o si `latest` apunta a una versión vieja,
+    // un sha256 válido de esa release antigua jamás debe servir para downgrade.
+    lastUpdateCheck = asset && isNewer
+      ? { downloadUrl: asset.browser_download_url, sha256: sha, version: rel.tag_name || tag }
+      : null
     return {
       available: isNewer,
       version: rel.tag_name || tag,
@@ -1934,8 +2364,8 @@ ipcMain.handle('update:check', async () => {
       downloadName: asset ? asset.name : '',
       sha256: sha || null,
     }
-  } catch {
-    return { available: false }
+  } catch (err) {
+    return { available: false, error: String(err?.message || err || 'network') }
   }
 })
 ipcMain.handle('update:open', (_e, arg) => {
@@ -1982,7 +2412,20 @@ ipcMain.handle('update:download', async (e, arg) => {
     let lastSent = -1
     try {
       for await (const chunk of resp.body) {
-        file.write(chunk)
+        // Backpressure real: sin esperar `drain` un enlace rápido inflaba
+        // el writeBuffer en memoria durante toda la descarga del update.
+        if (!file.write(chunk)) {
+          await new Promise((resolve, reject) => {
+            const cleanup = () => {
+              file.removeListener('drain', onDrain)
+              file.removeListener('error', onError)
+            }
+            const onDrain = () => { cleanup(); resolve() }
+            const onError = (err) => { cleanup(); reject(err) }
+            file.once('drain', onDrain)
+            file.once('error', onError)
+          })
+        }
         done += chunk.length
         if (done > MAX_UPDATE_BYTES) throw new Error('asset demasiado grande')
         const pct = total ? Math.round(done * 100 / total) : 0
@@ -2034,7 +2477,9 @@ ipcMain.handle('update:install', async (_e, arg) => {
     if (!fs.existsSync(resolved)) return { ok: false, error: 'descarga no encontrada' }
     if (process.platform === 'win32') {
       const exe = resolved.replace(/\.part$/, '')
+      try { fs.rmSync(exe, { force: true }) } catch { /* si existe de un update previo */ }
       fs.renameSync(resolved, exe)
+      verifiedInstallPaths.delete(resolved)
       spawn(exe, [], { detached: true, stdio: 'ignore' }).unref()
       setTimeout(() => app.quit(), 800)
       return { ok: true }
@@ -2043,8 +2488,22 @@ ipcMain.handle('update:install', async (_e, arg) => {
       const appImage = process.env.APPIMAGE
       fs.chmodSync(resolved, 0o755)
       // Un binario en ejecución puede renombrarse pero no sobrescribirse.
-      try { fs.renameSync(appImage, appImage + '.old') } catch { /* noop */ }
-      fs.renameSync(resolved, appImage)
+      let originalMoved = false
+      try {
+        fs.renameSync(appImage, appImage + '.old')
+        originalMoved = true
+      } catch { /* si no se movió, rename(2) aún puede reemplazarlo abajo */ }
+      try {
+        fs.renameSync(resolved, appImage)
+      } catch (renameErr) {
+        // Rollback: sin esto un fallo del segundo rename dejaba la app sin
+        // binario en su ruta (el original ya estaba en .old).
+        if (originalMoved) {
+          try { fs.renameSync(appImage + '.old', appImage) } catch { /* best-effort */ }
+        }
+        throw renameErr
+      }
+      verifiedInstallPaths.delete(resolved)
       spawn(appImage, [], { detached: true, stdio: 'ignore' }).unref()
       setTimeout(() => app.quit(), 800)
       return { ok: true }
@@ -2153,7 +2612,7 @@ function createWindow() {
     // el preload completo cargado → todo el bridge IPC expuesto.
     const nu = (() => { try { return new URL(url) } catch { return null } })()
     const navOk = nu && (
-      (nu.protocol === 'http:' && nu.hostname === 'localhost' && nu.port === '5173') ||
+      (!app.isPackaged && nu.protocol === 'http:' && nu.hostname === 'localhost' && nu.port === '5173') ||
       (nu.protocol === 'http:' && nu.hostname === '127.0.0.1' && nu.port === String(PROXY_PORT)) ||
       (nu.protocol === 'file:' && url.startsWith(appFilePrefix))
     )
@@ -2172,6 +2631,18 @@ function createWindow() {
     corsOriginByReq.set(id, o)
     if (corsOriginByReq.size > 500) corsOriginByReq.delete(corsOriginByReq.keys().next().value)
   }
+  const isOwnAppReferrer = (ref) => (!app.isPackaged && ref.startsWith('http://localhost:5173'))
+    || ref.startsWith(`http://127.0.0.1:${PROXY_PORT}`)
+    || ref.startsWith('file://')
+  const setHeaderPreserveCase = (headers, name, value) => {
+    const key = Object.keys(headers).find(k => k.toLowerCase() === name.toLowerCase()) || name
+    headers[key] = value
+  }
+  const hasHeader = (headers, name) => Object.keys(headers).some(k => k.toLowerCase() === name.toLowerCase())
+  const getHeader = (headers, name) => {
+    const key = Object.keys(headers).find(k => k.toLowerCase() === name.toLowerCase())
+    return key ? headers[key] : ''
+  }
 
   // Intercept requests to inject correct Origin/Referer and bypass CORS
   win.webContents.session.webRequest.onBeforeSendHeaders((details, cb) => {
@@ -2183,6 +2654,19 @@ function createWindow() {
     if (headers['X-Octo-Referer']) {
       headers['Referer'] = headers['X-Octo-Referer']
       delete headers['X-Octo-Referer']
+    }
+    // Cookie es forbidden header en el fetch renderer. Las sesiones que un
+    // scrape de embed ya validó (cf_clearance, seriesly_session…) se inyectan
+    // aquí directamente en la capa de red, SOLO para peticiones iniciadas por
+    // la propia app. Un iframe/embed de terceros no recibe estas cookies aunque
+    // pida el mismo host: referrer ajeno o vacío no entra en ownApp, evitando
+    // usar la ventana como confused deputy autenticado.
+    if (isOwnAppReferrer(details.referrer || '')) {
+      const scraped = Embed.sessionHeadersForUrl(url)
+      if (scraped?.cookies && !hasHeader(headers, 'cookie')) {
+        setHeaderPreserveCase(headers, 'Cookie', scraped.cookies)
+      }
+      if (scraped?.userAgent) setHeaderPreserveCase(headers, 'User-Agent', scraped.userAgent)
     }
     // Inject correct Origin/Referer for known providers
     if (/atresplayer\.com|atresmedia\.com|atres-live/i.test(url)) {
@@ -2202,9 +2686,12 @@ function createWindow() {
       headers['Origin'] = 'https://geo.dailymotion.com'
       headers['Referer'] = 'https://geo.dailymotion.com/'
     }
-    // Always set a user agent
-    if (!headers['User-Agent'] || headers['User-Agent'].includes('Electron')) {
-      headers['User-Agent'] = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36'
+    // Always set a user agent (case-insensitive: Chromium no garantiza el
+    // casing de las claves en requestHeaders y un duplicado user-agent/
+    // User-Agent invalida la firma de cf_clearance).
+    const currentUa = getHeader(headers, 'user-agent')
+    if (!currentUa || String(currentUa).includes('Electron')) {
+      setHeaderPreserveCase(headers, 'User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36')
     }
     cb({ cancel: false, requestHeaders: headers })
   })
@@ -2235,7 +2722,7 @@ function createWindow() {
     const ref = details.referrer || ''
     const isSubFrame = details.resourceType === 'subFrame' || details.resourceType === 'subframe'
     const isAppInitiated =
-      ref.startsWith('http://localhost:5173') ||
+      (!app.isPackaged && ref.startsWith('http://localhost:5173')) ||
       ref.startsWith(`http://127.0.0.1:${PROXY_PORT}`) ||
       ref.startsWith('file://')
     // Excepción: los iframes embed del player cargan con

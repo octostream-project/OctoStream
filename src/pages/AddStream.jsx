@@ -2,7 +2,7 @@ import { useState, useRef } from 'react'
 import VideoPlayer from '../components/VideoPlayer.jsx'
 import DownloadsList from '../components/DownloadsList.jsx'
 import { embedStreamPlugin } from '../plugins/builtIn/index.js'
-import { pickLocalVideo, pickLocalSubtitle, playLocalFile } from '../utils/exoPlayer.js'
+import { pickLocalVideo, pickLocalSubtitle, playLocalFile, canPickLocalVideo, canPickLocalSubtitle } from '../utils/exoPlayer.js'
 import { isAndroidNative, isElectron } from '../utils/platform.js'
 import { resolveYouTubeStream } from '../utils/youtube.js'
 import { inferStreamType } from '../utils/streamType.js'
@@ -33,6 +33,8 @@ export default function AddStream() {
   const [localPick, setLocalPick] = useState(null)
   const urlRef = useRef(null)
   const canDownload = isAndroidNative() || isElectron()
+  const canOpenLocal = canPickLocalVideo()
+  const canOpenLocalSubtitle = canPickLocalSubtitle()
 
   const handleLocalFile = async () => {
     setLocalError('')
@@ -76,13 +78,20 @@ export default function AddStream() {
         : /\.(ass|ssa)$/i.test(subName) ? 'text/x-ssa'
         : 'application/x-subrip'
       const subtitles = localPick.subtitle?.uri
-        ? [{ url: localPick.subtitle.uri, mimeType: subMime, label: subName || 'Subtítulos' }]
+        ? [{
+            url: localPick.subtitle.uri,
+            path: localPick.subtitle.path || null,
+            mimeType: subMime,
+            label: subName || 'Subtítulos',
+          }]
         : null
       const uri = localPick.video.uri
       // Reanudar donde lo dejaste: playLocalFile guarda la posición por URI
-      // y la aplica solo al volver a abrir el mismo archivo.
+      // y la aplica solo al volver a abrir el mismo archivo. En Electron el
+      // path real es lo que mpv abre; en Android todo sigue siendo SAF uri.
       await playLocalFile({
         uri,
+        path: localPick.video.path || null,
         title: localPick.video.name || 'Archivo local',
         subtitles,
       })
@@ -208,7 +217,7 @@ export default function AddStream() {
         Pega cualquier URL de video embed (YouTube, Vimeo, Dailymotion, Streamable, o cualquier iframe) y reprodúcela al instante.
       </p>
 
-      {isAndroidNative() && (
+      {canOpenLocal && (
         <div className="bg-dark-800 rounded-xl p-5 border border-dark-700 mb-6">
           <div className="flex items-center justify-between gap-4">
             <div className="flex items-center gap-3 min-w-0">
@@ -217,7 +226,11 @@ export default function AddStream() {
               </div>
               <div className="min-w-0">
                 <p className="text-white font-medium">Abrir desde USB o archivo</p>
-                <p className="text-xs text-dark-500">Vídeos locales: USB OTG, SD o cualquier carpeta (mkv, mp4, avi…)</p>
+                <p className="text-xs text-dark-500">
+                  {isAndroidNative()
+                    ? 'Vídeos locales: USB OTG, SD o cualquier carpeta (mkv, mp4, avi…)'
+                    : 'Vídeos locales de este equipo: disco interno, USB o red montada (mkv, mp4, avi…)'}
+                </p>
               </div>
             </div>
             <button onClick={handleLocalFile} className="btn-secondary flex-shrink-0">
@@ -230,10 +243,12 @@ export default function AddStream() {
                 <span className="text-dark-500">Vídeo:</span> {localPick.video.name || localPick.video.uri}
               </p>
               <div className="flex flex-wrap items-center gap-2">
-                <button onClick={handleLocalSubtitle} className="btn-secondary flex items-center gap-1.5">
-                  <Subtitles size={16} />
-                  {localPick.subtitle ? 'Cambiar subtítulos' : 'Subtítulos (.srt/.vtt)'}
-                </button>
+                {canOpenLocalSubtitle && (
+                  <button onClick={handleLocalSubtitle} className="btn-secondary flex items-center gap-1.5">
+                    <Subtitles size={16} />
+                    {localPick.subtitle ? 'Cambiar subtítulos' : 'Subtítulos (.srt/.vtt)'}
+                  </button>
+                )}
                 {localPick.subtitle && (
                   <span className="text-xs text-dark-400 flex items-center gap-1 truncate">
                     {localPick.subtitle.name || 'subtítulos'}

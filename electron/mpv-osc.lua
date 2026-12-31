@@ -24,11 +24,14 @@ local utils = require 'mp.utils'
 local ov = mp.create_osd_overlay('ass-events')
 
 local state = {
-  title = '', live = false, chan = '',
+  title = '', live = false, chan = '', mode = 'vod',
   epgNow = '', epgNext = '', epgStart = 0, epgEnd = 0,
   canZap = false, hasImdb = false, hasEps = false, hasNext = false,
+  nextTitle = '', nextSeries = '', nextAuto = false,
+  bookmarks = nil,
+  youtubeActions = false, youtubeFavorite = false, youtubeWatchlist = false, youtubeDownload = false,
 }
-local menu = nil        -- {title, items={...}, action | internal=fn, scroll=0}
+local menu = nil        -- {title, items={...}, action | internal=fn, scroll=0, sel=1}
 local popup = nil       -- 'vol' | 'boost' — slider emergente
 local visible = false
 local showUntil = 0
@@ -99,7 +102,7 @@ local icon_cmds = {
   zapNext = { 'script-message', 'octo-zap', '1' },
   channels= { 'script-message', 'octo-action', 'channels' },
   episodes= { 'script-message', 'octo-action', 'episodes' },
-  nextep  = { 'script-message', 'octo-action', 'next-ep' },
+  -- nextep NO va aquí: tiene confirmación con título en el handler de click.
   cast    = { 'script-message', 'octo-action', 'cast' },
   pip     = { 'script-message', 'octo-action', 'pip' },
   fullscr = { 'script-message', 'octo-action', 'fullscreen' },
@@ -115,29 +118,138 @@ end
 
 local render -- forward decl (los menús re-renderizan)
 
--- ── Pistas / menús internos (audio, subtítulos, velocidad, aspecto) ─────────
-local function track_items(kind, current_prop)
-  local items, ids = {}, {}
+-- ── Selección/scroll de menús (ratón + teclado/D-pad) ──────────────────────
+local MENU_ROWS = 14
+
+local function menu_is_header(m, idx)
+  return m and m.headers and m.headers[idx] == true
+end
+
+local function menu_clamp()
+  if not menu then return end
+  local n = #menu.items
+  menu.sel = math.max(1, math.min(n, tonumber(menu.sel) or 1))
+  menu.scroll = math.max(0, math.min(tonumber(menu.scroll) or 0, math.max(0, n - MENU_ROWS)))
+  if menu.sel <= menu.scroll then menu.scroll = menu.sel - 1 end
+  if menu.sel > menu.scroll + MENU_ROWS then menu.scroll = menu.sel - MENU_ROWS end
+end
+
+local function set_menu(obj)
+  obj.scroll = tonumber(obj.scroll) or 0
+  obj.sel = tonumber(obj.sel) or 1
+  menu = obj
+  -- Los separadores de sección no son accionables: la selección inicial cae
+  -- en la primera entrada real.
+  local n = #menu.items
+  while menu.sel < n and menu_is_header(menu, menu.sel) do menu.sel = menu.sel + 1 end
+  menu_clamp()
+end
+
+local function menu_move(delta)
+  if not menu then return end
+  local n = #menu.items
+  if n == 0 then return end
+  local sel = menu.sel or 1
+  while true do
+    local ns = sel + delta
+    if ns < 1 or ns > n then break end
+    sel = ns
+    if not menu_is_header(menu, sel) then break end
+  end
+  menu.sel = math.max(1, math.min(n, sel))
+  menu_clamp()
+  render()
+end
+
+-- Activa una fila 1-based del menú. Los menús servidos por el renderer usan
+-- índices JS (0-based) en la acción; los internos reciben la fila Lua tal cual.
+local function activate_menu_item(idx)
+  if not menu then return end
+  idx = math.max(1, math.min(#menu.items, tonumber(idx) or menu.sel or 1))
+  if menu.internal then
+    menu.internal(idx) -- el handler decide si cierra, reabre o no hace nada
+  else
+    local act = menu.action
+    menu = nil
+    render()
+    send_action(act, idx - 1)
+  end
+end
+
+local function close_menu_or_popup()
+  if menu then menu = nil; render(); return true end
+  if popup then popup = nil; render(); return true end
+  return false
+end
+
+-- ── Pistas / menús internos (calidad, audio, subtítulos, velocidad…) ───────
+local function track_items(kind)
+  local items, ids, selidx = {}, {}, 0
   for _, t in ipairs(mp.get_property_native('track-list') or {}) do
     if t.type == kind then
       local label = t.title or t.lang or ('Pista ' .. tostring(t.id))
       if t.lang and t.title then label = t.title .. ' [' .. t.lang .. ']' end
+      if kind == 'video' then
+        local h = tonumber(t.height or t['demux-h'] or 0) or 0
+        local w = tonumber(t.width or t['demux-w'] or 0) or 0
+        local fps = tonumber(t.fps or t['demux-fps'] or 0) or 0
+        local br = tonumber(t.bitrate or t['demux-bitrate'] or 0) or 0
+        if h > 0 then
+          label = tostring(h) .. 'p'
+          if fps > 30 then label = label .. ' ' .. tostring(math.floor(fps + 0.5)) .. 'fps' end
+          if w > 0 then label = label .. ' (' .. w .. 'x' .. h .. ')' end
+          if br > 0 then label = label .. ' · ' .. tostring(math.floor(br / 1000)) .. 'kbps' end
+          if t.codec then label = label .. ' · ' .. t.codec end
+        end
+      end
       items[#items + 1] = (t.selected and '• ' or '   ') .. label
       ids[#ids + 1] = t.id
+      if t.selected then selidx = #items end
     end
   end
-  return items, ids
+  return items, ids, selidx
+end
+
+local function nearest_index(vals, cur)
+  local best, bestd = 1, math.huge
+  for i, v in ipairs(vals) do
+    local d = math.abs((tonumber(cur) or 0) - v)
+    if d < bestd then best, bestd = i, d end
+  end
+  return best
+end
+
+-- Calidad de vídeo: mpv expone las variantes/pistas disponibles en
+-- track-list type=video y se elige la activa con la propiedad vid.
+local function open_quality_menu()
+  local items, ids, selidx = track_items('video')
+  if #items == 0 then
+    items = { 'Solo hay una calidad disponible' } ids = {} selidx = 1
+  else
+    -- Como en ExoPlayer: la primera entrada devuelve la selección al modo
+    -- automático/adaptativo antes de enumerar las variantes concretas.
+    table.insert(items, 1, '   Auto')
+    table.insert(ids, 1, 'auto')
+    selidx = selidx > 0 and selidx + 1 or 1
+  end
+  set_menu{ title = 'Calidad de video', items = items, sel = selidx, internal = function(idx)
+    local id = ids[idx]
+    menu = nil
+    if id ~= nil then mp.set_property('vid', tostring(id)) end
+    render()
+  end }
 end
 
 local function open_sub_menu()
-  local items, ids = track_items('sub')
+  local items, ids, selidx = track_items('sub')
   table.insert(items, 1, (mp.get_property('sid') == 'no' and '• ' or '   ') .. 'Desactivados')
   table.insert(ids, 1, 'no')
+  local sel = mp.get_property('sid') == 'no' and 1 or (selidx > 0 and selidx + 1 or 1)
   if state.hasImdb then
     items[#items + 1] = '   Buscar en OpenSubtitles…'
     ids[#ids + 1] = 'osd'
   end
-  menu = { title = 'Subtítulos', items = items, scroll = 0, internal = function(idx)
+  set_menu{ title = 'Subtítulos', items = items, sel = sel, internal = function(idx)
     local id = ids[idx]
     menu = nil
     if id == 'osd' then send_action('subs')
@@ -147,9 +259,15 @@ local function open_sub_menu()
 end
 
 local function open_audio_menu()
-  local items, ids = track_items('audio')
-  if #items == 0 then items = { 'Sin pistas de audio' } ids = {} end
-  menu = { title = 'Pista de audio', items = items, scroll = 0, internal = function(idx)
+  local items, ids, selidx = track_items('audio')
+  if #items == 0 then
+    items = { 'Solo hay una pista de audio disponible' } ids = {} selidx = 1
+  else
+    table.insert(items, 1, '   Auto')
+    table.insert(ids, 1, 'auto')
+    selidx = selidx > 0 and selidx + 1 or 1
+  end
+  set_menu{ title = 'Idioma de audio', items = items, sel = selidx, internal = function(idx)
     local id = ids[idx]
     menu = nil
     if id ~= nil then mp.set_property('aid', tostring(id)) end
@@ -162,9 +280,10 @@ local function open_speed_menu()
   local cur = mp.get_property_number('speed') or 1
   local items = {}
   for _, v in ipairs(SPEEDS) do
-    items[#items + 1] = (math.abs(cur - v) < 0.01 and '• ' or '   ') .. string.format('%gx', v)
+    local label = v == 1 and 'Normal (1x)' or string.format('%gx', v)
+    items[#items + 1] = (math.abs(cur - v) < 0.01 and '• ' or '   ') .. label
   end
-  menu = { title = 'Velocidad', items = items, scroll = 0, internal = function(idx)
+  set_menu{ title = 'Velocidad de reproducción', items = items, sel = nearest_index(SPEEDS, cur), internal = function(idx)
     menu = nil
     mp.set_property('speed', tostring(SPEEDS[idx] or 1))
     render()
@@ -188,12 +307,13 @@ end
 local function open_aspect_menu()
   local cur = mp.get_property('video-aspect-override') or '-1'
   local curN = tonumber(cur)
-  local items = {}
-  for _, e in ipairs(ASPECTS) do
+  local items, selidx = {}, 1
+  for i, e in ipairs(ASPECTS) do
     local sel = (cur == e[2]) or (e[2] == '-1' and (not curN or curN <= 0))
+    if sel then selidx = i end
     items[#items + 1] = (sel and '• ' or '   ') .. e[1]
   end
-  menu = { title = 'Relación de aspecto', items = items, scroll = 0, internal = function(idx)
+  set_menu{ title = 'Relación de aspecto', items = items, sel = selidx, internal = function(idx)
     menu = nil
     local e = ASPECTS[idx]
     if e then mp.set_property('video-aspect-override', e[2]) end
@@ -201,15 +321,132 @@ local function open_aspect_menu()
   end }
 end
 
-local function open_settings_menu()
-  menu = { title = 'Ajustes', scroll = 0, items = {
-      'Pista de audio', 'Subtítulos', 'Velocidad', 'Relación de aspecto',
-    }, internal = function(idx)
-    if idx == 1 then open_audio_menu()
-    elseif idx == 2 then open_sub_menu()
-    elseif idx == 3 then open_speed_menu()
-    elseif idx == 4 then open_aspect_menu()
+local VOLUMES = { 0, 25, 50, 75, 100 }
+local function open_volume_menu()
+  local cur = mp.get_property_number('volume') or 0
+  local muted = mp.get_property_native('mute') == true
+  local items = {}
+  for _, v in ipairs(VOLUMES) do
+    items[#items + 1] = ((not muted and math.abs(cur - v) < 1) and '• ' or '   ') .. v .. '%'
+  end
+  items[#items + 1] = (muted and '• ' or '   ') .. 'Silenciar'
+  set_menu{ title = string.format('Volumen (%d%%)', math.floor(cur + 0.5)), items = items,
+    sel = muted and #items or nearest_index(VOLUMES, cur), internal = function(idx)
+    menu = nil
+    if idx <= #VOLUMES then
+      mp.commandv('set', 'volume', tostring(VOLUMES[idx]))
+      mp.set_property('mute', 'no')
+    else
+      mp.commandv('cycle', 'mute')
     end
+    render()
+  end }
+end
+
+local BRIGHTNESSES = { -50, -25, 0, 25, 50, 75, 100 }
+local function open_brightness_menu()
+  local cur = mp.get_property_number('brightness') or 0
+  local items = {}
+  for _, v in ipairs(BRIGHTNESSES) do
+    local label = v == 0 and 'Normal (0)' or string.format('%+d', v)
+    items[#items + 1] = (math.abs(cur - v) < 1 and '• ' or '   ') .. label
+  end
+  set_menu{ title = string.format('Brillo (%+d)', math.floor(cur + 0.5)), items = items,
+    sel = nearest_index(BRIGHTNESSES, cur), internal = function(idx)
+    menu = nil
+    mp.set_property('brightness', tostring(BRIGHTNESSES[idx] or 0))
+    render()
+  end }
+end
+
+local BOOSTS = { 100, 125, 150, 200, 250, 300 }
+local function open_boost_menu()
+  local cur = mp.get_property_number('volume') or 100
+  local items = {}
+  for _, v in ipairs(BOOSTS) do
+    items[#items + 1] = (math.abs(cur - v) < 13 and '• ' or '   ') .. v .. '%'
+  end
+  set_menu{ title = string.format('Amplificador de volumen (%d%%)', math.floor(cur + 0.5)), items = items,
+    sel = nearest_index(BOOSTS, cur), internal = function(idx)
+    menu = nil
+    mp.commandv('set', 'volume-max', '300')
+    mp.commandv('set', 'volume', tostring(BOOSTS[idx] or 100))
+    mp.set_property('mute', 'no')
+    render()
+  end }
+end
+
+-- Positivo = aparecen más tarde (retraso), negativo = antes (adelanto).
+-- Se reabre tras cada paso para repetir con teclado/D-pad, como en Android.
+local function open_subdelay_menu(sel)
+  local cur = mp.get_property_number('sub-delay') or 0
+  set_menu{ title = string.format('Sincronía subtítulos (%+.1f s)', cur), items = {
+      'Adelantar +0,5 s (aparecen antes)',
+      'Retrasar +0,5 s (aparecen después)',
+      'Restablecer (0 s)',
+    }, sel = sel or 1, internal = function(idx)
+    -- Mismo límite ±10s y mismo comportamiento de Android: el menú se reabre
+    -- también tras Restablecer, para encadenar varios pasos con el D-pad.
+    local nd = idx == 3 and 0 or cur + (idx == 1 and -0.5 or 0.5)
+    nd = math.max(-10, math.min(10, nd))
+    mp.set_property('sub-delay', tostring(nd))
+    open_subdelay_menu(idx)
+    render()
+  end }
+end
+
+local function close_settings_action(action)
+  menu = nil
+  render()
+  send_action(action)
+end
+
+local function open_settings_menu()
+  local entries, items, headers = {}, {}, {}
+  local function add(label, fn, header)
+    entries[#entries + 1] = { label = label, fn = fn }
+    items[#items + 1] = label
+    if header then headers[#entries] = true end
+  end
+
+  add('Calidad', open_quality_menu)
+  add('Subtítulos', open_sub_menu)
+  add('Pista de audio', open_audio_menu)
+  add('Velocidad', open_speed_menu)
+
+  -- Acciones YouTube delegadas en el renderer (mismo contrato que Android).
+  if state.youtubeActions == true then
+    add('YouTube', nil, true)
+    add(state.youtubeFavorite and 'Quitar de favoritos' or 'Añadir a favoritos', function()
+      state.youtubeFavorite = not state.youtubeFavorite
+      close_settings_action('yt-favorite')
+    end)
+    add(state.youtubeWatchlist and 'Quitar de Mi lista' or 'Añadir a Mi lista', function()
+      state.youtubeWatchlist = not state.youtubeWatchlist
+      close_settings_action('yt-watchlist')
+    end)
+    add('Playlist de YouTube', function() close_settings_action('yt-playlist-menu') end)
+    if state.youtubeDownload == true then
+      add('Descargar', function() close_settings_action('yt-download-menu') end)
+    end
+  end
+
+  add('Volumen', open_volume_menu)
+  add('Brillo', open_brightness_menu)
+  add('Relación de aspecto', open_aspect_menu)
+  add('Sincronía de subtítulos', open_subdelay_menu)
+  add('Amplificador de volumen', open_boost_menu)
+  add('Temporizador de apagado', function() close_settings_action('sleep-menu') end)
+  add('Guardar marcador', function()
+    menu = nil
+    render()
+    -- Posición exacta en ms: el renderer solo recibe telemetría cada ~5s.
+    send_action('bookmark', math.floor((mp.get_property_number('time-pos') or 0) * 1000))
+  end)
+
+  set_menu{ title = 'Ajustes', items = items, headers = headers, internal = function(idx)
+    local e = entries[idx]
+    if e and e.fn then e.fn() end
     render()
   end }
 end
@@ -286,11 +523,14 @@ render = function()
     rect(bx0, barY, bx1, barY + 5 * s, ass_color('FFFFFF'), 'D0')
     local f = 0
     local es, ee = tonumber(state.epgStart) or 0, tonumber(state.epgEnd) or 0
+    -- Tolerancia de unidades: la app empuja unix en segundos, pero alguna
+    -- fuente EPG llega en ms — una ventana de ~50 años en ms lo delata.
+    if ee > 1e11 then es, ee = es / 1000, ee / 1000 end
     if ee > es then
       f = math.min(1, math.max(0, (os.time() - es) / (ee - es)))
     end
     rect(bx0, barY, bx0 + (bx1 - bx0) * f, barY + 5 * s, C_PRIMARY, '00')
-    text(bx0 - 8 * s, barY - 3 * s, 15 * s, fmt_clock(es), 10, false, C_DIM)
+    text(bx0 - 8 * s, barY - 3 * s, 15 * s, fmt_clock(es), 6, false, C_DIM)
     text(bx1 + 8 * s, barY - 3 * s, 15 * s, fmt_clock(ee), 8, false, C_DIM)
   else
     -- Seekbar VOD
@@ -305,11 +545,45 @@ render = function()
     rect(bx0 + (bx1 - bx0) * f - 2 * s, barY - 3 * s, bx0 + (bx1 - bx0) * f + 2 * s, barY + 9 * s, C_PRIMARY, '00')
     hit('seekbar', bx0, barY - 8 * s, bx1, barY + 14 * s)
     local hovSeek = mx >= bx0 and mx <= bx1 and my >= barY - 8 * s and my <= barY + 14 * s
-    text(bx0 - 8 * s, barY - 5 * s, 16 * s, fmt_time(pos), 10, false, C_WHITE)
+    -- Marcadores guardados (segundos, empujados por el renderer): marcas
+    -- ambar sobre la seekbar, como los puntos del player nativo de Android.
+    if dur > 0 and type(state.bookmarks) == 'table' then
+      for _, bt in ipairs(state.bookmarks) do
+        -- El renderer normaliza a segundos, pero se acepta también el objeto
+        -- completo {t,d,title} para no romper sesiones antiguas/otros paths.
+        local bsec = tonumber(type(bt) == 'table' and bt.t or bt)
+        if bsec and bsec >= 0 and bsec <= dur then
+          local bx = bx0 + (bx1 - bx0) * (bsec / dur)
+          rect(bx - 1.5 * s, barY - 2 * s, bx + 1.5 * s, barY + 8 * s, ass_color('FFD54F'), '20')
+        end
+      end
+    end
+    text(bx0 - 8 * s, barY - 5 * s, 16 * s, fmt_time(pos), 6, false, C_WHITE)
     text(bx1 + 8 * s, barY - 5 * s, 16 * s, fmt_time(dur), 8, false, C_DIM)
     if hovSeek and dur > 0 then
       local t = math.min(1, math.max(0, (mx - bx0) / (bx1 - bx0))) * dur
       text(mx, barY - 30 * s, 15 * s, fmt_time(t), 5, true)
+    end
+    -- Panel de siguiente episodio (paridad con el popup nativo de Android):
+    -- aparece en los últimos 90 s con cuenta atrás; un click lo reproduce.
+    -- El autoplay real no hace falta: al terminar, mpv emite 'ended' y la
+    -- app encadena el siguiente por su flujo normal.
+    if state.hasNext and dur > 0 then
+      local rem = dur - pos
+      if rem <= 90 and rem > 0.5 then
+        local pw2 = 320 * s
+        local px1 = w - 24 * s
+        local py1 = h - panelH - 16 * s
+        local py0 = py1 - 62 * s
+        rect(px1 - pw2, py0, px1, py1, ass_color('14141F'), '08')
+        rect(px1 - pw2, py0, px1 - pw2 + 4 * s, py1, C_PRIMARY, '00')
+        text(px1 - pw2 + 14 * s, py0 + 8 * s, 14 * s,
+          'Siguiente episodio en ' .. fmt_time(rem) .. ' — click para reproducir', 7, false, C_DIM)
+        local nt = state.nextTitle ~= '' and state.nextTitle or 'Siguiente episodio'
+        if state.nextSeries ~= '' then nt = state.nextSeries .. ' — ' .. nt end
+        text(px1 - pw2 + 14 * s, py0 + 30 * s, 17 * s, nt, 7, true)
+        hit('nextep-panel', px1 - pw2, py0, px1, py1)
+      end
     end
   end
 
@@ -401,12 +675,18 @@ render = function()
     hit('popup:' .. popup, px0 - 10 * s, py - 14 * s, px0 + pw + 10 * s, py + 26 * s)
   end
 
-  -- Menú (subtítulos / canales / episodios / ajustes) — con scroll
+  -- Menú (subtítulos / canales / episodios / ajustes) — con scroll y
+  -- selección persistente de teclado/D-pad. El hover sigue pintando el ratón,
+  -- pero la fila `menu.sel` permanece visible aunque el puntero se vaya.
   if menu then
     local mw = 420 * s
-    local maxRows = 14
+    local maxRows = MENU_ROWS
     local n = #menu.items
+    menu.sel = math.max(1, math.min(n, tonumber(menu.sel) or 1))
     menu.scroll = math.max(0, math.min(menu.scroll or 0, math.max(0, n - maxRows)))
+    -- No forzar aquí que `sel` quede visible: la rueda del ratón debe poder
+    -- recorrer el menú independientemente. Tras moverse con teclado/D-pad,
+    -- menu_move/menu_clamp sí devuelve la selección al viewport.
     local mh = math.min(n, maxRows) * 34 * s + 46 * s
     local mx0 = w - mw - 24 * s
     local my0 = h - panelH - mh - 12 * s
@@ -418,8 +698,12 @@ render = function()
     for i = first, last do
       local iy = my0 + 40 * s + (i - first) * 34 * s
       local hov = mx >= mx0 and mx <= mx0 + mw and my >= iy and my <= iy + 30 * s
-      if hov then rect(mx0, iy - 2 * s, mx0 + mw, iy + 30 * s, ass_color('7B5BF5'), 'C0') end
-      text(mx0 + 16 * s, iy, 15 * s, menu.items[i], 7, false)
+      local selected = i == menu.sel
+      local header = menu_is_header(menu, i)
+      if selected or (hov and not header) then
+        rect(mx0, iy - 2 * s, mx0 + mw, iy + 30 * s, ass_color('7B5BF5'), selected and '80' or 'C0')
+      end
+      text(mx0 + 16 * s, iy, 15 * s, menu.items[i], 7, header, header and C_DIM or C_WHITE)
       hit('menu:' .. i, mx0, iy - 2 * s, mx0 + mw, iy + 30 * s)
     end
     -- Indicador de scroll
@@ -462,14 +746,9 @@ local function click(nx, ny)
     for _, b in ipairs(buttons) do
       if b.id:sub(1, 5) == 'menu:' and mx >= b.x0 and mx <= b.x1 and my >= b.y0 and my <= b.y1 then
         local idx = tonumber(b.id:sub(6))
-        if menu.internal then
-          menu.internal(idx) -- el handler decide si cierra o abre submenú
-        else
-          local act = menu.action
-          menu = nil
-          render()
-          send_action(act, idx)
-        end
+        if menu_is_header(menu, idx) then return end
+        menu.sel = idx or menu.sel
+        activate_menu_item(idx)
         return
       end
     end
@@ -530,6 +809,24 @@ local function click(nx, ny)
         return
       elseif b.id == 'back' or b.id == 'stop' then
         send_action('close')
+      elseif b.id == 'nextep-panel' then
+        -- Panel de fin de episodio: reproducir el siguiente directamente.
+        send_action('next-ep')
+      elseif b.id == 'nextep' then
+        -- Confirmación con título (paridad Android): el botón ya no lanza el
+        -- salto a ciegas — muestra qué episodio va a sonar.
+        local lbl = state.nextTitle ~= '' and state.nextTitle or 'Siguiente episodio'
+        if state.nextSeries ~= '' then lbl = state.nextSeries .. ' — ' .. lbl end
+        set_menu{ title = 'Siguiente episodio', items = {
+          'Reproducir ahora: ' .. lbl,
+          'Cancelar',
+        }, sel = 1, internal = function(midx)
+          menu = nil
+          render()
+          if midx == 1 then send_action('next-ep') end
+        end }
+        show()
+        return
       else
         local cmd = icon_cmds[b.id]
         if cmd then mp.commandv(unpack(cmd)) end
@@ -545,7 +842,8 @@ end
 -- ── Input ───────────────────────────────────────────────────────────────────
 mp.add_forced_key_binding('MOUSE_BTN0', 'octo-click', click)
 mp.add_forced_key_binding('MOUSE_BTN2', 'octo-rclick', function()
-  if menu then menu = nil; render() else mp.commandv('cycle', 'pause') end
+  if close_menu_or_popup() then return end
+  mp.commandv('cycle', 'pause')
 end)
 mp.add_forced_key_binding('WHEEL_UP', 'octo-vol-up', function()
   if menu then
@@ -557,33 +855,71 @@ mp.add_forced_key_binding('WHEEL_UP', 'octo-vol-up', function()
 end)
 mp.add_forced_key_binding('WHEEL_DOWN', 'octo-vol-down', function()
   if menu then
-    menu.scroll = math.min(math.max(0, #menu.items - 14), (menu.scroll or 0) + 1)
+    menu.scroll = math.min(math.max(0, #menu.items - MENU_ROWS), (menu.scroll or 0) + 1)
     render()
   else
     mp.commandv('add', 'volume', -3); show()
   end
 end)
+
+-- Ajuste por teclado de los popups legacy de volumen/amplificador (la entrada
+-- de Ajustes usa menús; estos sliders siguen en la barra para el ratón).
+local function popup_adjust(delta)
+  if popup == 'vol' then
+    mp.commandv('add', 'volume', delta)
+  elseif popup == 'boost' then
+    mp.commandv('set', 'volume-max', '300')
+    mp.commandv('add', 'volume', delta * 2)
+  else
+    return false
+  end
+  show()
+  return true
+end
+
 -- Teclado: embebido la ventana hija de mpv PUEDE recibir foco (el DOM no ve
 -- esas teclas) — los comandos estándar se binden aquí además de en la app.
+-- Con un menú abierto, UP/DOWN mueven `menu.sel`, ENTER/SPACE/RIGHT activan y
+-- ESC/LEFT cierran SOLO el menú (nunca la reproducción).
 mp.add_forced_key_binding('SPACE', 'octo-space', function()
+  if menu then activate_menu_item(); show(); return end
   mp.commandv('cycle', 'pause'); show()
 end)
+mp.add_forced_key_binding('ENTER', 'octo-enter', function()
+  if menu then activate_menu_item(); show(); return end
+  show()
+end)
 mp.add_forced_key_binding('LEFT', 'octo-left', function()
-  if menu then menu.scroll = math.max(0, (menu.scroll or 0) - 1); render(); return end
+  if menu then menu = nil; render(); return end
+  if popup_adjust(-5) then return end
   mp.commandv('seek', '-10', 'relative'); show()
 end)
 mp.add_forced_key_binding('RIGHT', 'octo-right', function()
-  if menu then menu.scroll = math.min(math.max(0, #menu.items - 14), (menu.scroll or 0) + 1); render(); return end
+  if menu then activate_menu_item(); show(); return end
+  if popup_adjust(5) then return end
   mp.commandv('seek', '10', 'relative'); show()
 end)
 mp.add_forced_key_binding('UP', 'octo-up', function()
-  if menu then menu.scroll = math.max(0, (menu.scroll or 0) - 1); render(); return end
+  if menu then menu_move(-1); showUntil = mp.get_time() + 3; return end
   mp.commandv('add', 'volume', 3); show()
 end)
 mp.add_forced_key_binding('DOWN', 'octo-down', function()
-  if menu then menu.scroll = math.min(math.max(0, #menu.items - 14), (menu.scroll or 0) + 1); render(); return end
+  if menu then menu_move(1); showUntil = mp.get_time() + 3; return end
   mp.commandv('add', 'volume', -3); show()
 end)
+mp.add_forced_key_binding('ESC', 'octo-esc', function()
+  if close_menu_or_popup() then return end
+  send_action('close')
+end)
+-- mpv.cjs añade además `keybind ESC quit` al abrir la sesión (para mpv sin
+-- OSC usable). Ambos bindings compiten con prioridad de input.conf y gana el
+-- último según una carrera de carga; file-loaded ocurre DESPUÉS de ese setup,
+-- así que se reafirma aquí el ESC del OSC. Con menú abierto jamás debe salir.
+local function reassert_esc_binding()
+  mp.commandv('keybind', 'ESC', 'script-binding octo_osc/octo-esc')
+end
+mp.register_event('file-loaded', reassert_esc_binding)
+mp.add_timeout(0.5, reassert_esc_binding) -- también si el archivo no llega a cargar
 mp.add_forced_key_binding('m', 'octo-mute', function()
   mp.commandv('cycle', 'mute'); show()
 end)
@@ -613,8 +949,7 @@ end)
 mp.register_script_message('menu', function(json)
   local ok, obj = pcall(utils.parse_json, json)
   if ok and type(obj) == 'table' and obj.items then
-    obj.scroll = 0
-    menu = obj
+    set_menu(obj)
     show()
   end
 end)
@@ -628,8 +963,34 @@ mp.register_script_message('clickat', function(json)
   click(nx, ny)
 end)
 
+-- ¿Está activo el panel de siguiente episodio? (últimos 90 s de un VOD con
+-- siguiente disponible). Lo usan el auto-ocultado y el auto-apercamiento.
+local function nextep_panel_active()
+  if state.live or not state.hasNext then return false end
+  local pos = mp.get_property_number('time-pos') or 0
+  local dur = mp.get_property_number('duration') or 0
+  if dur <= 0 then return false end
+  local rem = dur - pos
+  return rem <= 90 and rem > 0.5
+end
+
 -- ── Auto-ocultado + seguimiento del ratón ───────────────────────────────────
+local nextepAutoShown = false -- el panel se auto-muestra UNA vez por sesión
 mp.add_periodic_timer(0.1, function()
+  -- Paridad con el popup nativo de Android: al entrar en los últimos 90 s el
+  -- panel aparece solo una vez; si el usuario lo cierra, no se reimpone.
+  if not visible and not menu and not popup and not nextepAutoShown and nextep_panel_active() then
+    nextepAutoShown = true
+    show()
+    return
+  end
+  -- Rearme al cambiar de episodio dentro de la misma sesión (switch/zap): lejos
+  -- del final, la próxima ventana de 90 s puede volver a auto-mostrar el panel.
+  if nextepAutoShown and not nextep_panel_active() then
+    local pos = mp.get_property_number('time-pos') or 0
+    local dur = mp.get_property_number('duration') or 0
+    if dur <= 0 or (dur - pos) > 120 then nextepAutoShown = false end
+  end
   local nx, ny = mp.get_mouse_pos()
   if nx ~= mx or ny ~= my then
     mx, my = nx, ny
@@ -637,13 +998,13 @@ mp.add_periodic_timer(0.1, function()
     return
   end
   if menu or popup then return end
-  if visible and mp.get_time() > showUntil and not mp.get_property_native('pause') then
+  if visible and mp.get_time() > showUntil and not mp.get_property_native('pause') and not nextep_panel_active() then
     hide()
   end
 end)
 
 -- Cambios relevantes → repintar (hover de iconos, barra, delay…)
-for _, p in ipairs({ 'pause', 'mute', 'speed', 'sub-delay', 'volume', 'volume-max', 'sid', 'aid', 'video-aspect-override' }) do
+for _, p in ipairs({ 'pause', 'mute', 'speed', 'sub-delay', 'volume', 'volume-max', 'brightness', 'sid', 'aid', 'vid', 'video-aspect-override', 'track-list' }) do
   mp.observe_property(p, 'native', function() if visible then render() end end)
 end
 mp.observe_property('time-pos', 'native', function() if visible and not menu then render() end end)

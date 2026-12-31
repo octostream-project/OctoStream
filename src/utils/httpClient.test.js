@@ -9,6 +9,7 @@ vi.mock('@capacitor/core', () => ({
 
 vi.mock('./platform.js', () => ({
   isAndroidNative: vi.fn(),
+  isElectron: vi.fn(),
 }))
 
 vi.mock('./cloudProxy.js', () => ({
@@ -22,18 +23,20 @@ vi.mock('./warpStatus.js', () => ({
 }))
 
 import { CapacitorHttp } from '@capacitor/core'
-import { isAndroidNative } from './platform.js'
+import { isAndroidNative, isElectron } from './platform.js'
 import {
   httpGetJson,
   httpGetText,
   httpPostJson,
   httpGetBlob,
+  httpGetTextRedirectChecked,
 } from './httpClient.js'
 import { CloudProxy } from './cloudProxy.js'
 import { waitForWarp } from './warpStatus.js'
 
 beforeEach(() => {
   vi.clearAllMocks()
+  isElectron.mockReturnValue(false)
   waitForWarp.mockResolvedValue(true)
 })
 
@@ -93,6 +96,22 @@ describe('httpGetJson', () => {
     expect(result).toEqual({ ok: true })
     expect(CloudProxy.directFetch).toHaveBeenCalledOnce()
     expect(CapacitorHttp.request).not.toHaveBeenCalled()
+  })
+
+  it('uses directFetch on Electron when the caller explicitly requests bypass', async () => {
+    isAndroidNative.mockReturnValue(false)
+    isElectron.mockReturnValue(true)
+    CloudProxy.directFetch.mockResolvedValue({ status: 200, data: '{"ok":true}' })
+    globalThis.fetch = vi.fn()
+
+    const result = await httpGetJson('https://rtve.es/tdt-feed', {}, undefined, true)
+
+    expect(result).toEqual({ ok: true })
+    expect(CloudProxy.directFetch).toHaveBeenCalledWith(expect.objectContaining({
+      url: 'https://rtve.es/tdt-feed',
+      bypassVpn: true,
+    }))
+    expect(fetch).not.toHaveBeenCalled()
   })
 
   it('throws on HTTP error', async () => {
@@ -174,5 +193,39 @@ describe('httpGetBlob', () => {
 
     const result = await httpGetBlob('https://example.com/data.gz')
     expect(result).toBe(blob)
+  })
+})
+
+describe('httpGetTextRedirectChecked', () => {
+  it('validates each redirect hop and strips credentials cross-origin', async () => {
+    isAndroidNative.mockReturnValue(false)
+    isElectron.mockReturnValue(false)
+    const first = {
+      type: 'basic', ok: false, status: 302,
+      headers: new Headers({ location: 'https://cdn.example/video.m3u8' }),
+      body: { cancel: vi.fn() },
+    }
+    const second = {
+      type: 'basic', ok: true, status: 200, url: 'https://cdn.example/video.m3u8',
+      headers: new Headers(),
+      text: vi.fn().mockResolvedValue('#EXTM3U'),
+    }
+    globalThis.fetch = vi.fn()
+      .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce(second)
+
+    const result = await httpGetTextRedirectChecked(
+      'https://embed.example/start',
+      { cookie: 'secret=1', referer: 'https://embed.example/' },
+      undefined,
+      () => true,
+    )
+
+    expect(result.data).toBe('#EXTM3U')
+    expect(result.finalUrl).toBe('https://cdn.example/video.m3u8')
+    expect(fetch).toHaveBeenCalledTimes(2)
+    const secondHeaders = fetch.mock.calls[1][1].headers
+    expect(secondHeaders.cookie).toBeUndefined()
+    expect(secondHeaders.referer).toBe('https://embed.example/')
   })
 })

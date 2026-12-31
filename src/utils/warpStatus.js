@@ -6,7 +6,7 @@
 // - Manual disconnect: requests blocked, only TDT Spain works (direct)
 // - Desktop/Electron dev: Aether SOCKS5 on 127.0.0.1:1819 acts as WARP
 
-import { isAndroidNative } from './platform.js'
+import { isAndroidNative, isElectron } from './platform.js'
 import { CloudProxy, netIntentOn as netIntentOnMem } from './cloudProxy.js'
 import { getItemSync } from './storage.js'
 
@@ -180,6 +180,11 @@ export function ensureWarpConnected({ force = false } = {}) {
   if (!force && now < _nextReconnectAt) return Promise.resolve(false)
   _nextReconnectAt = now + _reconnectBackoffMs
   const connectP = bridge ? bridge.connect() : CloudProxy.connect()
+  // Limpieza INTERNA de un connect obsoleto/tardío: jamás CloudProxy.disconnect(),
+  // porque esa fachada marca una acción del usuario y apagaría net_intent.
+  const disconnectP = () => (bridge?.disconnectBackground
+    ? bridge.disconnectBackground()
+    : CloudProxy.disconnectBackground())
   let timedOut = false
   // Si el timeout de 60s gana la carrera, el connect nativo puede seguir
   // en marcha y aterrizar minutos después: un túnel huérfano conectado
@@ -187,7 +192,7 @@ export function ensureWarpConnected({ force = false } = {}) {
   // connect tardío resuelva tras el timeout, se desconecta.
   connectP.then(() => {
     if (timedOut && netIntentOn() && !_connected) {
-      ;(bridge ? bridge.disconnect() : CloudProxy.disconnect()).catch(() => {})
+      disconnectP().catch(() => {})
     }
   }).catch(() => {})
   _reconnecting = Promise.race([
@@ -202,7 +207,7 @@ export function ensureWarpConnected({ force = false } = {}) {
       // connect quedó obsoleto — si aun así levantó el túnel lo tumbamos
       // para honrar la elección del usuario, sin rearmar WARP por detrás.
       if (!netIntentOn()) {
-        CloudProxy.disconnect().catch(() => {})
+        disconnectP().catch(() => {})
         return false
       }
       _reconnectBackoffMs = 5_000
@@ -253,7 +258,9 @@ export function waitForWarp(timeoutMs = 15000) {
         // "Continuar sin WARP" (intent='0'). Se espera al connect en vuelo
         // — antes el waiter resolvía false mientras el handshake seguía
         // (WARP_NOT_CONNECTED prematuro); el timeout externo sigue acotando.
-        if (!reconnectTried && isAndroidNative()) {
+        const canReconnect = isAndroidNative()
+          || (typeof window !== 'undefined' && !!window.octostream?.cloudProxy)
+        if (!reconnectTried && canReconnect) {
           reconnectTried = true
           try { await ensureWarpConnected() } catch { /* ignorado */ }
           await refresh()
@@ -491,26 +498,57 @@ export async function checkIpLeak() {
       warp: (body.match(/(?:^|\n)warp=([^\n]+)/) || [])[1] || '',
     }
   }
-  const URL = 'https://api.ipify.org?format=json'
-  const result = { tunnel: null, direct: null }
-  // Ruta normal de la app (CapacitorHttp → proxy WARP en Android).
+  // cloudflare trace informa ip+loc+colo+warp; api.ipify solo devolvía la IP
+  // y dejaba el diagnóstico de WARP siempre vacío.
+  const TRACE_URL = 'https://cloudflare.com/cdn-cgi/trace'
+  const result = { tunnel: null, app: null, direct: null }
+  const desktop = !isAndroidNative()
+    && (isElectron() || (typeof window !== 'undefined' && !!window.octostream))
+
+  // Ruta normal de la app. En Android es CapacitorHttp (proxy WARP nativo);
+  // en Electron es la sesión Chromium, que el main configura con el SOCKS de
+  // aether cuando el túnel está armado.
+  let observed = null
   try {
     if (isAndroidNative()) {
       const { CapacitorHttp } = await import('@capacitor/core')
-      const r = await CapacitorHttp.get({ url: URL, responseType: 'text', connectTimeout: 8000, readTimeout: 8000 })
-      result.tunnel = parseTrace(r.data || '')
+      const r = await CapacitorHttp.get({ url: TRACE_URL, responseType: 'text', connectTimeout: 8000, readTimeout: 8000 })
+      observed = parseTrace(r.data || '')
     } else {
-      const r = await fetch(URL, { cache: 'no-store' })
-      result.tunnel = parseTrace(await r.text())
+      const r = await fetch(TRACE_URL, { cache: 'no-store' })
+      observed = parseTrace(await r.text())
     }
   } catch (e) {
-    result.tunnel = { error: e?.message || 'sin respuesta' }
+    observed = { error: e?.message || 'sin respuesta' }
   }
-  // Red física (directFetch con bypass — solo Android; en escritorio la
-  // sesión entera va por el proxy y no hay ruta directa separada).
+
+  if (desktop) {
+    // En escritorio no existe una sonda "directa" separada desde el renderer:
+    // toda la sesión Chromium está enrutada (o fail-closed) por el proxy de
+    // aether. `app` es la observación real de esa ruta; `tunnel` conserva la
+    // misma IP por compatibilidad y añade el estado de control del túnel.
+    let st = null
+    try { st = await CloudProxy.getStatus() } catch { /* estado no disponible */ }
+    result.app = observed
+    result.tunnel = {
+      ...observed,
+      connected: !!st?.connected,
+      connecting: !!st?.connecting,
+      held: !!st?.held,
+    }
+    result.direct = {
+      unavailable: true,
+      error: 'sonda directa no disponible en escritorio',
+    }
+    return result
+  }
+
+  result.tunnel = observed
+  // Red física (directFetch con bypass — solo Android; en web no hay ruta
+  // directa separada que medir).
   if (isAndroidNative()) {
     try {
-      const r = await CloudProxy.directFetch({ url: URL, bypassVpn: true, responseType: 'text' })
+      const r = await CloudProxy.directFetch({ url: TRACE_URL, bypassVpn: true, responseType: 'text' })
       result.direct = parseTrace(r.data || '')
     } catch (e) {
       result.direct = { error: e?.message || 'sin respuesta' }

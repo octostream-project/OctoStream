@@ -5,6 +5,8 @@ import { EventEmitter } from 'node:events'
 const require = createRequire(import.meta.url)
 const { TorrentEngine } = require('../../electron/torrent.cjs')
 const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
 const magnet = 'magnet:?xt=urn:btih:0123456789012345678901234567890123456789'
 
 function fixture() {
@@ -145,5 +147,46 @@ describe('Electron torrent selection and offline lifecycle', () => {
     client.add.mockImplementation(() => { throw new Error('duplicate torrent') })
     await expect(engine._addTorrent(client, magnet)).rejects.toThrow('duplicate torrent')
     expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('lists media from the active and historical download roots like Android downloadRoots()', () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), 'octo-roots-'))
+    try {
+      const active = path.join(base, 'active')
+      const old = path.join(base, 'old')
+      fs.mkdirSync(path.join(active, 'Show'), { recursive: true })
+      fs.mkdirSync(path.join(old, 'Movie'), { recursive: true })
+      fs.writeFileSync(path.join(active, 'Show', 'ep.mkv'), 'video')
+      fs.writeFileSync(path.join(old, 'Movie', 'movie.m4a'), 'audio')
+      const engine = new TorrentEngine({ offlineDir: active, downloadRoots: [active, old] })
+      const files = engine.listDownloads().files.map(f => f.path)
+      expect(files).toContain(path.join(active, 'Show', 'ep.mkv'))
+      expect(files).toContain(path.join(old, 'Movie', 'movie.m4a'))
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true })
+    }
+  })
+
+  it('deletes downloads inside historical roots but rejects paths outside every root', () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), 'octo-roots-'))
+    try {
+      const active = path.join(base, 'active')
+      const old = path.join(base, 'old')
+      const outside = path.join(base, 'outside')
+      fs.mkdirSync(active, { recursive: true })
+      fs.mkdirSync(old, { recursive: true })
+      fs.mkdirSync(outside, { recursive: true })
+      const oldFile = path.join(old, 'movie.mkv')
+      const outsideFile = path.join(outside, 'movie.mkv')
+      fs.writeFileSync(oldFile, 'video')
+      fs.writeFileSync(outsideFile, 'video')
+      const engine = new TorrentEngine({ offlineDir: active, downloadRoots: [active, old] })
+      expect(engine.deleteDownload({ path: oldFile })).toEqual({ deleted: true })
+      expect(fs.existsSync(oldFile)).toBe(false)
+      expect(() => engine.deleteDownload({ path: outsideFile })).toThrow('fuera del directorio')
+      expect(fs.existsSync(outsideFile)).toBe(true)
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true })
+    }
   })
 })

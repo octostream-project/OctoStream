@@ -12,7 +12,7 @@ import {
   resolveEmbed, setChannels, setEpisodes, setNextEpisode,
   setCastRequestListener, setBookmarkRequestListener, setLoadingText, setPlaybackStateListener, setZapListener,
   isMpvEmbedded, mpvOscState, mpvOscMenu, mpvMouse, mpvKey, mpvPip, mpvClick,
-  isPlayerActive,
+  isPlayerActive, isPipActive, osdMessage,
 } from '../utils/exoPlayer.js'
 import { getTorrentEngine } from '../utils/torrentEngine.js'
 import { reserveDownloadsForPlayback } from '../utils/downloadQueue.js'
@@ -89,6 +89,16 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
   const [cursorHidden, setCursorHidden] = useState(false)
   const cursorTimerRef = useRef(null)
   const copiedTimerRef = useRef(null)
+  // Temporizador de apagado del OSC de escritorio. A diferencia de Android
+  // (que cierra la app entera), en Electron se cierra la reproducción por el
+  // camino normal; no hay API segura de quit desde el renderer.
+  const sleepTimerRef = useRef(null)
+  const sleepTimerMinutesRef = useRef(0)
+  const sleepTimerAtRef = useRef(0)
+  const oscCloseFallbackTimerRef = useRef(null)
+  // Copia optimista del estado inicial stream.youtubeActions: los toggles del
+  // menú OSC actualizan las marcas al reabrirlo durante esta reproducción.
+  const youtubeActionsRef = useRef(null)
   const [playing, setPlaying] = useState(false)
   const playingRef = useRef(playing)
   useEffect(() => { playingRef.current = playing }, [playing])
@@ -203,6 +213,13 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
   // Lista que está mostrando el panel nativo AHORA MISMO — cambia cuando el
   // usuario elige otra temporada en los chips (seasonSelected → setEpisodes).
   const panelEpsRef = useRef({ season: meta?.season ?? 0, eps: episodes || [] })
+  // Filas del menú de episodios del OSC de mpv: mezcla entradas de temporada
+  // (chips) y de episodio — el índice 0-based que devuelve el OSC se resuelve
+  // contra esta tabla (un solo action 'eppick' para todo el menú).
+  const oscEpRowsRef = useRef([])
+  // Generación de cargas de temporada: una respuesta lenta de una temporada
+  // ya deseleccionada no debe pisar el panel de la elegida después.
+  const seasonLoadSeqRef = useRef(0)
   useEffect(() => {
     episodesRef.current = episodes
     onPlayEpisodeRef.current = onPlayEpisode
@@ -231,6 +248,8 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
     clearTimeout(cursorTimerRef.current)
     clearTimeout(copiedTimerRef.current)
     clearTimeout(playerOpenTimerRef.current)
+    clearTimeout(sleepTimerRef.current)
+    clearTimeout(oscCloseFallbackTimerRef.current)
   }, [])
   const cleanupRef = useRef(null)
   // Cleanup del path nativo devuelto desde dentro de init() (async): el return
@@ -293,11 +312,175 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
     // Si el mini-player PiP sigue reproduciendo la URL loopback del torrent,
     // parar el motor cortaría su stream — solo se para si no hay PiP activo.
     const doStop = () => getTorrentEngine().then(te => te?.stop()).catch(() => {})
-    import('@octostream/exo-player').then(m => m.ExoPlayer.isPipActive?.()).then(r => {
-      if (r?.active) return
+    // El wrapper conoce el PiP real de Electron (win:pip-state); el stub web
+    // de ExoPlayer devuelve siempre false y desharía la protección en desktop.
+    isPipActive().then(active => {
+      if (active) return
       doStop()
     }).catch(doStop)
   }, [])
+
+  // Cierre compartido del camino nativo. En Electron stopPlayback() anula el
+  // listener antes de cerrar mpv para que el cleanup no reentre; por eso las
+  // acciones OSC que cierran necesitan un fallback que ejecute exactamente
+  // esta misma finalización si el evento 'closed' no llega.
+  const finalizeNativeClose = useCallback(() => {
+    clearSleepTimer()
+    if (currentTimeRef.current > 0) {
+      const m = currentMetaRef.current || meta
+      if (m?.isU7d || (m?.type !== 'live' && m?.type !== 'channel')) {
+        updateProgress(m.id, m.type, currentTimeRef.current, durationRef.current || 0,
+          m.season != null ? { season: m.season, episode: m.episode, name: m.episodeName || '' } : null, true)
+      }
+    }
+    // Registrar el timestamp del cierre del player nativo para que App.jsx
+    // ignore el backButton "leaked" que llega justo después.
+    markPlayerClosed()
+    // Cierre del player → parar el motor P2P y borrar el torrent ya, sin
+    // esperar al desmontaje del componente.
+    stopTorrentEngine()
+    onCloseRef.current?.()
+  }, [meta, updateProgress, stopTorrentEngine])
+
+  const closePlaybackFromOsc = useCallback(() => {
+    // Restaurar la ventana si el mini-player PiP estaba activo antes de
+    // cerrar la sesión (vale tanto para stop/ESC como para el temporizador).
+    if (pipRef.current) { mpvPip(false)?.catch?.(() => {}); pipRef.current = false }
+    stopPlayback().catch(() => {})
+    clearTimeout(oscCloseFallbackTimerRef.current)
+    const openToken = openedAtRef.current
+    oscCloseFallbackTimerRef.current = setTimeout(() => {
+      oscCloseFallbackTimerRef.current = null
+      // Si el usuario zapeó/cambió de stream durante estos 350ms, el cierre
+      // pertenece a la sesión anterior y no debe tumbar la reproducción nueva.
+      if (openedAtRef.current !== openToken || closedRef.current || endedRef.current) return
+      closedRef.current = true
+      console.log('[Player] closed event no recibido tras acción OSC — cierre por fallback')
+      finalizeNativeClose()
+    }, 350)
+  }, [finalizeNativeClose])
+
+  // Temporizador de apagado del OSC Linux/Electron: el timeout vive en el
+  // renderer y se cancela al cerrar o cambiar de stream. Al disparar se usa
+  // stopPlayback() para recorrer el cierre normal (progreso, torrent, PiP).
+  const clearSleepTimer = useCallback(() => {
+    if (sleepTimerRef.current) clearTimeout(sleepTimerRef.current)
+    sleepTimerRef.current = null
+    sleepTimerMinutesRef.current = 0
+    sleepTimerAtRef.current = 0
+  }, [])
+
+  const setSleepTimerMinutes = useCallback((minutes) => {
+    clearSleepTimer()
+    const mins = Number(minutes) || 0
+    const osd = (text) => window.octostream?.player?.showText?.(text)
+    if (mins <= 0) {
+      osd('Temporizador de apagado desactivado')
+      return
+    }
+    sleepTimerMinutesRef.current = mins
+    sleepTimerAtRef.current = Date.now() + mins * 60_000
+    sleepTimerRef.current = setTimeout(() => {
+      sleepTimerRef.current = null
+      sleepTimerMinutesRef.current = 0
+      sleepTimerAtRef.current = 0
+      osd('Temporizador: cerrando reproducción…')
+      closePlaybackFromOsc()
+    }, mins * 60_000)
+    osd(`La reproducción se cerrará en ${mins} min`)
+  }, [clearSleepTimer, closePlaybackFromOsc])
+
+  const openSleepTimerMenu = useCallback(() => {
+    const vals = [0, 10, 30, 60, 90, 120]
+    const labels = ['Desactivado', '10 minutos', '30 minutos', '60 minutos', '90 minutos', '120 minutos']
+    const cur = sleepTimerMinutesRef.current
+    let title = 'Temporizador de apagado'
+    if (cur > 0 && sleepTimerAtRef.current > 0) {
+      const remain = Math.max(1, Math.ceil((sleepTimerAtRef.current - Date.now()) / 60_000))
+      title += ` (quedan ${remain} min)`
+    }
+    mpvOscMenu({
+      title,
+      action: 'sleep',
+      sel: Math.max(1, vals.indexOf(cur) + 1), // Lua 1-based; el renderer recibe 0-based al volver
+      items: vals.map((v, i) => `${v === cur ? '• ' : '   '}${labels[i]}`),
+    })
+  }, [])
+
+  const oscYoutubeState = useCallback((playArgs) => (
+    youtubeActionsRef.current || playArgs?.youtubeActions || stream?.youtubeActions || null
+  ), [stream])
+
+  const emitOscYoutubeAction = useCallback((event) => {
+    // Mismo contrato que youtubeActionRequested de ExoPlayer Android.
+    onYoutubeActionRef.current?.(event)
+  }, [])
+
+  // Menú "Episodios" del OSC de mpv: lista de la temporada en pantalla con
+  // chips de temporada arriba (como el panel nativo de Android). Las filas
+  // mixtas se resuelven por oscEpRowsRef porque el menú del OSC tiene un
+  // único action por menú (índice 0-based sobre TODAS las filas).
+  const buildEpisodesMenu = (playArgs) => {
+    const panel = panelEpsRef.current
+    const eps = panel?.eps?.length ? panel.eps : (episodesRef.current || [])
+    if (!eps.length) return
+    const seasons = Array.isArray(playArgs?.seasons) ? playArgs.seasons.filter(n => n > 0) : []
+    const curSeason = panel?.season ?? 0
+    const rows = []
+    const items = []
+    if (seasons.length > 1) {
+      for (const sn of seasons) {
+        rows.push({ type: 'season', season: sn })
+        items.push(`${sn === curSeason ? '• ' : '   '}Temporada ${sn}`)
+      }
+      rows.push({ type: 'noop' })
+      items.push('────────────')
+    }
+    const curEpIdx = eps.findIndex(e => e.season === meta?.season && e.episode === meta?.episode)
+    eps.forEach((e, i) => {
+      rows.push({ type: 'ep', index: i })
+      items.push(`${i === curEpIdx && curSeason === (meta?.season ?? 0) ? '• ' : '   '}${e.watched ? '✓ ' : ''}${e.name || `Episodio ${e.episode}`}`)
+    })
+    oscEpRowsRef.current = rows
+    // JSON array → table Lua indexada por número: marca el separador como
+    // cabecera para que el D-pad no pueda quedarse sobre una fila muerta.
+    const headers = rows.map(row => row.type === 'noop')
+    mpvOscMenu({ title: 'Episodios', action: 'eppick', items, headers })
+  }
+
+  // Carga una temporada (chip del menú) y repuebla el menú — mismo contrato
+  // que el seasonSelected → setEpisodes del panel nativo de Android.
+  const loadSeasonIntoOscMenu = async (season, playArgs) => {
+    const loader = onLoadSeasonRef.current
+    if (!loader || !season) return
+    oscEpRowsRef.current = [{ type: 'noop' }]
+    mpvOscMenu({ title: 'Episodios', action: 'eppick', items: ['Cargando temporada…'], headers: [true] })
+    const reqSeq = ++seasonLoadSeqRef.current
+    try {
+      const eps = await loader(season)
+      if (closedRef.current || reqSeq !== seasonLoadSeqRef.current) return
+      if (!eps?.length) {
+        oscEpRowsRef.current = [{ type: 'noop' }]
+        mpvOscMenu({ title: 'Episodios', action: 'eppick', items: ['Sin episodios en esta temporada'], headers: [true] })
+        return
+      }
+      panelEpsRef.current = { season, eps }
+      const idx = eps.findIndex(e => e.season === meta?.season && e.episode === meta?.episode)
+      setEpisodes({
+        season,
+        episodeIndex: idx,
+        episodes: eps.map(e => ({
+          name: e.name || `Episodio ${e.episode}`,
+          season: e.season ?? season,
+          episode: e.episode ?? 0,
+          watched: !!e.watched,
+        })),
+      }).catch(() => {})
+      buildEpisodesMenu(playArgs)
+    } catch (e) {
+      console.warn('[Player] season load failed (OSC):', e?.message)
+    }
+  }
 
   // Acciones del OSC embebido de mpv (botones estilo controles Android).
   // Las acciones internas (pause/seek/volume) las ejecuta el propio OSC;
@@ -307,11 +490,11 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
     switch (action) {
       case 'close':
       case 'stop':
-        // Restaurar la ventana si estaba en PiP antes de cerrar.
-        if (pipRef.current) { mpvPip(false)?.catch?.(() => {}); pipRef.current = false }
         // stopPlayback → session.close → evento 'closed' → path normal de
-        // cierre (progreso final, onClose) sin duplicar lógica.
-        stopPlayback().catch(() => {})
+        // cierre. En Electron el wrapper puede suprimir ese evento al anular
+        // el listener; closePlaybackFromOsc restaura PiP y añade un fallback
+        // idempotente.
+        closePlaybackFromOsc()
         break
       case 'pip': {
         // Mini reproductor de escritorio: ventana pequeña siempre-encima con
@@ -370,30 +553,130 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
         break
       }
       case 'episodes': {
-        const eps = episodesRef.current
-        if (!eps?.length) break
-        mpvOscMenu({
-          title: 'Episodios', action: 'eppick',
-          items: eps.map(e => e.name || `Episodio ${e.episode}`),
-        })
+        buildEpisodesMenu(playArgs)
         break
       }
       case 'eppick': {
-        const ep = episodesRef.current?.[idx]
+        // Filas mixtas: chips de temporada, separador y episodios — el
+        // índice se resuelve contra la tabla construida al abrir el menú.
+        const row = oscEpRowsRef.current?.[idx]
+        if (!row || row.type === 'noop') break
+        if (row.type === 'season') {
+          loadSeasonIntoOscMenu(row.season, playArgs)
+          break
+        }
+        const panel = panelEpsRef.current
+        const ep = panel?.eps?.[row.index] || episodesRef.current?.[row.index]
         if (ep && onPlayEpisodeRef.current) onPlayEpisodeRef.current(ep)
         break
       }
       case 'next-ep':
+        // Paridad con el popup nativo: el salto confirmado marca el episodio
+        // actual como visto y suelta el torrent antes de resolver el siguiente.
+        saveFinalProgress()
+        stopTorrentEngine()
         onPlayNextRef.current?.()
         break
       case 'cast':
         // El menú Cast es DOM — mpv cubre la ventana: se cierra la sesión
         // pero se traga el 'closed' para quedarse en la ficha con el menú.
+        // Como ese evento no llegará, PiP y temporizador se limpian aquí.
         closedRef.current = true
+        clearSleepTimer()
+        if (pipRef.current) { mpvPip(false)?.catch?.(() => {}); pipRef.current = false }
         setMpvEmb(false)
         stopPlayback().catch(() => {})
         setShowCastMenu(true)
         break
+      case 'bookmark': {
+        const posMs = Number.isFinite(idx) && idx >= 0 ? idx : null
+        const ok = saveBookmarkAtCurrentPos(posMs)
+        const s = Math.max(0, Math.floor(posMs != null ? posMs / 1000 : currentTimeRef.current))
+        const mm = Math.floor(s / 60)
+        const ss = String(s % 60).padStart(2, '0')
+        window.octostream?.player?.showText?.(ok
+          ? `Marcador guardado en ${mm}:${ss}`
+          : 'No se pudo guardar el marcador')
+        // Refrescar las marcas de la seekbar del OSC con la lista actualizada.
+        if (ok && isMpvEmbedded()) {
+          const bmarks = getBookmarks(mediaKeyFor(meta) || (stream?.url ? `url|${stream.url}` : ''))
+            .map(b => Number(b?.t ?? b) || 0)
+          mpvOscState({ bookmarks: bmarks })
+        }
+        break
+      }
+      case 'sleep-menu':
+        openSleepTimerMenu()
+        break
+      case 'sleep': {
+        const vals = [0, 10, 30, 60, 90, 120]
+        setSleepTimerMinutes(vals[idx] || 0)
+        break
+      }
+      case 'yt-favorite': {
+        const yt = oscYoutubeState(playArgs)
+        if (!yt) break
+        yt.favorite = !yt.favorite
+        emitOscYoutubeAction({ action: 'favorite' })
+        break
+      }
+      case 'yt-watchlist': {
+        const yt = oscYoutubeState(playArgs)
+        if (!yt) break
+        yt.watchlist = !yt.watchlist
+        emitOscYoutubeAction({ action: 'watchlist' })
+        break
+      }
+      case 'yt-playlist-menu': {
+        const yt = oscYoutubeState(playArgs)
+        if (!yt) break
+        const playlists = Array.isArray(yt.playlists) ? yt.playlists : []
+        mpvOscMenu({
+          title: 'Playlist de YouTube',
+          action: 'yt-playlist',
+          items: [
+            ...playlists.map(pl => `${pl?.contains ? '✓ ' : '   '}${pl?.name || 'Playlist'}`),
+            '   + Nueva playlist',
+          ],
+        })
+        break
+      }
+      case 'yt-playlist': {
+        const yt = oscYoutubeState(playArgs)
+        const playlists = Array.isArray(yt?.playlists) ? yt.playlists : []
+        const pl = playlists[idx]
+        if (pl) {
+          // Marca optimista local: el store real lo alterna la página YouTube.
+          pl.contains = !pl.contains
+          emitOscYoutubeAction({
+            action: 'playlist',
+            playlistId: pl.id || '',
+            playlistName: pl.name || '',
+          })
+        } else {
+          emitOscYoutubeAction({ action: 'playlist', createPlaylist: true })
+        }
+        break
+      }
+      case 'yt-download-menu': {
+        const yt = oscYoutubeState(playArgs)
+        if (!yt || yt.download === false) break
+        mpvOscMenu({
+          title: 'Descargar vídeo de YouTube',
+          action: 'yt-download',
+          items: [
+            'Vídeo HD (hasta 1080p)',
+            'Vídeo ligero (hasta 480p)',
+            'Solo audio (m4a)',
+          ],
+        })
+        break
+      }
+      case 'yt-download': {
+        const kind = idx === 0 ? 'video' : idx === 1 ? 'video480' : 'audio'
+        emitOscYoutubeAction({ action: 'download', downloadKind: kind })
+        break
+      }
       case 'fullscreen': {
         try {
           const on = !(await window.octostream?.isFullscreen?.())
@@ -480,6 +763,15 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
       lastStreamRef.current = stream
       reResolveRef.current = false
       warpRetryRef.current = false
+      clearSleepTimer()
+      youtubeActionsRef.current = stream.youtubeActions
+        ? {
+            ...stream.youtubeActions,
+            playlists: Array.isArray(stream.youtubeActions.playlists)
+              ? stream.youtubeActions.playlists.map(pl => ({ ...pl }))
+              : [],
+          }
+        : null
       setLoading(true)
       setError(null)
       closedRef.current = false
@@ -1057,9 +1349,10 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
         onSeasonSelect: async (ev) => {
           const loader = onLoadSeasonRef.current
           if (!loader || !ev?.season) return
+          const reqSeq = ++seasonLoadSeqRef.current
           try {
             const eps = await loader(ev.season)
-            if (!eps?.length || closedRef.current) return
+            if (!eps?.length || closedRef.current || reqSeq !== seasonLoadSeqRef.current) return
             panelEpsRef.current = { season: ev.season, eps }
             // ¿Contiene el episodio que suena? (volver a la temporada actual)
             const idx = eps.findIndex(e => e.season === meta?.season && e.episode === meta?.episode)
@@ -1140,7 +1433,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
             : /rebuffer/i.test(state.reason || '')
               ? 'Esta fuente no descarga lo bastante rápido — prueba otro servidor o un archivo más ligero'
               : 'Este dispositivo no llega a decodificar esta fuente — prueba otra calidad u otro servidor'
-          ExoPlayer.osdMessage({ text: msg }).catch(() => {})
+          osdMessage(msg).catch(() => {})
         }
         if (state.state === 'error') {
           // Sin fallback a reproductor web: el nativo cubre todos los tipos
@@ -1291,6 +1584,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
           // Also ignore 'closed' if we already received 'ended' — that means
           // the episode finished and the next is being loaded.
           console.log('[Player] closed event received, closedRef=', closedRef.current, 'endedReceived=', endedRef.current)
+          clearSleepTimer()
           setMpvEmb(false)
           if (pipRef.current) { mpvPip(false)?.catch?.(() => {}); pipRef.current = false }
           if (!closedRef.current && !endedRef.current) {
@@ -1300,23 +1594,8 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
               return
             }
             closedRef.current = true
-            // Persistir la posición final al cerrar — el throttle de 30s
-            // podría descartar el último tramo de progreso.
-            if (currentTimeRef.current > 0) {
-              const m = currentMetaRef.current || meta
-              if (m?.isU7d || (m?.type !== 'live' && m?.type !== 'channel')) {
-                updateProgress(m.id, m.type, currentTimeRef.current, durationRef.current || 0,
-                  m.season != null ? { season: m.season, episode: m.episode, name: m.episodeName || '' } : null, true)
-              }
-            }
-            // Registrar el timestamp del cierre del player nativo para que
-            // App.jsx ignore el backButton "leaked" que llega justo después.
-            markPlayerClosed()
-            // Cierre del player → parar el motor P2P y borrar el torrent ya,
-            // sin esperar al desmontaje del componente.
-            stopTorrentEngine()
             console.log('[Player] calling onClose from closed event')
-            onCloseRef.current?.()
+            finalizeNativeClose()
           }
         } else if (state.state === 'osc') {
           // Acciones del OSC embebido (estilo controles Android).
@@ -1326,6 +1605,9 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
           setMpvEmb(isMpvEmbedded())
           // Estado inicial del OSC: título, EPG del canal, botones visibles.
           const ch = playArgs.channels?.[playArgs.channelIndex]
+          // file-loaded también salta en re-resolve/fallback: usar la copia
+          // optimista actual para no deshacer toggles YouTube ya hechos.
+          const ytOsc = oscYoutubeState(playArgs)
           mpvOscState({
             title: playArgs.title || '',
             live: isLive,
@@ -1337,7 +1619,28 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
             canZap: !!(playArgs.channels?.length > 1),
             hasImdb: !!playArgs.imdbId,
             hasEps: !!(playArgs.episodes?.length > 1),
-            hasNext: !!nextEpisodeRef.current,
+            hasNext: !!nextEpisodeRef.current && getItemSync('octostream_auto_next_ep') !== 'false',
+            // Datos del panel de siguiente episodio — el push del efecto
+            // setNextEpisode puede salir antes de que mpv esté activo (no-op)
+            // y se perdería; aquí el player ya está listo.
+            nextTitle: nextEpisodeRef.current
+              ? (nextEpisodeRef.current.name || `Episodio ${nextEpisodeRef.current.episode || ''}`)
+              : '',
+            nextSeries: title?.split(' - ')[0] || meta?.name || '',
+            nextAuto: !!nextEpisodeRef.current
+              && getItemSync('octostream_autoplay') !== 'false'
+              && getItemSync('octostream_auto_next_ep') !== 'false',
+            // Paridad de Ajustes con Android: la sección YouTube solo aparece
+            // en mode=youtube y conserva las marcas iniciales del stream.
+            mode,
+            // Marcadores guardados (segundos) → marcas sobre la seekbar.
+            bookmarks: Array.isArray(playArgs.bookmarks)
+              ? playArgs.bookmarks.map(b => Number(b?.t ?? b) || 0)
+              : [],
+            youtubeActions: mode === 'youtube' && !!ytOsc,
+            youtubeFavorite: !!ytOsc?.favorite,
+            youtubeWatchlist: !!ytOsc?.watchlist,
+            youtubeDownload: !!(ytOsc && ytOsc.download !== false),
           })
         } else if (state.state === 'position' && (currentMetaRef.current || meta)) {
           // Position update - save progress. El guard NO puede ser la prop
@@ -1444,6 +1747,9 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
       console.log('[Player] useEffect cleanup running, closedRef=', closedRef.current, 'hasExoCleanup=', !!exoCleanupRef.current)
       if (watchdogRef.current) { clearInterval(watchdogRef.current); watchdogRef.current = null }
       if (stallWatchdogRef.current) { clearTimeout(stallWatchdogRef.current); stallWatchdogRef.current = null }
+      clearSleepTimer()
+      clearTimeout(oscCloseFallbackTimerRef.current)
+      oscCloseFallbackTimerRef.current = null
       // Stop the P2P engine if a torrent was playing (fire and forget).
       stopTorrentEngine()
       if (typeof exoCleanupRef.current === 'function') {
@@ -1539,9 +1845,11 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
   }, [episodes, meta?.season, meta?.episode])
 
   // Push next episode info to native ExoPlayer so it can show the popup
-  // natively (la UI web no se renderiza con el nativo activo).
+  // natively (la UI web no se renderiza con el nativo activo). En Electron
+  // el mismo push alimenta el panel/countdown del OSC de mpv (setNextEpisode
+  // enruta a oscState; sin mpv activo es no-op inocuo).
   useEffect(() => {
-    if (!isExoPlayerAvailable()) return
+    if (!isExoPlayerAvailable() && !isElectron()) return
     const autoNextEpEnabled = getItemSync('octostream_auto_next_ep') !== 'false'
     if (nextEpisode && autoNextEpEnabled) {
       const autoplayEnabled = getItemSync('octostream_autoplay') !== 'false'
@@ -1608,6 +1916,22 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
   useEffect(() => {
     const handleKey = (e) => {
       if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return
+      // Con mpv embebido las teclas de navegación pertenecen al OSC: si la
+      // ventana hija no recibe foco, el DOM las reenvía por IPC. El propio
+      // OSC decide si hay menú (selección/activación/cierre) o si la tecla
+      // actúa sobre reproducción; ESC sin menú vuelve como acción close.
+      if (mpvEmb && nativeKindRef.current === 'mpv') {
+        const oscKey = {
+          Escape: 'ESC', Back: 'ESC', NavigationBack: 'ESC',
+          ArrowUp: 'UP', ArrowDown: 'DOWN', ArrowLeft: 'LEFT', ArrowRight: 'RIGHT',
+          Enter: 'ENTER', ' ': 'SPACE',
+        }[e.key]
+        if (oscKey) {
+          e.preventDefault()
+          mpvKey(oscKey)
+          return
+        }
+      }
       switch (e.key) {
         case 'Escape':
         case 'Back':
@@ -1649,7 +1973,7 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
     }
     document.addEventListener('keydown', handleKey)
     return () => document.removeEventListener('keydown', handleKey)
-  }, [playing, mode, channels])
+  }, [playing, mode, channels, mpvEmb])
 
   const openInExternal = async (player) => {
     if (!stream) return
@@ -2034,7 +2358,10 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
             const now = performance.now()
             if (now - mouseTsRef.current >= 20) {
               mouseTsRef.current = now
-              mpvMouse(e.clientX, e.clientY)
+              // El OSC hit-testea en píxeles físicos de la ventana mpv;
+              // clientX/Y son CSS px y divergen con escalado HiDPI.
+              const dpr = window.devicePixelRatio || 1
+              mpvMouse(e.clientX * dpr, e.clientY * dpr)
             }
             setCursorHidden(false)
             clearTimeout(cursorTimerRef.current)
@@ -2043,7 +2370,10 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
           onMouseDown={(e) => {
             // Click con coordenadas (clickat): mouse+keypress por separado
             // llegaban desincronizados y el OSC hit-testeaba la posición vieja.
-            if (e.button === 0) mpvClick(e.clientX, e.clientY)
+            if (e.button === 0) {
+              const dpr = window.devicePixelRatio || 1
+              mpvClick(e.clientX * dpr, e.clientY * dpr)
+            }
             else if (e.button === 2) mpvKey('MOUSE_BTN2')
           }}
           onContextMenu={(e) => e.preventDefault()}

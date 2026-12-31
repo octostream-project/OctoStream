@@ -14,8 +14,8 @@
     "audit:channels": "node scripts/audit-channels.mjs",
     "preview": "vite preview",
     "electron:dev": "concurrently \"vite\" \"wait-on http://localhost:5173 && electron electron/main.cjs\"",
-    "electron:build": "vite build && node scripts/fetch-aether.mjs && node scripts/fetch-ytdlp.mjs && node scripts/fetch-mpv.mjs && node scripts/bundle-torrent.mjs && electron-builder",
-    "electron:build:arch": "vite build && node scripts/bundle-torrent.mjs && electron-builder --linux pacman",
+    "electron:build": "vite build && node scripts/fetch-aether.mjs && node scripts/fetch-ytdlp.mjs && node scripts/fetch-mpv.mjs && node scripts/fetch-ffmpeg.mjs && node scripts/bundle-torrent.mjs && electron-builder",
+    "electron:build:arch": "vite build && node scripts/fetch-aether.mjs && node scripts/fetch-ytdlp.mjs && node scripts/fetch-mpv.mjs && node scripts/fetch-ffmpeg.mjs && node scripts/bundle-torrent.mjs && electron-builder --linux pacman",
     "android:init": "cap init",
     "android:add": "cap add android",
     "android:sync": "npm run build && cap sync && node scripts/prepare-android.mjs",
@@ -101,6 +101,14 @@
         {
           "from": "build/mpv/linux-x64",
           "to": "mpv/linux-x64"
+        },
+        {
+          "from": "build/ffmpeg/linux-x64",
+          "to": "ffmpeg/linux-x64"
+        },
+        {
+          "from": "build/ffmpeg/linux-arm64",
+          "to": "ffmpeg/linux-arm64"
         }
       ],
       "target": [
@@ -132,6 +140,10 @@
         {
           "from": "build/mpv/win32-x64",
           "to": "mpv/win32-x64"
+        },
+        {
+          "from": "build/ffmpeg/win32-x64",
+          "to": "ffmpeg/win32-x64"
         }
       ],
       "target": [

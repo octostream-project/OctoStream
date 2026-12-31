@@ -6,13 +6,20 @@
 // challenges worse) and go straight to proxies.
 
 import { httpGetText, httpPostText, httpPostJson, httpGetWithHeaders, httpPostWithHeaders, shortSignal } from '../../../utils/httpClient.js'
-import { isAndroidNative } from '../../../utils/platform.js'
+import { isAndroidNative, isElectron } from '../../../utils/platform.js'
 import { isWarpConnected, refreshWarpStatus, rotateWarpExit, ensureWarpConnected } from '../../../utils/warpStatus.js'
 import { getItemSync, setItemSync } from '../../../utils/storage.js'
 import { isFetchableUrl } from '../../netguard.js'
 
 // Solo host:puerto para logs — las URLs pueden llevar tokens de sesión.
 export const hostOf = (u) => { try { return new URL(u).host } catch { return 'unknown' } }
+
+// Quitar C0/DEL de nombres y valores de cookies sin regex de caracteres de
+// control literales (los headers no admiten esos bytes y eslint los veta).
+const stripControlChars = (s) => [...String(s)].filter((ch) => {
+  const code = ch.codePointAt(0)
+  return code > 31 && code !== 127
+}).join('')
 
 // Jar de cookies por host. Los sitios Laravel (jkanime…) validan el token
 // CSRF contra la cookie de sesión — sin replay el POST de episodios/search
@@ -49,8 +56,8 @@ function harvestCookies(url, respHeaders) {
     // Sanitizar: un Set-Cookie hostil con CR/LF se reinyectaba verbatim en
     // el header Cookie (header injection en la pila nativa); un nombre
     // fuera de la gramática token corrompe el header entero.
-    const name = pair.slice(0, eq).trim().replace(/[\x00-\x1f\x7f]/g, '')
-    const value = pair.slice(eq + 1).trim().replace(/[\x00-\x1f\x7f]/g, '')
+    const name = stripControlChars(pair.slice(0, eq).trim())
+    const value = stripControlChars(pair.slice(eq + 1).trim())
     if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name)) continue
     // Max-Age=0 / Expires en pasado = borrado de la cookie, no guardarla.
     const attrs = segs.slice(1).join(';')
@@ -88,8 +95,8 @@ function seedJarFromCookieHeader(url, cookieHeader) {
   for (const seg of String(cookieHeader).split(';')) {
     const eq = seg.indexOf('=')
     if (eq <= 0) continue
-    const name = seg.slice(0, eq).trim().replace(/[\x00-\x1f\x7f]/g, '')
-    const value = seg.slice(eq + 1).trim().replace(/[\x00-\x1f\x7f]/g, '')
+    const name = stripControlChars(seg.slice(0, eq).trim())
+    const value = stripControlChars(seg.slice(eq + 1).trim())
     if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name)) continue
     if (!jar) {
       if (hostCookies.size >= 200) hostCookies.delete(hostCookies.keys().next().value)
@@ -240,12 +247,13 @@ async function raceJinaAndProxies(url, signal) {
   }
 }
 
-// Scraping vía WebView oculto (Android nativo): la pila TLS es la de un
-// navegador real y los challenges gestionados de Cloudflare se resuelven
-// solos — única vía fiable para webs como animegratis, cuyas páginas HTML
-// no pasan ni directo (403/challenge) ni por proxies públicos (bloqueadas)
-// ni por jina (markdown sin los scripts de players). Un solo WebView en
-// nativo: serializar aquí en JS con una cadena de promesas.
+// Scraping vía WebView/BrowserWindow oculto (Android nativo y Electron): la
+// pila TLS es la de un navegador real y los challenges gestionados de
+// Cloudflare se resuelven solos — única vía fiable para webs como animegratis,
+// cuyas páginas HTML no pasan ni directo (403/challenge) ni por proxies
+// públicos (bloqueadas) ni por jina (markdown sin scripts de players). La
+// cola JS se mantiene también en Electron aunque el main admita algo de
+// concurrencia: cf_clearance y Turnstile rinden mejor serializados por host.
 let wvScraperChain = Promise.resolve()
 function enqueueWebViewScrape(task) {
   const p = wvScraperChain.then(task, task)
@@ -258,22 +266,88 @@ function enqueueWebViewScrape(task) {
 const wvChallengedHosts = new Map()
 const WV_CHALLENGE_CACHE_MS = 5 * 60 * 1000
 
+// Shim multiplataforma del scraper WebView:
+//  - Android: plugin nativo @optopus/webview-scraper (WebView + CookieManager).
+//  - Electron: window.octostream.embed del preload (BrowserWindow oculta sobre
+//    persist:octo-embed). Devuelve exactamente la misma forma de métodos.
+//  - Web: no existe scraper; los callers conservan los fallbacks de proxies.
+// Diferencia real de plataforma: en Android parte de la sesión puede llegar a
+// CapacitorHttp por el CookieManager nativo. En Electron las cookies viven en
+// la partición Chromium del embed; tras un scrape válido el main memoriza el
+// par cookies/UA del host y lo inyecta en la capa de red solo para requests
+// iniciadas por la app (sin preflights ni forbidden headers). Aun así NO es un
+// CookieManager universal: una sesión creada por un POST directo fuera del
+// scraper no se transfiere automáticamente a persist:octo-embed.
+export async function getScraper() {
+  if (isAndroidNative()) {
+    try {
+      const { default: WebViewScraper } = await import('@optopus/webview-scraper')
+      if (typeof WebViewScraper?.fetchHtml !== 'function') return null
+      return {
+        fetchHtml: (arg) => WebViewScraper.fetchHtml(arg),
+        openInteractive: (arg) => WebViewScraper.openInteractive(arg),
+        closeInteractive: () => WebViewScraper.closeInteractive?.(),
+      }
+    } catch {
+      return null
+    }
+  }
+  if (isElectron() && typeof window !== 'undefined') {
+    const api = window.octostream?.embed
+    if (typeof api?.scrape !== 'function') return null
+    return {
+      fetchHtml: ({ timeoutMs = 12000, ...rest } = {}) => withIpcHardTimeout(
+        api.scrape({ ...rest, timeoutMs }),
+        Math.min((Number(timeoutMs) || 12000) + 5000, 95000)),
+      openInteractive: typeof api.openInteractive === 'function'
+        ? ({ timeoutMs = 240000, ...rest } = {}) => withIpcHardTimeout(
+          api.openInteractive({ ...rest, timeoutMs }),
+          Math.min((Number(timeoutMs) || 240000) + 7000, 10 * 60 * 1000 + 7000),
+          () => { try { api.closeInteractive?.()?.catch?.(() => {}) } catch { /* cierre best-effort */ } })
+        : undefined,
+      closeInteractive: typeof api.closeInteractive === 'function'
+        ? () => api.closeInteractive()
+        : undefined,
+    }
+  }
+  return null
+}
+
+// Hard timeout defensivo del canal IPC: el main ya impone deadlines propios,
+// pero si el invoke se cuelga (proceso ocupado, bug de Electron) la cola JS no
+// debe quedar bloqueada para siempre. No cancelamos con closeAll() porque eso
+// también mataría relays/playback ajenos al scrape.
+function withIpcHardTimeout(promise, timeoutMs, onTimeout = null) {
+  let timer
+  return Promise.race([
+    Promise.resolve(promise),
+    new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        try { onTimeout?.() } catch { /* cleanup best-effort */ }
+        reject(new Error('IPC WebView scraper timeout'))
+      }, timeoutMs)
+      timer.unref?.()
+    }),
+  ]).finally(() => clearTimeout(timer))
+}
+
 // WebView interactivo a pantalla completa para logins manuales (sitios con
 // login-wall: magic-link, OAuth, captcha que no se pueden reproducir por
-// HTTP). La cookie de sesión queda en el CookieManager compartido y un
+// HTTP). La cookie de sesión queda en el almacén del WebView/BrowserWindow y un
 // fetchViaWebView posterior la siembra en el jar para fetches directos.
 // `authExpr` es una expresión JS evaluada en la página cada ~1.2s — al ser
 // truthy el WebView se cierra solo y resuelve {authenticated:true}.
 // Single-flight: dos canales pidiendo login a la vez comparten la apertura.
 let interactiveLoginPromise = null
 export function openInteractiveWebView({ url, authExpr = '', timeoutMs = 240000, initScript = '' } = {}) {
-  if (!isAndroidNative() || !url) return Promise.resolve({ authenticated: false })
+  if (!url) return Promise.resolve({ authenticated: false })
   if (interactiveLoginPromise) return interactiveLoginPromise
   interactiveLoginPromise = (async () => {
     try {
+      const scraper = await getScraper()
+      if (typeof scraper?.openInteractive !== 'function') return { authenticated: false }
       console.warn(`[Plurtasko] WebView interactive open: ${hostOf(url)}`)
-      const { default: WebViewScraper } = await import('@optopus/webview-scraper')
-      return await WebViewScraper.openInteractive({ url, authExpr, timeoutMs, initScript })
+      return await scraper.openInteractive({ url, authExpr, timeoutMs, initScript })
     } catch (e) {
       console.warn(`[Plurtasko] WebView interactive fail: ${hostOf(url)} — ${e?.message || e}`)
       return { authenticated: false }
@@ -285,14 +359,14 @@ export function openInteractiveWebView({ url, authExpr = '', timeoutMs = 240000,
 }
 
 export async function fetchViaWebView(url, timeoutMs = 12000, state = null, signal = null) {
-  if (!isAndroidNative()) return ''
   let host = ''
   try { host = new URL(url).hostname } catch { return '' }
   const challengedAt = wvChallengedHosts.get(host)
   if (challengedAt && Date.now() - challengedAt < WV_CHALLENGE_CACHE_MS) return ''
   try {
+    const scraper = await getScraper()
+    if (typeof scraper?.fetchHtml !== 'function') return ''
     console.warn(`[Plurtasko] WebView scrape start: ${hostOf(url)}`)
-    const { default: WebViewScraper } = await import('@optopus/webview-scraper')
     const res = await enqueueWebViewScrape(() => {
       // La carrera pudo ganarla un proxy mientras esperaba en cola — no
       // ocupar el WebView con un scrape que ya nadie necesita. Tampoco
@@ -300,7 +374,7 @@ export async function fetchViaWebView(url, timeoutMs = 12000, state = null, sign
       // bloqueando la cola serializada).
       if (state && !state.active) return { html: '', challenged: false, skipped: true }
       if (signal?.aborted) return { html: '', challenged: false, skipped: true }
-      return WebViewScraper.fetchHtml({ url, timeoutMs })
+      return scraper.fetchHtml({ url, timeoutMs })
     })
     const html = res?.html || ''
     if (res?.challenged) {
@@ -459,11 +533,10 @@ let warpConnectAttemptAt = 0
 
 // Bring WARP up for blocked requests. Returns true only when the tunnel was
 // newly connected by this call (i.e. a retry through it makes sense).
-// On desktop/Electron, Aether is detected by warpStatus and the session proxy
-// is already set by main.cjs — so this is a no-op (WARP is "already up").
+// ensureWarpConnected ya soporta Android y Electron (bridge cloudProxy del
+// main); en web sin bridge devuelve false sin efectos.
 async function connectWarpForBlocked() {
   if (isWarpConnected()) return false
-  if (!isAndroidNative()) return false
   if (Date.now() - warpConnectAttemptAt < DOWN_TTL_MS) return false
   warpConnectAttemptAt = Date.now()
   try {
@@ -804,12 +877,14 @@ async function fetchHtmlInner(url, signal, extraHeaders) {
       console.log(`[Plurtasko] Skipping ${hostOf(url)} (permanently blocked)`)
       return ''
     }
-    if (WEBVIEW_FIRST_HOSTS.has(host) && isAndroidNative()) {
+    if (WEBVIEW_FIRST_HOSTS.has(host)) {
+      // fetchViaWebView decide disponibilidad (Android nativo o Electron);
+      // en web devuelve '' y se sigue el flujo normal.
       const wv = await fetchViaWebView(url, 12000, null, signal)
       if (wv) return wv
       // Si el scrape no produjo, seguir el flujo normal como último recurso
     }
-    if (DIRECT_FIRST_HOSTS.has(host) && isAndroidNative() && isWarpConnected()) {
+    if (DIRECT_FIRST_HOSTS.has(host) && (isAndroidNative() || isElectron()) && isWarpConnected()) {
       const h0 = extraHeaders ? { ...DEFAULT_HEADERS, ...extraHeaders } : DEFAULT_HEADERS
       const direct = await tryDirectFetch(url, h0, signal)
       if (direct && classifyResponse(direct, null) === 'ok') return direct
@@ -824,9 +899,9 @@ async function fetchHtmlInner(url, signal, extraHeaders) {
 
   const headers = extraHeaders ? { ...DEFAULT_HEADERS, ...extraHeaders } : DEFAULT_HEADERS
   try {
-    // Hosters de embed: direct-first. Solo en Android hay túnel que saltarse;
-    // en web/desktop el bypass es no-op y esto equivale al fetch normal.
-    if (isAndroidNative() && isEmbedHoster(url)) {
+    // Hosters de embed: direct-first en las plataformas con túnel que
+    // saltarse (Android y Electron); en web el bypass no existe.
+    if ((isAndroidNative() || isElectron()) && isEmbedHoster(url)) {
       const direct = await tryDirectFetch(url, headers, signal)
       if (direct) return direct
     }
@@ -947,7 +1022,7 @@ export async function postHtml(url, body, signal, extraHeaders) {
   if (!isFetchableUrl(url)) return ''
   const headers = { ...DEFAULT_HEADERS, 'Content-Type': 'application/x-www-form-urlencoded', ...(extraHeaders || {}) }
   try {
-    if (isAndroidNative() && isEmbedHoster(url)) {
+    if ((isAndroidNative() || isElectron()) && isEmbedHoster(url)) {
       const direct = await postDirectFirst(url, body, headers, signal)
       if (direct) return direct
     }

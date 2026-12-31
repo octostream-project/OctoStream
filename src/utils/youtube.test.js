@@ -116,12 +116,12 @@ describe('getChannelInfo', () => {
 })
 
 describe('resolveYouTubeStream', () => {
-  it('resuelve streams para que el player los envíe por WARP/VPS', async () => {
+  it('en Android resuelve por red física porque la firma de googlevideo va ligada a esa IP', async () => {
     mockYoutube.resolve.mockResolvedValue({
       title: 'Test',
       streams: [{ url: 'https://googlevideo.example/stream', mimeType: 'video/mp4', quality: '720p' }],
     })
     const stream = await resolveYouTubeStream('https://www.youtube.com/watch?v=proxy12345')
-    expect(stream).toMatchObject({ url: 'https://googlevideo.example/stream', direct: false })
+    expect(stream).toMatchObject({ url: 'https://googlevideo.example/stream', direct: true })
   })
 })

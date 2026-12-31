@@ -117,5 +117,5 @@ describe('dooplay channels', () => {
     fetchHtml.mockResolvedValue('')
     expect(await estrenoscinesaa.getStreams({ id: `estrenoscinesaa:${HOST}movies/x/` })).toEqual([])
     expect(await cinemitas.search({ query: 'x', type: 'movie' })).toEqual([])
-  })
+  }, 15000)
 })

@@ -4,7 +4,7 @@
 // All functions accept an optional AbortSignal for request cancellation.
 
 import { CapacitorHttp } from '@capacitor/core'
-import { isAndroidNative } from './platform.js'
+import { isAndroidNative, isElectron } from './platform.js'
 import { CloudProxy } from './cloudProxy.js'
 import { waitForWarp, isWarpConnected, refreshWarpStatus } from './warpStatus.js'
 
@@ -46,6 +46,18 @@ async function nativeRequest(opts, signal) {
     // si el proxy Aether todavía no está arriba (fail-closed).
     await requireWarpForNativeTraffic()
     return CapacitorHttp.request(opts)
+  }
+  return raceSignal(call(), signal)
+}
+
+// Petición por la red física en Electron. El renderer fetch() hereda el proxy
+// de la sesión Chromium; el bypass real vive en el proceso main mediante el
+// mismo contrato CloudProxy.directFetch que Android.
+async function electronDirectRequest(opts, signal) {
+  const call = async () => {
+    const response = await CloudProxy.directFetch(opts)
+    if (response && typeof response.status === 'number') return response
+    throw new Error('La solicitud directa no devolvió respuesta')
   }
   return raceSignal(call(), signal)
 }
@@ -136,6 +148,36 @@ export function httpGetJson(url, headers = {}, signal, bypassVpn = false, strict
     .finally(() => releaseShortSignal(signal))
 }
 
+async function parseJsonResponseData(rawData, isGz) {
+  if (isGz) {
+    let blob
+    if (rawData instanceof Blob) {
+      blob = rawData
+    } else if (typeof rawData === 'string') {
+      try {
+        const binary = atob(rawData)
+        const bytes = new Uint8Array(binary.length)
+        for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+        blob = new Blob([bytes])
+      } catch {
+        blob = new Blob([rawData])
+      }
+    } else {
+      blob = rawData
+    }
+    if (typeof DecompressionStream !== 'undefined') {
+      const ds = new DecompressionStream('gzip')
+      const decompressed = blob.stream().pipeThrough(ds)
+      const text = await new Response(decompressed).text()
+      try { return JSON.parse(text) } catch { throw new Error('Respuesta gzip no es JSON válido') }
+    }
+    throw new Error('DecompressionStream not available for gzip')
+  }
+  const data = rawData || ''
+  try { return typeof data === 'string' ? JSON.parse(data) : data }
+  catch { throw new Error('Respuesta no es JSON válido') }
+}
+
 async function _httpGetJson(url, headers = {}, signal, bypassVpn = false, strictNative = false) {
   signal = effectiveSignal(signal)
   if (isAndroidNative()) {
@@ -168,34 +210,20 @@ async function _httpGetJson(url, headers = {}, signal, bypassVpn = false, strict
     }
     // Parseo FUERA del try de red: un cuerpo no-JSON no debe reintentar la
     // petición (antes el catch lo recogía y hacía un segundo fetch idéntico).
-    if (isGz) {
-      let blob
-      if (response.data instanceof Blob) {
-        blob = response.data
-      } else if (typeof response.data === 'string') {
-        try {
-          const binary = atob(response.data)
-          const bytes = new Uint8Array(binary.length)
-          for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
-          blob = new Blob([bytes])
-        } catch {
-          blob = new Blob([response.data])
-        }
-      } else {
-        blob = response.data
-      }
-      if (typeof DecompressionStream !== 'undefined') {
-        const ds = new DecompressionStream('gzip')
-        const decompressed = blob.stream().pipeThrough(ds)
-        const text = await new Response(decompressed).text()
-        try { return JSON.parse(text) } catch { throw new Error('Respuesta gzip no es JSON válido') }
-      }
-      throw new Error('DecompressionStream not available for gzip')
-    }
+    return parseJsonResponseData(response.data, isGz)
+  }
 
-    const data = response.data || ''
-    try { return typeof data === 'string' ? JSON.parse(data) : data }
-    catch { throw new Error('Respuesta no es JSON válido') }
+  if (isElectron() && bypassVpn) {
+    const isGz = (() => { try { return new URL(url).pathname.endsWith('.gz') } catch { return /\.gz([?#]|$)/.test(url) } })()
+    const response = await electronDirectRequest({
+      method: 'GET',
+      url,
+      headers: { 'User-Agent': DEFAULT_UA, ...headers },
+      responseType: isGz ? 'blob' : 'text',
+      bypassVpn: true,
+    }, signal)
+    if (response.status >= 400) throw httpError(response)
+    return parseJsonResponseData(response.data, isGz)
   }
 
   const res = await fetch(url, { headers: { 'User-Agent': DEFAULT_UA, ...headers }, signal })
@@ -232,6 +260,20 @@ async function _httpPostJson(url, body, headers = {}, form = false, signal, bypa
       throw httpError(response)
     }
     try { return typeof response.data === 'string' ? JSON.parse(response.data) : response.data }
+    catch { throw new Error('Respuesta no es JSON válido') }
+  }
+  if (isElectron() && bypassVpn) {
+    const directBody = form ? body : (typeof body === 'string' ? body : JSON.stringify(body))
+    const direct = await electronDirectRequest({
+      method: 'POST',
+      url,
+      headers: { 'User-Agent': DEFAULT_UA, ...headers },
+      data: directBody,
+      responseType: 'text',
+      bypassVpn: true,
+    }, signal)
+    if (direct.status >= 400) throw httpError(direct)
+    try { return typeof direct.data === 'string' ? JSON.parse(direct.data) : direct.data }
     catch { throw new Error('Respuesta no es JSON válido') }
   }
   const response = await fetch(url, {
@@ -312,6 +354,17 @@ async function _httpGetWithHeaders(url, headers = {}, signal, bypassVpn = false)
       return { data: text, headers: hdrs }
     }
   }
+  if (isElectron() && bypassVpn) {
+    const response = await electronDirectRequest({
+      method: 'GET',
+      url,
+      headers: { 'User-Agent': DEFAULT_UA, ...headers },
+      responseType: 'text',
+      bypassVpn: true,
+    }, signal)
+    if (response.status >= 400) throw httpError(response)
+    return { data: toText(response.data), headers: response.headers || {} }
+  }
   const res = await fetch(url, { headers: { 'User-Agent': DEFAULT_UA, ...headers }, signal })
   if (!res.ok) throw httpError({ status: res.status, data: await res.text().catch(() => '') })
   const text = await res.text()
@@ -360,6 +413,17 @@ function redirectResponseError(status) {
   return err
 }
 
+// Política de redirect tipo fetch: cookies/authorization no cruzan de origen.
+// Los resolvers a veces parten con credenciales del host del embed; reenviarlas
+// al CDN o a un dominio de tracking del 302 las filtraría.
+function headersForRedirectHop(headers, fromUrl, toUrl) {
+  try {
+    if (new URL(fromUrl).origin === new URL(toUrl).origin) return headers
+  } catch { return headers }
+  return Object.fromEntries(Object.entries(headers || {})
+    .filter(([k]) => !/^(authorization|proxy-authorization|cookie)$/i.test(k)))
+}
+
 function collectFetchHeaders(res) {
   const hdrs = {}
   res.headers?.forEach?.((v, k) => { hdrs[k] = v })
@@ -372,11 +436,12 @@ function collectFetchHeaders(res) {
 
 async function fetchResourceRedirectChecked(startUrl, headers, signal, validateUrl, maxRedirects, responseType = 'text') {
   let current = startUrl
+  let hopHeaders = headers
   let redirects = 0
   for (;;) {
     assertUrlAllowed(current, validateUrl)
     const res = await fetch(current, {
-      headers: { 'User-Agent': DEFAULT_UA, ...headers },
+      headers: { 'User-Agent': DEFAULT_UA, ...hopHeaders },
       signal,
       redirect: 'manual',
     })
@@ -386,7 +451,7 @@ async function fetchResourceRedirectChecked(startUrl, headers, signal, validateU
     // En Node el 30x sí llega con status+Location y no se entra en esta rama.
     if (res.type === 'opaqueredirect') {
       const followed = await fetch(current, {
-        headers: { 'User-Agent': DEFAULT_UA, ...headers },
+        headers: { 'User-Agent': DEFAULT_UA, ...hopHeaders },
         signal,
       })
       const finalUrl = followed.url || current
@@ -405,6 +470,7 @@ async function fetchResourceRedirectChecked(startUrl, headers, signal, validateU
       try { next = new URL(loc, current).href } catch { throw new Error('invalid redirect Location') }
       assertUrlAllowed(next, validateUrl)
       try { await res.body?.cancel?.() } catch { /* best-effort */ }
+      hopHeaders = headersForRedirectHop(hopHeaders, current, next)
       current = next
       continue
     }
@@ -422,6 +488,7 @@ async function fetchResourceRedirectChecked(startUrl, headers, signal, validateU
 
 async function nativeResourceRedirectChecked(startUrl, headers, signal, validateUrl, maxRedirects, bypassVpn, responseType = 'text') {
   let current = startUrl
+  let hopHeaders = headers
   let redirects = 0
   for (;;) {
     assertUrlAllowed(current, validateUrl)
@@ -431,7 +498,7 @@ async function nativeResourceRedirectChecked(startUrl, headers, signal, validate
         ...NATIVE_TIMEOUTS,
         method: 'GET',
         url: current,
-        headers: { 'User-Agent': DEFAULT_UA, ...headers },
+        headers: { 'User-Agent': DEFAULT_UA, ...hopHeaders },
         responseType,
         disableRedirects: true,
         bypassVpn,
@@ -441,7 +508,7 @@ async function nativeResourceRedirectChecked(startUrl, headers, signal, validate
       if (!(await fetchFallbackAllowed())) throw e
       // Mismo fallback controlado que httpGetText: solo cuando WARP está
       // confirmado caído. Continúa desde el hop actual, no desde la URL inicial.
-      return fetchResourceRedirectChecked(current, headers, signal, validateUrl, maxRedirects - redirects, responseType)
+      return fetchResourceRedirectChecked(current, hopHeaders, signal, validateUrl, maxRedirects - redirects, responseType)
     }
     if (REDIRECT_STATUSES.has(response.status)) {
       if (++redirects > maxRedirects) throw new Error(`too many redirects (${maxRedirects})`)
@@ -450,6 +517,7 @@ async function nativeResourceRedirectChecked(startUrl, headers, signal, validate
       let next
       try { next = new URL(loc, current).href } catch { throw new Error('invalid redirect Location') }
       assertUrlAllowed(next, validateUrl)
+      hopHeaders = headersForRedirectHop(hopHeaders, current, next)
       current = next
       continue
     }
@@ -463,7 +531,7 @@ async function nativeResourceRedirectChecked(startUrl, headers, signal, validate
       try {
         if (await fetchFallbackAllowed()) {
           const fallback = await fetchResourceRedirectChecked(
-            current, headers, signal, validateUrl, maxRedirects - redirects, 'blob')
+            current, hopHeaders, signal, validateUrl, maxRedirects - redirects, 'blob')
           return {
             data: fallback.data,
             headers: { ...(response.headers || {}), ...(fallback.headers || {}) },
@@ -474,6 +542,45 @@ async function nativeResourceRedirectChecked(startUrl, headers, signal, validate
         if (fe?.name === 'AbortError') throw fe
       }
     }
+    return {
+      data: responseType === 'blob' ? response.data : toText(response.data),
+      headers: response.headers || {},
+      finalUrl,
+    }
+  }
+}
+
+// Variante Electron del redirect-check nativo: cloud:direct-fetch puede
+// devolver el 3xx sin seguirlo, así cada hop pasa por el validador del caller
+// igual que en Android en vez de delegar ciegamente en el redirector del main.
+async function electronResourceRedirectChecked(startUrl, headers, signal, validateUrl, maxRedirects, responseType = 'text') {
+  let current = startUrl
+  let hopHeaders = headers
+  let redirects = 0
+  for (;;) {
+    assertUrlAllowed(current, validateUrl)
+    const response = await electronDirectRequest({
+      method: 'GET',
+      url: current,
+      headers: { 'User-Agent': DEFAULT_UA, ...hopHeaders },
+      responseType,
+      disableRedirects: true,
+      bypassVpn: true,
+    }, signal)
+    if (REDIRECT_STATUSES.has(response.status)) {
+      if (++redirects > maxRedirects) throw new Error(`too many redirects (${maxRedirects})`)
+      const loc = headerValue(response.headers, 'location')
+      if (!loc) throw redirectResponseError(response.status)
+      let next
+      try { next = new URL(loc, current).href } catch { throw new Error('invalid redirect Location') }
+      assertUrlAllowed(next, validateUrl)
+      hopHeaders = headersForRedirectHop(hopHeaders, current, next)
+      current = next
+      continue
+    }
+    if (response.status >= 400) throw httpError(response)
+    const finalUrl = response.url || current
+    assertUrlAllowed(finalUrl, validateUrl)
     return {
       data: responseType === 'blob' ? response.data : toText(response.data),
       headers: response.headers || {},
@@ -499,6 +606,9 @@ async function _httpGetTextRedirectChecked(url, headers, signal, validateUrl, ma
   if (isAndroidNative()) {
     return nativeResourceRedirectChecked(url, headers, signal, validateUrl, maxRedirects, bypassVpn, 'text')
   }
+  if (isElectron() && bypassVpn) {
+    return electronResourceRedirectChecked(url, headers, signal, validateUrl, maxRedirects, 'text')
+  }
   return fetchResourceRedirectChecked(url, headers, signal, validateUrl, maxRedirects, 'text')
 }
 
@@ -516,6 +626,9 @@ async function _httpGetBlobWithHeadersRedirectChecked(url, headers, signal, vali
   if (typeof validateUrl !== 'function') throw new TypeError('httpGetBlobWithHeadersRedirectChecked requires validateUrl')
   if (isAndroidNative()) {
     return nativeResourceRedirectChecked(url, headers, signal, validateUrl, maxRedirects, bypassVpn, 'blob')
+  }
+  if (isElectron() && bypassVpn) {
+    return electronResourceRedirectChecked(url, headers, signal, validateUrl, maxRedirects, 'blob')
   }
   return fetchResourceRedirectChecked(url, headers, signal, validateUrl, maxRedirects, 'blob')
 }
@@ -551,6 +664,18 @@ async function _httpPostText(url, body, headers = {}, signal, bypassVpn = false)
       data: parseBodyForCapacitor(body, headers),
       responseType: 'text',
       bypassVpn,
+    }, signal)
+    if (response.status >= 400) throw httpError(response)
+    return toText(response.data)
+  }
+  if (isElectron() && bypassVpn) {
+    const response = await electronDirectRequest({
+      method: 'POST',
+      url,
+      headers: { 'User-Agent': DEFAULT_UA, ...headers },
+      data: body,
+      responseType: 'text',
+      bypassVpn: true,
     }, signal)
     if (response.status >= 400) throw httpError(response)
     return toText(response.data)
@@ -679,6 +804,21 @@ async function _httpGetBlob(url, headers = {}, signal, bypassVpn = false) {
     }
   }
 
+  if (isElectron() && bypassVpn) {
+    const response = await electronDirectRequest({
+      method: 'GET',
+      url,
+      headers: { 'User-Agent': DEFAULT_UA, ...headers },
+      responseType: 'blob',
+      bypassVpn: true,
+    }, signal)
+    if (response.status >= 400) {
+      const err = new Error(`HTTP ${response.status}`); err.httpStatus = response.status
+      throw err
+    }
+    return response.data
+  }
+
   const res = await fetch(url, { headers: { 'User-Agent': DEFAULT_UA, ...headers }, signal })
   if (!res.ok) throw new Error(`HTTP ${res.status}`)
   return res.blob()
@@ -736,6 +876,21 @@ async function _httpGetBlobWithHeaders(url, headers = {}, signal, bypassVpn = fa
       if (e?.name === 'AbortError' || e?.code === 'WARP_NOT_CONNECTED' || e?.httpStatus) throw e
       if (!(await fetchFallbackAllowed())) throw e
     }
+  }
+
+  if (isElectron() && bypassVpn) {
+    const response = await electronDirectRequest({
+      method: 'GET',
+      url,
+      headers: { 'User-Agent': DEFAULT_UA, ...headers },
+      responseType: 'blob',
+      bypassVpn: true,
+    }, signal)
+    if (response.status >= 400) {
+      const err = new Error(`HTTP ${response.status}`); err.httpStatus = response.status
+      throw err
+    }
+    return { data: response.data, headers: response.headers || {} }
   }
 
   const res = await fetch(url, { headers: { 'User-Agent': DEFAULT_UA, ...headers }, signal })

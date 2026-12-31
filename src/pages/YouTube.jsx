@@ -13,7 +13,7 @@ import { useStore } from '../store/useStore.js'
 import OctoLoader from '../components/OctoLoader.jsx'
 import LogoLoader from '../components/LogoLoader.jsx'
 import EmptyState from '../components/ui/EmptyState.jsx'
-import { ExoPlayer } from '@octostream/exo-player'
+import { osdMessage } from '../utils/exoPlayer.js'
 
 function formatDuration(seconds) {
   if (!seconds || seconds < 0) return 'LIVE'
@@ -447,12 +447,12 @@ export default function YouTube() {
 
   const clearQueue = useCallback(() => { queueRef.current = null; setQueue(null) }, [])
 
-  // Con ExoPlayer al frente el WebView (y sus toasts) queda oculto. Las
-  // acciones lanzadas desde el player confirman con un Toast nativo sobre el
-  // diálogo; fuera de reproducción se mantiene el toast habitual de la app.
+  // Con el player nativo al frente el WebView (y sus toasts) queda oculto.
+  // Las acciones lanzadas desde el player confirman con OSD sobre el vídeo;
+  // fuera de reproducción se mantiene el toast habitual de la app.
   const notifyUser = useCallback((type, message) => {
-    if (isAndroidNative() && playing) {
-      ExoPlayer.osdMessage({ text: message }).catch(() => {})
+    if ((isAndroidNative() || isElectron()) && playing) {
+      osdMessage(message).catch(() => {})
       return
     }
     if (type === 'error') toast.error(message)
@@ -510,7 +510,7 @@ export default function YouTube() {
   const handleYoutubePlayerAction = (event) => {
     const item = playing?._youtubeItem
     if (!item?.url || !event?.action) return
-    const osd = message => ExoPlayer.osdMessage({ text: message }).catch(() => {})
+    const osd = message => osdMessage(message).catch(() => {})
     const videoId = `yt:${youtubeVideoId(item.url) || item.url}`
     const entry = { id: videoId, type: 'youtube', name: item.name, poster: item.thumbnailUrl }
 

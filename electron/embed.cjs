@@ -6,8 +6,10 @@
 //    local sirve /embed-relay haciendo ses.fetch() con la SESIÓN del embed
 //    (TLS Chromium + cookies propias de la página) — los CDNs ligados al
 //    origen del documento (DLive/tiestep) solo sirven así; es el playRelay.
-//  No existe play(): la política estricta prohíbe ventanas visibles del
-//  proveedor; solo hay resolución y relay ocultos.
+//  No existe play() ni reproducción visible del proveedor: la política sigue
+//  siendo resolución/relay/scrape ocultos. La ÚNICA ventana visible permitida
+//  es openInteractive() para login/verificación explícita del usuario (modal,
+//  titulada como tal; nunca un embed de reproducción).
 
 const { BrowserWindow, session } = require('electron')
 const { Readable } = require('stream')
@@ -16,12 +18,40 @@ const dns = require('dns')
 // Misma lista que main.cjs validProxyTarget/lookup (+ ::ffff: mapeado):
 // los redirects de ses.fetch no pasan por el gate de main.cjs — se
 // revalidan por hop en fetchRelayChecked.
-const PRIVATE_IP_RE = /^127\.|0\.0\.0\.0|::1|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|f[cd]|fe80:|::ffff:(127\.|10\.|192\.168\.|169\.254\.|172\.)/i
+const PRIVATE_IP_RE = /^(?:127\.|0\.|::1|10\.|192\.168\.|169\.254\.|172\.(?:1[6-9]|2\d|3[01])\.|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|f[cd]|fe[89ab][0-9a-f]?:|::ffff:(?:127\.|0\.|10\.|192\.168\.|169\.254\.|172\.|100\.))/i
+
+function isPrivateAddress(address) {
+  const a = String(address || '').toLowerCase()
+  if (a === '::' || PRIVATE_IP_RE.test(a)) return true
+  // dns.lookup preserva a veces la forma hex comprimida de IPv4-mapeado
+  // (::ffff:7f00:1) en vez de la dotted (::ffff:127.0.0.1): normalizarla
+  // antes de clasificar o loopback/LAN pasaban el gate SSRF.
+  const privateParts = (p) => p[0] === 127 || p[0] === 10 || p[0] === 0
+    || (p[0] === 192 && p[1] === 168)
+    || (p[0] === 169 && p[1] === 254)
+    || (p[0] === 172 && p[1] >= 16 && p[1] <= 31)
+    || (p[0] === 100 && p[1] >= 64 && p[1] <= 127)
+  const hexPair = (m) => {
+    const hi = parseInt(m[1], 16)
+    const lo = parseInt(m[2], 16)
+    return [hi >> 8, hi & 255, lo >> 8, lo & 255]
+  }
+  const hex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(a)
+  if (hex) return privateParts(hexPair(hex))
+  // NAT64 64:ff9b::/96: DNS puede devolver la IPv4 embebida en dotted o en
+  // los dos últimos hextetos hex; sin desenvolverla un resolvedor rebinding
+  // alcanzaba loopback/LAN a través del relay.
+  const nat64Hex = /^64:ff9b::([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(a)
+  if (nat64Hex) return privateParts(hexPair(nat64Hex))
+  const nat64Dot = /^64:ff9b::(\d{1,3}(?:\.\d{1,3}){3})$/.exec(a)
+  if (nat64Dot) return privateParts(nat64Dot[1].split('.').map(Number))
+  return false
+}
 
 async function isPrivateHost(hostname) {
   try {
     const addrs = await dns.promises.lookup(hostname, { all: true })
-    return addrs.some(a => PRIVATE_IP_RE.test(a.address))
+    return addrs.some(a => isPrivateAddress(a.address))
   } catch {
     return true // DNS fallido → tratar como privado (fail-closed)
   }
@@ -32,6 +62,17 @@ async function isPrivateHost(hostname) {
 // embed. Loop manual de ≤5 hops revalidando cada Location.
 async function fetchRelayChecked(ses, target, headers) {
   let url = target
+  // También la URL inicial: una playlist hostil puede apuntar segmentos o
+  // claves a 127.0.0.1/LAN y el relay las serviría con la sesión Chromium.
+  try {
+    const first = new URL(url)
+    if (!/^https?:$/.test(first.protocol) || await isPrivateHost(first.hostname)) {
+      throw new Error('target inicial no permitido')
+    }
+  } catch (e) {
+    if (/target inicial/.test(String(e?.message || ''))) throw e
+    throw new Error('URL de relay inválida')
+  }
   for (let hop = 0; hop <= 5; hop++) {
     const resp = await ses.fetch(url, { headers, credentials: 'include', redirect: 'manual' })
     if (resp.status < 300 || resp.status >= 400) return resp
@@ -57,6 +98,7 @@ const MAX_WAIT_MS = 2 * 60 * 60 * 1000 // tope absoluto para waitUntil (pre-part
 let getProxyBase = null // () => 'http://127.0.0.1:PORT'
 let getProxyToken = null
 let getRouting = null  // () => ({proxyRules, proxyBypassRules} | null)
+let getMainWindow = null
 
 let embedSession = null
 let requestSeq = 0
@@ -67,8 +109,26 @@ const sentHeaders = new Map()
 // id → { win, ses, url, referer, headers, mode, createdAt }
 const relaySessions = new Map()
 let relaySeq = 0
-// Ventanas vivas de resolve/play — closeAll() las destruye al parar playback.
+// Ventanas vivas de resolve/play/scrape/interactive — closeAll() las destruye.
 const liveWindows = new Set()
+
+// Scraper WebView-equivalente (paridad con @optopus/webview-scraper).
+const MAX_HTML_CHARS = 8 * 1024 * 1024
+const MAX_SCRAPE_TIMEOUT_MS = 90 * 1000
+const MAX_ACTIVE_SCRAPES = 3
+const SCRAPE_POLL_MS = 700
+const INTERACTIVE_POLL_MS = 1200
+const MAX_INTERACTIVE_TIMEOUT_MS = 10 * 60 * 1000
+const MAX_AUTH_EXPR_CHARS = 2000
+const MAX_INIT_SCRIPT_CHARS = 20000
+let activeScrapes = 0
+let interactiveEntry = null
+let closeAllGeneration = 0
+// Sesiones validadas por scrape (scheme|host → cookies/UA). main.cjs las
+// inyecta solo en requests iniciadas por la app para que los fetches JS de
+// Electron puedan reusar cf_clearance/sesión igual que CapacitorHttp reusa
+// CookieManager en Android, sin exponerlas a iframes de terceros.
+const scrapedSessions = new Map()
 
 // ─── Session compartida de embeds ────────────────────────────────────────────
 // Una sola partición persistente: las cookies/clearance anti-bot que gana un
@@ -171,9 +231,14 @@ const AUTOPLAY_JS = `(() => {
   return true
 })()`
 
-function makeWindow({ visible, title }) {
+function makeWindow({ visible, title, extraOptions = {} }) {
   embedSes()
   applySessionRouting()
+  // webPreferences NO es ampliable desde extraOptions: nodeIntegration/
+  // sandbox/contextIsolation/webSecurity son invariantes de seguridad de
+  // cualquier ventana de terceros creada por este módulo.
+  const windowOptions = { ...extraOptions }
+  delete windowOptions.webPreferences
   const win = new BrowserWindow({
     show: visible === true,
     width: visible ? 1120 : 1280,
@@ -181,6 +246,7 @@ function makeWindow({ visible, title }) {
     title: title || 'OctoStream',
     autoHideMenuBar: true,
     backgroundColor: '#000000',
+    ...windowOptions,
     webPreferences: {
       partition: PARTITION,
       nodeIntegration: false,
@@ -188,9 +254,12 @@ function makeWindow({ visible, title }) {
       sandbox: true,
       webSecurity: true,
       allowRunningInsecureContent: false,
-      backgroundThrottling: false, // el relay/resolver debe seguir vivo oculto
+      backgroundThrottling: false, // el relay/resolver/scraper debe seguir vivo oculto
     },
   })
+  // Una página hostil con beforeunload no debe poder retener una ventana de
+  // scraping/login ni impedir closeAll(): ignoramos su bloqueo de unload.
+  win.webContents.on('will-prevent-unload', (event) => event.preventDefault())
   // Los embeds intentan abrir popups de publicidad — se bloquean todos.
   // Excepción de captura: un enlace magnet: llega como window.open al
   // protocolo externo — se reporta como torrent antes de denegarlo.
@@ -242,12 +311,398 @@ function init(opts) {
   getProxyBase = opts.getProxyBase
   getProxyToken = opts.getProxyToken
   getRouting = opts.getRouting
+  getMainWindow = opts.getMainWindow || null
+}
+
+// ─── Scraper HTML (paridad con @optopus/webview-scraper de Android) ─────────
+
+async function validatePublicHttpUrl(url) {
+  let parsed
+  try { parsed = new URL(String(url || '')) } catch { return null }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+  // Credenciales embebidas normalizan hosts de forms/logs y son superficie de
+  // confusión; el scraper no las necesita.
+  if (parsed.username || parsed.password) return null
+  if (await isPrivateHost(parsed.hostname)) return null
+  return parsed
+}
+
+function scrapedSessionKey(url) {
+  try {
+    const u = new URL(String(url || ''))
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return ''
+    return `${u.protocol}|${u.hostname.toLowerCase()}`
+  } catch { return '' }
+}
+
+function rememberScrapedSession(url, cookies, userAgent) {
+  const key = scrapedSessionKey(url)
+  if (!key) return
+  // El cookie store es la fuente de verdad: un scrape válido sin cookies
+  // (logout/expiración) invalida la sesión inyectada anterior del host.
+  if (!cookies) {
+    scrapedSessions.delete(key)
+    return
+  }
+  if (scrapedSessions.size >= 200) scrapedSessions.delete(scrapedSessions.keys().next().value)
+  scrapedSessions.set(key, {
+    cookies: String(cookies).slice(0, 16000),
+    userAgent: String(userAgent || '').slice(0, 500),
+    ts: Date.now(),
+  })
+}
+
+// Consulta síncrona para el webRequest de main. No lee el cookie store en el
+// callback (es async); el scrape ya devolvió exactamente el header aplicable.
+function sessionHeadersForUrl(url) {
+  const entry = scrapedSessions.get(scrapedSessionKey(url))
+  return entry ? { cookies: entry.cookies, userAgent: entry.userAgent } : null
+}
+
+// Mismas señales que el plugin Android: solo challenge ACTIVO. No usar
+// cf-turnstile/challenge-platform como señal genérica — aparecen en páginas
+// reales ya superadas (widgets o scripts inyectados por CF).
+function looksLikeChallenge(html) {
+  if (!html) return false
+  const lower = (html.length > 60000 ? html.slice(0, 60000) : html).toLowerCase()
+  return lower.includes('window._cf_chl_opt')
+    || lower.includes('<title>just a moment')
+    || lower.includes('<title>attention required')
+    || lower.includes('cf-challenge-running')
+}
+
+function execJs(win, js, timeoutMs = 4000) {
+  if (!win || win.isDestroyed() || win.webContents.isDestroyed()) return Promise.resolve(undefined)
+  let timer
+  return Promise.race([
+    win.webContents.executeJavaScript(js, true).catch(() => undefined),
+    new Promise((resolve) => { timer = setTimeout(() => resolve(undefined), timeoutMs); timer.unref?.() }),
+  ]).finally(() => clearTimeout(timer))
+}
+
+function scrapeSnapshotJs(token) {
+  return `(() => { try {
+    const de = document.documentElement
+    let h = de ? de.outerHTML : ''
+    if (h.length > ${MAX_HTML_CHARS}) h = h.slice(0, ${MAX_HTML_CHARS})
+    return { stale: !!window.${token}, html: h, url: location.href }
+  } catch (e) { return { stale: false, html: '', url: location.href } } })()`
+}
+
+// Una BrowserWindow nunca mostrada puede no procesar input sintético en
+// Chromium. Cuando aparece el challenge la hacemos técnicamente visible pero
+// opacity:0, fuera de pantalla, skipTaskbar e ignoreMouseEvents: el usuario no
+// la ve ni puede interactuar con ella, mientras sendInputEvent llega al
+// webContents como input trusted. No se usa para reproducción ni para engañar
+// al usuario; solo emula el MotionEvent real del WebView Android.
+function ensureScrapeInputSurface(win) {
+  if (win.isDestroyed() || win.isVisible()) return
+  // Cada ajuste es best-effort independiente: un WM que rechace coordenadas
+  // muy negativas no debe impedir showInactive/opacity.
+  try { win.setSkipTaskbar(true) } catch {}
+  try { win.setOpacity(0) } catch {}
+  try { win.setPosition(-32000, -32000) } catch {}
+  try { win.setIgnoreMouseEvents(true) } catch {}
+  try { win.showInactive() } catch {}
+}
+
+async function tryTurnstileTap(win, tapState) {
+  const now = Date.now()
+  if (!win || win.isDestroyed() || tapState.count >= 8 || now - tapState.lastAt < 1600) return
+  tapState.lastAt = now // reservar el hueco antes del await: nada de ráfagas
+  const rect = await execJs(win, `(() => { try {
+    const f = document.querySelector('iframe[src*="challenges.cloudflare.com"],iframe[src*="turnstile"],div.cf-turnstile iframe')
+    if (!f) return null
+    const r = f.getBoundingClientRect()
+    return { left: r.left, top: r.top, width: r.width, height: r.height }
+  } catch (e) { return null } })()`, 1500)
+  if (!rect || rect.width < 10 || rect.height < 10) return
+  let zoom = 1
+  try { zoom = win.webContents.getZoomFactor() || 1 } catch {}
+  const x = Math.round((rect.left + 28) * zoom)
+  const y = Math.round((rect.top + rect.height / 2) * zoom)
+  const [cw, ch] = (() => { try { return win.getContentSize() } catch { return [0, 0] } })()
+  if (x < 0 || y < 0 || (cw && x >= cw) || (ch && y >= ch)) return
+  ensureScrapeInputSurface(win)
+  tapState.count++
+  try {
+    win.webContents.sendInputEvent({ type: 'mouseMove', x, y })
+    win.webContents.sendInputEvent({ type: 'mouseDown', x, y, button: 'left', clickCount: 1 })
+    setTimeout(() => {
+      try {
+        if (!win.isDestroyed()) win.webContents.sendInputEvent({ type: 'mouseUp', x, y, button: 'left', clickCount: 1 })
+      } catch {}
+    }, 70).unref?.()
+  } catch {}
+}
+
+// Bloqueo post-navegación razonable: la redirección ya pudo empezar en
+// Chromium, pero no devolvemos HTML/cookies ni dejamos viva una ventana cuyo
+// documento final es loopback/LAN o un esquema no-http. El DNS de Chromium es
+// independiente del de Node, así que queda un TOCTOU residual documentado.
+function armNavigationGuard(win, onBad) {
+  const check = (navUrl) => {
+    if (!navUrl || /^about:blank/i.test(navUrl)) return
+    if (!/^https?:\/\//i.test(navUrl)) { onBad(); return }
+    let host = ''
+    try { host = new URL(navUrl).hostname } catch { onBad(); return }
+    isPrivateHost(host).then((bad) => { if (bad) onBad() }).catch(() => onBad())
+  }
+  win.webContents.on('did-navigate', (_e, navUrl) => check(navUrl))
+  win.webContents.on('did-navigate-in-page', (_e, navUrl) => check(navUrl))
+  win.webContents.on('did-redirect-navigation', (_e, navUrl) => check(navUrl))
+}
+
+// Scrape oculto: carga la URL en la partición persistente de embeds, espera a
+// que el challenge gestionado se resuelva y devuelve outerHTML + cookies/UA.
+// Devuelve la misma forma que WebViewScraper.fetchHtml de Android. Las URLs
+// no-http o DNS-privadas se rechazan (excepción) antes de crear la ventana.
+async function scrape({ url, timeoutMs = 12000 } = {}) {
+  const generation = closeAllGeneration
+  const parsed = await validatePublicHttpUrl(url)
+  if (!parsed) throw new Error('url http(s) pública requerida')
+  if (generation !== closeAllGeneration) throw new Error('scrape cancelado')
+  if (activeScrapes >= MAX_ACTIVE_SCRAPES) throw new Error('busy')
+  const timeout = Math.min(Math.max(Number(timeoutMs) || 12000, 1000), MAX_SCRAPE_TIMEOUT_MS)
+  activeScrapes++
+  let win
+  try {
+    win = makeWindow({ visible: false, title: 'OctoStream — verificación web' })
+  } catch (e) {
+    activeScrapes--
+    throw e
+  }
+  liveWindows.add(win)
+  try {
+    return await new Promise((resolvePromise) => {
+      let done = false
+      let finishing = false
+      let pollTimer = null
+      let hardTimer = null
+      let deadline = Date.now() + timeout
+      let grace = 0
+      let lastHtml = ''
+      let lastUrl = parsed.href
+      let lastChallenge = false
+      const tapState = { count: 0, lastAt: 0 }
+      const finish = (result) => {
+        if (done) return
+        done = true
+        clearTimeout(pollTimer)
+        clearTimeout(hardTimer)
+        try { if (!win.isDestroyed()) win.destroy() } catch {}
+        resolvePromise(result)
+      }
+      const finishPayload = (html, challenged, finalUrl) => {
+        if (done || finishing) return
+        finishing = true
+        ;(async () => {
+          let cleanFinal = finalUrl || lastUrl || parsed.href
+          // Nunca devolver cookies/HTML atribuidos a una navegación final
+          // privada/no-http; si el guard asíncrono aún no cerró, falla cerrado.
+          const finalParsed = await validatePublicHttpUrl(cleanFinal).catch(() => null)
+          if (!finalParsed) {
+            html = ''
+            challenged = false
+            cleanFinal = parsed.href
+          }
+          let cookies = ''
+          let userAgent = CHROME_UA
+          try { userAgent = win.webContents.getUserAgent() || CHROME_UA } catch {}
+          // Solo las cookies aplicables a la URL final (como CookieManager.
+          // getCookie(finalUrl) en Android): mezclar también las del origen
+          // de la redirección filtraría cookies de un host a otro.
+          try { cookies = await cookiesFor([cleanFinal]) } catch {}
+          if (html && html.length > 1000 && !challenged) {
+            rememberScrapedSession(cleanFinal, cookies, userAgent)
+          }
+          finish({
+            html: html || '',
+            finalUrl: cleanFinal,
+            challenged: !!challenged,
+            userAgent,
+            cookies: cookies || '',
+          })
+        })().catch(() => finish({ html: '', finalUrl: parsed.href, challenged: false, userAgent: CHROME_UA, cookies: '' }))
+      }
+      // Token stale antes de loadURL: hasta que la nueva navegación hace
+      // commit, document sigue siendo la página anterior (o about:blank tras
+      // una sesión reutilizada); un poll temprano devolvía HTML viejo.
+      const token = `__octoStale${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`
+      hardTimer = setTimeout(() => finishPayload(lastHtml, lastChallenge, lastUrl), timeout + 6500)
+      hardTimer.unref?.()
+      armNavigationGuard(win, () => finishPayload('', false, parsed.href))
+      win.webContents.on('did-fail-load', (_e, errorCode, errorDesc, validatedURL, isMainFrame) => {
+        if (!isMainFrame || errorCode === -3) return // -3 = abort por destroy()
+        finishPayload('', false, validatedURL || parsed.href)
+      })
+      win.on('closed', () => finish({ html: '', finalUrl: parsed.href, challenged: false, userAgent: CHROME_UA, cookies: '' }))
+      const poll = async () => {
+        if (done || finishing) return
+        if (win.isDestroyed() || win.webContents.isDestroyed()) {
+          finish({ html: '', finalUrl: parsed.href, challenged: false, userAgent: CHROME_UA, cookies: '' })
+          return
+        }
+        const snap = await execJs(win, scrapeSnapshotJs(token), 3000)
+        if (done || finishing) return
+        const html = typeof snap?.html === 'string' ? snap.html : ''
+        const stale = !!snap?.stale
+        const snapUrl = typeof snap?.url === 'string' && /^https?:\/\//i.test(snap.url) ? snap.url : lastUrl
+        const challenge = !stale && looksLikeChallenge(html)
+        if (!stale) {
+          lastHtml = html
+          lastUrl = snapUrl
+          lastChallenge = challenge
+        }
+        if (challenge) tryTurnstileTap(win, tapState).catch(() => {})
+        const enough = html.length > 1000 && !challenge && !stale
+        const timeUp = Date.now() >= deadline
+        if (enough || timeUp) {
+          if (!enough && timeUp && grace < 2 && html.length === 0) {
+            grace++
+            deadline = Date.now() + 2000
+          } else {
+            finishPayload(stale ? '' : html, stale ? false : challenge, snapUrl)
+            return
+          }
+        }
+        pollTimer = setTimeout(poll, SCRAPE_POLL_MS)
+        pollTimer.unref?.()
+      }
+      ;(async () => {
+        await execJs(win, `try{window.${token}=1}catch(e){}`, 1000)
+        win.loadURL(parsed.href).catch(() => finishPayload('', false, parsed.href))
+        poll()
+      })()
+    })
+  } finally {
+    activeScrapes--
+    liveWindows.delete(win)
+    if (!win.isDestroyed()) try { win.destroy() } catch {}
+  }
+}
+
+// Ventana visible EXCLUSIVA para login/verificación explícita del usuario
+// (Cinubo y login-walls equivalentes). No es reproducción ni embed visible:
+// el título queda fijado, la ventana es modal sobre la app y cualquier cierre
+// resuelve authenticated:false. authExpr se evalúa cada ~1.2s.
+async function openInteractiveInner({ url, authExpr = '', timeoutMs = 240000, initScript = '' } = {}, entry) {
+  const generation = closeAllGeneration
+  const parsed = await validatePublicHttpUrl(url)
+  if (!parsed || entry.closeRequested || generation !== closeAllGeneration) return { authenticated: false }
+  if (typeof authExpr !== 'string' || authExpr.length > MAX_AUTH_EXPR_CHARS) return { authenticated: false }
+  if (typeof initScript !== 'string' || initScript.length > MAX_INIT_SCRIPT_CHARS) return { authenticated: false }
+  const timeout = Math.min(Math.max(Number(timeoutMs) || 240000, 5000), MAX_INTERACTIVE_TIMEOUT_MS)
+  const parent = (() => { try { return getMainWindow?.() } catch { return null } })()
+  const title = 'Inicio de sesión / verificación — OctoStream'
+  const win = makeWindow({
+    visible: true,
+    title,
+    extraOptions: {
+      parent: parent && !parent.isDestroyed() ? parent : undefined,
+      modal: !!(parent && !parent.isDestroyed()),
+      center: true,
+      minimizable: false,
+      width: 1100,
+      height: 760,
+    },
+  })
+  entry.win = win
+  if (entry.closeRequested) {
+    try { win.destroy() } catch {}
+    return { authenticated: false }
+  }
+  liveWindows.add(win)
+  try {
+    return await new Promise((resolvePromise) => {
+      let done = false
+      let initRan = false
+      let pollTimer = null
+      const finish = (authenticated) => {
+        if (done) return
+        done = true
+        clearTimeout(pollTimer)
+        clearTimeout(timeoutTimer)
+        try { if (!win.isDestroyed()) win.destroy() } catch {}
+        resolvePromise({ authenticated: !!authenticated })
+      }
+      const timeoutTimer = setTimeout(() => finish(false), timeout)
+      timeoutTimer.unref?.()
+      // Título fijo: la página del proveedor no debe convertir esta ventana en
+      // algo que parezca reproducción/contenido. Siempre es login/verificación.
+      win.webContents.on('page-title-updated', (event) => {
+        event.preventDefault()
+        try { win.setTitle(title) } catch {}
+      })
+      win.webContents.on('will-navigate', (event, navUrl) => {
+        if (!/^https?:\/\//i.test(navUrl)) event.preventDefault()
+      })
+      armNavigationGuard(win, () => finish(false))
+      win.webContents.on('did-finish-load', () => {
+        // El BrowserWindow nace en about:blank y ese finish puede llegar tras
+        // registrar el listener: no quemar initScript allí. Ejecutarlo una
+        // sola vez en el primer documento http(s) real de la sesión.
+        const current = (() => { try { return win.webContents.getURL() } catch { return '' } })()
+        if (!initRan && initScript && /^https?:\/\//i.test(current)) {
+          initRan = true
+          execJs(win, initScript, 3000).catch(() => {})
+        }
+      })
+      win.on('closed', () => finish(false))
+      const pollAuth = async () => {
+        if (done || !authExpr) return
+        if (win.isDestroyed() || win.webContents.isDestroyed()) return finish(false)
+        const js = `(function(){try{return (${authExpr})?'1':'0'}catch(e){return '0'}})()`
+        const v = await execJs(win, js, 2500)
+        if (done) return
+        if (v === '1') return finish(true)
+        pollTimer = setTimeout(pollAuth, INTERACTIVE_POLL_MS)
+        pollTimer.unref?.()
+      }
+      win.loadURL(parsed.href).catch(() => finish(false))
+      pollTimer = setTimeout(pollAuth, INTERACTIVE_POLL_MS)
+      pollTimer.unref?.()
+    })
+  } finally {
+    liveWindows.delete(win)
+    if (!win.isDestroyed()) try { win.destroy() } catch {}
+  }
+}
+
+function openInteractive(arg = {}) {
+  if (interactiveEntry) return interactiveEntry.promise
+  const entry = { win: null, closeRequested: false, promise: null }
+  entry.promise = openInteractiveInner(arg, entry)
+  interactiveEntry = entry
+  const clearEntry = () => {
+    if (interactiveEntry === entry) interactiveEntry = null
+  }
+  // then(clear,clear) en vez de finally(): no crea una promesa derivada
+  // rechazada sin consumidor si BrowserWindow/DNS fallan antes de resolver.
+  entry.promise.then(clearEntry, clearEntry)
+  return entry.promise
+}
+
+function closeInteractive() {
+  const entry = interactiveEntry
+  if (!entry) return { closed: false }
+  entry.closeRequested = true
+  try { if (entry.win && !entry.win.isDestroyed()) entry.win.destroy() } catch {}
+  return { closed: true }
 }
 
 // Resolución headless: devuelve {status:'resolved', url, referer,
 // requestHeaders, cookies, streamType} | {status:'timeout'|'failed'}.
 async function resolve({ url, referer = '', timeout = 20000, waitUntil = 0 } = {}) {
-  if (!/^https?:\/\//i.test(url || '')) return { status: 'failed', message: 'invalid url' }
+  const parsed = await validatePublicHttpUrl(url)
+  if (!parsed) return { status: 'failed', message: 'invalid url' }
+  let safeReferer = ''
+  if (referer) {
+    const parsedReferer = await validatePublicHttpUrl(referer)
+    if (!parsedReferer) return { status: 'failed', message: 'invalid referer' }
+    safeReferer = parsedReferer.href
+  }
+  const safeUrl = parsed.href
   // Cap de ventanas vivas — llamadas en bucle agotaban memoria/handles.
   if (liveWindows.size >= 8) return { status: 'failed', message: 'demasiadas ventanas' }
   const deadline = Math.min(
@@ -271,6 +726,11 @@ async function resolve({ url, referer = '', timeout = 20000, waitUntil = 0 } = {
       }
       const timer = setTimeout(() => finish({ status: 'timeout' }), deadline)
       const onMedia = async (mediaUrl) => {
+        // Un iframe/ads no debe convertir el resolver en un proxy de lectura
+        // de loopback/LAN. Se ignora ese candidato y se sigue esperando uno público.
+        try {
+          if (await isPrivateHost(new URL(mediaUrl).hostname)) return
+        } catch { return }
         // onBeforeRequest corre antes que onBeforeSendHeaders: deferir un
         // tick para que los headers de ESTA petición ya estén capturados.
         await new Promise(r => setTimeout(r, 0))
@@ -279,15 +739,16 @@ async function resolve({ url, referer = '', timeout = 20000, waitUntil = 0 } = {
         finish({
           status: 'resolved',
           url: mediaUrl,
-          referer: url,
+          referer: safeUrl,
           requestHeaders: headers,
           cookies,
           streamType: streamTypeFor(mediaUrl),
         })
       }
       watchWindow(win,
-        (u) => { onMedia(u).catch(() => finish({ status: 'resolved', url: u, referer: url })) },
-        (u) => finish({ status: 'torrent', url: u, referer: url }))
+        (u) => { onMedia(u).catch(() => finish({ status: 'failed', message: 'media validation failed' })) },
+        (u) => finish({ status: 'torrent', url: u, referer: safeUrl }))
+      armNavigationGuard(win, () => finish({ status: 'failed', message: 'navigation blocked' }))
       win.webContents.on('did-finish-load', () => {
         win.webContents.executeJavaScript(AUTOPLAY_JS).catch(() => {})
       })
@@ -296,8 +757,8 @@ async function resolve({ url, referer = '', timeout = 20000, waitUntil = 0 } = {
       autoplayTimer = setInterval(() => {
         if (!win.isDestroyed()) win.webContents.executeJavaScript(AUTOPLAY_JS).catch(() => {})
       }, 2500)
-      console.log('[Embed] resolve #' + id + ':', (() => { try { return new URL(url).host } catch { return '?' } })())
-      win.loadURL(url, referer ? { httpReferrer: referer } : {}).catch((e) => {
+      console.log('[Embed] resolve #' + id + ':', (() => { try { return new URL(safeUrl).host } catch { return '?' } })())
+      win.loadURL(safeUrl, safeReferer ? { httpReferrer: safeReferer } : {}).catch((e) => {
         finish({ status: 'failed', message: String(e?.message || e) })
       })
     })
@@ -312,9 +773,15 @@ async function resolve({ url, referer = '', timeout = 20000, waitUntil = 0 } = {
 // sirve las peticiones con la sesión del embed (cookies + TLS Chromium +
 // mismos headers que usó la página). Devuelve la URL loopback a reproducir.
 async function relay({ url, referer = '', mode = 'live', waitUntil = 0 } = {}) {
-  const target = /^https?:\/\//i.test(url || '') ? url : ''
-  const doc = /^https?:\/\//i.test(referer || '') ? referer : target
-  if (!target || !doc) return { status: 'failed', message: 'invalid url' }
+  const parsedTarget = await validatePublicHttpUrl(url)
+  if (!parsedTarget) return { status: 'failed', message: 'invalid url' }
+  let parsedDoc = parsedTarget
+  if (referer) {
+    parsedDoc = await validatePublicHttpUrl(referer)
+    if (!parsedDoc) return { status: 'failed', message: 'invalid referer' }
+  }
+  const target = parsedTarget.href
+  const doc = parsedDoc.href
   if (relaySessions.size >= 8) return { status: 'failed', message: 'demasiados relays' }
   const ses = embedSes()
   const win = makeWindow({ visible: false })
@@ -331,6 +798,7 @@ async function relay({ url, referer = '', mode = 'live', waitUntil = 0 } = {}) {
     }, 0)
   })
   relaySessions.set(id, entry)
+  armNavigationGuard(win, () => stopRelay(id))
   const cleanup = () => stopRelay(id)
   win.on('closed', cleanup)
   try {
@@ -388,6 +856,7 @@ function stopRelay(id) {
 }
 
 function closeAll() {
+  closeAllGeneration++
   for (const id of [...relaySessions.keys()]) stopRelay(id)
   for (const win of liveWindows) {
     unwatchWindow(win)
@@ -499,4 +968,18 @@ setInterval(() => {
   }
 }, 60 * 1000).unref?.()
 
-module.exports = { init, resolve, relay, stopRelay, closeAll, handleRelayRequest, applySessionRouting }
+module.exports = {
+  init,
+  resolve,
+  relay,
+  stopRelay,
+  closeAll,
+  handleRelayRequest,
+  applySessionRouting,
+  scrape,
+  openInteractive,
+  closeInteractive,
+  sessionHeadersForUrl,
+  // Exportadas para tests unitarios ligeros (sin BrowserWindow real).
+  _test: { looksLikeChallenge, validatePublicHttpUrl, rememberScrapedSession, sessionHeadersForUrl },
+}

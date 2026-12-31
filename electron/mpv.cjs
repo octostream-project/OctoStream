@@ -26,10 +26,55 @@ const net = require('node:net')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
+const { fileURLToPath } = require('node:url')
 
 const POSITION_EVENT_MS = 5000 // mismo intervalo que el 'position' de ExoPlayer
 
 function hostOf(u) { try { return new URL(u).host } catch { return '?' } }
+
+// Rutas locales reproducibles: absolutas (POSIX/Windows/UNC) o file://.
+// Se valida que existan y sean archivo antes de pasarlas a mpv. No hay shell
+// ni concatenación de comandos: la cadena validada viaja como argumento del
+// comando JSON `loadfile`, por lo que no puede convertirse en ejecución.
+function hasControlChars(s) {
+  return /[\u0000-\u001f\u007f]/.test(s)
+}
+function isWindowsAbsolutePath(p) {
+  return /^[a-zA-Z]:[\\/]/.test(p) || p.startsWith('\\\\')
+}
+function resolveLocalMediaPath(input) {
+  let s = String(input || '')
+  if (!s || hasControlChars(s)) return null
+  if (/^file:/i.test(s)) {
+    let u
+    try { u = new URL(s) } catch { return null }
+    // Solo file:///path local (o file://localhost/path). Hosts remotos,
+    // credenciales, query y fragmento no se aceptan como archivo local.
+    if (u.protocol !== 'file:' || u.username || u.password || u.search || u.hash) return null
+    if (u.hostname && u.hostname !== 'localhost') return null
+    try { s = fileURLToPath(u) } catch { return null }
+  }
+  if (!s || hasControlChars(s)) return null
+  if (!path.isAbsolute(s) && !isWindowsAbsolutePath(s)) return null
+  const resolved = path.resolve(s)
+  try {
+    if (!fs.statSync(resolved).isFile()) return null
+  } catch { return null }
+  return resolved
+}
+function normalizeMpvMediaInput(input) {
+  const raw = String(input || '')
+  if (!raw || hasControlChars(raw)) return null
+  if (/^https?:\/\//i.test(raw)) {
+    try {
+      const u = new URL(raw)
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return null
+      return { url: raw, local: false }
+    } catch { return null }
+  }
+  const local = resolveLocalMediaPath(raw)
+  return local ? { url: local, local: true } : null
+}
 
 function mpvCandidates() {
   // Empaquetado por scripts/fetch-mpv.mjs → resources/mpv/<plat>-<arch>/:
@@ -365,6 +410,7 @@ class MpvSession {
   }
 
   async open(opts = {}) {
+    if (this.closing) return { status: 'unavailable', error: 'mpv cerrado' }
     this.channels = opts.channels || null
     this.channelIndex = opts.channelIndex ?? -1
     this.embedWid = Number.isFinite(opts.wid) && opts.wid > 0 ? Math.floor(opts.wid) : 0
@@ -372,7 +418,10 @@ class MpvSession {
     try {
       await this._connect()
     } catch (e) {
-      this.close()
+      // Arranque fallido: la sesión nunca llegó a reproducir. Emitir 'closed'
+      // aquí cerraba el VideoPlayer antes de que player:open devolviera
+      // 'unavailable' y el fallback de fuentes pudiera actuar.
+      this.close({ emitClosed: false })
       return { status: 'unavailable', error: e.message }
     }
     this.running = true
@@ -405,7 +454,7 @@ class MpvSession {
     // El zapping PGUP/PGDWN lo hace el OSC (octo-osc.lua) — no duplicar.
     await this._cmd('keybind', 'ESC', 'quit').catch(() => {})
     await this._applyOpts(opts)
-    this._loadUrl(opts)
+    await this._loadUrl(opts)
     return { status: 'playing' }
   }
 
@@ -427,33 +476,46 @@ class MpvSession {
     if (opts.title) await this._cmd('set_property', 'force-media-title', String(opts.title)).catch(() => {})
   }
 
-  _loadUrl(opts = {}) {
-    // mpv acepta file://, smb://, edl://, ytdl://… — un stream remoto malicioso
-    // no debe abrir recursos locales. Solo http(s), como el lado Android.
-    if (!/^https?:\/\//i.test(String(opts.url || ''))) {
-      console.log('[Mpv] URL rechazada (esquema no http):', hostOf(opts.url))
-      return
+  async _loadUrl(opts = {}) {
+    // mpv acepta smb://, edl://, ytdl://… — solo permitimos http(s) y rutas
+    // locales/file:// validadas (existentes y archivo). La validación se
+    // repite aquí aunque main ya la haya hecho: el proceso jamás debe pasar
+    // javascript:, data:, pseudo-protocolos ni rutas inexistentes a loadfile.
+    const media = normalizeMpvMediaInput(opts.url)
+    if (!media) {
+      console.log('[Mpv] URL rechazada:', hostOf(opts.url))
+      throw new Error('URL no válida para mpv')
     }
     const optsStr = []
     if (opts.startSec > 0) optsStr.push(`start=${Math.floor(opts.startSec)}`)
-    const cmd = ['loadfile', opts.url, 'replace', -1, optsStr.join(',')]
-    this._cmd(...cmd).catch(() => {})
-    // Subtítulos side-load (URLs del proveedor / OpenSubtitles temporales).
+    const cmd = ['loadfile', media.url, 'replace', -1, optsStr.join(',')]
+    await this._cmd(...cmd)
+    // Subtítulos side-load (URLs del proveedor / OpenSubtitles temporales,
+    // o archivo local escogido por el usuario con el picker nativo).
     for (const sub of opts.subtitles || []) {
-      if (sub?.url && /^https?:\/\//i.test(sub.url)) this._cmd('sub-add', sub.url, 'auto', sub.label || sub.lang || '', sub.lang || '').catch(() => {})
+      if (!sub?.url || typeof sub.url !== 'string') continue
+      let subUrl = ''
+      if (/^https?:\/\//i.test(sub.url)) subUrl = sub.url
+      else subUrl = resolveLocalMediaPath(sub.url) || ''
+      if (subUrl) this._cmd('sub-add', subUrl, 'auto', sub.label || sub.lang || '', sub.lang || '').catch(() => {})
     }
     this.ended = false
     this.lastPos = 0
     this.duration = 0
-    console.log('[Mpv] play →', hostOf(opts.url))
+    console.log('[Mpv] play →', media.local ? `<archivo ${path.basename(media.url)}>` : hostOf(media.url))
   }
 
   async switch(opts = {}) {
     if (!this.running) return this.open(opts)
+    if (!this.sock || this.closing) return { status: 'error', error: 'mpv no conectado' }
     if (opts.channels) this.channels = opts.channels
     if (opts.channelIndex != null) this.channelIndex = opts.channelIndex
-    await this._applyOpts(opts)
-    this._loadUrl(opts)
+    try {
+      await this._applyOpts(opts)
+      await this._loadUrl(opts)
+    } catch (e) {
+      return { status: 'error', error: String(e?.message || e) }
+    }
     return { status: 'playing' }
   }
 
@@ -538,7 +600,7 @@ class MpvSession {
     this.onExit()
   }
 
-  close() {
+  close({ emitClosed = true } = {}) {
     if (this.closing) return
     this.closing = true
     this.running = false
@@ -554,9 +616,9 @@ class MpvSession {
     // El cierre voluntario marca `closing` antes de que llegue el exit del
     // proceso, y `_die` no emite nada en ese caso. Sin este evento el botón
     // ✕/stop del OSC dejaba el overlay de VideoPlayer cubriendo la app.
-    this._emit({ state: 'closed' })
+    if (emitClosed) this._emit({ state: 'closed' })
     this.onExit()
   }
 }
 
-module.exports = { MpvSession, findMpv }
+module.exports = { MpvSession, findMpv, normalizeMpvMediaInput, resolveLocalMediaPath }

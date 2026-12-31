@@ -85,15 +85,27 @@ function mapItem(e) {
 async function resolve({ url }) {
   const d = await runJson(['-j', '--no-playlist', '--no-warnings', safeUrlArg(url)], 90000)
   // Progresivos (audio+vídeo juntos) — el <video>/mpv los reproducen directo.
-  const streams = (d.formats || [])
+  const qualityOf = f => (f.height ? `${f.height}p` : (f.format_note || ''))
+  const mapVideo = f => ({
+    url: f.url,
+    mimeType: f.ext === 'mp4' ? 'video/mp4' : `video/${f.ext || 'mp4'}`,
+    quality: qualityOf(f),
+    format: f.ext === 'webm' ? 'webm' : (f.ext === 'm3u8' ? 'm3u8' : 'mp4'),
+  })
+  const progressive = (d.formats || [])
     .filter(f => f.url && f.vcodec && f.vcodec !== 'none' && f.acodec && f.acodec !== 'none' && /^https?$/.test(f.protocol || ''))
-    .sort((a, b) => (b.height || 0) - (a.height || 0))
-    .map(f => ({
-      url: f.url,
-      mimeType: f.ext === 'mp4' ? 'video/mp4' : `video/${f.ext || 'mp4'}`,
-      quality: f.format_note || (f.height ? `${f.height}p` : ''),
-      format: f.ext === 'webm' ? 'webm' : (f.ext === 'm3u8' ? 'm3u8' : 'mp4'),
-    }))
+    .map(mapVideo)
+  // Video-only mp4 (adaptativo): YouTube ya casi nunca sirve progresivos a
+  // yt-dlp; las descargas de escritorio los emparejan con audioStreams[] y
+  // ffmpeg los muxea sin recodificar (paridad MediaMuxer de Android). Se
+  // marcan videoOnly para que la reproducción directa NUNCA los elija mudos.
+  const videoOnly = (d.formats || [])
+    .filter(f => f.url && f.ext === 'mp4' && f.vcodec && f.vcodec !== 'none'
+      && (!f.acodec || f.acodec === 'none') && /^https?$/.test(f.protocol || ''))
+    .map(f => ({ ...mapVideo(f), quality: f.height ? `${f.height}p` : qualityOf(f), videoOnly: true }))
+  const streams = [...progressive, ...videoOnly]
+    .sort((a, b) => (parseInt(String(b.quality || '').match(/\d{3,4}/)?.[0] || '0', 10)
+      - parseInt(String(a.quality || '').match(/\d{3,4}/)?.[0] || '0', 10)))
   // Manifest HLS master (hls_variant): lista variantes A+V+subs — mpv/hls.js
   // lo reproducen adaptativo. OJO: el primer formato m3u8 puede ser SOLO
   // AUDIO (itag 233/234) — hay que preferir el manifest de un formato con
@@ -106,7 +118,7 @@ async function resolve({ url }) {
     || (d.formats || []).find(f => f.manifest_url && isHls(f))?.manifest_url || ''
   const m3u8 = (d.formats || []).find(f => f.url && f.vcodec && f.vcodec !== 'none' && /m3u8/.test(f.protocol || ''))
     || (d.formats || []).find(f => f.url && /m3u8/.test(f.protocol || ''))
-  const hlsUrl = (d.is_live || streams.length === 0) ? (master || m3u8?.url || d.url || '') : ''
+  const hlsUrl = (d.is_live || progressive.length === 0) ? (master || m3u8?.url || d.url || '') : ''
   // Manifest DASH por separado — misma paridad que Android (selector de
   // calidad real en VOD adaptativo).
   const dashUrl = (d.formats || []).find(f => f.vcodec && f.vcodec !== 'none' && f.manifest_url && isDash(f))?.manifest_url

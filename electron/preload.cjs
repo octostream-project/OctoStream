@@ -52,6 +52,7 @@ contextBridge.exposeInMainWorld('octostream', {
     connect: (opts) => ipcRenderer.invoke('cloud:connect', opts),
     disconnect: () => ipcRenderer.invoke('cloud:disconnect'),
     disconnectBackground: () => ipcRenderer.invoke('cloud:disconnect-background'),
+    directFetch: (opts) => ipcRenderer.invoke('cloud:direct-fetch', opts),
     getStatus: () => ipcRenderer.invoke('cloud:status'),
     setRemoteHost: (opts) => ipcRenderer.invoke('cloud:set-remote', opts),
   },
@@ -60,6 +61,10 @@ contextBridge.exposeInMainWorld('octostream', {
   isFullscreen: () => ipcRenderer.invoke('win:fullscreen-state'),
   // Mini reproductor PiP de escritorio (ventana pequeña siempre-encima).
   pipWindow: (on) => ipcRenderer.invoke('win:pip', on),
+  isPipActive: () => ipcRenderer.invoke('win:pip-state'),
+  // Pickers nativos de archivos locales (paridad con SAF de Android).
+  pickVideoFile: () => ipcRenderer.invoke('player:pick-video'),
+  pickSubtitleFile: () => ipcRenderer.invoke('player:pick-subtitle'),
   onFullscreenChange: (cb) => {
     const wrapped = (_e, on) => cb(on)
     ipcRenderer.on('win:fullscreen-changed', wrapped)
@@ -121,6 +126,10 @@ contextBridge.exposeInMainWorld('octostream', {
   // de origen por el proxy local. No se expone reproducción visible de embeds.
   embed: {
     resolve: (arg) => ipcRenderer.invoke('embed:resolve', arg),
+    scrape: (arg) => ipcRenderer.invoke('embed:scrape', arg),
+    // Login/verificación explícita del usuario (nunca reproducción visible).
+    openInteractive: (arg) => ipcRenderer.invoke('embed:scrape-interactive', arg),
+    closeInteractive: () => ipcRenderer.invoke('embed:close-interactive'),
     relay: (arg) => ipcRenderer.invoke('embed:relay', arg),
     relayStop: (arg) => ipcRenderer.invoke('embed:relay-stop', arg),
     closeAll: () => ipcRenderer.invoke('embed:close-all'),
@@ -130,6 +139,9 @@ contextBridge.exposeInMainWorld('octostream', {
     dlna: (arg) => ipcRenderer.invoke('cast:dlna', arg),
     dlnaScan: (arg) => ipcRenderer.invoke('cast:dlna-scan', arg),
   },
+  // Backup automático desktop — el main valida que sea JSON string y lo
+  // escribe datado en Descargas/OctoStream (con fallback Documentos/userData).
+  writeAutoBackup: (json) => ipcRenderer.invoke('backup:write', typeof json === 'string' ? json : json?.content),
   // Update de escritorio — paridad con appUpdater: check → download
   // (progreso por octo:update:progress) → install lanza el instalador.
   update: {

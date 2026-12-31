@@ -47,6 +47,15 @@ if (prevVersion?.versionCode && versionCode <= prevVersion.versionCode && !isReh
   process.exit(1)
 }
 
+// package.json: Electron usa app.getVersion() (package.json version) — si no se
+// actualiza aquí queda desincronizado del versionName de Android/version.json.
+if (existsSync('package.json')) {
+  const pkg = JSON.parse(readFileSync('package.json', 'utf8'))
+  pkg.version = versionName
+  writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n')
+  console.log(`package.json → version "${versionName}"`)
+}
+
 const gradlePath = 'android/app/build.gradle'
 if (existsSync(gradlePath)) {
   let g = readFileSync(gradlePath, 'utf8')

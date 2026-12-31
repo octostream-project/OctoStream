@@ -31,7 +31,7 @@ const CATALOG_HTML = `<html><body>${PAD}
 <a  href="/p/frsb9g"  class="block relative">
 <div class="flex items-center space-x-0.5 text-yellow-400 absolute top-2 left-2 z-10">
 <span class="text-white text-2xs" >7.1</span></div>
-<div class="media border rounded-lg"><img class="media-img w-full" src="https://image.tmdb.org/t/p/w300/abc.jpg" alt="The Book of Sijjin" loading="eager" /></div>
+<div class="media border rounded-lg"><img class="media-img w-full" data-src="https://image.tmdb.org/t/p/w300/abc.jpg" alt="The Book of Sijjin" loading="eager" /></div>
 </a><a href="/p/frsb9g"><p class="z-10 text-md">The Book of Sijjin</p></a></div>
 <div class="media-item relative group mb-4"  data-catalog-initial x-ignore >
 <a  href="/p/qqq111"  class="block relative">

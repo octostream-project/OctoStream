@@ -1540,6 +1540,45 @@ controles ya existentes:
 - El embed aura mete popunders aclib (runPop zoneId) — ruido normal de
   hoster pirata, mismo comportamiento que los embeds de plurtasko.
 
+## Paridad Linux/Electron con Android (dic/2026)
+
+- La interfaz React es común; la paridad real exige mantener alineadas las
+  fachadas nativas: `exoPlayer.js` (Android ExoPlayer ↔ Electron mpv),
+  `cloudProxy.js`, `torrentEngine.js`, `youtube.js`, sync y updater. No
+  reintroducir ramas “solo Android” si existe IPC equivalente en Electron.
+- OSC de mpv: `electron/mpv-osc.lua` implementa la UI lateral de ExoPlayer
+  (episodios, siguiente episodio, temporizador, subtítulos, bookmarks y
+  acciones YouTube). Los puentes son `mpvOscMenu`/`mpvOscState` en
+  `exoPlayer.js`; al calcular coordenadas del ratón hay que multiplicar por
+  `devicePixelRatio` en pantallas HiDPI.
+- YouTube descarga vídeo-only+audio-only y los muxea sin recodificar con
+  ffmpeg empaquetado. `scripts/fetch-ffmpeg.mjs` descarga binarios pinneados
+  por release+sha256 para linux-x64/arm64 y win32-x64 en
+  `build/ffmpeg/<plat>-<arch>/`; `package.json` los mete en `extraResources`.
+  Si falta el binario se puede usar ffmpeg del PATH, pero las descargas A+V
+  no deben renombrarse como completas sin mux correcto.
+- `scripts/fetch-mpv.mjs` debe validar el árbol real (`AppRun` o los ficheros
+  `keep` de Windows), no solo el marcador `.fetch-complete`; un árbol truncado
+  debe provocar nueva descarga.
+- Updater desktop: la URL/sha256 se capturan en el proceso main
+  (`lastUpdateCheck`), el sha256 es obligatorio, la descarga tiene cap y
+  backpressure, solo paths en `verifiedInstallPaths` pueden instalarse y el
+  AppImage se reemplaza por rename atómico con rollback `.old`. En Windows el
+  asset aceptado es exclusivamente `Setup*.exe`.
+- `cloud:direct-fetch` es el bypass físico de Electron equivalente a
+  `CloudProxy.directFetch` Android. Cualquier cliente con `bypassVpn` debe
+  pasar por él; los helpers redirect-checked lo usan con
+  `disableRedirects:true` para validar cada hop con la política del caller.
+  Cookies/authorization no cruzan de origen en redirects (en main, torrent y
+  `httpClient`).
+- Endpoints/proxy locales: no reintroducir `/raw/`; usar `/proxy` o
+  `/embed-relay` con token y validación. `isLanHost`/`safeLookup` tienen que
+  cubrir IPv6 ULA/link-local y desenvolver IPv4-mapeada/NAT64 en dotted y
+  hextetos hex.
+- Las descargas HTTP Electron no sobrescriben un archivo completado solo por
+  coincidir el nombre: si tamaño/content-length no confirma que es la misma
+  descarga se elige `nombre (2).ext`.
+
 ## Dependencias de Electron
 
 - Player de escritorio (`electron/main.cjs` + `preload.cjs`):

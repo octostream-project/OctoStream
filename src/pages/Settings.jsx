@@ -6,16 +6,17 @@ import { traktDeviceCode, traktDeviceToken, traktMe, clearTraktTokens, getTraktT
 import OctoLoader from '../components/OctoLoader.jsx'
 import Toggle from '../components/ui/Toggle.jsx'
 import PasswordInput from '../components/ui/PasswordInput.jsx'
+import Modal from '../components/ui/Modal.jsx'
 import LogViewer from '../components/LogViewer.jsx'
 import SyncDevices from '../components/SyncDevices.jsx'
 import { isAndroidNative, isElectron, isAndroidTv } from '../utils/platform.js'
 import { CloudProxy } from '../utils/cloudProxy.js'
 import { refreshWarpStatus, subscribeWarpStatus, getWarpDetails, warpStrictEnabled, checkIpLeak } from '../utils/warpStatus.js'
 import { getUiScale, setUiScale } from '../utils/uiScale.js'
-import { checkForUpdate } from '../utils/appUpdater.js'
+import { checkForUpdate, isUpdateCheckSupported, downloadDesktopUpdate, installDesktopUpdate } from '../utils/appUpdater.js'
 import { exportSettings, importSettings, BACKUP_CATEGORIES } from '../utils/configBackup.js'
 import { useStore } from '../store/useStore.js'
-import { isAutoBackupEnabled, setAutoBackupEnabled, lastAutoBackupAt, runAutoBackupNow, maybeRunAutoBackup } from '../utils/autoBackup.js'
+import { isAutoBackupEnabled, setAutoBackupEnabled, lastAutoBackupAt, runAutoBackupNow, maybeRunAutoBackup, isAutoBackupSupported } from '../utils/autoBackup.js'
 import { getItemSync, setItemSync, removeItemSync } from '../utils/storage.js'
 import { httpGetJson } from '../utils/httpClient.js'
 import { invalidateLangPriority } from '../utils/streamMeta.js'
@@ -77,9 +78,14 @@ export default function Settings() {
   })
   const [checkingUpdate, setCheckingUpdate] = useState(false)
   const [updateMsg, setUpdateMsg] = useState('')
+  const [desktopUpdate, setDesktopUpdate] = useState(null)
+  const [desktopUpdatePhase, setDesktopUpdatePhase] = useState('prompt') // prompt | downloading | install | error
+  const [desktopUpdatePct, setDesktopUpdatePct] = useState(0)
+  const [desktopUpdateError, setDesktopUpdateError] = useState('')
+  const desktopUpdateFile = useRef(null)
   const [backupMsg, setBackupMsg] = useState('')
-const [autoBkEnabled, setAutoBkEnabled] = useState(() => isAutoBackupEnabled())
-const [autoBkMsg, setAutoBkMsg] = useState('')
+  const [autoBkEnabled, setAutoBkEnabled] = useState(() => isAutoBackupEnabled())
+  const [autoBkMsg, setAutoBkMsg] = useState('')
   const [backupCats, setBackupCats] = useState(() => Object.fromEntries(BACKUP_CATEGORIES.map(c => [c.id, true])))
 
   // Móvil y Android TV: las pestañas horizontales quedan mal en pantallas
@@ -460,6 +466,79 @@ const [autoBkMsg, setAutoBkMsg] = useState('')
     } catch { /* el cierre manual no es error */ }
     setCinuboPwResetting(false)
   }
+
+  const closeDesktopUpdate = () => {
+    setDesktopUpdate(null)
+    setDesktopUpdatePhase('prompt')
+    setDesktopUpdateError('')
+    setDesktopUpdatePct(0)
+  }
+
+  const handleManualUpdateCheck = async () => {
+    setCheckingUpdate(true)
+    setUpdateMsg('')
+    try {
+      const u = await checkForUpdate({ force: true })
+      if (u?.platform === 'desktop') {
+        // El UpdateChecker de escritorio auto-chequea al arrancar pero no
+        // tiene canal externo de reapertura; aquí se reutiliza la superficie
+        // común de appUpdater con el mismo flujo visual de descarga/instalación.
+        setDesktopUpdateError('')
+        setDesktopUpdatePct(0)
+        setDesktopUpdatePhase('prompt')
+        setDesktopUpdate(u)
+      } else if (u) {
+        window.dispatchEvent(new CustomEvent('octostream:show-update', { detail: u }))
+      } else {
+        setUpdateMsg('Ya estás en la última versión')
+      }
+    } catch {
+      setUpdateMsg('No se pudo comprobar — revisa la conexión')
+    } finally {
+      setCheckingUpdate(false)
+    }
+  }
+
+  const startDesktopUpdateDownload = async () => {
+    if (!desktopUpdate) return
+    setDesktopUpdatePhase('downloading')
+    setDesktopUpdatePct(0)
+    setDesktopUpdateError('')
+    try {
+      const r = await downloadDesktopUpdate(desktopUpdate, p => {
+        if (p?.percent >= 0) setDesktopUpdatePct(p.percent)
+      })
+      if (r?.ok && r.path) {
+        desktopUpdateFile.current = r.path
+        setDesktopUpdatePhase('install')
+      } else if (r?.ok && r.opened) {
+        closeDesktopUpdate()
+      } else {
+        setDesktopUpdateError(r?.error || 'La descarga falló')
+        setDesktopUpdatePhase('error')
+      }
+    } catch (e) {
+      setDesktopUpdateError(String(e?.message || e))
+      setDesktopUpdatePhase('error')
+    }
+  }
+
+  const startDesktopUpdateInstall = async () => {
+    const r = await installDesktopUpdate(desktopUpdateFile.current)
+    if (!r?.ok) {
+      if (r?.manual) {
+        window.octostream?.update?.open?.(desktopUpdate?.url)
+        closeDesktopUpdate()
+      } else {
+        setDesktopUpdateError(r?.error || 'No se pudo instalar')
+        setDesktopUpdatePhase('error')
+      }
+      return
+    }
+    closeDesktopUpdate()
+  }
+
+  const leakApp = leakTest?.app || leakTest?.tunnel
 
   return (
     <div className="p-4 lg:p-6 max-w-2xl settings-page">
@@ -1247,7 +1326,7 @@ const [autoBkMsg, setAutoBkMsg] = useState('')
                   color="yellow"
                 />
               </label>
-              {isAndroidNative() && (
+              {(isAndroidNative() || isElectron()) && (
                 <div className="pt-1">
                   <button
                     onClick={runLeakTest}
@@ -1263,18 +1342,30 @@ const [autoBkMsg, setAutoBkMsg] = useState('')
                       ) : (
                         <>
                           <p className="text-dark-300">
-                            Por la app (IPv4): {leakTest.tunnel?.ip || '—'}
-                            {leakTest.tunnel?.colo ? ` (${leakTest.tunnel.colo})` : ''}
-                            {leakTest.tunnel?.warp ? ` · warp=${leakTest.tunnel.warp}` : ''}
-                            {leakTest.tunnel?.error ? ` · ${leakTest.tunnel.error}` : ''}
+                            Por la app (IPv4): {leakApp?.ip || '—'}
+                            {leakApp?.colo ? ` (${leakApp.colo})` : ''}
+                            {leakApp?.loc ? ` · ${leakApp.loc}` : ''}
+                            {leakApp?.warp ? ` · warp=${leakApp.warp}` : ''}
+                            {leakApp?.error ? ` · ${leakApp.error}` : ''}
                           </p>
-                          {leakTest.direct && (
+                          {leakTest.direct?.unavailable ? (
+                            <p className="text-dark-500">
+                              Comparación con tu red real no disponible en escritorio — la sesión completa de la app es la ruta medida.
+                            </p>
+                          ) : leakTest.direct && (
                             <p className="text-dark-300">
                               Tu red real: {leakTest.direct.ip || '—'}
                               {leakTest.direct.loc ? ` (${leakTest.direct.loc})` : ''}
                             </p>
                           )}
-                          {leakTest.tunnel?.ip && leakTest.direct?.ip && (
+                          {leakTest.direct?.unavailable && leakApp?.warp && (
+                            <p className={leakApp.warp === 'off' ? 'text-amber-400' : 'text-green-400'}>
+                              {leakApp.warp === 'off'
+                                ? 'Cloudflare no detecta WARP en la ruta de la app (si WARP está apagado, es lo esperado)'
+                                : 'La ruta de la app está saliendo por WARP'}
+                            </p>
+                          )}
+                          {!leakTest.direct?.unavailable && leakTest.tunnel?.ip && leakTest.direct?.ip && (
                             <p className={leakTest.tunnel.ip !== leakTest.direct.ip ? 'text-green-400' : 'text-red-400'}>
                               {leakTest.tunnel.ip !== leakTest.direct.ip
                                 ? 'Sin fuga: la app sale por una IP distinta a la tuya'
@@ -1349,7 +1440,7 @@ const [autoBkMsg, setAutoBkMsg] = useState('')
             </button>
           </div>
 
-          {isAndroidNative() && (
+          {isUpdateCheckSupported() && (
             <div className="bg-dark-800 rounded-xl p-5 border border-dark-700">
               <div className="flex items-center gap-3 mb-4">
                 <div className="w-10 h-10 bg-primary-600/20 rounded-lg flex items-center justify-center">
@@ -1358,7 +1449,9 @@ const [autoBkMsg, setAutoBkMsg] = useState('')
                 <div>
                   <h3 className="text-white font-bold">Actualizaciones</h3>
                   <p className="text-dark-400 text-sm">
-                    La app busca novedades sola cada hora — aquí puedes forzarlo
+                    {isAndroidNative()
+                      ? 'La app busca novedades sola cada hora — aquí puedes forzarlo'
+                      : 'La app busca novedades al arrancar — aquí puedes forzarlo'}
                   </p>
                 </div>
               </div>
@@ -1366,19 +1459,7 @@ const [autoBkMsg, setAutoBkMsg] = useState('')
                 data-tv-card
                 tabIndex={0}
                 disabled={checkingUpdate}
-                onClick={async () => {
-                  setCheckingUpdate(true)
-                  setUpdateMsg('')
-                  try {
-                    const u = await checkForUpdate({ force: true })
-                    if (u) window.dispatchEvent(new CustomEvent('octostream:show-update', { detail: u }))
-                    else setUpdateMsg('Ya estás en la última versión')
-                  } catch {
-                    setUpdateMsg('No se pudo comprobar — revisa la conexión')
-                  } finally {
-                    setCheckingUpdate(false)
-                  }
-                }}
+                onClick={handleManualUpdateCheck}
                 className="btn-primary px-4 py-3 flex items-center gap-2"
               >
                 <RefreshCw size={18} className={checkingUpdate ? 'animate-spin' : ''} />
@@ -1466,14 +1547,15 @@ const [autoBkMsg, setAutoBkMsg] = useState('')
             </div>
             {backupMsg && <p className="text-dark-400 text-sm mt-3">{backupMsg}</p>}
 
-            {isAndroidNative() && (
+            {isAutoBackupSupported() && (
               <div className="mt-4 pt-4 border-t border-dark-700">
                 <label className="flex items-center justify-between cursor-pointer">
                   <div>
                     <span className="text-sm text-dark-300 block">Copia automática diaria</span>
                     <span className="text-xs text-dark-500">
-                      Descargas/OctoStream — conserva las 7 últimas. Apps como Autosync
-                      pueden subir esa carpeta a Google Drive por ti.
+                      {isAndroidNative()
+                        ? 'Descargas/OctoStream — conserva las 7 últimas. Apps como Autosync pueden subir esa carpeta a Google Drive por ti.'
+                        : 'Copia local en este equipo — se ejecuta al arrancar la app o mientras está abierta cuando toca.'}
                     </span>
                   </div>
                   <input
@@ -1725,6 +1807,72 @@ const [autoBkMsg, setAutoBkMsg] = useState('')
       )}
       </div>
       </div>
+      )}
+
+      {desktopUpdate && (
+        <Modal onClose={desktopUpdatePhase === 'downloading' ? undefined : closeDesktopUpdate}>
+          <h2 className="text-xl font-bold text-white">
+            {desktopUpdatePhase === 'error' ? 'Error al actualizar' : `Nueva versión ${desktopUpdate.versionName}`}
+          </h2>
+          {desktopUpdatePhase === 'prompt' && (
+            <>
+              {desktopUpdate.notes ? (
+                <p className="mt-3 whitespace-pre-line text-sm text-dark-300 max-h-40 overflow-y-auto">{desktopUpdate.notes}</p>
+              ) : null}
+              {desktopUpdate.downloadSize ? (
+                <p className="mt-2 text-xs text-dark-400">
+                  {desktopUpdate.downloadName} · {Math.round(desktopUpdate.downloadSize / 1048576)} MB
+                </p>
+              ) : null}
+              <div className="mt-6 flex justify-end gap-3">
+                <button className="rounded-lg bg-dark-700 px-6 py-3 font-medium text-white focus:bg-emerald-600 focus:outline-none" onClick={closeDesktopUpdate}>
+                  Ahora no
+                </button>
+                <button className="rounded-lg bg-dark-700 px-6 py-3 font-medium text-white focus:bg-emerald-600 focus:outline-none" onClick={startDesktopUpdateDownload} autoFocus>
+                  {desktopUpdate.downloadUrl ? 'Descargar' : 'Abrir descarga'}
+                </button>
+              </div>
+            </>
+          )}
+          {desktopUpdatePhase === 'downloading' && (
+            <div className="mt-5">
+              <div className="h-3 w-full overflow-hidden rounded-full bg-dark-700">
+                <div className="h-full bg-emerald-500 transition-all" style={{ width: `${Math.max(desktopUpdatePct, 3)}%` }} />
+              </div>
+              <p className="mt-2 text-center text-sm text-dark-400">
+                Descargando… {desktopUpdatePct > 0 ? `${desktopUpdatePct}%` : ''}
+              </p>
+            </div>
+          )}
+          {desktopUpdatePhase === 'install' && (
+            <>
+              <p className="mt-3 text-sm text-dark-300">
+                Descarga completada. La app se cerrará y se iniciará la instalación de la nueva versión.
+              </p>
+              <div className="mt-6 flex justify-end gap-3">
+                <button className="rounded-lg bg-dark-700 px-6 py-3 font-medium text-white focus:bg-emerald-600 focus:outline-none" onClick={closeDesktopUpdate}>
+                  Más tarde
+                </button>
+                <button className="rounded-lg bg-dark-700 px-6 py-3 font-medium text-white focus:bg-emerald-600 focus:outline-none" onClick={startDesktopUpdateInstall} autoFocus>
+                  Instalar y reiniciar
+                </button>
+              </div>
+            </>
+          )}
+          {desktopUpdatePhase === 'error' && (
+            <>
+              <p className="mt-3 text-sm text-red-400">{desktopUpdateError}</p>
+              <div className="mt-6 flex justify-end gap-3">
+                <button className="rounded-lg bg-dark-700 px-6 py-3 font-medium text-white focus:bg-emerald-600 focus:outline-none" onClick={closeDesktopUpdate}>
+                  Cerrar
+                </button>
+                <button className="rounded-lg bg-dark-700 px-6 py-3 font-medium text-white focus:bg-emerald-600 focus:outline-none" onClick={startDesktopUpdateDownload} autoFocus>
+                  Reintentar
+                </button>
+              </div>
+            </>
+          )}
+        </Modal>
       )}
     </div>
   )

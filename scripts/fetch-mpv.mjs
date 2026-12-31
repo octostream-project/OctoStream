@@ -9,7 +9,7 @@
 //   launcher sharun estático que resuelve libs relativas sin FUSE.
 // - Windows: shinchiro/mpv-winbuild-cmake (los builds "oficiales" de
 //   mpv.io). El .7z lleva mpv.exe auto-contenido (+mpv.com, d3dcompiler).
-import { existsSync, mkdirSync, chmodSync, cpSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, chmodSync, cpSync, rmSync, writeFileSync, readdirSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { execSync } from 'node:child_process'
 import path from 'node:path'
@@ -46,7 +46,11 @@ const TARGETS = {
   },
 }
 
-const filter = process.argv[2] || 'all'
+// electron-builder sin flag de plataforma empaqueta el host; por defecto solo
+// se descarga el mpv de esa plataforma. Las AppImage Linux no pueden ejecutar
+// --appimage-extract en Windows/macOS, así que un cross-build explícito debe
+// pasar el target y ejecutarse en un host compatible.
+const filter = process.argv[2] || (process.platform === 'win32' ? 'win32' : process.platform === 'linux' ? 'linux' : 'none')
 // Marcador como hermano del árbol (fuera del dir) — dentro acabaría copiándose
 // a resources/mpv/… en los paquetes.
 const marker = (dir) => `${dir}.fetch-complete`
@@ -61,16 +65,40 @@ function sevenz() {
   for (const c of ['7z', '7za', '7zz']) {
     try { execSync(`${c} i`, { stdio: 'pipe' }); return c } catch {}
   }
-  try { execSync('bsdtar --version', { stdio: 'pipe' }); return 'bsdtar' } catch {}
+  for (const c of ['bsdtar', 'tar']) {
+    try { execSync(`${c} --version`, { stdio: 'pipe' }); return c } catch {}
+  }
   throw new Error('hace falta 7z/bsdtar para extraer el mpv de Windows')
+}
+
+function findFirstFile(root, fileName) {
+  let entries
+  try { entries = readdirSync(root, { withFileTypes: true }) } catch { return null }
+  for (const entry of entries) {
+    const p = path.join(root, entry.name)
+    if (entry.isFile() && entry.name === fileName) return p
+    if (entry.isDirectory()) {
+      const found = findFirstFile(p, fileName)
+      if (found) return found
+    }
+  }
+  return null
+}
+
+function treeUsable(dir, target) {
+  if (target.kind === 'appimage') return existsSync(path.join(dir, 'AppRun'))
+  return (target.keep || []).every((f) => existsSync(path.join(dir, f)))
 }
 
 for (const [plat, t] of Object.entries(TARGETS)) {
   if (filter !== 'all' && !plat.startsWith(filter)) continue
   const dir = path.join(OUT_DIR, plat)
-  if (existsSync(marker(dir))) {
+  if (existsSync(marker(dir)) && treeUsable(dir, t)) {
     console.log(`✓ ${plat} ya existe — se omite`)
     continue
+  }
+  if (existsSync(marker(dir))) {
+    console.log(`! ${plat}: marcador presente pero árbol incompleto — se vuelve a descargar`)
   }
   mkdirSync(dir, { recursive: true })
   process.stdout.write(`↓ ${t.asset} …`)
@@ -104,12 +132,12 @@ for (const [plat, t] of Object.entries(TARGETS)) {
       const z = sevenz()
       const xdir = path.join(tmp, 'x')
       mkdirSync(xdir)
-      if (z === 'bsdtar') execSync(`bsdtar -xf "${arc}" -C "${xdir}"`, { stdio: 'pipe' })
+      if (z === 'bsdtar' || z === 'tar') execSync(`${z} -xf "${arc}" -C "${xdir}"`, { stdio: 'pipe' })
       else execSync(`${z} x -y -o"${xdir}" "${arc}"`, { stdio: 'pipe' })
       rmSync(dir, { recursive: true, force: true })
       mkdirSync(dir, { recursive: true })
       for (const f of t.keep) {
-        const found = execSync(`find "${xdir}" -name "${f}" -type f | head -1`, { encoding: 'utf8' }).trim()
+        const found = findFirstFile(xdir, f)
         if (!found) throw new Error(`${f} no encontrado en ${t.asset}`)
         cpSync(found, path.join(dir, f))
       }

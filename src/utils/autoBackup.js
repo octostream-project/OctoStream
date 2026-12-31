@@ -42,13 +42,34 @@ export function autoBackupDue(now = Date.now()) {
   return isAutoBackupEnabled() && now - lastAutoBackupAt() >= INTERVAL_MS
 }
 
-// Fuerza una copia ahora. Lanza si el plugin no confirma el guardado.
+function electronBackupWriter() {
+  if (typeof window === 'undefined') return null
+  const fn = window.octostream?.writeAutoBackup
+  return typeof fn === 'function' ? fn : null
+}
+
+/** Android SAF/Descargas o Electron con el bridge writeAutoBackup. */
+export function isAutoBackupSupported() {
+  return isAndroidNative() || !!electronBackupWriter()
+}
+
+// Fuerza una copia ahora. Lanza si el plugin/bridge no confirma el guardado.
 export async function runAutoBackupNow() {
   const content = buildBackupJson(null)
-  const r = await ExoPlayer.writeAutoBackup({ content })
-  if (!r?.saved) throw new Error('el plugin no confirmó el guardado')
+  if (isAndroidNative()) {
+    const r = await ExoPlayer.writeAutoBackup({ content })
+    if (!r?.saved) throw new Error('el plugin no confirmó el guardado')
+    setItemSync(LAST_KEY, String(Date.now()))
+    return r.filename || null
+  }
+  const write = electronBackupWriter()
+  if (!write) throw new Error('copia automática no disponible en esta plataforma')
+  // Contrato Electron: writeAutoBackup(jsonString) — a diferencia del plugin
+  // Android, que recibe un objeto {content}.
+  const r = await write(content)
+  if (!r?.ok) throw new Error(r?.error || 'el escritorio no confirmó el guardado')
   setItemSync(LAST_KEY, String(Date.now()))
-  return r.filename || null
+  return r.filename || r.path || 'copia local'
 }
 
 let inFlight = null
@@ -56,7 +77,7 @@ let inFlight = null
 // Copia solo si toca (catch-up). Nunca lanza: un fallo se reintenta en el
 // próximo chequeo sin molestar al usuario.
 export async function maybeRunAutoBackup() {
-  if (!isAndroidNative() || !autoBackupDue()) return false
+  if (!isAutoBackupSupported() || !autoBackupDue()) return false
   if (inFlight) return inFlight
   inFlight = (async () => {
     try {
@@ -76,7 +97,7 @@ let timer = null
 let startTimeout = null
 
 export function startAutoBackupScheduler() {
-  if (timer || !isAndroidNative()) return
+  if (timer || !isAutoBackupSupported()) return
   startTimeout = setTimeout(() => { maybeRunAutoBackup() }, STARTUP_DELAY_MS)
   timer = setInterval(() => { maybeRunAutoBackup() }, CHECK_EVERY_MS)
 }
