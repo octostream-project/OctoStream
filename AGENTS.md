@@ -79,6 +79,29 @@ OctoStream: media center multiplataforma (web, Electron, Android) con sistema de
     de ExoPlayer para loopback torrent debe cubrir la espera de la primera pieza
     (75s); para orígenes remotos sigue siendo 30s.
 
+- Segunda tanda Plurtasko Family Guy/episodios/idioma (dic/2026):
+  - El matching por tokens no puede descartar palabras significativas de 3 letras
+    (`guy`) ni aceptar media query de dos tokens compartiendo solo una (`family`).
+    `matchesQueryLoose` exige los dos tokens distintivos en títulos de dos palabras;
+    el fallback de resultado único exige 2+ palabras significativas compartidas
+    cuando la query tiene varias. `family`/`modern`/`business` no son intercambiables.
+  - Canales con IDs TMDB en URL deben implementar `extractId()`; repelishd usa
+    `/serie|film/<tmdb>-...` y la validación por ID es la barrera definitiva contra
+    resultados OR del buscador. No relajarla por coincidencia parcial de título.
+  - Para contenido episódico explícito hay que intentar `getMeta()`/episodio real
+    antes de `getStreams(match.id)`: en LaCartoons un id de ficha de serie también
+    puede ser un id de capítulo válido de otra serie (Duck Dodgers). El id de ficha
+    solo es último recurso cuando la metadata no produce episodio; si el episodio
+    existe pero no tiene streams, nunca se cae al id de ficha.
+  - VidRift/BigBang expone `meta.lang` (`en`) además de las pistas del master.
+    El audio original debe conservarse y etiquetarse `Eng`/`Original`; nunca
+    aplicar `defaultLang:'Lat'` a idProviders porque convierte audio original sin
+    etiqueta en un falso latino. Español/latino se ordena primero, pero no se
+    descarta el original correctamente etiquetado.
+  - animegratis y la factoría cuevananext deben filtrar localmente con
+    `matchesQueryLoose`: sus APIs devuelven catálogo/relacionados aunque la query
+    no exista. Este filtro es intencional; no quitarlo por devolver listas vacías.
+
 - Android TV / YouTube en ExoPlayer (dic/2026):
   - Las acciones de tarjetas YouTube (favorito, Mi lista, playlist, descargar)
     se ocultan en Android TV porque los botones superpuestos eran inalcanzables

@@ -18,6 +18,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml } from '../http.js'
+import { matchesQueryLoose } from '../scraper.js'
 
 const LANG_MAP = { latino: 'Lat', spanish: 'Esp', english: 'ENG', japanese: 'Jap' }
 
@@ -175,6 +176,7 @@ export function makeCuevanaNext({ id, name, displayName, host, playerHost, route
       for (const entry of [...(pp.movies || []), ...(pp.series || [])]) {
         const it = entryToItem(entry)
         if (!it) continue
+        if (!matchesQueryLoose(query, it.name) && !matchesQueryLoose(query, it.title)) continue
         if (type === CONTENT_TYPES.MOVIE && it.type !== CONTENT_TYPES.MOVIE) continue
         if (type === CONTENT_TYPES.SERIES && it.type !== CONTENT_TYPES.SERIES) continue
         items.push(it)

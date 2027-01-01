@@ -43,6 +43,9 @@ export function matchesQueryLoose(query, title) {
   if (!qTok.size) return tokensContain(tTokAll, qTokAll)
   let shared = 0
   for (const w of qTok) if (tTok.has(w)) shared++
+  // Con dos tokens distintivos hacen falta ambos: compartir solo "family"
+  // convertía "Modern Family"/"Spy x Family" en match de "Family Guy".
+  if (qTok.size === 2) return shared === 2
   return shared / qTok.size >= 0.5
 }
 

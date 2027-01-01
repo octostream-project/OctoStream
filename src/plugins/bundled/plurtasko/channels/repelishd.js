@@ -118,6 +118,11 @@ export const repelishd = {
   types: [CONTENT_TYPES.MOVIE, CONTENT_TYPES.SERIES],
   host: HOSTS[0],
 
+  extractId(url) {
+    const m = String(url || '').match(/\/(?:serie|film)\/(\d+)-/)
+    return m ? parseInt(m[1], 10) : null
+  },
+
   catalogs: [
     { id: 'repelishd-movies', name: 'CineHDPlus: Películas', type: CONTENT_TYPES.MOVIE },
     { id: 'repelishd-series', name: 'CineHDPlus: Series', type: CONTENT_TYPES.SERIES },

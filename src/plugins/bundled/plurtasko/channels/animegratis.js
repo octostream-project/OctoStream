@@ -7,7 +7,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, decodeEntities, absoluteUrl } from '../http.js'
-import { findSingleMatch, findMultipleMatches, normalizeServer, detectServerFromUrl } from '../scraper.js'
+import { findSingleMatch, findMultipleMatches, normalizeServer, detectServerFromUrl, matchesQueryLoose } from '../scraper.js'
 
 const HOST = 'https://animegratis.net/'
 
@@ -73,6 +73,7 @@ export const animegratis = {
     const items = []
     for (const it of list) {
       if (!it.slug || !it.title) continue
+      if (!matchesQueryLoose(query, it.title)) continue
       const fullUrl = `${HOST}anime/${it.slug}-anime`
       const isMovie = !!it.isMovie
       const itType = isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.ANIME

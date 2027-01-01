@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { CONTENT_TYPES } from '../../base.js'
-import { CHANNELS, plurtaskoFactory, titleRelevance, rankSearchResults, titleSeasonMarker, extractPageYear, dedupeTorrentStreams, isAnimeContent } from './index.js'
+import { CHANNELS, plurtaskoFactory, titleRelevance, rankSearchResults, titleSeasonMarker, extractPageYear, dedupeTorrentStreams, isAnimeContent, isTitleMatch } from './index.js'
+import { matchesQueryLoose } from './scraper.js'
 
 // fetchHtml se mockea a nivel de módulo: la verificación por año descarga
 // la página del resultado y los tests no deben tocar la red. Por defecto
@@ -270,6 +271,70 @@ describe('Plurtasko hierarchy', () => {
     expect(streams).toEqual([expect.objectContaining({ url: 'https://cdn.example.com/demo-2.mp4' })])
   })
 
+  it('resuelve episodios por metadata antes que el id de ficha en canales sin _getEpisodes', async () => {
+    const laCartoons = CHANNELS.find(ch => ch.id === 'lacartoons')
+    const originalMeta = laCartoons.getMeta
+    const originalStreams = laCartoons.getStreams
+    const searchStub = stubAllSearches({ lacartoons: [
+      { id: 'lacartoons:serie-demo', url: 'https://www.lacartoons.com/serie/demo', name: 'Demo Series' },
+    ] })
+    laCartoons.getMeta = vi.fn().mockResolvedValue({
+      episodes: [
+        { id: 'lacartoons:ep-1', season: 1, episode: 1 },
+        { id: 'lacartoons:ep-2', season: 1, episode: 2 },
+      ],
+    })
+    laCartoons.getStreams = vi.fn().mockResolvedValue([{
+      url: 'https://cdn.example/demo-2.mp4', streamType: 'mp4', server: 'Direct',
+    }])
+    try {
+      const streams = await plurtaskoFactory({ manifest: {} }).getStreams({
+        type: CONTENT_TYPES.SERIES,
+        id: 'external-demo-series',
+        name: 'Demo Series',
+        season: 1,
+        episode: 2,
+      })
+      expect(laCartoons.getStreams).toHaveBeenCalledWith(expect.objectContaining({ id: 'lacartoons:ep-2' }))
+      expect(laCartoons.getStreams).not.toHaveBeenCalledWith(expect.objectContaining({ id: 'lacartoons:serie-demo' }))
+      expect(streams).toEqual([expect.objectContaining({ url: 'https://cdn.example/demo-2.mp4' })])
+    } finally {
+      laCartoons.getMeta = originalMeta
+      laCartoons.getStreams = originalStreams
+      searchStub.restore()
+    }
+  })
+
+  it('no usa el id de ficha cuando el catálogo existe pero falta el episodio pedido', async () => {
+    const laCartoons = CHANNELS.find(ch => ch.id === 'lacartoons')
+    const originalMeta = laCartoons.getMeta
+    const originalStreams = laCartoons.getStreams
+    const searchStub = stubAllSearches({ lacartoons: [
+      { id: 'lacartoons:serie-demo', url: 'https://www.lacartoons.com/serie/demo', name: 'Demo Series' },
+    ] })
+    laCartoons.getMeta = vi.fn().mockResolvedValue({
+      episodes: [{ id: 'lacartoons:ep-1', season: 1, episode: 1 }],
+    })
+    laCartoons.getStreams = vi.fn().mockResolvedValue([{
+      url: 'https://cdn.example/wrong.mp4', streamType: 'mp4', server: 'Direct',
+    }])
+    try {
+      const streams = await plurtaskoFactory({ manifest: {} }).getStreams({
+        type: CONTENT_TYPES.SERIES,
+        id: 'external-demo-series-missing-ep',
+        name: 'Demo Series',
+        season: 1,
+        episode: 2,
+      })
+      expect(streams).toEqual([])
+      expect(laCartoons.getStreams).not.toHaveBeenCalled()
+    } finally {
+      laCartoons.getMeta = originalMeta
+      laCartoons.getStreams = originalStreams
+      searchStub.restore()
+    }
+  })
+
   it('rejects provider IDs targeting private hosts', async () => {
     channel.getMeta = vi.fn()
     const plugin = plurtaskoFactory({ manifest: {} })
@@ -298,44 +363,22 @@ describe('Plurtasko hierarchy', () => {
 })
 
 describe('isTitleMatch strictness', () => {
-  // isTitleMatch is not exported; we test it indirectly via normalizeTitle + the
-  // matching logic used in getStreams. The key regression: single-word titles
-  // that are substrings of each other must NOT match.
-  // We import the internal module to access the function.
-  it('does not match "Reacher" with "Preacher" (single-word substring)', async () => {
-    // Re-import the module to access the internal isTitleMatch via a re-export
-    // Since isTitleMatch is module-internal, we test the behavior through the
-    // public API by checking that a search for "Reacher" does not accept
-    // "Preacher" results. We use a lightweight inline check mirroring the logic.
-    const normalize = (s) => s.toLowerCase()
-      .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
-      .replace(/^(the|el|la|los|las|un|una|unos|unas|a|an)\s+/i, '')
-      .replace(/[^a-z0-9\s]/g, '')
-      .replace(/\s+/g, ' ')
-      .trim()
-    const isTitleMatch = (itemName, targetName) => {
-      const a = normalize(itemName)
-      const b = normalize(targetName)
-      if (!a || !b) return false
-      if (a === b) return true
-      const wordsA = a.split(/\s+/).filter(w => w.length >= 4)
-      const wordsB = b.split(/\s+/).filter(w => w.length >= 4)
-      if (wordsA.length <= 1 || wordsB.length <= 1) return false
-      const shorter = a.length < b.length ? a : b
-      const longer = a.length < b.length ? b : a
-      if (longer.includes(shorter) && shorter.length >= longer.length * 0.8) return true
-      if (wordsA.length > 0 && wordsB.length > 0) {
-        const shared = wordsA.every(w => wordsB.includes(w)) || wordsB.every(w => wordsA.includes(w))
-        if (shared) return true
-      }
-      return false
-    }
+  it('does not match substrings or unrelated family franchises', () => {
     expect(isTitleMatch('Reacher', 'Preacher')).toBe(false)
     expect(isTitleMatch('Reacher', 'Reacher')).toBe(true)
-    expect(isTitleMatch('Reacher', 'reacher')).toBe(true)
-    // Multi-word titles still match when all significant words overlap
     expect(isTitleMatch('The Matrix Reloaded', 'Matrix Reloaded')).toBe(true)
     expect(isTitleMatch('Matrix Revolutions', 'Matrix')).toBe(false)
+    expect(isTitleMatch('Modern Family', 'Family Guy')).toBe(false)
+    expect(isTitleMatch('SPY x FAMILY', 'Family Guy')).toBe(false)
+    expect(isTitleMatch('Family Business', 'Family Guy')).toBe(false)
+    expect(isTitleMatch('Family Guy', 'Family Guy')).toBe(true)
+  })
+
+  it('loose matching requires both distinctive tokens in two-token titles', () => {
+    expect(matchesQueryLoose('Family Guy', 'Modern Family')).toBe(false)
+    expect(matchesQueryLoose('Family Guy', 'SPY x FAMILY')).toBe(false)
+    expect(matchesQueryLoose('Family Guy', 'Family Guy')).toBe(true)
+    expect(matchesQueryLoose('Family Guy', 'Family Guy Season 3')).toBe(true)
   })
 })
 
@@ -450,7 +493,7 @@ describe('titleSeasonMarker (marcador de temporada en el título)', () => {
         season: 1,
         episode: 1,
       })
-      expect(channel.getStreams).toHaveBeenCalledWith(expect.objectContaining({ id: 'ch:s3' }))
+      expect(channel.getStreams).toHaveBeenCalledWith(expect.objectContaining({ id: 'ch:s3e1' }))
       expect(streams).toEqual([expect.objectContaining({ url: 'https://cdn.x/s3e1.mp4' })])
     } finally {
       searchStub.restore()

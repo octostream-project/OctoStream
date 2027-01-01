@@ -13,6 +13,7 @@
 // Emite streams hls/mp4 directos — sin WebView.
 
 import { httpGetJson, httpGetText } from '../../../../utils/httpClient.js'
+import { normalizeLang } from '../meta.js'
 
 const EMBED = 'https://embed.vidrift.net'
 const PARENT = 'https://7movies.ac'
@@ -73,15 +74,21 @@ const providerLabel = (id) => {
   return map[k] || (k ? k[0].toUpperCase() + k.slice(1) : '')
 }
 
-const isSpanish = (lang) => /latin|espa|castell|spanish/i.test(String(lang || ''))
+const isSpanish = (lang) => /^(lat|esp)$|latin|espa|castell|spanish/i.test(String(lang || ''))
+const canonicalLang = (lang) => {
+  const n = normalizeLang(lang)
+  return n === 'Lat' ? 'LAT' : n === 'Esp' ? 'ESP' : n
+}
+const displayLang = (lang) => (lang === 'LAT' ? 'Latino' : lang === 'ESP' ? 'Español' : lang === 'Eng' ? 'Original' : lang === 'Dual' ? 'Multi-audio' : lang === 'VOSE' ? 'VOSE' : '')
 
 function detectLanguages(label) {
   const out = []
   const l = String(label || '')
   if (/latin|latino/i.test(l)) out.push('Latino')
   if (/castellano|español|spanish/i.test(l)) out.push('Español')
-  if (/multi/i.test(l)) out.push('Multi-audio')
-  if (/original|english|sub/i.test(l)) out.push('Original')
+  if (/multi|dual/i.test(l)) out.push('Multi-audio')
+  if (/original|english|\beng\b/i.test(l)) out.push('Original')
+  if (/vose|subtitul/i.test(l) && !out.includes('Original')) out.push('VOSE')
   return out
 }
 
@@ -103,10 +110,16 @@ function parseMaster(text) {
     if (/^es|spa|cast|lat/i.test(lang) || /espa|latin|castell/i.test(name)) {
       if (/latin/i.test(name + lang)) info.languages.push('Latino')
       else info.languages.push('Español')
-      info.language = info.languages[0]
-    } else if (!info.language) info.language = 'Original'
+    } else if (/^en|eng/i.test(lang) || /english|original/i.test(name)) {
+      info.languages.push('Original')
+    } else if (!info.languages.length) {
+      // VidRift/BigBang sirve principalmente master de audio original sin
+      // etiquetar; conservarlo como Original evita que caiga al fallback Lat.
+      info.languages.push('Original')
+    }
   }
   info.languages = [...new Set(info.languages)]
+  info.language = info.languages[0] || ''
   return info
 }
 
@@ -123,7 +136,10 @@ function toStream(item, fallbackProvider) {
     url: absolutize(item.url),
     quality,
   }
-  if (languages.length) { s.lang = languages[0] === 'Latino' ? 'LAT' : 'ESP' }
+  if (languages.length) {
+    const first = languages[0]
+    s.lang = first === 'Latino' ? 'LAT' : first === 'Español' ? 'ESP' : first === 'Original' ? 'Eng' : first === 'Multi-audio' ? 'Dual' : 'VOSE'
+  }
   if (/\.m3u8/i.test(s.url) || item.type === 'hls') s.streamType = 'hls'
   else if (/\.mp4/i.test(s.url)) s.streamType = 'mp4'
   else s.streamType = 'hls'
@@ -141,17 +157,12 @@ async function resolveProvider(mediaType, tmdbId, season, episode, token, provid
   return data.streams.map((it) => toStream(it, provider)).filter(Boolean)
 }
 
-const langScore = (l) => (l === 'Latino' ? 0 : l === 'Español' ? 1 : l === 'Original' ? 2 : l === 'Multi-audio' ? 3 : l ? 4 : 5)
+const langScore = (l) => (l === 'LAT' ? 0 : l === 'ESP' ? 1 : l === 'Dual' ? 2 : l === 'Eng' ? 3 : l === 'VOSE' ? 4 : l ? 5 : 6)
 const qScore = (q) => ({ '4K': 4, '1080p': 3, '720p': 2, '480p': 1 }[q] || 0)
 
 function finish(streams) {
   const seen = new Set()
-  const unique = streams.filter((s) => s?.url && !seen.has(s.url) && seen.add(s.url))
-  // Español primero: si hay alguna pista ES, se descartan los orígenes sin ella;
-  // sin ella se conservan Multi-audio/untagged (pueden ocultar pista ES).
-  const spanish = unique.filter((s) => s.lang === 'LAT' || s.lang === 'ESP')
-  const potential = unique.filter((s) => !s.lang)
-  const out = spanish.length ? spanish : potential
+  const out = streams.filter((s) => s?.url && !seen.has(s.url) && seen.add(s.url))
   out.sort((a, b) => langScore(a.lang) - langScore(b.lang) || qScore(b.quality) - qScore(a.quality))
   return out
 }
@@ -168,17 +179,21 @@ export async function vidriftStreams({ tmdbId, mediaType, season, episode, signa
     if (!meta) return []
 
     const streams = []
+    const bootLang = canonicalLang(meta.lang)
+    const bootLangLabel = displayLang(bootLang)
 
     // 1) BigBang (master incrustado en boot)
     let bigbang = null
     if (meta.bigbangUrl) {
-      bigbang = { name: '7Movies', title: 'BigBang', url: meta.bigbangUrl, quality: 'HD', streamType: 'hls' }
+      bigbang = { name: '7Movies', title: [bootLangLabel, 'BigBang'].filter(Boolean).join(' · '), url: meta.bigbangUrl, quality: 'HD', streamType: 'hls' }
+      if (bootLang) bigbang.lang = bootLang
       streams.push(bigbang)
     }
     // 2) Vexon
     let vexon = null
     if (meta.vexonUrl) {
-      vexon = { name: '7Movies', title: 'Vexon', url: meta.vexonUrl, quality: 'HD', streamType: 'hls' }
+      vexon = { name: '7Movies', title: [bootLangLabel, 'Vexon'].filter(Boolean).join(' · '), url: meta.vexonUrl, quality: 'HD', streamType: 'hls' }
+      if (bootLang) vexon.lang = bootLang
       streams.push(vexon)
     }
     // 3) Orion dubs incrustados (suelen traer "Latin American Spanish")
@@ -196,7 +211,9 @@ export async function vidriftStreams({ tmdbId, mediaType, season, episode, signa
       if (info.quality) s.quality = info.quality
       if (info.languages.includes('Latino')) s.lang = 'LAT'
       else if (info.languages.includes('Español')) s.lang = 'ESP'
-      s.title = [s.quality, languageLabel(info.languages), providerName].filter(Boolean).join(' · ')
+      else if (info.languages.includes('Original')) s.lang = 'Eng'
+      const langText = info.languages.length ? languageLabel(info.languages) : displayLang(s.lang)
+      s.title = [s.quality, langText, providerName].filter(Boolean).join(' · ')
     }
     await Promise.all([
       bigbang && refine(bigbang, 'BigBang'),
@@ -204,13 +221,13 @@ export async function vidriftStreams({ tmdbId, mediaType, season, episode, signa
     ].filter(Boolean))
 
     // 4) Sin español: pedir otros servidores uno a uno hasta encontrar dub ES
-    if (!streams.some((s) => s.lang === 'LAT' || s.lang === 'ESP')) {
+    if (!streams.some((s) => isSpanish(s.lang))) {
       const token = meta.playbackToken || ''
       for (const provider of PROVIDERS) {
         if (signal?.aborted) break
         const list = await resolveProvider(mediaType, tmdbId, season, episode, token, provider, signal)
         streams.push(...list)
-        if (streams.some((s) => s.lang === 'LAT' || s.lang === 'ESP')) break
+        if (streams.some((s) => isSpanish(s.lang))) break
       }
     }
 

@@ -420,13 +420,12 @@ export function isTitleMatch(itemName, targetName) {
   if (!a || !b) return false
   // Exact match after normalization (best case)
   if (a === b) return true
-  const wordsA = a.split(/\s+/).filter(w => w.length >= 4)
-  const wordsB = b.split(/\s+/).filter(w => w.length >= 4)
+  const wordsA = a.split(/\s+/).filter(w => w.length >= 3)
+  const wordsB = b.split(/\s+/).filter(w => w.length >= 3)
   // Single-word titles must match exactly to avoid false positives
   // (e.g. "Reacher" must NOT match "Preacher" even though it's a substring).
-  // Ojo: mirar el nº real de palabras — "one punch man" solo aporta "punch"
-  // al filtro de ≥4 letras y quedaba descartado como mono-palabra, así que
-  // jamás matcheaba la página de temporada "one punch man 3".
+  // Ojo: mirar el nº real de palabras — el filtro de significativas es ≥3
+  // letras para no descartar tokens identificativos cortos como "guy".
   if (a.split(/\s+/).length <= 1 || b.split(/\s+/).length <= 1) return false
   // Contains check: only if the shorter title is at least 80% of the longer one
   // This prevents "Matrix Revolutions" from matching "Matrix"
@@ -1659,7 +1658,10 @@ export const plurtaskoFactory = (config) => {
               if (looseOk || sharedCount(name) >= 2 || sharedCount(originalName) >= 2 || sharedCount(englishName) >= 2) {
                 match = first
               } else if (markerItems.length === 1 && wantedMarker == null &&
-                (looseOk || sharedCount(name) >= 1 || sharedCount(originalName) >= 1 || sharedCount(englishName) >= 1)) {
+                (looseOk ||
+                 (significantWords(name).length === 1 ? sharedCount(name) >= 1 : sharedCount(name) >= 2) ||
+                 (originalName && (significantWords(originalName).length === 1 ? sharedCount(originalName) >= 1 : sharedCount(originalName) >= 2)) ||
+                 (englishName && (significantWords(englishName).length === 1 ? sharedCount(englishName) >= 1 : sharedCount(englishName) >= 2)))) {
                 // Single result from a specific search - likely the right movie
                 // with a different regional title — pero con relevancia mínima:
                 // antes se aceptaba CUALQUIER item único aunque no compartiera
@@ -1796,9 +1798,11 @@ export const plurtaskoFactory = (config) => {
             // de capítulos, no los reproductores. Si no se indicó un capítulo y la
             // página devuelve 0, usar el primer episodio disponible para exponer
             // fuentes desde todas las webs (no solo AnimeFlvOne).
-            if (!rawStreams) {
+            const tryEpisodeMetaFirst = isEpisodicType(type) && season != null && typeof ch.getMeta === 'function'
+            if (!rawStreams && !tryEpisodeMetaFirst) {
               rawStreams = await ch.getStreams({ type, id: match.id, season, episode, signal: chSignal, name })
             }
+            let episodeCatalogWithoutTarget = false
             if ((!rawStreams || rawStreams.length === 0) &&
                 (isEpisodicType(type) || type === CONTENT_TYPES.MOVIE) &&
                 // Si el match declara otra temporada (páginas por temporada,
@@ -1839,6 +1843,7 @@ export const plurtaskoFactory = (config) => {
                     ep = episodes.find(e => Number(e.episode) === episode)
                   }
                   if (ep) targetEpisode = ep
+                  else episodeCatalogWithoutTarget = true
                 }
                 if (targetEpisode?.id) {
                   rawStreams = await ch.getStreams({ type, id: targetEpisode.id, season, episode, signal: chSignal, name })
@@ -1847,6 +1852,13 @@ export const plurtaskoFactory = (config) => {
               } catch (e) {
                 console.warn(`[Plurtasko] Channel ${ch.id}: episode fallback failed:`, e?.message)
               }
+            }
+            // Si la metadata no existe/no trae episodios, el id de la ficha es
+            // el último recurso (algunos canales construyen ahí la URL de capítulo).
+            // Nunca antes de probar el episodio real: en LaCartoons el id de serie
+            // también es un id de capítulo válido de otra serie (Duck Dodgers).
+            if (!rawStreams && tryEpisodeMetaFirst && !episodeCatalogWithoutTarget) {
+              rawStreams = await ch.getStreams({ type, id: match.id, season, episode, signal: chSignal, name })
             }
             console.log(`[Plurtasko] Channel ${ch.id}: ${rawStreams?.length || 0} streams for "${name}"${season ? ` S${season}E${episode || ''}` : ''}`)
 
@@ -2038,7 +2050,7 @@ export const plurtaskoFactory = (config) => {
               if (onBatch) onBatch(allStreams)
             }
             try {
-              const resolved = await resolveStreams(raw, onBatch ? provBatch : null, { season, episode, defaultLang: 'Lat', signal, strictDirect: strictDirectType(type) })
+              const resolved = await resolveStreams(raw, onBatch ? provBatch : null, { season, episode, defaultLang: '', signal, strictDirect: strictDirectType(type) })
               if (resolved.length && !signal?.aborted) {
                 allStreams = allStreams.filter(s => s._channelId !== providerId)
                 allStreams = allStreams.concat(resolved.map(s => ({ ...s, _channelId: providerId })))
