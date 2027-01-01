@@ -64,10 +64,6 @@ function osd(text) {
 }
 const osdNow = text => { lastOsdAt = Date.now(); ExoPlayer.osdMessage({ text }).catch(() => {}) }
 
-const mmss = ms => {
-  const s = Math.max(0, Math.round(ms / 1000))
-  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
-}
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 
 // ---------- caché de subs IA: re-ver no repite ni una llamada ----------
@@ -641,8 +637,9 @@ async function processChunk(s, ev) {
     s._lastCacheAt = s.cues.times.length
     cacheWrite(s.key, s.cues)
   }
-  const last = s.cues.times[s.cues.times.length - 1]
-  if (last) osd(`Subs IA: cubierto hasta ${mmss(last[1])}`)
+  // No avisar la cobertura de cada chunk: con el tap a x4 aparecía un Toast
+  // cada pocos segundos durante toda la reproducción. La propia aparición de
+  // subtítulos es la confirmación; los errores sí siguen mostrándose.
 }
 
 function onAudioChunk(ev) {

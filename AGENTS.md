@@ -2151,8 +2151,9 @@ alfaresolver*.py estan ofuscados en base64, usar los .py individuales).
   audio, el tap OCR está capado a 854×480 y cualquier error reintenta sin vídeo.
   Fallos repetidos de dictado deben mostrarse por OSD y detener la sesión, no
   quedarse en "transcribiendo" eterno. No reintroducir contadores de progreso
-  por lote (`123/700`…): en TV tapan la reproducción; basta el aviso inicial,
-  la aplicación progresiva silenciosa y el aviso final.
+  por lote (`123/700`…) ni avisos de cobertura por chunk: en TV tapan la
+  reproducción; basta el aviso inicial, la aplicación progresiva silenciosa y
+  el aviso final/error.
 
 - Auditoría plugin-a-plugin dic/2026 (7 agentes, ~40 fixes aplicados):
   - **Crashes reales**: `serieskao`/`entrepeliculasyseries` usaban `m` en
