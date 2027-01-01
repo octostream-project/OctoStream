@@ -433,7 +433,9 @@ async function applyCuesTranslated(cues, lang, signal) {
   await ExoPlayer.setExternalCues(cues)
   const translated = await translateCues(cues, signal, async (done, total, out) => {
     if (done % (TRANSLATE_BATCH_CUES * 4) === 0 || done === total) {
-      osd(`Subs IA: traducidas ${done}/${total}`)
+      // Sin aviso de progreso por lote: en una película larga el OSD iba
+      // apareciendo cada pocos segundos (123/700, 246/700…) y tapaba la
+      // reproducción. Basta el aviso inicial y el de traducción completada.
       if (signal?.aborted) return
       const mixed = cues.texts.map((orig, i) => out[i] ?? orig)
       try {
