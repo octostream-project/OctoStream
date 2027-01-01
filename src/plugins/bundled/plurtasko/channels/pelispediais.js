@@ -194,10 +194,9 @@ export const pelispediais = {
         }
       }
       // Solo capítulos de ESTA ficha: enlaces de series recomendadas
-      // comparten el patrón (magistv24 — mismo tema).
-      const slugCount = new Map()
-      for (const e of epMatches) slugCount.set(e[1], (slugCount.get(e[1]) || 0) + 1)
-      const ownSlug = slugCount.has(slug) ? slug : ([...slugCount.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || '')
+      // comparten el patrón (magistv24 — mismo tema). Si el slug canónico
+      // no aparece, mejor sin episodios que adoptar el slug ajeno más frecuente.
+      const ownSlug = slug
       const seen = new Set()
       meta.episodes = []
       for (const e of epMatches) {

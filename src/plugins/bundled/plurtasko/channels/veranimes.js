@@ -7,7 +7,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, postHtml, cleanHtml, decodeEntities, absoluteUrl } from '../http.js'
-import { findSingleMatch, findMultipleMatches, detectServerFromUrl, normalizeServer, hex2a } from '../scraper.js'
+import { findSingleMatch, findMultipleMatches, detectServerFromUrl, normalizeServer, hex2a, matchesQueryLoose } from '../scraper.js'
 
 const HOST = 'https://wwv.veranimes.net'
 const PAGE_SIZE = 20
@@ -106,7 +106,8 @@ export const veranimes = {
       }
       if (!/title="Siguiente/i.test(html)) break
     }
-    return type ? items.filter(it => it.type === type) : items
+    const filtered = items.filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
+    return type ? filtered.filter(it => it.type === type) : filtered
   },
 
   // Episodios de la ficha /anime/{slug}: data-sl + `var eps = ["N",...]`.

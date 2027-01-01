@@ -17,7 +17,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, decodeEntities } from '../http.js'
-import { normalizeServer } from '../scraper.js'
+import { normalizeServer, matchesQueryLoose } from '../scraper.js'
 
 const HOST = 'https://allcalidad.cc'
 const TMDB_IMG = 'https://image.tmdb.org/t/p/w500'
@@ -84,6 +84,7 @@ export const allcalidad = {
       .filter(p => apiKind(p.kind) === 'movie' || apiKind(p.kind) === 'serie')
       .filter(p => !type || (apiKind(p.kind) === 'serie' ? type === CONTENT_TYPES.SERIES : type === CONTENT_TYPES.MOVIE))
       .map(postToItem)
+      .filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
   },
 
   async getMeta({ id, signal }) {

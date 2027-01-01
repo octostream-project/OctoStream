@@ -5,7 +5,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, absoluteUrl, decodeEntities, makeHostRotator, makeHtmlFetcher } from '../http.js'
-import { findSingleMatch, findMultipleMatches, baseTitle, makeTorrentStream, isSerieUrl } from '../scraper.js'
+import { findSingleMatch, findMultipleMatches, baseTitle, makeTorrentStream, isSerieUrl, matchesQueryLoose } from '../scraper.js'
 import { extractQualityFromText } from '../meta.js'
 
 // Rotación publicada por el canal/grupo oficial de Telegram
@@ -204,7 +204,7 @@ export const grantorrent = {
         pluginId: 'plurtasko',
       })
     }
-    return items
+    return items.filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
   },
 }
 

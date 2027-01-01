@@ -16,7 +16,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, decodeEntities } from '../http.js'
-import { normalizeServer } from '../scraper.js'
+import { normalizeServer, matchesQueryLoose } from '../scraper.js'
 
 const HOST = 'https://allpeliculas.la'
 const API = `${HOST}/wp-api/v1`
@@ -97,6 +97,7 @@ export const allpeliculas = {
       .filter(p => !type || typeOf(p.type) === type ||
         (type === CONTENT_TYPES.SERIES && p.type === 'novels'))
       .map(postToItem)
+      .filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
   },
 
   async getMeta({ id, signal }) {

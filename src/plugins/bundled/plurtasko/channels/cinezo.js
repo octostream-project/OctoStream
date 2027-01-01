@@ -20,7 +20,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, decodeEntities } from '../http.js'
-import { findSingleMatch } from '../scraper.js'
+import { findSingleMatch, matchesQueryLoose } from '../scraper.js'
 
 const HOST = 'https://cinezo.st'
 const PLAYER = 'https://player.cinezo.live'
@@ -112,7 +112,7 @@ export const cinezo = {
         pluginId: 'plurtasko',
       })
     }
-    return items
+    return items.filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
   },
 
   async getMeta({ id, signal }) {

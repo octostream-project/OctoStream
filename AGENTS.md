@@ -3814,3 +3814,34 @@ de catálogo/resolución/HLS.
   el contrato completo del stream (`headers`, DRM, flags `_viaRelay`/ruta),
   no una URL suelta; cambiar eso reintroduce 403/DRM tras renovar tokens.
   `headerValue()` debe ser case-insensitive porque los plugins mezclan casing.
+
+## Auditoría Plurtasko de exactitud de búsqueda (dic/2026)
+
+- `matchesQueryLoose`/`titleRelevance` son la barrera anti-ruido: en consultas
+  de una sola palabra significativa el token debe encabezar la franquicia
+  ("Los Simpson" sí; "O. J. Simpson"/"Fortnite x Los Simpson" no). Las
+  consultas de dos tokens distintivos exigen ambos tokens: compartir solo
+  "family" no convierte `Modern Family`/`Spy x Family` en `Family Guy`.
+  La tolerancia de erratas es por token y acotada (`familia`→`falia`,
+  `simsons`→`simpson`); no relajarla a substring/prefijo-sufijo amplio o
+  vuelve `Reacher`→`Preacher`. Los guiones se tratan como espacios y los
+  compuestos pegados se comparan por tokens concatenados (`spider man` ↔
+  `Spider-Man` ↔ `spiderman`). En títulos numéricos como `24`, palabras extra
+  (`24: Legacy`) lo convierten en otro contenido; las etiquetas de temporada no.
+- `rankSearchResults` descarta score <30 y deduplica títulos. NO reintroducir
+  fallbacks "si todo se filtra, devolver todo" en canales: eran la causa de
+  que portadas populares/animé aparecieran cuando la búsqueda no existía.
+- Las páginas de resultado deben validarse por TMDB/IMDb cuando el canal lo
+  expone (`validateById` también acepta `item.tmdbId`). Los alias
+  original/inglés se reintentan aunque la búsqueda localizada devuelva ruido
+  no vacío, salvo que ya exista un candidato fuerte.
+- Con season/episode explícitos, el id de ficha nunca es último recurso si no
+  se identifica el episodio: reproducía capítulos de otra serie/temporada.
+  Tampoco usar `episodes[0]` como consuelo en variantes de idioma.
+- cinecalidad y pelispedia.mov sirven versiones simplificadas donde el título
+  limpio puede estar en el `alt` cercano (`Image N: ...`), no en el texto del
+  anchor; si se usa el texto completo se arrastra la sinopsis y el matcher
+  acepta ruido porque la sinopsis contiene la query.
+- Verificación live posterior: `padre de familia` 19 resultados, `padre de
+  falia` 3, `family guy` 8 y `los simsons` 57; 0 coincidencias de ruido
+  Spy/Modern/O.J./Fortnite y 0 títulos malformados `Image N:`/sinopsis.

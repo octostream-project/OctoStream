@@ -11,7 +11,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, decodeEntities } from '../http.js'
-import { findSingleMatch, findMultipleMatches, normalizeServer } from '../scraper.js'
+import { findSingleMatch, findMultipleMatches, normalizeServer, matchesQueryLoose } from '../scraper.js'
 
 const HOST = 'https://www.cinelibreonline.com/'
 
@@ -74,6 +74,7 @@ export const cinelibreonline = {
     const html = await fetchHtml(`${HOST}search?q=${encodeURIComponent(query)}`, signal)
     if (!html) return []
     return listFromPage(html)
+      .filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
   },
 
   async getMeta({ id, signal }) {

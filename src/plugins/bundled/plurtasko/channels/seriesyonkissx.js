@@ -3,7 +3,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml } from '../http.js'
-import { normalizeServer } from '../scraper.js'
+import { normalizeServer, matchesQueryLoose } from '../scraper.js'
 
 const HOST = 'https://seriesyonkis.cx/'
 const API = `${HOST}wp-api/v1/`
@@ -277,6 +277,6 @@ export const seriesyonkissx = {
         })
       }
     }
-    return items
+    return items.filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
   },
 }

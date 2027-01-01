@@ -42,25 +42,33 @@ describe('datalink (embed69/xupalace)', () => {
     expect(parseDataLinkPage('let dataLink = [{"a":1}];')).toBeNull()
   })
 
-  it('descifra los links y emite embeds por idioma', async () => {
+  it('descifra los links y emite LAT, ESP y SUB con sus etiquetas', async () => {
     const html = await makePage({
       sections: [
         { lang: 'LAT', embeds: [{ server: 'voe', url: 'https://voe.sx/e/abc' }, { server: 'streamwish', url: 'https://hglink.to/e/xyz' }] },
+        { lang: 'ESP', embeds: [{ server: 'voe', url: 'https://voe.sx/e/es1' }] },
         { lang: 'SUB', embeds: [{ server: 'voe', url: 'https://voe.sx/e/sub1' }] },
       ],
     })
     const page = parseDataLinkPage(html)
     const keyBytes = await dataLinkKeyBytes(page.challenge, page.salt)
     const streams = await dataLinkToStreams(page.dataLink, keyBytes, { name: 'Embed69', host: 'https://embed69.org' })
-    // Solo el primer idioma con resultados (LAT gana sobre SUB)
-    expect(streams.length).toBe(2)
-    expect(streams[0].url).toBe('https://voe.sx/e/abc')
-    expect(streams[1].url).toBe('https://hglink.to/e/xyz')
-    expect(streams[0].lang).toBe('LAT')
+    expect(streams.map((s) => [s.lang, s.url])).toEqual([
+      ['LAT', 'https://voe.sx/e/abc'],
+      ['LAT', 'https://hglink.to/e/xyz'],
+      ['ESP', 'https://voe.sx/e/es1'],
+      ['SUB', 'https://voe.sx/e/sub1'],
+    ])
+    expect(streams.map((s) => s.name)).toEqual([
+      'Embed69 Latino',
+      'Embed69 Latino',
+      'Embed69 Castellano',
+      'Embed69 VOSE',
+    ])
     expect(streams[0].streamType).toBe('embed')
   })
 
-  it('cae a ESP si LAT no tiene embeds', async () => {
+  it('emite ESP y SUB cuando no hay sección LAT', async () => {
     const html = await makePage({
       sections: [
         { lang: 'ESP', embeds: [{ server: 'voe', url: 'https://voe.sx/e/es1' }] },
@@ -69,9 +77,24 @@ describe('datalink (embed69/xupalace)', () => {
     })
     const page = parseDataLinkPage(html)
     const streams = await dataLinkToStreams(page.dataLink, await dataLinkKeyBytes(page.challenge, page.salt), { name: 'XuPalace' })
-    expect(streams.length).toBe(1)
+    expect(streams.length).toBe(2)
     expect(streams[0].lang).toBe('ESP')
     expect(streams[0].name).toBe('XuPalace Castellano')
+    expect(streams[1].lang).toBe('SUB')
+    expect(streams[1].name).toBe('XuPalace VOSE')
+  })
+
+  it('no duplica la misma URL aunque aparezca en varios idiomas', async () => {
+    const html = await makePage({
+      sections: [
+        { lang: 'LAT', embeds: [{ server: 'voe', url: 'https://voe.sx/e/shared' }] },
+        { lang: 'ESP', embeds: [{ server: 'streamwish', url: 'https://voe.sx/e/shared' }, { server: 'voe', url: 'https://voe.sx/e/es-only' }] },
+      ],
+    })
+    const page = parseDataLinkPage(html)
+    const streams = await dataLinkToStreams(page.dataLink, await dataLinkKeyBytes(page.challenge, page.salt), { name: 'Embed69' })
+    expect(streams.map((s) => s.url)).toEqual(['https://voe.sx/e/shared', 'https://voe.sx/e/es-only'])
+    expect(streams.map((s) => s.lang)).toEqual(['LAT', 'ESP'])
   })
 
   it('omite embeds download y links que no descifran', async () => {

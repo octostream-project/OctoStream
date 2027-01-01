@@ -3,7 +3,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, postHtml, decodeEntities, absoluteUrl } from '../http.js'
-import { findSingleMatch, findMultipleMatches, normalizeServer } from '../scraper.js'
+import { findSingleMatch, findMultipleMatches, normalizeServer, matchesQueryLoose } from '../scraper.js'
 
 const HOST = 'https://flizzmovies.org/'
 
@@ -215,6 +215,6 @@ export const flizzmovies = {
         pluginId: 'plurtasko',
       })
     }
-    return items
+    return items.filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
   },
 }

@@ -14,7 +14,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml } from '../http.js'
-import { normalizeServer } from '../scraper.js'
+import { normalizeServer, matchesQueryLoose } from '../scraper.js'
 
 const HOST = 'https://www.tubepelis.com'
 
@@ -71,6 +71,7 @@ export const tubepelis = {
     const html = await fetchHtml(`${HOST}/buscar/?q=${encodeURIComponent(query)}`, signal)
     if (!html) return []
     return parseCards(html)
+      .filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
   },
 
   async getMeta({ id, signal }) {

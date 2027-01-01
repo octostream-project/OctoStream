@@ -12,7 +12,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, decodeEntities, absoluteUrl } from '../http.js'
-import { findSingleMatch, findMultipleMatches, normalizeServer } from '../scraper.js'
+import { findSingleMatch, findMultipleMatches, normalizeServer, matchesQueryLoose } from '../scraper.js'
 
 const HOST = 'https://www3.homecine.to'
 
@@ -101,6 +101,7 @@ export const homecine = {
     const html = await fetchHtml(`${HOST}/?s=${encodeURIComponent(query)}`, signal)
     if (!html) return []
     return listFromPage(html, type)
+      .filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
   },
 
   async getMeta({ id, signal }) {

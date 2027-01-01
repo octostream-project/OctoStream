@@ -11,7 +11,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, cleanHtml, decodeEntities, absoluteUrl } from '../http.js'
-import { findSingleMatch, findMultipleMatches, normalizeServer } from '../scraper.js'
+import { findSingleMatch, findMultipleMatches, normalizeServer, matchesQueryLoose } from '../scraper.js'
 import { resolveEmbed69All } from '../resolver.js'
 
 const HOST = 'https://repelis28.org/'
@@ -109,6 +109,7 @@ export const repelis28 = {
     // (32+ items para cualquier búsqueda) — el endpoint real es /search?s=.
     const html = await fetchHtml(`${HOST}search?s=${encodeURIComponent(query).replace(/%20/g, '+')}`, signal)
     return parseCards(html, type)
+      .filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
   },
 
   async getMeta({ id, signal }) {

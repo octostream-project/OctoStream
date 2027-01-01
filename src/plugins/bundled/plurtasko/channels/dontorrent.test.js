@@ -38,15 +38,18 @@ beforeEach(() => {
 })
 
 describe('dontorrent channel', () => {
-  it('search parses pelicula and serie results', async () => {
+  it('search parses pelicula and serie results and filters unrelated cards', async () => {
     postHtml.mockResolvedValue(SEARCH_HTML)
+    const movies = await dontorrent.search({ query: 'beast' })
+    expect(movies).toHaveLength(1)
+    expect(movies[0].id).toBe(`dontorrent:${HOST}pelicula/30971/Beast`)
+    expect(movies[0].type).toBe('movie')
+    expect(movies[0].name).toBe('Beast [4K]')
+
     const items = await dontorrent.search({ query: 'breaking bad' })
-    expect(items).toHaveLength(2)
-    expect(items[0].id).toBe(`dontorrent:${HOST}pelicula/30971/Beast`)
-    expect(items[0].type).toBe('movie')
-    expect(items[0].name).toBe('Beast [4K]')
-    expect(items[1].type).toBe('series')
-    expect(items[1].name).toContain('Breaking Bad')
+    expect(items).toHaveLength(1)
+    expect(items[0].type).toBe('series')
+    expect(items[0].name).toContain('Breaking Bad')
   })
 
   it('getMeta lists episodes with per-row content ids', async () => {
@@ -62,9 +65,9 @@ describe('dontorrent channel', () => {
   it('search exposes base title and season for strict matching', async () => {
     postHtml.mockResolvedValue(SEARCH_HTML)
     const items = await dontorrent.search({ query: 'breaking bad' })
-    expect(items[0].title).toBe('Beast')
-    expect(items[1].title).toBe('Breaking Bad')
-    expect(items[1].season).toBe(1)
+    expect(items).toHaveLength(1)
+    expect(items[0].title).toBe('Breaking Bad')
+    expect(items[0].season).toBe(1)
   })
 
   it('getStreams picks the requested episode row on serie pages', async () => {

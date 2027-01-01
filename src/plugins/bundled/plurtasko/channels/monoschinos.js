@@ -1,6 +1,6 @@
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, postHtml, cleanHtml, decodeEntities, absoluteUrl } from '../http.js'
-import { findSingleMatch, findMultipleMatches, detectServerFromUrl } from '../scraper.js'
+import { findSingleMatch, findMultipleMatches, detectServerFromUrl, matchesQueryLoose } from '../scraper.js'
 import { detectLangFromText } from '../meta.js'
 
 const HOST = 'https://vww.monoschinos2.net/'
@@ -45,7 +45,8 @@ export const monoschinos = {
   async search({ query, type, signal }) {
     const html = await fetchHtml(`${HOST}animes?buscar=${encodeURIComponent(query).replace(/%20/g, '+')}`, signal)
     const items = await this._parseItems(html)
-    return type ? items.filter(item => item.type === type) : items
+    const filtered = items.filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
+    return type ? filtered.filter(item => item.type === type) : filtered
   },
 
   async getMeta({ id , signal }) {

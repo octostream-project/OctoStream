@@ -13,7 +13,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { httpGetJson } from '../../../../utils/httpClient.js'
-import { makeTorrentStream, normalizeServer, detectServerFromUrl } from '../scraper.js'
+import { makeTorrentStream, normalizeServer, detectServerFromUrl, matchesQueryLoose } from '../scraper.js'
 import { extractQualityFromText, detectLangFromText } from '../meta.js'
 
 const HOST = 'https://pelispanda.org/'
@@ -215,5 +215,6 @@ export const pelispanda = {
     // y viceversa (ruido y metas del tipo equivocado).
     return list.map(r => itemFromResult(r)).filter(Boolean)
       .filter(it => !type || it.type === type)
+      .filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
   },
 }

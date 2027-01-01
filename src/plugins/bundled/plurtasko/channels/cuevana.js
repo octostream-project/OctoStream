@@ -21,6 +21,7 @@
 //              al servidor) y extractId lo recupera para que validateById
 //              confirme el match por TMDB id.
 
+import { matchesQueryLoose } from '../scraper.js'
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, makeHostRotator, makeHtmlFetcher } from '../http.js'
 
@@ -177,7 +178,7 @@ export const cuevana = {
       const it = serie ? serieToItem(entry) : movieToItem(entry)
       if (it) items.push(it)
     }
-    return items
+    return items.filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
   },
 
   async getMeta({ id, signal }) {

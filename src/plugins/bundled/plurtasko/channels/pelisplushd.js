@@ -3,7 +3,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, decodeEntities, absoluteUrl } from '../http.js'
-import { findSingleMatch, findMultipleMatches, detectType, normalizeServer, detectServerFromUrl } from '../scraper.js'
+import { findSingleMatch, findMultipleMatches, detectType, normalizeServer, detectServerFromUrl, matchesQueryLoose } from '../scraper.js'
 import { detectLangFromText } from '../meta.js'
 
 // El sitio vive ahora en .la (301 desde .to); .la corta TLS desde ES —
@@ -258,6 +258,7 @@ export const pelisplushd = {
       seen.add(item.url)
       return true
     })
+      .filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
   },
 }
 

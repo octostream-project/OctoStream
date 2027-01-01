@@ -335,6 +335,114 @@ describe('Plurtasko hierarchy', () => {
     }
   })
 
+  it.each([
+    ['vacío', { episodes: [] }],
+    ['sin episodios', {}],
+  ])('no usa el id de ficha cuando getMeta devuelve un catálogo %s para un episodio concreto', async (_label, metaValue) => {
+    const laCartoons = CHANNELS.find(ch => ch.id === 'lacartoons')
+    const originalMeta = laCartoons.getMeta
+    const originalStreams = laCartoons.getStreams
+    const searchStub = stubAllSearches({ lacartoons: [
+      { id: 'lacartoons:serie-demo', url: 'https://www.lacartoons.com/serie/demo', name: 'Demo Series' },
+    ] })
+    laCartoons.getMeta = vi.fn().mockResolvedValue(metaValue)
+    laCartoons.getStreams = vi.fn().mockResolvedValue([{
+      url: 'https://cdn.example/wrong.mp4', streamType: 'mp4', server: 'Direct',
+    }])
+    try {
+      const streams = await plurtaskoFactory({ manifest: {} }).getStreams({
+        type: CONTENT_TYPES.SERIES,
+        id: `external-demo-series-meta-${_label}`,
+        name: 'Demo Series',
+        season: 1,
+        episode: 2,
+      })
+      expect(streams).toEqual([])
+      expect(laCartoons.getStreams).not.toHaveBeenCalledWith(expect.objectContaining({ id: 'lacartoons:serie-demo' }))
+    } finally {
+      laCartoons.getMeta = originalMeta
+      laCartoons.getStreams = originalStreams
+      searchStub.restore()
+    }
+  })
+
+  it('no cae al primer episodio de una variante de idioma cuando falta el episodio pedido', async () => {
+    const laCartoons = CHANNELS.find(ch => ch.id === 'lacartoons')
+    const originalMeta = laCartoons.getMeta
+    const originalStreams = laCartoons.getStreams
+    const searchStub = stubAllSearches({ lacartoons: [
+      { id: 'lacartoons:serie-demo', url: 'https://www.lacartoons.com/serie/demo', name: 'Demo Series' },
+      { id: 'lacartoons:serie-demo-esp', url: 'https://www.lacartoons.com/serie/demo-esp', name: 'Demo Series Castellano' },
+    ] })
+    laCartoons.getMeta = vi.fn().mockImplementation(async ({ id }) => ({
+      episodes: id === 'lacartoons:serie-demo'
+        ? [{ id: 'lacartoons:ep-2', season: 1, episode: 2 }]
+        : [{ id: 'lacartoons:ep-esp-1', season: 1, episode: 1 }],
+    }))
+    laCartoons.getStreams = vi.fn().mockResolvedValue([{
+      url: 'https://cdn.example/demo-2.mp4', streamType: 'mp4', server: 'Direct',
+    }])
+    try {
+      const streams = await plurtaskoFactory({ manifest: {} }).getStreams({
+        type: CONTENT_TYPES.SERIES,
+        id: 'external-demo-series-variant-missing-ep',
+        name: 'Demo Series',
+        season: 1,
+        episode: 2,
+      })
+      expect(streams.length).toBeGreaterThan(0)
+      expect(laCartoons.getStreams).toHaveBeenCalledWith(expect.objectContaining({ id: 'lacartoons:ep-2' }))
+      expect(laCartoons.getStreams).not.toHaveBeenCalledWith(expect.objectContaining({ id: 'lacartoons:ep-esp-1' }))
+      expect(laCartoons.getStreams).not.toHaveBeenCalledWith(expect.objectContaining({ id: 'lacartoons:serie-demo-esp' }))
+    } finally {
+      laCartoons.getMeta = originalMeta
+      laCartoons.getStreams = originalStreams
+      searchStub.restore()
+    }
+  })
+
+  it('reintenta con el título original cuando la búsqueda localizada devuelve relleno irrelevante', async () => {
+    const laCartoons = CHANNELS.find(ch => ch.id === 'lacartoons')
+    const originalMeta = laCartoons.getMeta
+    const originalStreams = laCartoons.getStreams
+    const originalSearch = laCartoons.search
+    const searchStub = stubAllSearches()
+    laCartoons.search = vi.fn().mockImplementation(async ({ query }) => {
+      if (query === 'Padre de familia') return [
+        { id: 'lacartoons:spy', url: 'https://www.lacartoons.com/serie/spy', name: 'Spy x Family' },
+      ]
+      if (query === 'Family Guy') return [
+        { id: 'lacartoons:family', url: 'https://www.lacartoons.com/serie/family-guy', name: 'Family Guy' },
+      ]
+      return []
+    })
+    laCartoons.getMeta = vi.fn().mockResolvedValue({
+      episodes: [{ id: 'lacartoons:family-e1', season: 1, episode: 1 }],
+    })
+    laCartoons.getStreams = vi.fn().mockResolvedValue([{
+      url: 'https://cdn.example/family-guy-e1.mp4', streamType: 'mp4', server: 'Direct',
+    }])
+    try {
+      const streams = await plurtaskoFactory({ manifest: {} }).getStreams({
+        type: CONTENT_TYPES.SERIES,
+        id: 'external-family-guy-noise-retry',
+        name: 'Padre de familia',
+        originalName: 'Family Guy',
+        englishName: 'Family Guy',
+        season: 1,
+        episode: 1,
+      })
+      expect(streams).toEqual([expect.objectContaining({ url: 'https://cdn.example/family-guy-e1.mp4' })])
+      expect(laCartoons.getStreams).toHaveBeenCalledWith(expect.objectContaining({ id: 'lacartoons:family-e1' }))
+      expect(laCartoons.getStreams).not.toHaveBeenCalledWith(expect.objectContaining({ id: 'lacartoons:spy' }))
+    } finally {
+      laCartoons.search = originalSearch
+      laCartoons.getMeta = originalMeta
+      laCartoons.getStreams = originalStreams
+      searchStub.restore()
+    }
+  })
+
   it('rejects provider IDs targeting private hosts', async () => {
     channel.getMeta = vi.fn()
     const plugin = plurtaskoFactory({ manifest: {} })
@@ -371,14 +479,42 @@ describe('isTitleMatch strictness', () => {
     expect(isTitleMatch('Modern Family', 'Family Guy')).toBe(false)
     expect(isTitleMatch('SPY x FAMILY', 'Family Guy')).toBe(false)
     expect(isTitleMatch('Family Business', 'Family Guy')).toBe(false)
+    expect(isTitleMatch('Mi familia', 'Padre de familia')).toBe(false)
+    expect(isTitleMatch('Gran familia', 'Padre de familia')).toBe(false)
+    expect(isTitleMatch('Padre de familia castellano', 'Padre de familia')).toBe(true)
     expect(isTitleMatch('Family Guy', 'Family Guy')).toBe(true)
+    expect(isTitleMatch('24 - 3ª Temporada', '24')).toBe(true)
+    expect(isTitleMatch('24: Legacy', '24')).toBe(false)
   })
 
   it('loose matching requires both distinctive tokens in two-token titles', () => {
     expect(matchesQueryLoose('Family Guy', 'Modern Family')).toBe(false)
     expect(matchesQueryLoose('Family Guy', 'SPY x FAMILY')).toBe(false)
+    expect(matchesQueryLoose('Padre de familia', 'Mi familia')).toBe(false)
+    expect(matchesQueryLoose('Padre de familia', 'Padre')).toBe(false)
     expect(matchesQueryLoose('Family Guy', 'Family Guy')).toBe(true)
     expect(matchesQueryLoose('Family Guy', 'Family Guy Season 3')).toBe(true)
+    expect(matchesQueryLoose('los simsons', 'Los Simpson')).toBe(true)
+    expect(matchesQueryLoose('los simpson', 'Simón de la montaña')).toBe(false)
+    expect(matchesQueryLoose('los simpson', 'Simon of the Mountain')).toBe(false)
+    expect(matchesQueryLoose('los simpson', 'The Murder of Nicole Brown Simpson')).toBe(false)
+    expect(matchesQueryLoose('los simpson', 'The Reverend and Mrs Simpson')).toBe(false)
+    expect(matchesQueryLoose('los simpson', 'Cacería implacable: O. J. Simpson')).toBe(false)
+    expect(matchesQueryLoose('los simpson', 'Fortnite x Los Simpson')).toBe(false)
+    expect(matchesQueryLoose('los simpson', 'Maggie Simpson en El Despertar De La Siesta')).toBe(false)
+    expect(matchesQueryLoose('los simpson', 'Los Simpson: Santa Homero')).toBe(true)
+    expect(matchesQueryLoose('padre de falia', 'Padre de familia')).toBe(true)
+    expect(matchesQueryLoose('24', '24 - 3ª Temporada')).toBe(true)
+    expect(matchesQueryLoose('24', '24: Legacy')).toBe(false)
+    expect(matchesQueryLoose('24', 'Canal 24')).toBe(false)
+    expect(matchesQueryLoose('24', 'Idea 24')).toBe(false)
+    expect(matchesQueryLoose('spider', 'Spider-Man: un nuevo universo')).toBe(true)
+    expect(matchesQueryLoose('spider man', 'Spider-Man: un nuevo universo')).toBe(true)
+    expect(matchesQueryLoose('spiderman', 'Spider Man: un nuevo universo')).toBe(true)
+    expect(matchesQueryLoose('spiderman', 'The Amazing Spider Man')).toBe(true)
+    expect(matchesQueryLoose('los simpson', 'O. J. Simpson')).toBe(false)
+    expect(matchesQueryLoose('reacher', 'Preacher')).toBe(false)
+    expect(matchesQueryLoose('One Piece Movie Red', 'One Love Movie')).toBe(false)
   })
 })
 
@@ -386,7 +522,11 @@ describe('titleRelevance / rankSearchResults (búsqueda exacta)', () => {
   it('puntúa exact > contiene-palabra > overlap > nada', () => {
     expect(titleRelevance('Naruto', 'Naruto')).toBe(100)
     expect(titleRelevance('Naruto', 'Naruto Shippuden')).toBeGreaterThan(70)
-    expect(titleRelevance('Naruto', 'Boruto: Naruto Next Generations')).toBeGreaterThan(60)
+    // Las secuelas/spin-offs cuyo título empieza por otra franquicia no son
+    // resultados exactos de la serie pedida.
+    expect(titleRelevance('Naruto', 'Boruto: Naruto Next Generations')).toBe(0)
+    expect(titleRelevance('Los Simpson', 'Fortnite x Los Simpson')).toBe(0)
+    expect(titleRelevance('Los Simpson', 'Cacería implacable: O. J. Simpson')).toBe(0)
     // "Reacher" no puede puntuar contra "Preacher" (substring, no palabra)
     expect(titleRelevance('Reacher', 'Preacher - 1ª Temporada')).toBe(0)
     // "Dune" tampoco contra "The Dunes" (palabra distinta)
@@ -411,9 +551,26 @@ describe('titleRelevance / rankSearchResults (búsqueda exacta)', () => {
     expect(rankSearchResults('Sin nada que ver', items)).toHaveLength(0)
   })
 
+  it('no deja pasar ruido que solo comparte stopwords o una palabra común', () => {
+    expect(rankSearchResults('La casa de papel', [{ id: 'x', name: 'La casa de cera' }])).toHaveLength(0)
+    expect(rankSearchResults('Hombres de negro', [{ id: 'x', name: 'Hombres de honor' }])).toHaveLength(0)
+    expect(rankSearchResults('Spy x Family', [{ id: 'x', name: 'Spy x Any' }])).toHaveLength(0)
+    expect(rankSearchResults('Padre de familia', [{ id: 'x', name: 'Familia' }])).toHaveLength(0)
+  })
+
   it('tolera una errata sin confundir palabras contenidas en otras', () => {
     expect(titleRelevance('Los simsons', 'Los Simpson')).toBeGreaterThanOrEqual(30)
+    expect(titleRelevance('Padre de falia', 'Padre de familia')).toBeGreaterThanOrEqual(30)
     expect(titleRelevance('Reacher', 'Preacher - 1ª Temporada')).toBe(0)
+    expect(titleRelevance('spider', 'Spider-Man: un nuevo universo')).toBeGreaterThanOrEqual(30)
+    expect(titleRelevance('spider man', 'Spider-Man: un nuevo universo')).toBeGreaterThanOrEqual(30)
+    expect(titleRelevance('spiderman', 'Spider Man: un nuevo universo')).toBeGreaterThanOrEqual(30)
+    expect(titleRelevance('spiderman', 'The Amazing Spider Man')).toBeGreaterThanOrEqual(30)
+    expect(titleRelevance('los simpson', 'O. J. Simpson')).toBe(0)
+    expect(titleRelevance('24', '24: Legacy')).toBe(0)
+    expect(titleRelevance('24', 'Canal 24')).toBe(0)
+    expect(titleRelevance('24', 'Idea 24')).toBe(0)
+    expect(titleRelevance('24', '24 - 3ª Temporada')).toBeGreaterThanOrEqual(30)
     const noisy = [
       { id: 'a:spy', name: 'Spy x Family', type: 'series' },
       { id: 'a:simpson', name: 'Los Simpson', type: 'series' },
@@ -454,6 +611,8 @@ describe('titleSeasonMarker (marcador de temporada en el título)', () => {
     expect(titleSeasonMarker('Attack on Titan Final Season')).toBe('final')
     expect(titleSeasonMarker('Cyberpunk: Edgerunners II')).toBe(2)
     expect(titleSeasonMarker('Rocky III')).toBe(3)
+    expect(titleSeasonMarker('Dune: Parte dos')).toBe(2)
+    expect(titleSeasonMarker('Dune - Parte 2')).toBe(2)
   })
 
   it('devuelve null cuando el título no lleva marcador', () => {
@@ -588,6 +747,45 @@ describe('titleSeasonMarker (marcador de temporada en el título)', () => {
       searchStub.restore()
     }
   })
+  it('no confunde el número del título con la temporada en series numeradas como 24', async () => {
+    const torrentChannel = CHANNELS.find(ch => ch.id === 'dontorrent')
+    const originalMeta = torrentChannel.getMeta
+    const originalStreams = torrentChannel.getStreams
+    const searchStub = stubAllSearches({
+      dontorrent: [
+        { id: 'dt:https://x/24-t3', url: 'https://x/serie/24-temporada-3', name: '24 - 3ª Temporada', season: 3 },
+        { id: 'dt:https://x/24-t3-720', url: 'https://x/serie/24-temporada-3-720p', name: '24 - 3ª Temporada [720p]', season: 3 },
+      ],
+    })
+    torrentChannel.getMeta = vi.fn().mockResolvedValue({
+      episodes: [{ id: 'dt:e3x05', season: 3, episode: 5 }],
+    })
+    torrentChannel.getStreams = vi.fn().mockResolvedValue([
+      { url: 'magnet:?xt=urn:btih:24t3e5', streamType: 'torrent', server: 'DonTorrent' },
+    ])
+    try {
+      const plugin = plurtaskoFactory({ manifest: {} })
+      const streams = await plugin.getStreams({
+        type: CONTENT_TYPES.SERIES,
+        id: 'tmdb-series-1973',
+        name: '24',
+        season: 3,
+        episode: 5,
+        seasonsList: [
+          { seasonNumber: 1, episodeCount: 24 },
+          { seasonNumber: 2, episodeCount: 24 },
+          { seasonNumber: 3, episodeCount: 24 },
+        ],
+      })
+      expect(torrentChannel.getStreams).toHaveBeenCalledWith(expect.objectContaining({ id: 'dt:e3x05' }))
+      expect(streams).toHaveLength(1)
+      expect(streams[0].url).toContain('magnet:?xt=urn:btih:24t3e5')
+    } finally {
+      torrentChannel.getMeta = originalMeta
+      torrentChannel.getStreams = originalStreams
+      searchStub.restore()
+    }
+  }, 15000)
 })
 
 describe('verificación por año de la página del resultado', () => {

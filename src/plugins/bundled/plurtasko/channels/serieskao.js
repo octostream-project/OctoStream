@@ -7,7 +7,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, decodeEntities, absoluteUrl } from '../http.js'
-import { findSingleMatch, findMultipleMatches, detectType, normalizeServer } from '../scraper.js'
+import { findSingleMatch, findMultipleMatches, detectType, normalizeServer, matchesQueryLoose } from '../scraper.js'
 
 const HOST = 'https://serieskao.top/'
 
@@ -392,6 +392,7 @@ export const serieskao = {
       const itemType = detectType(itemUrl)
       if (type === CONTENT_TYPES.MOVIE && itemType !== 'movie') continue
       if (type === CONTENT_TYPES.SERIES && itemType !== 'series') continue
+      if (!matchesQueryLoose(query, title)) continue
 
       items.push({
         id: `serieskao:${itemUrl}`,

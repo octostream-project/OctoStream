@@ -18,7 +18,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, decodeEntities } from '../http.js'
-import { detectServerFromUrl } from '../scraper.js'
+import { detectServerFromUrl, matchesQueryLoose } from '../scraper.js'
 import { resolveYouTubeStream } from '../../../../utils/youtube.js'
 
 const HOST = 'https://www.rarovhs.com'
@@ -204,9 +204,8 @@ export const rarovhs = {
     const posts = await fetchJson(
       `${API}/posts?search=${encodeURIComponent(query)}&per_page=${PAGE_SIZE}&_embed`, signal)
     if (!Array.isArray(posts)) return []
-    // Sin refiltro local: el search de WP ya va por relevancia sobre
-    // título/extracto/contenido (los posts tienen extractos curados).
     return posts.map(postToItem).filter(Boolean)
+      .filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
   },
 
   async getMeta({ id, signal }) {

@@ -17,7 +17,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, decodeEntities, absoluteUrl } from '../http.js'
-import { normalizeServer, findSingleMatch } from '../scraper.js'
+import { normalizeServer, findSingleMatch, matchesQueryLoose } from '../scraper.js'
 
 const HOST = 'https://www2.pelisforte.se'
 
@@ -111,6 +111,7 @@ export const pelisforte = {
     const html = await fetchHtml(`${HOST}/?s=${encodeURIComponent(query)}`, signal)
     if (!html) return []
     return parseCards(html).filter(it => !type || it.type === type)
+      .filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
   },
 
   async getMeta({ id, signal }) {

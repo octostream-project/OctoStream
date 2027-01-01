@@ -8,7 +8,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, cleanHtml, decodeEntities, absoluteUrl } from '../http.js'
-import { findSingleMatch, findMultipleMatches, normalizeServer } from '../scraper.js'
+import { findSingleMatch, findMultipleMatches, normalizeServer, matchesQueryLoose } from '../scraper.js'
 
 const HOST = 'https://latanime.org/'
 
@@ -77,7 +77,8 @@ export const latanime = {
   async search({ query, type, signal }) {
     const html = await fetchHtml(`${HOST}buscar?q=${encodeURIComponent(query).replace(/%20/g, '+')}`, signal)
     const items = this._parseItems(html)
-    return type ? items.filter(i => i.type === type) : items
+    const filtered = items.filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
+    return type ? filtered.filter(i => i.type === type) : filtered
   },
 
   async getMeta({ id , signal }) {

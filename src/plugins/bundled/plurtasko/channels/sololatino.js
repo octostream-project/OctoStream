@@ -9,7 +9,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, postJson, cleanHtml, decodeEntities, absoluteUrl } from '../http.js'
-import { findSingleMatch, findMultipleMatches, normalizeServer, detectServerFromUrl } from '../scraper.js'
+import { findSingleMatch, findMultipleMatches, normalizeServer, detectServerFromUrl, matchesQueryLoose } from '../scraper.js'
 import { resolveEmbed69All } from '../resolver.js'
 
 const HOST = 'https://sololatino.net/'
@@ -223,6 +223,7 @@ export const sololatino = {
   async search({ query, type, signal }) {
     const html = await fetchHtml(`${HOST}?s=${encodeURIComponent(query).replace(/%20/g, '+')}`, signal)
     return parseCards(html, type)
+      .filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
   },
 
   async getMeta({ id, signal }) {

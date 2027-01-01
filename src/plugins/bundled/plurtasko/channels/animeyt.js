@@ -1,6 +1,6 @@
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, postHtml, cleanHtml, decodeEntities, absoluteUrl } from '../http.js'
-import { findSingleMatch, findMultipleMatches, normalizeServer } from '../scraper.js'
+import { findSingleMatch, findMultipleMatches, normalizeServer, matchesQueryLoose } from '../scraper.js'
 
 const HOST = 'https://vvw.animeyt.one/'
 
@@ -96,7 +96,8 @@ export const animeyt = {
     // misma parrilla de tarjetas que el catálogo.
     const html = await fetchHtml(`${HOST}animes?buscar=${encodeURIComponent(query)}`, signal)
     const items = await this._parseSearch(html)
-    return type && type !== CONTENT_TYPES.ANIME ? items.filter(item => item.type === type) : items
+    const filtered = items.filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
+    return type && type !== CONTENT_TYPES.ANIME ? filtered.filter(item => item.type === type) : filtered
   },
 
   async getMeta({ id , signal }) {

@@ -17,7 +17,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml } from '../http.js'
-import { normalizeServer } from '../scraper.js'
+import { normalizeServer, matchesQueryLoose } from '../scraper.js'
 
 const HOST = 'https://lamovie.org'
 const API = `${HOST}/wp-api/v1`
@@ -101,6 +101,7 @@ export const lamovie = {
         // las novelas entran como series
         (type === CONTENT_TYPES.SERIES && p.type === 'novels'))
       .map(postToItem)
+      .filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
   },
 
   async getMeta({ id, signal }) {

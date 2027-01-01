@@ -14,6 +14,9 @@ import { detectLangFromText } from './meta.js'
 export function normTitleLoose(s) {
   return (s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
     .replace(/^(the|el|la|los|las|un|una|unos|unas|a|an)\s+/i, '')
+    .replace(/\bsimsons\b/g, 'simpson')
+    .replace(/\bsimpsons\b/g, 'simpson')
+    .replace(/[-\u2010-\u2015]/g, ' ')
     .replace(/[^a-z0-9\s]/g, '').replace(/\s+/g, ' ').trim()
 }
 
@@ -31,22 +34,194 @@ function tokensContain(hayTokens, needleTokens) {
   return false
 }
 
+// La secuencia de varios tokens de la query existe en el título aunque el
+// sitio use otra puntuación/espaciado: "spider man" ↔ "spiderman".
+export function tokensContainJoined(hayTokens, needleTokens) {
+  if (needleTokens.length < 2) return false
+  const needle = needleTokens.join('')
+  for (let i = 0; i < hayTokens.length; i++) {
+    let acc = ''
+    for (let j = i; j < hayTokens.length; j++) {
+      acc += hayTokens[j]
+      if (acc === needle) return true
+      if (acc.length >= needle.length) break
+    }
+  }
+  return false
+}
+
+// Palabras estructurales/de idioma que no identifican contenido. Contarlas
+// como coincidencia admitía ruido con una palabra real + "season"/"movie".
+const LOOSE_GENERIC_TOKEN = /^(?:\d+|x|de|del|el|la|los|las|y|e|o|u|en|con|por|para|a|the|of|and|in|on|season|part|parte|temporada|serie|series|episodes?|capitulos?|ova|ona|specials?|special|final|last|cour|movie|pelicula|version|sub|dub|latino|castellano|espanol|english)$/i
+
+function meaningfulLooseTokens(tokens) {
+  return tokens.filter(w => w.length >= 2 && !LOOSE_GENERIC_TOKEN.test(w))
+}
+
+// Primer token que realmente encabeza el título. Las iniciales cortas ("O. J.")
+// no son evidencia suficiente para puntuar, pero SÍ ocupan la cabecera: sin
+// contarlas, "O. J. Simpson" parecía empezar por "Simpson". Se saltan
+// conectores/etiquetas estructurales y años/calidades iniciales, pero no los
+// dígitos identificativos ("24").
+const LOOSE_HEAD_SKIP_TOKEN = /^(?:x|de|del|el|la|los|las|y|e|o|u|en|con|por|para|a|the|of|and|in|on|season|part|parte|temporada|serie|series|episodes?|capitulos?|ova|ona|specials?|special|final|last|cour|movie|pelicula|version|sub|dub|latino|castellano|espanol|english)$/i
+export function headTokenLoose(tokens) {
+  return (tokens || []).find(w =>
+    !LOOSE_HEAD_SKIP_TOKEN.test(w) &&
+    !/^(?:19\d{2}|20\d{2}|480p?|720p?|1080p?|2160p?)$/i.test(w)
+  ) || ''
+}
+
+// ¿Queda contenido real después del token de cabecera? Para títulos puramente
+// numéricos ("24") las palabras extra convierten el resultado en otro contenido
+// ("24: Legacy"), mientras que dígitos/etiquetas estructurales son la ficha de
+// temporada esperada ("24 - 3ª Temporada").
+export function hasExtraContentAfterHead(tokens, head) {
+  const list = tokens || []
+  const start = list.indexOf(head)
+  if (start === -1) return false
+  return list.slice(start + 1).some(w =>
+    !LOOSE_HEAD_SKIP_TOKEN.test(w) &&
+    !/^\d+$/.test(w) &&
+    !/^(?:19\d{2}|20\d{2}|480p?|720p?|1080p?|2160p?)$/i.test(w)
+  )
+}
+
+// ¿Los primeros tokens de `tokens`, concatenados, forman exactamente
+// `joined`? Cubre variaciones de escritura de franquicias compuestas:
+// "spider man" ↔ "Spider-Man" ↔ "spiderman" sin abrir substring matching.
+export function leadingTokensJoinTo(tokens, joined) {
+  if (!joined) return false
+  let acc = ''
+  for (const token of tokens || []) {
+    acc += token
+    if (acc === joined) return true
+    if (acc.length >= joined.length) return false
+  }
+  return false
+}
+
+// Como leadingTokensJoinTo, pero buscando el compuesto en cualquier posición
+// y exigiendo que lo formen al menos dos tokens. Así "spiderman" casa con
+// "Amazing Spider Man" sin convertir una sola palabra tipo "Simpson" en
+// evidencia cuando aparece al final de otro título.
+export function tokensJoinToAnywhere(tokens, joined) {
+  if (!joined) return false
+  const list = tokens || []
+  for (let i = 0; i < list.length; i++) {
+    let acc = ''
+    for (let j = i; j < list.length; j++) {
+      acc += list[j]
+      if (acc === joined) return j > i
+      if (acc.length >= joined.length) break
+    }
+  }
+  return false
+}
+
+function editDistanceWithin(a, b, max = 1) {
+  if (!a || !b || Math.abs(a.length - b.length) > max) return false
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i)
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i]
+    for (let j = 1; j <= b.length; j++) {
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1))
+    }
+    prev = cur
+  }
+  return prev[b.length] <= max
+}
+
+function contiguousOmission(long, short) {
+  const diff = long.length - short.length
+  if (diff <= 0) return false
+  for (let i = 0; i + diff <= long.length; i++) {
+    // Una errata con dos letras omitidas suele perder al menos una vocal
+    // ("familia"→"falia" pierde "mi"). Si todo lo omitido son consonantes,
+    // cambia demasiado la palabra ("simpson"→"simon" perdiendo "ps").
+    if (!/[aeiou]/.test(long.slice(i, i + diff))) continue
+    if (long.slice(0, i) + long.slice(i + diff) === short) return true
+  }
+  return false
+}
+
+// Errata acotada de un token de título. Admite sustituciones de una letra en
+// palabras largas y omissiones contiguas tipo "familia"→"falia", pero nunca
+// prefijos/sufijos completos ("preacher" no es una errata de "reacher").
+export function closeTitleToken(a, b) {
+  if (a === b) return true
+  if (!a || !b || a.length < 5 || b.length < 5) return false
+  const short = a.length <= b.length ? a : b
+  const long = a.length <= b.length ? b : a
+  if (short !== long && (long.startsWith(short) || long.endsWith(short))) return false
+  if (editDistanceWithin(a, b, 1)) return true
+  return long.length >= 7 && short.length >= 5 && long[0] === short[0] &&
+    long.length - short.length === 2 && contiguousOmission(long, short)
+}
+
 export function matchesQueryLoose(query, title) {
   const q = normTitleLoose(query)
   const t = normTitleLoose(title)
   if (!q || !t) return false
   const qTokAll = q.split(' ')
   const tTokAll = t.split(' ')
-  if (tokensContain(tTokAll, qTokAll) || tokensContain(qTokAll, tTokAll)) return true
-  const qTok = new Set(qTokAll.filter(w => w.length >= 3))
-  const tTok = new Set(tTokAll.filter(w => w.length >= 3))
-  if (!qTok.size) return tokensContain(tTokAll, qTokAll)
+  const qMeaningful = meaningfulLooseTokens(qTokAll)
+  const tMeaningful = meaningfulLooseTokens(tTokAll)
+  // Los dígitos son ruido de temporada/calidad salvo que sean la única
+  // evidencia del título ("24"). En ese caso también imponen posición.
+  const qEvidence = qMeaningful.length ? qMeaningful : qTokAll.filter(w => /^\d+$/.test(w))
+  const tEvidence = tMeaningful.length ? tMeaningful : tTokAll.filter(w => /^\d+$/.test(w))
+  const titleInsideQuery = tokensContain(qTokAll, tTokAll)
+  const queryInsideTitle = tokensContain(tTokAll, qTokAll)
+  const tHead = headTokenLoose(tTokAll)
+  const digitSingle = qEvidence.length === 1 && /^\d+$/.test(qEvidence[0])
+  const digitSpinoff = digitSingle && hasExtraContentAfterHead(tTokAll, qEvidence[0])
+  if (queryInsideTitle) {
+    // Con una consulta de una sola palabra significativa, esa palabra debe
+    // encabezar la franquicia. Aceptarla en cualquier posición convertía
+    // "The Murder of Nicole Brown Simpson" en resultado de "Los Simpson".
+    if (qEvidence.length === 1) {
+      return tHead === qEvidence[0] && !digitSpinoff
+    }
+    return true
+  }
+  // Variantes de espaciado/puntuación de un mismo nombre compuesto. Las
+  // consultas multi-palabra pueden aparecer más adelante (igual que la forma
+  // con espacios); las de una palabra solo cuando el compuesto real usa
+  // varios tokens ("spiderman" → "Amazing Spider Man"), nunca cuando es un
+  // apellido/token simple al final ("O. J. Simpson").
+  if (qEvidence.length > 1 && tokensContainJoined(tTokAll, qEvidence)) return true
+  if (qEvidence.length === 1 && qEvidence[0].length >= 5 && tokensJoinToAnywhere(tTokAll, qEvidence[0])) return true
+  if (qEvidence.length === 1 && leadingTokensJoinTo(tTokAll, qEvidence[0])) return true
+  // Un título de una sola palabra significativa no basta cuando la query es
+  // multi-palabra ("Padre" no es "Padre de familia"). Sí vale cuando la
+  // query solo añade ruido estructural ("Naruto castellano" → "Naruto").
+  if (titleInsideQuery && (tMeaningful.length >= 2 || qMeaningful.length <= 1)) return true
+  const qTok = new Set(qMeaningful)
+  const tTok = new Set(tMeaningful)
+  if (!qTok.size) return titleInsideQuery
   let shared = 0
-  for (const w of qTok) if (tTok.has(w)) shared++
+  for (const w of qTok) {
+    if (tTok.has(w) || [...tTok].some(tw => closeTitleToken(w, tw))) shared++
+  }
+  // La errata de una consulta de un token también respeta la posición:
+  // sin esto "simson" ≈ "simpson" volvía a colar "O. J. Simpson" por la
+  // vía difusa aunque el token exacto quedara al final del título.
+  if (qTok.size === 1) {
+    const token = [...qTok][0]
+    // Un prefijo largo en la PRIMERA palabra sí identifica franquicias
+    // compuestas ("spider" → "Spider-Man", normalizado "spiderman"). La
+    // prohibición de prefijos de closeTitleToken sigue evitando casos como
+    // "reacher" → "preacher" porque ahí la coincidencia es sufijo.
+    if (token.length >= 5 && tHead.startsWith(token)) return true
+    return !!(tHead && closeTitleToken(token, tHead))
+  }
   // Con dos tokens distintivos hacen falta ambos: compartir solo "family"
   // convertía "Modern Family"/"Spy x Family" en match de "Family Guy".
   if (qTok.size === 2) return shared === 2
-  return shared / qTok.size >= 0.5
+  // Para consultas más largas el 50% anterior admitía ruido con dos palabras
+  // genéricas/comunes. Exigir 2/3 conserva variaciones regionales sin abrir
+  // la puerta a títulos que solo comparten la mitad de la franquicia.
+  return shared / qTok.size >= 2 / 3
 }
 
 export function findSingleMatch(text, pattern) {

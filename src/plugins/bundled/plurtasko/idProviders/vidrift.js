@@ -132,6 +132,7 @@ function toStream(item, fallbackProvider) {
   const langText = languageLabel(languages)
   const s = {
     name: '7Movies',
+    server: providerLabel(providerId),
     title: [quality, langText, providerLabel(providerId)].filter(Boolean).join(' · '),
     url: absolutize(item.url),
     quality,
@@ -185,14 +186,14 @@ export async function vidriftStreams({ tmdbId, mediaType, season, episode, signa
     // 1) BigBang (master incrustado en boot)
     let bigbang = null
     if (meta.bigbangUrl) {
-      bigbang = { name: '7Movies', title: [bootLangLabel, 'BigBang'].filter(Boolean).join(' · '), url: meta.bigbangUrl, quality: 'HD', streamType: 'hls' }
+      bigbang = { name: '7Movies', server: 'BigBang', title: [bootLangLabel, 'BigBang'].filter(Boolean).join(' · '), url: meta.bigbangUrl, quality: 'HD', streamType: 'hls' }
       if (bootLang) bigbang.lang = bootLang
       streams.push(bigbang)
     }
     // 2) Vexon
     let vexon = null
     if (meta.vexonUrl) {
-      vexon = { name: '7Movies', title: [bootLangLabel, 'Vexon'].filter(Boolean).join(' · '), url: meta.vexonUrl, quality: 'HD', streamType: 'hls' }
+      vexon = { name: '7Movies', server: 'Vexon', title: [bootLangLabel, 'Vexon'].filter(Boolean).join(' · '), url: meta.vexonUrl, quality: 'HD', streamType: 'hls' }
       if (bootLang) vexon.lang = bootLang
       streams.push(vexon)
     }

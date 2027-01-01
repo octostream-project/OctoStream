@@ -16,6 +16,7 @@
 //             — HLS directo en CDN propio (cdn.dramav2.xyz/cdn.drama3.click),
 //             sin WebView ni ofuscacion. Reproducible en ExoPlayer tal cual.
 
+import { matchesQueryLoose } from '../scraper.js'
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml } from '../http.js'
 
@@ -88,7 +89,7 @@ export const kissasian = {
     let posts
     try { posts = JSON.parse(raw) } catch { return [] }
     if (!Array.isArray(posts)) return []
-    return posts.filter(p => p && p.slug && p.title?.rendered).map(p => {
+    const mapped = posts.filter(p => p && p.slug && p.title?.rendered).map(p => {
       const fullTitle = cleanTitle(p.title.rendered)
       const yearM = fullTitle.match(/\((\d{4})\)\s*$/)
       const media = p._embedded?.['wp:featuredmedia']?.[0]
@@ -105,6 +106,7 @@ export const kissasian = {
         pluginId: 'plurtasko',
       }
     })
+    return mapped.filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
   },
 
   async getMeta({ id, signal }) {

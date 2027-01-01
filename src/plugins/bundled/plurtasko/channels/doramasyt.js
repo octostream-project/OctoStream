@@ -4,7 +4,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, decodeEntities, absoluteUrl } from '../http.js'
-import { findSingleMatch, findMultipleMatches, normalizeServer } from '../scraper.js'
+import { findSingleMatch, findMultipleMatches, normalizeServer, matchesQueryLoose } from '../scraper.js'
 import { detectLangFromText } from '../meta.js'
 
 const HOST = 'https://www.doramasyt.com/'
@@ -343,14 +343,6 @@ export const doramasyt = {
         (wantSeriesLike && item.type === CONTENT_TYPES.SERIES))
     }
 
-    // Fallback: if search returned nothing usable, filter the catalog
-    if (results.length === 0) {
-      const cat = type === CONTENT_TYPES.MOVIE ? 'doramasyt-movies' : 'doramasyt-doramas'
-      const all = await this.getCatalog({ id: cat, skip: 0, top: 200, signal })
-      const q = query.toLowerCase()
-      return all.filter(item => item.name.toLowerCase().includes(q))
-    }
-
-    return results
+    return results.filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
   },
 }

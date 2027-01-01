@@ -16,6 +16,7 @@
 //             vidnest es SPA Next.js multi-fuente — se emite como embed
 //             para reproduccion WebView.
 
+import { matchesQueryLoose } from '../scraper.js'
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml } from '../http.js'
 
@@ -112,7 +113,7 @@ export const dramahood = {
         pluginId: 'plurtasko',
       })
     }
-    return items
+    return items.filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
   },
 
   async getMeta({ id, signal }) {

@@ -4,10 +4,19 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, decodeEntities, absoluteUrl } from '../http.js'
-import { findSingleMatch, findMultipleMatches, detectType, normalizeServer } from '../scraper.js'
+import { findSingleMatch, findMultipleMatches, detectType, normalizeServer, matchesQueryLoose } from '../scraper.js'
 import { resolveEmbed69All } from '../resolver.js'
 
 const HOST = 'https://pelisgratishd.zip/'
+
+function cleanSeoTitle(value) {
+  return decodeEntities(String(value || '').trim())
+    .replace(/^image\s*\d+\s*:\s*/i, '')
+    .replace(/^ver\s+/i, '')
+    .replace(/\s+online\s+en\s+hd\b[\s\S]*$/i, '')
+    .replace(/\s+-\s+(?:serie|pel[ií]cula)\s+completa\b[\s\S]*$/i, '')
+    .trim()
+}
 
 export const pelisgratishd = {
   id: 'pelisgratishd',
@@ -43,7 +52,7 @@ export const pelisgratishd = {
       const thumb = findSingleMatch(m, '<img src="([^"]+)"')
       if (!title || !itemUrl) continue
 
-      title = decodeEntities(title.replace('Ver ', '').replace('online en HD', '').trim())
+      title = cleanSeoTitle(title)
       const fullUrl = absoluteUrl(itemUrl, HOST)
       const itemType = detectType(fullUrl)
 
@@ -299,7 +308,9 @@ export const pelisgratishd = {
     for (const m of matches) {
       const itemUrl = absoluteUrl(m[1], HOST)
       const poster = m[2]
-      const title = decodeEntities(m[3].trim())
+      // El alt de las imágenes lleva boilerplate SEO:
+      // "Image 1: Ver Padre de Familia (1999) online en HD - Serie completa".
+      const title = cleanSeoTitle(m[3])
       if (!itemUrl || !title) continue
 
       const itemType = detectType(itemUrl)
@@ -317,6 +328,6 @@ export const pelisgratishd = {
         pluginId: 'plurtasko',
       })
     }
-    return items
+    return items.filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
   },
 }

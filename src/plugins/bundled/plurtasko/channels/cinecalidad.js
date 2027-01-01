@@ -23,11 +23,19 @@ function parseItems(html) {
     seen.add(key)
     const inner = m[4]
     // div.in_title lleva el título limpio — el fallback `text` arrastraba
-    // año+sinopsis completa ("Batman 2008 En cada episodio…").
-    const inTitle = inner.match(/class="[^"]*in_title[^"]*"[^>]*>([^<]{2,120})/i)?.[1]
-    const alt = inner.match(/alt="([^"]{2,90})"/)?.[1]
+    // año+sinopsis completa ("Batman 2008 En cada episodio…"). En la versión
+    // simplificada que sirven algunos proxys el <img> queda FUERA del <a> y
+    // el propio anchor concatena título+sinopsis; el alt cercano anterior es
+    // la única fuente limpia ("Image 2: Padre de Familia").
+    const inTitle = inner.match(/class="[^"]*in_title[^"]*"[^>]*>([^<]{2,90})/i)?.[1]
+    const before = typeof m.index === 'number' ? html.slice(Math.max(0, m.index - 1000), m.index) : ''
+    const beforeAlt = [...before.matchAll(/<img[^>]*alt="([^"]{2,90})"/gi)].pop()?.[1]
+    const alt = (inner.match(/alt="([^"]{2,90})"/)?.[1] || beforeAlt || '')
+      .replace(/^image\s*\d+\s*:\s*/i, '').trim()
     const text = inner.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
-    const name = (inTitle || alt || text || m[3].replace(/-/g, ' ')).replace(/\s*online gratis.*$/i, '').trim()
+    const slugTitle = m[3].replace(/-/g, ' ')
+    const safeText = text.length <= 90 ? text : ''
+    const name = (inTitle || alt || safeText || slugTitle).replace(/\s*online gratis.*$/i, '').trim()
     if (!name || name.length < 2) continue
     // El CDN propio ya no sirve — los posters vienen de image.tmdb.org.
     const poster = inner.match(/(?:data-src|src)="(https:\/\/(?:www\.cinecalidad\.am|image\.tmdb\.org)\/[^"]*\.(?:jpg|webp|png)[^"]*)"/i)?.[1] || null

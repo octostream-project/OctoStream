@@ -18,7 +18,7 @@ import { resolveEmbedWithMeta, resolveEmbed69All, probeM3u8Quality, DEAD_LINK, i
 import { fetchHtml } from './http.js'
 import { subscribeWarpStatus } from '../../../utils/warpStatus.js'
 import { detectLangFromText, normalizeLang, extractQualityFromUrl, extractQualityFromText } from './meta.js'
-import { matchesQueryLoose } from './scraper.js'
+import { matchesQueryLoose, closeTitleToken, normTitleLoose, leadingTokensJoinTo, tokensJoinToAnywhere, tokensContainJoined, headTokenLoose, hasExtraContentAfterHead } from './scraper.js'
 import { inferStreamType } from '../../../utils/streamType.js'
 import { animeflvone } from './channels/animeflvone.js'
 import { animeyt } from './channels/animeyt.js'
@@ -306,7 +306,7 @@ function normalizeStream(s, defaultLang) {
 
 // Validate a channel search result by TMDB/IMDb ID when the channel exposes it.
 // Returns true if the result matches, false if it doesn't, null if no ID available.
-function validateById(channel, resultUrl, tmdbId, imdbId) {
+function validateById(channel, resultUrl, tmdbId, imdbId, item = null) {
   // embed69/vidurl URLs contain IMDb IDs
   const urlImdb = extractImdbFromUrl(resultUrl)
   if (urlImdb) {
@@ -322,6 +322,9 @@ function validateById(channel, resultUrl, tmdbId, imdbId) {
       return Number(extractedId) === Number(tmdbId)
     }
   }
+  // Algunos canales API exponen el TMDB id como campo del item aunque la URL
+  // no lo lleve (allcalidad/cinezo). Es validación igual de fuerte que el path.
+  if (item?.tmdbId && tmdbId) return Number(item.tmdbId) === Number(tmdbId)
   return null
 }
 
@@ -404,6 +407,7 @@ function normalizeTitle(s) {
     .replace(/^(the|el|la|los|las|un|una|unos|unas|a|an)\s+/i, '') // strip articles
     .replace(/\bsimsons\b/g, 'simpson')
     .replace(/\bsimpsons\b/g, 'simpson')
+    .replace(/[-\u2010-\u2015]/g, ' ')
     .replace(/[^a-z0-9\s]/g, '')
     .replace(/\s+/g, ' ')
     .trim()
@@ -426,17 +430,32 @@ export function isTitleMatch(itemName, targetName) {
   // (e.g. "Reacher" must NOT match "Preacher" even though it's a substring).
   // Ojo: mirar el nº real de palabras — el filtro de significativas es ≥3
   // letras para no descartar tokens identificativos cortos como "guy".
-  if (a.split(/\s+/).length <= 1 || b.split(/\s+/).length <= 1) return false
+  // Excepción numérica: en "24" el dígito es el título, no ruido de temporada;
+  // sí casa con páginas estructurales tipo "24 - 3ª Temporada", pero no con
+  // spin-offs con palabras propias como "24: Legacy".
+  if (a.split(/\s+/).length <= 1 || b.split(/\s+/).length <= 1) {
+    const single = a.split(/\s+/).length <= 1 ? a : b
+    const other = single === a ? b : a
+    const singleEvidence = evidenceWords(single)
+    const otherEvidence = evidenceWords(other)
+    if (singleEvidence.length === 1 && /^\d+$/.test(singleEvidence[0]) &&
+        otherEvidence.length === 1 && otherEvidence[0] === singleEvidence[0] &&
+        other.split(/\s+/)[0] === singleEvidence[0]) return true
+    return false
+  }
   // Contains check: only if the shorter title is at least 80% of the longer one
   // This prevents "Matrix Revolutions" from matching "Matrix"
   const shorter = a.length < b.length ? a : b
   const longer = a.length < b.length ? b : a
   if (longer.includes(shorter) && shorter.length >= longer.length * 0.8) return true
-  // Word overlap check: require ALL significant words to match
-  // (not just one, which caused false positives like "Reacher" matching "Preacher: Season 1")
+  // Word overlap check: require ALL significant words of the shorter side to
+  // match, and at least two shared significant words. Con una sola palabra,
+  // "Mi familia" quedaba aceptada para "Padre de familia" por el subconjunto
+  // [familia] ⊆ [padre,familia].
   if (wordsA.length > 0 && wordsB.length > 0) {
-    const shared = wordsA.every(w => wordsB.includes(w)) || wordsB.every(w => wordsA.includes(w))
-    if (shared) return true
+    const sharedWords = wordsA.filter(w => wordsB.includes(w))
+    const subset = wordsA.every(w => wordsB.includes(w)) || wordsB.every(w => wordsA.includes(w))
+    if (subset && sharedWords.length >= 2 && Math.min(wordsA.length, wordsB.length) >= 2) return true
   }
   return false
 }
@@ -447,35 +466,12 @@ export function isTitleMatch(itemName, targetName) {
 // scoring el picker/UI muestra títulos que no tienen relación.
 // Se compara por palabras completas, no substring (" preacher " NO contiene
 // " reacher ").
-// Distancia pequeña para tolerar erratas de una letra en nombres propios
-// ("simsons" → "simpson") sin convertirlo en matching difuso amplio.
-function editDistanceWithin(a, b, max = 1) {
-  if (!a || !b || Math.abs(a.length - b.length) > max) return false
-  let prev = Array.from({ length: b.length + 1 }, (_, i) => i)
-  for (let i = 1; i <= a.length; i++) {
-    const cur = [i]
-    let rowMin = cur[0]
-    for (let j = 1; j <= b.length; j++) {
-      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1))
-      rowMin = Math.min(rowMin, cur[j])
-    }
-    if (rowMin > max) return false
-    prev = cur
-  }
-  return prev[b.length] <= max
-}
+// La tolerancia de erratas por token vive en scraper.js para compartirla
+// entre rankSearchResults y matchesQueryLoose.
+const TITLE_RELEVANCE_NOISE_TOKEN = /^(?:\d+|x|de|del|el|la|los|las|y|e|o|u|en|con|por|para|a|the|of|and|in|on|season|part|parte|temporada|serie|series|episodes?|capitulos?|ova|ona|specials?|special|final|last|cour|movie|pelicula|version|sub|dub|latino|castellano|espanol|english)$/i
 
-function closeTitleToken(a, b) {
-  if (a === b) return true
-  // Solo palabras suficientemente largas: en tokens cortos una letra cambia
-  // completamente el título ("dune"/"lune").
-  if (a.length < 5 || b.length < 5 || !editDistanceWithin(a, b, 1)) return false
-  // Un token que es prefijo/sufijo exacto del otro no es una errata: es una
-  // palabra distinta que lo contiene ("preacher" contiene "reacher").
-  const short = a.length <= b.length ? a : b
-  const long = a.length <= b.length ? b : a
-  if (short !== long && (long.startsWith(short) || long.endsWith(short))) return false
-  return true
+function relevanceTokens(normalized) {
+  return normalized.split(' ').filter(w => w.length >= 2 && !TITLE_RELEVANCE_NOISE_TOKEN.test(w))
 }
 
 export function titleRelevance(query, title) {
@@ -485,13 +481,44 @@ export function titleRelevance(query, title) {
   if (q === t) return 100
   const qPad = ` ${q} `
   const tPad = ` ${t} `
+  const qMeaningful = relevanceTokens(q)
+  const tMeaningful = relevanceTokens(t)
+  // Los dígitos solo sirven de evidencia cuando no hay palabras útiles ("24").
+  const qEvidence = qMeaningful.length ? qMeaningful : q.split(' ').filter(w => /^\d+$/.test(w))
+  const tEvidence = tMeaningful.length ? tMeaningful : t.split(' ').filter(w => /^\d+$/.test(w))
+  // Una consulta de una sola palabra significativa debe encabezar el título.
+  // Si basta con aparecer al final, "O. J. Simpson" o "Fortnite x Los Simpson"
+  // se cuelan como resultados de "Los Simpson".
+  if (qEvidence.length === 1) {
+    const token = qEvidence[0]
+    const tRawTokens = t.split(' ')
+    const tHead = headTokenLoose(tRawTokens)
+    if (/^\d+$/.test(token) && hasExtraContentAfterHead(tRawTokens, token)) return 0
+    if (tHead === token) {
+      if (tPad.includes(qPad)) return 80 + Math.round(10 * q.length / t.length)
+      return 50
+    }
+    if (leadingTokensJoinTo(t.split(' '), token)) return 75
+    if (token.length >= 5 && tokensJoinToAnywhere(t.split(' '), token)) return 70
+    if (token.length >= 5 && tHead.startsWith(token)) return 60
+    if (tHead && closeTitleToken(token, tHead)) return 38
+    return 0
+  }
   // Contiene la query como palabra(s) completa(s): "naruto" en "naruto shippuden".
   if (tPad.includes(qPad)) return 80 + Math.round(10 * q.length / t.length)
+  // Variantes de espaciado/puntuación del mismo nombre compuesto
+  // ("spider man" ↔ "spiderman") sin abrir substring matching.
+  if (qEvidence.length > 1 && tokensContainJoined(t.split(' '), qEvidence)) return 75
   // La query contiene el título completo ("naruto shippuden castellano" buscado
-  // como "naruto shippuden castellano latino" — más corto = peor).
-  if (qPad.includes(tPad)) return 70 + Math.round(10 * t.length / q.length)
-  const qTok = new Set(q.split(' '))
-  const tTok = new Set(t.split(' '))
+  // como "naruto shippuden castellano latino" — más corto = peor). Un título
+  // residual de una sola palabra significativa ("Familia") NO es el título
+  // multi-palabra buscado ("Padre de familia").
+  if (qPad.includes(tPad) && (tMeaningful.length >= 2 || qMeaningful.length <= 1)) {
+    return 70 + Math.round(10 * t.length / q.length)
+  }
+  const qTok = new Set(qMeaningful)
+  const tTok = new Set(tMeaningful)
+  if (!qTok.size || !tTok.size) return 0
   let shared = 0
   for (const w of qTok) {
     if (tTok.has(w)) shared += 1
@@ -542,13 +569,20 @@ export function rankSearchResults(query, items) {
 export function titleSeasonMarker(s, bare = true) {
   const t = normalizeTitle(s)
   if (!t) return null
-  let m = t.match(/\b(\d+)(?:st|nd|rd|th)?\s+season\b/)
-       || t.match(/\bseason\s*(\d+)\b/)
-       || t.match(/\b(\d+)\s*temporada\b/)
-       || t.match(/\btemporada\s*(\d+)\b/)
-  if (m) return Number(m[1])
-  m = t.match(/\bpart\s*(\d+)\b/) || t.match(/\bparte\s*(\d+)\b/)
-  if (m) return Number(m[1])
+  const numberWords = {
+    one: 1, un: 1, una: 1, two: 2, dos: 2, three: 3, tres: 3, four: 4, cuatro: 4,
+    five: 5, cinco: 5, six: 6, seis: 6, seven: 7, siete: 7, eight: 8, ocho: 8,
+    nine: 9, nueve: 9, ten: 10, diez: 10,
+  }
+  const markerNumber = token => /^\d+$/.test(token || '') ? Number(token) : numberWords[token]
+  const numToken = '(\\d+|one|un|una|two|dos|three|tres|four|cuatro|five|cinco|six|seis|seven|siete|eight|ocho|nine|nueve|ten|diez)'
+  let m = t.match(new RegExp(`\\b(\\d+)(?:st|nd|rd|th)?\\s+season\\b`))
+       || t.match(new RegExp(`\\bseason\\s*${numToken}\\b`))
+       || t.match(new RegExp(`\\b(\\d+)\\s*temporada\\b`))
+       || t.match(new RegExp(`\\btemporada\\s*${numToken}\\b`))
+  if (m) return markerNumber(m[1])
+  m = t.match(new RegExp(`\\bpart\\s*${numToken}\\b`)) || t.match(new RegExp(`\\bparte\\s*${numToken}\\b`))
+  if (m) return markerNumber(m[1])
   // `bare=false` (películas): romanos finales, "final season" y dígitos
   // pelados son parte del título ("Star Wars: Episode IV", "Apollo 13"),
   // no marcadores de temporada — tratarlos como tales rechazaba todos los
@@ -569,10 +603,21 @@ export function titleSeasonMarker(s, bare = true) {
 // Palabras genéricas que no identifican contenido: se excluyen del chequeo
 // de "palabra común" del fallback. Sin esto "Ao no Hako 2nd Season" aceptaba
 // "Edens Zero 2nd Season" (comparten "2nd"/"season") y reproducía otro anime.
-const GENERIC_TITLE_WORD = /^(?:\d.*|season|part|parte|temporada|serie|series|episodes?|capitulos?|ova|ona|specials?|special|final|last|cour|movie|pelicula|version|sub|dub|latino|castellano|espanol|english)$/i
+const GENERIC_TITLE_WORD = /^(?:\d.*|x|de|del|el|la|los|las|y|e|o|u|en|con|por|para|the|of|and|in|on|season|part|parte|temporada|serie|series|episodes?|capitulos?|ova|ona|specials?|special|final|last|cour|movie|pelicula|version|sub|dub|latino|castellano|espanol|english)$/i
 
 function significantWords(s) {
-  return (s || '').toLowerCase().split(/\s+/).filter(w => w.length >= 3 && !GENERIC_TITLE_WORD.test(w))
+  return normTitleLoose(s).split(/\s+/).filter(w => w.length >= 3 && !GENERIC_TITLE_WORD.test(w))
+}
+
+const GENERIC_NONNUMERIC_TITLE_WORD = /^(?:x|de|del|el|la|los|las|y|e|o|u|en|con|por|para|the|of|and|in|on|season|part|parte|temporada|serie|series|episodes?|capitulos?|ova|ona|specials?|special|final|last|cour|movie|pelicula|version|sub|dub|latino|castellano|espanol|english)$/i
+
+// Evidencia para comparar con resultados: los dígitos normalmente son ruido
+// de temporada, pero en títulos como "24" son la única parte identificativa.
+// Solo se conservan cuando no hay ninguna palabra significativa no numérica.
+function evidenceWords(s) {
+  const significant = significantWords(s)
+  if (significant.length) return significant
+  return normTitleLoose(s).split(/\s+/).filter(w => w.length >= 2 && !GENERIC_NONNUMERIC_TITLE_WORD.test(w))
 }
 
 // Año de un resultado de canal: it.year si el canal lo expone, o un año
@@ -684,11 +729,16 @@ function isEpisodicType(type) {
   return type === CONTENT_TYPES.SERIES || type === CONTENT_TYPES.ANIME || type === CONTENT_TYPES.DORAMA
 }
 
+function providerSeasonNumber(value) {
+  const n = Number(value)
+  return Number.isFinite(n) ? n : 1
+}
+
 function withSeasonsList(meta) {
   if (!meta || !isEpisodicType(meta.type) || meta.seasonsList?.length || !meta.episodes?.length) return meta
   const counts = new Map()
   for (const episode of meta.episodes) {
-    const seasonNumber = Number(episode.season) || 1
+    const seasonNumber = providerSeasonNumber(episode.season)
     counts.set(seasonNumber, (counts.get(seasonNumber) || 0) + 1)
   }
   return {
@@ -711,14 +761,14 @@ function findProviderEpisode(episodes, season, episode, seasonsList) {
   // como una sola temporada — si lista SxE reales puede chocar con el
   // capítulo homónimo de una season anterior.
   if (!match && seasonsList && Number(season) > 1 &&
-      episodes.every(item => (Number(item.season) || 1) === 1)) {
+      episodes.every(item => providerSeasonNumber(item.season) === 1)) {
     let absolute = Number(episode) || 1
     for (const item of seasonsList) {
       if (Number(item.seasonNumber) >= 1 && Number(item.seasonNumber) < Number(season)) absolute += Number(item.episodeCount) || 0
     }
     match = episodes.find(item => Number(item.episode) === absolute)
   }
-  if (!match && Number(season) > 1 && episodes.every(item => (Number(item.season) || 1) === 1) &&
+  if (!match && Number(season) > 1 && episodes.every(item => providerSeasonNumber(item.season) === 1) &&
       (!seasonsList || seasonsList.length <= 1)) {
     match = episodes.find(item => Number(item.episode) === Number(episode))
   }
@@ -1498,19 +1548,43 @@ export const plurtaskoFactory = (config) => {
               items = await ch.search({ query: strippedName, type: channelType, originalName, signal: chSignal })
             }
 
-            // Si todavía no hay resultados y tenemos el título original,
-            // reintentar con el título original (ej: "Cadena perpetua" -> "The Shawshank Redemption")
-            if ((!items || items.length === 0) && originalName && originalName !== name) {
-              console.log(`[Plurtasko] Channel ${ch.id}: no results for "${name}", retrying with original "${originalName}"`)
-              items = await ch.search({ query: originalName, type: channelType, originalName: name, signal: chSignal })
+            const itemKey = it => it?.id || it?.url || `${it?.name || it?.title}:${it?.type || ''}`
+            const mergeItems = (base, extra) => {
+              const merged = [...(base || [])]
+              const seen = new Set(merged.map(itemKey))
+              for (const it of extra || []) {
+                const key = itemKey(it)
+                if (!seen.has(key)) {
+                  seen.add(key)
+                  merged.push(it)
+                }
+              }
+              return merged
             }
+            const hasStrongTitleCandidate = list => (list || []).some(it =>
+              [name, strippedName, originalName, englishName].some(q => q &&
+                (isTitleMatch(it.name, q) || isTitleMatch(it.title, q))))
 
-            // Si todavía no hay resultados y tenemos el título en inglés,
-            // reintentar con el título en inglés (ej: "Perros de caza" -> "Bloodhounds")
-            // Muchos providers de dorama/anime indexan por el título en inglés.
-            if ((!items || items.length === 0) && englishName && englishName !== name && englishName !== originalName) {
-              console.log(`[Plurtasko] Channel ${ch.id}: no results for "${name}", retrying with english "${englishName}"`)
-              items = await ch.search({ query: englishName, type: channelType, originalName: name, signal: chSignal })
+            // Reintentar con original/inglés no solo cuando el sitio devuelve
+            // cero resultados: muchas búsquedas devuelven portada/relleno no
+            // vacío ("Spy x Family" para "Padre de familia") y antes ese ruido
+            // impedía llegar a "Family Guy". Solo se evita el reintento cuando
+            // ya hay un candidato fuerte por título.
+            const aliasQueries = [...new Set([originalName, englishName]
+              .filter(q => q && q !== name && q !== strippedName))]
+            if (aliasQueries.length && !hasStrongTitleCandidate(items)) {
+              for (const alias of aliasQueries) {
+                if (hasStrongTitleCandidate(items)) break
+                console.log(`[Plurtasko] Channel ${ch.id}: no strong match for "${name}", retrying with alias "${alias}"`)
+                let aliasItems = null
+                try {
+                  aliasItems = await ch.search({ query: alias, type: channelType, originalName: name, signal: chSignal })
+                } catch (e) {
+                  noteChannelError(ch.id, e)
+                  console.warn(`[Plurtasko] Channel ${ch.id}: alias search "${alias}" failed:`, e?.message)
+                }
+                if (aliasItems?.length) items = mergeItems(items, aliasItems)
+              }
             }
 
             if (!items || items.length === 0) return
@@ -1532,7 +1606,7 @@ export const plurtaskoFactory = (config) => {
             if (!match && tmdbId) {
               if (imdbId === null) imdbId = await imdbIdPromise
               for (const it of items) {
-                const idCheck = validateById(ch, it.url, tmdbId, imdbId)
+                const idCheck = validateById(ch, it.url, tmdbId, imdbId, it)
                 if (idCheck === true) {
                   console.log(`[Plurtasko] Channel ${ch.id}: ID match for "${it.name}" (validated by TMDB/IMDb ID)`)
                   match = it
@@ -1557,8 +1631,12 @@ export const plurtaskoFactory = (config) => {
             const nameMarker = titleSeasonMarker(name, isEpisodicType(type))
               ?? titleSeasonMarker(originalName, isEpisodicType(type))
               ?? titleSeasonMarker(englishName, isEpisodicType(type))
-            const wantedMarker = nameMarker
-              ?? ((seasonsList?.length ?? 0) > 1 && Number(season) > 0 ? Number(season) : null)
+            // Si TMDB pide una temporada concreta, esa petición manda sobre un
+            // número final del propio título ("24", "The 100"): ese número no
+            // es un marcador de temporada. Sin esta prioridad la serie "24"
+            // exigía marcador 24 y ninguna temporada podía resolver.
+            const requestedSeasonMarker = (seasonsList?.length ?? 0) > 1 && Number(season) > 0 ? Number(season) : null
+            const wantedMarker = requestedSeasonMarker ?? nameMarker
             const markerOk = (it) => {
               // Sin el flag episódico, "Apollo 13"/"Distrito 9" producen
               // marcador 13/9 — y con wantedMarker null + season null
@@ -1643,33 +1721,64 @@ export const plurtaskoFactory = (config) => {
             // season marker so a franchise/old-season page can't win).
             const markerItems = softYearFilter(items.filter(it => !idRejected.has(it) && markerOk(it)), wantedYear, isEpisodicType(type))
             if (!match && markerItems.length > 0) {
-              const first = markerItems[0]
-              const nameWords = significantWords(first.name || first.title)
-              const sharedCount = (q) => significantWords(q).filter(w => nameWords.includes(w)).length
-              // looseOk exige además 1 palabra significativa compartida —
-              // matchesQueryLoose cuenta tokens genéricos ("2nd"/"season")
-              // y "Edens Zero 2nd Season" pasaba por "Ao no Hako 2nd Season".
-              const sharedMin = Math.max(sharedCount(name), sharedCount(originalName), sharedCount(englishName))
-              const looseOk = sharedMin >= 1 && [name, originalName, englishName].some(q => q &&
-                (matchesQueryLoose(q, first.name) || matchesQueryLoose(q, first.title)))
-              // Una sola palabra compartida es demasiado débil con varios
-              // candidatos ("Dune Warriors" ganaba para "Dune") — hacen
-              // falta 2+ palabras significativas o que el loose valide.
-              if (looseOk || sharedCount(name) >= 2 || sharedCount(originalName) >= 2 || sharedCount(englishName) >= 2) {
-                match = first
-              } else if (markerItems.length === 1 && wantedMarker == null &&
-                (looseOk ||
-                 (significantWords(name).length === 1 ? sharedCount(name) >= 1 : sharedCount(name) >= 2) ||
-                 (originalName && (significantWords(originalName).length === 1 ? sharedCount(originalName) >= 1 : sharedCount(originalName) >= 2)) ||
-                 (englishName && (significantWords(englishName).length === 1 ? sharedCount(englishName) >= 1 : sharedCount(englishName) >= 2)))) {
-                // Single result from a specific search - likely the right movie
-                // with a different regional title — pero con relevancia mínima:
-                // antes se aceptaba CUALQUIER item único aunque no compartiera
-                // ni una palabra con la query (relleno del sitio).
-                console.log(`[Plurtasko] Channel ${ch.id}: accepting single result "${first.name}" for "${name}" (regional title mismatch)`)
-                match = first
+              const evidenceFor = (it) => {
+                const nameWords = evidenceWords(it.name || it.title)
+                const sharedCount = (q) => evidenceWords(q).filter(w => nameWords.includes(w)).length
+                const counts = [sharedCount(name), sharedCount(originalName), sharedCount(englishName)]
+                const sharedMin = Math.max(...counts)
+                // looseOk exige además 1 palabra significativa compartida —
+                // matchesQueryLoose descarta tokens genéricos ("2nd"/"season")
+                // para que no sirvan como evidencia de contenido.
+                const looseOk = sharedMin >= 1 && [name, originalName, englishName].some(q => q &&
+                  (matchesQueryLoose(q, it.name) || matchesQueryLoose(q, it.title)))
+                return {
+                  it,
+                  counts,
+                  sharedMin,
+                  looseOk,
+                  score: Math.max(
+                    titleRelevance(name, it.name), titleRelevance(name, it.title),
+                    originalName ? Math.max(titleRelevance(originalName, it.name), titleRelevance(originalName, it.title)) : 0,
+                    englishName ? Math.max(titleRelevance(englishName, it.name), titleRelevance(englishName, it.title)) : 0,
+                  ),
+                }
+              }
+              const candidatesByEvidence = markerItems.map(evidenceFor)
+                .sort((a, b) => b.score - a.score)
+              if (markerItems.length === 1) {
+                const first = candidatesByEvidence[0]
+                const regionalOk =
+                  (evidenceWords(name).length === 1 ? first.counts[0] >= 1 : first.counts[0] >= 2) ||
+                  (originalName && (evidenceWords(originalName).length === 1 ? first.counts[1] >= 1 : first.counts[1] >= 2)) ||
+                  (englishName && (evidenceWords(englishName).length === 1 ? first.counts[2] >= 1 : first.counts[2] >= 2))
+                if (first.looseOk || (wantedMarker == null && regionalOk)) {
+                  // Single result from a specific search - likely the right movie
+                  // with a different regional title — pero con relevancia mínima.
+                  console.log(`[Plurtasko] Channel ${ch.id}: accepting single result "${first.it.name}" for "${name}" (regional title mismatch)`)
+                  match = first.it
+                } else {
+                  console.log(`[Plurtasko] Channel ${ch.id}: rejecting first result "${first.it.name}" for "${name}" (no title match)`)
+                }
               } else {
-                console.log(`[Plurtasko] Channel ${ch.id}: rejecting first result "${first.name}" for "${name}" (no title match)`)
+                // Con varios candidatos, el primero de la web puede ser ruido de
+                // portada. Evaluar todos y exigir evidencia fuerte. Normalmente
+                // una sola palabra compartida no basta, pero en consultas cuya
+                // única evidencia posible es un token ("24", "Naruto") ese
+                // token compartido sí es el máximo disponible. El looseOk ya
+                // exige además que ese token encabece el título, así que
+                // "O. J. Simpson"/"Fortnite x Los Simpson" no pasan.
+                const queryEvidence = [name, originalName, englishName]
+                const strongEvidence = ev => ev.sharedMin >= 2 || queryEvidence.some((q, idx) =>
+                  q && evidenceWords(q).length === 1 && ev.counts[idx] >= 1)
+                const accepted = candidatesByEvidence.find(ev => ev.looseOk && strongEvidence(ev))
+                if (accepted) {
+                  if (accepted.it !== markerItems[0]) {
+                    console.log(`[Plurtasko] Channel ${ch.id}: using later relevant result "${accepted.it.name}" over noisy first "${markerItems[0].name}"`)
+                  }
+                  match = accepted.it
+                } else {
+                  console.log(`[Plurtasko] Channel ${ch.id}: rejecting first result "${markerItems[0].name}" for "${name}" (no strong title match in ${markerItems.length} results)`)
+                }
               }
             }
 
@@ -1756,7 +1865,7 @@ export const plurtaskoFactory = (config) => {
                   // Si no hay match exacto, calcular el episodio absoluto sumando
                   // los episodios de las temporadas anteriores de TMDB.
                   if (!ep && seasonsList && season > 1 &&
-                      episodes.every(e => (Number(e.season) || 1) === 1)) {
+                      episodes.every(e => providerSeasonNumber(e.season) === 1)) {
                     let absEp = episode || 1
                     for (const s of seasonsList) {
                       if (Number(s.seasonNumber) >= 1 && Number(s.seasonNumber) < season) {
@@ -1773,7 +1882,7 @@ export const plurtaskoFactory = (config) => {
                   // relativo siempre pertenece a la primera temporada en un
                   // provider absoluto — mejor no devolver nada que el episodio
                   // equivocado.
-                  if (!ep && season > 1 && episodes.every(e => (Number(e.season) || 1) === 1) &&
+                  if (!ep && season > 1 && episodes.every(e => providerSeasonNumber(e.season) === 1) &&
                       (!seasonsList || seasonsList.length <= 1)) {
                     console.log(`[Plurtasko] Channel ${ch.id}: provider only has S1, trying episode ${episode}`)
                     ep = episodes.find(e => Number(e.episode) === episode)
@@ -1802,7 +1911,6 @@ export const plurtaskoFactory = (config) => {
             if (!rawStreams && !tryEpisodeMetaFirst) {
               rawStreams = await ch.getStreams({ type, id: match.id, season, episode, signal: chSignal, name })
             }
-            let episodeCatalogWithoutTarget = false
             if ((!rawStreams || rawStreams.length === 0) &&
                 (isEpisodicType(type) || type === CONTENT_TYPES.MOVIE) &&
                 // Si el match declara otra temporada (páginas por temporada,
@@ -1831,19 +1939,18 @@ export const plurtaskoFactory = (config) => {
                     }
                   }
                   if (!ep && seasonsList && season > 1 &&
-                      episodes.every(e => (Number(e.season) || 1) === 1)) {
+                      episodes.every(e => providerSeasonNumber(e.season) === 1)) {
                     let absEp = episode || 1
                     for (const s of seasonsList) {
                       if (Number(s.seasonNumber) >= 1 && Number(s.seasonNumber) < season) absEp += (s.episodeCount || 0)
                     }
                     ep = episodes.find(e => Number(e.episode) === absEp)
                   }
-                  if (!ep && season > 1 && episodes.every(e => (Number(e.season) || 1) === 1) &&
+                  if (!ep && season > 1 && episodes.every(e => providerSeasonNumber(e.season) === 1) &&
                       (!seasonsList || seasonsList.length <= 1)) {
                     ep = episodes.find(e => Number(e.episode) === episode)
                   }
                   if (ep) targetEpisode = ep
-                  else episodeCatalogWithoutTarget = true
                 }
                 if (targetEpisode?.id) {
                   rawStreams = await ch.getStreams({ type, id: targetEpisode.id, season, episode, signal: chSignal, name })
@@ -1853,13 +1960,11 @@ export const plurtaskoFactory = (config) => {
                 console.warn(`[Plurtasko] Channel ${ch.id}: episode fallback failed:`, e?.message)
               }
             }
-            // Si la metadata no existe/no trae episodios, el id de la ficha es
-            // el último recurso (algunos canales construyen ahí la URL de capítulo).
-            // Nunca antes de probar el episodio real: en LaCartoons el id de serie
-            // también es un id de capítulo válido de otra serie (Duck Dodgers).
-            if (!rawStreams && tryEpisodeMetaFirst && !episodeCatalogWithoutTarget) {
-              rawStreams = await ch.getStreams({ type, id: match.id, season, episode, signal: chSignal, name })
-            }
+            // Con S/E explícito el id de la ficha NUNCA es un último recurso:
+            // en varios canales esa página no identifica el episodio pedido y
+            // en LaCartoons el id de serie también es un id de capítulo válido
+            // de otra serie (Duck Dodgers). Mejor cero enlaces de este canal
+            // que reproducir un episodio equivocado si getMeta falla o no lo lista.
             console.log(`[Plurtasko] Channel ${ch.id}: ${rawStreams?.length || 0} streams for "${name}"${season ? ` S${season}E${episode || ''}` : ''}`)
 
             // Variantes de idioma del mismo anime: monoschinos y otros indexan
@@ -1896,20 +2001,24 @@ export const plurtaskoFactory = (config) => {
                       let vEp = null
                       if (vEps.length) {
                         if (season != null) {
-                          let absEp = episode || 1
-                          if (seasonsList && season > 1) {
-                            for (const s of seasonsList) {
-                              if (Number(s.seasonNumber) >= 1 && Number(s.seasonNumber) < season) absEp += (s.episodeCount || 0)
-                            }
+                          const variantMarker = titleSeasonMarker(variant.name, isEpisodicType(type)) ??
+                            titleSeasonMarker(variant.title, isEpisodicType(type))
+                          if (variantMarker != null && Number(variantMarker) === Number(season)) {
+                            vEp = vEps.find(e => Number(e.episode) === Number(episode))
                           }
-                          vEp = vEps.find(e => Number(e.episode) === absEp) || vEps.find(e => Number(e.episode) === episode)
+                          if (!vEp) vEp = findProviderEpisode(vEps, season, episode, seasonsList)
+                        } else {
+                          vEp = vEps[0]
                         }
-                        if (!vEp) vEp = vEps[0]
                       }
                       if (vEp?.id) {
                         vStreams = await ch.getStreams({ type, id: vEp.id, season, episode, signal: chSignal, name })
-                      } else {
+                      } else if (season == null) {
                         vStreams = await ch.getStreams({ type, id: variant.id, season, episode, signal: chSignal, name })
+                      } else {
+                        // Variante sin el episodio pedido: no usar vEps[0] ni el
+                        // id de ficha — reproduciría otro capítulo doblado.
+                        continue
                       }
                       if (vStreams?.length) {
                         const vLang = langVariantOf(variant.name)

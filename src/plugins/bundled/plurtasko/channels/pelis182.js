@@ -12,6 +12,7 @@
 //   player    paulinito embebe jwplayer con sources:[{"file":"…video.m3u8"}]
 //             y pistas .srt — el m3u8 sale directo por fetch (sin WebView).
 
+import { matchesQueryLoose } from '../scraper.js'
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, decodeEntities } from '../http.js'
 import { inferStreamType } from '../../../../utils/streamType.js'
@@ -200,8 +201,9 @@ export const pelis182 = {
     const html = await fetchHtml(`${HOST}/?s=${encodeURIComponent(query)}`, signal)
     if (!html) return []
     const items = parseCards(html)
-    if (!type) return items
-    return items.filter((it) => it.type === type ||
+    const filtered = items.filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
+    if (!type) return filtered
+    return filtered.filter((it) => it.type === type ||
       (type === CONTENT_TYPES.SERIES && it.type === CONTENT_TYPES.SERIES))
   },
 

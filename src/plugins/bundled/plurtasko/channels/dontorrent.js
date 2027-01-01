@@ -8,7 +8,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, postHtml, postJson, absoluteUrl, decodeEntities, makeHostRotator, makeHtmlFetcher } from '../http.js'
-import { findSingleMatch, findMultipleMatches, detectType, baseTitle as baseTitleOf } from '../scraper.js'
+import { findSingleMatch, findMultipleMatches, detectType, baseTitle as baseTitleOf, matchesQueryLoose } from '../scraper.js'
 import { extractQualityFromText, detectLangFromText } from '../meta.js'
 
 // Working hosts in order of preference. mirror.pm is the fallback mirror and
@@ -269,6 +269,6 @@ export const dontorrent = {
         pluginId: 'plurtasko',
       })
     }
-    return items
+    return items.filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
   },
 }

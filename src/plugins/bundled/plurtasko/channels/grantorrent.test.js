@@ -52,14 +52,17 @@ const SERIE_HTML = `<h1>Reacher</h1><table><tbody>
 beforeEach(() => vi.clearAllMocks())
 
 describe('grantorrent channel', () => {
-  it('search parses cards and exposes base title', async () => {
+  it('search parses cards, exposes base title and filters unrelated cards', async () => {
     fetchHtml.mockResolvedValue(SEARCH_HTML)
     const items = await grantorrent.search({ query: 'matrix' })
-    expect(items).toHaveLength(2)
+    expect(items).toHaveLength(1)
     expect(items[0].name).toBe('Matrix [DVDRip]')
     expect(items[0].title).toBe('Matrix')
     expect(items[0].type).toBe('movie')
-    expect(items[1].type).toBe('series')
+
+    const series = await grantorrent.search({ query: 'reacher' })
+    expect(series).toHaveLength(1)
+    expect(series[0].type).toBe('series')
   })
 
   it('getStreams decodes s.php links into .torrent urls', async () => {

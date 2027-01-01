@@ -3,7 +3,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, postHtml, cleanHtml, decodeEntities, absoluteUrl } from '../http.js'
-import { findSingleMatch, findMultipleMatches, normalizeServer, hex2a } from '../scraper.js'
+import { findSingleMatch, findMultipleMatches, normalizeServer, hex2a, matchesQueryLoose } from '../scraper.js'
 import { detectLangFromText } from '../meta.js'
 
 const HOST = 'https://vww.animeflv.one/'
@@ -370,6 +370,6 @@ export const animeflvone = {
       })
     }
 
-    return items
+    return items.filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
   },
 }

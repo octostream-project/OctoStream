@@ -35,9 +35,10 @@ export async function decryptLink(b64, keyBytes) {
   } catch { return null }
 }
 
-// dataLink → streams embed (solo el primer idioma con resultados, LAT→ESP→SUB).
+// dataLink → streams embed de todos los idiomas disponibles (LAT→ESP→SUB).
 export async function dataLinkToStreams(dataLink, keyBytes, { name, host }) {
   const out = []
+  const seenUrls = new Set()
   const sections = new Map(dataLink.map((d) => [d.video_language, d]))
   for (const lang of LANG_ORDER) {
     const sec = sections.get(lang)
@@ -45,7 +46,8 @@ export async function dataLinkToStreams(dataLink, keyBytes, { name, host }) {
     for (const e of sec.sortedEmbeds || []) {
       if (e.servername === 'download' || !e.link) continue
       const plain = await decryptLink(e.link, keyBytes)
-      if (!plain || !/^https?:\/\//.test(plain)) continue
+      if (!plain || !/^https?:\/\//.test(plain) || seenUrls.has(plain)) continue
+      seenUrls.add(plain)
       out.push({
         name: `${name} ${LANG_NAME[lang] || lang}`,
         url: plain,
@@ -58,7 +60,6 @@ export async function dataLinkToStreams(dataLink, keyBytes, { name, host }) {
         pluginId: 'plurtasko',
       })
     }
-    if (out.length) break
   }
   return out
 }

@@ -4,7 +4,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, decodeEntities, absoluteUrl } from '../http.js'
-import { findSingleMatch, findMultipleMatches, detectType, normalizeServer } from '../scraper.js'
+import { findSingleMatch, findMultipleMatches, detectType, normalizeServer, matchesQueryLoose } from '../scraper.js'
 
 const HOST = 'https://entrepeliculasyseries.nz/'
 
@@ -424,6 +424,7 @@ export const entrepeliculasyseries = {
       console.warn('[EntrePeliculasYSeries] search failed:', e?.message || e)
     }
 
+    items = items.filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
     if (items.length) return items
 
     // Fallback: guess common slug patterns when the search returns no results or 403.
@@ -452,14 +453,23 @@ export const entrepeliculasyseries = {
       const html = await fetchHtml(url, signal)
       if (!html || html.length < 500) continue
 
-      const title = findSingleMatch(html, '<h1[^>]*>(.*?)</h1>') || query
+      // El fallback por slug solo es válido si la ficha confirma el título en
+      // su h1. Una soft-404/portada sin h1 (o con un h1 de otro contenido) no
+      // debe convertirse en un resultado que "casualmente" se llama igual que
+      // la query.
+      const title = decodeEntities((findSingleMatch(html, '<h1[^>]*>(.*?)</h1>') || '')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\s*\|.*$/, '')
+        .replace(/\s+/g, ' ')
+        .trim())
+      if (!title || !matchesQueryLoose(query, title)) continue
       const poster = findSingleMatch(html, '<img[^>]*src="(https://image\\.tmdb\\.org/[^"]*)"')
 
       items.push({
         id: `entrepeliculasyseries:${url}`,
         type: url.includes('/serie/') ? CONTENT_TYPES.SERIES : CONTENT_TYPES.MOVIE,
-        name: decodeEntities(title.replace(/\s*\|.*$/, '').trim()) || query,
-        title: decodeEntities(title.replace(/\s*\|.*$/, '').trim()) || query,
+        name: title,
+        title,
         poster: poster || null,
         url,
         pluginId: 'plurtasko',

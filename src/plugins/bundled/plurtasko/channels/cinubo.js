@@ -31,6 +31,7 @@
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, postHtml, postJson, decodeEntities, absoluteUrl, fetchViaWebView, openInteractiveWebView } from '../http.js'
 import { getItemSync } from '../../../../utils/storage.js'
+import { matchesQueryLoose } from '../scraper.js'
 
 const HOST = 'https://arbusto-ly.abalos.eu'
 const MAX_LINKS = 12
@@ -439,9 +440,10 @@ export const cinubo = {
       results.push(...parsePosts(posts))
       if (!res.pagination?.has_more) break
     }
-    if (!type) return results
+    const matching = results.filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
+    if (!type) return matching
     const t = type === CONTENT_TYPES.DORAMA ? CONTENT_TYPES.SERIES : type
-    return results.filter(it => it.type === t)
+    return matching.filter(it => it.type === t)
   },
 
   async getMeta({ id, signal }) {

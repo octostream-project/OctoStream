@@ -13,7 +13,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, cleanHtml, decodeEntities, absoluteUrl } from '../http.js'
-import { findSingleMatch, findMultipleMatches } from '../scraper.js'
+import { findSingleMatch, findMultipleMatches, matchesQueryLoose } from '../scraper.js'
 
 const HOST = 'https://pelispedia.mov/'
 
@@ -29,7 +29,7 @@ function parseCards(html, typeFilter) {
     seen.add(url)
     const kind = m[2]
     const poster = m[3]
-    const alt = decodeEntities(m[4])
+    const alt = decodeEntities(m[4]).replace(/^image\s*\d+\s*:\s*/i, '').trim()
     const title = (alt.match(/^Ver\s+(.+?)\s*\(\d{4}\)/i)?.[1]
       || alt.match(/^Ver\s+(.+?)\s+online/i)?.[1]
       || alt).trim()
@@ -76,6 +76,7 @@ export const pelispediamov = {
   async search({ query, type, signal }) {
     const html = await fetchHtml(`${HOST}search?s=${encodeURIComponent(query.trim()).replace(/%20/g, '+')}`, signal)
     return parseCards(html, type)
+      .filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
   },
 
   async getMeta({ id, signal }) {

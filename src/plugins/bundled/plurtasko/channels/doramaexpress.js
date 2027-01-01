@@ -4,7 +4,7 @@
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, decodeEntities, absoluteUrl } from '../http.js'
 import { parseDataLinkPage, dataLinkKeyBytes, decryptLink } from '../idProviders/datalink.js'
-import { findSingleMatch, findMultipleMatches, normalizeServer } from '../scraper.js'
+import { findSingleMatch, findMultipleMatches, normalizeServer, matchesQueryLoose } from '../scraper.js'
 import { detectLangFromText } from '../meta.js'
 
 const HOST = 'https://doramaexpress.com/'
@@ -352,9 +352,11 @@ export const doramaexpress = {
       })
     }
 
+    const filtered = items.filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
+
     // Fallback: si la búsqueda no devuelve resultados, intentar slug directo.
     // DoramaExpress no indexa bien todos los títulos en su buscador.
-    if (items.length === 0 && query) {
+    if (filtered.length === 0 && query) {
       const slug = query.toLowerCase()
         .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
         .replace(/[^a-z0-9]+/g, '-')
@@ -365,8 +367,13 @@ export const doramaexpress = {
         try {
           const directHtml = await fetchHtml(directUrl, signal)
           if (directHtml && directHtml.length > 1000 && !/not found|404/i.test(directHtml.substring(0, 500))) {
-            const title = decodeEntities(findSingleMatch(directHtml, '<h1[^>]*>(.*?)</h1>') || query).replace(/\s*[|·].*$/, '').trim()
-            items.push({
+            const title = decodeEntities((findSingleMatch(directHtml, '<h1[^>]*>(.*?)</h1>') || '')
+              .replace(/<[^>]+>/g, ' ')
+              .replace(/\s*[|·].*$/, '')
+              .replace(/\s+/g, ' ')
+              .trim())
+            if (!title || !matchesQueryLoose(query, title)) return filtered
+            filtered.push({
               id: `doramaexpress:${directUrl}`,
               type: isMovie ? CONTENT_TYPES.MOVIE : CONTENT_TYPES.SERIES,
               name: title,
@@ -378,6 +385,6 @@ export const doramaexpress = {
         } catch { /* ignore */ }
       }
     }
-    return items
+    return filtered
   },
 }

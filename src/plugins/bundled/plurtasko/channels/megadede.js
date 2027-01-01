@@ -15,7 +15,7 @@
 
 import { CONTENT_TYPES } from '../../../base.js'
 import { fetchHtml, decodeEntities, absoluteUrl } from '../http.js'
-import { findSingleMatch, findMultipleMatches, normalizeServer } from '../scraper.js'
+import { findSingleMatch, findMultipleMatches, normalizeServer, matchesQueryLoose } from '../scraper.js'
 import { resolveEmbed69All } from '../resolver.js'
 
 const HOST = 'https://megadede.mobi'
@@ -180,6 +180,7 @@ export const megadede = {
     const html = await fetchHtml(`${HOST}/search?s=${encodeURIComponent(query)}`, signal)
     if (!html) return []
     return listFromPage(html, type)
+      .filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
   },
 
   async getMeta({ id, signal }) {
