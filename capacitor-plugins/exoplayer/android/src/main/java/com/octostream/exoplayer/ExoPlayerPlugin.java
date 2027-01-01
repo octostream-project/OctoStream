@@ -8860,10 +8860,19 @@ public class ExoPlayerPlugin extends Plugin {
                 }
             }
         }
+        // El servidor loopback del motor torrent puede tardar hasta 60s en
+        // materializar la primera pieza de un swarm frío. Un read timeout de
+        // 30s cortaba esa espera legítima y reiniciaba el ciclo Range una y
+        // otra vez; para orígenes remotos se mantiene el límite normal.
+        boolean loopbackStream = false;
+        try {
+            String host = new java.net.URL(url).getHost();
+            loopbackStream = "127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host) || "::1".equals(host);
+        } catch (Exception ignored) {}
         DefaultHttpDataSource.Factory httpFactory = new DefaultHttpDataSource.Factory()
                 .setAllowCrossProtocolRedirects(true)
                 .setConnectTimeoutMs(15000)
-                .setReadTimeoutMs(30000)
+                .setReadTimeoutMs(loopbackStream ? 75000 : 30000)
                 .setUserAgent(ua);
         if (!headers.isEmpty()) httpFactory.setDefaultRequestProperties(headers);
         if (forceBypassProxy) Log.i(TAG, "Using DefaultHttpDataSource — bypass de WARP tras fallo del proxy local");

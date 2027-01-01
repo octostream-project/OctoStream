@@ -402,9 +402,15 @@ function normalizeTitle(s) {
   return s.toLowerCase()
     .normalize('NFD').replace(/[\u0300-\u036f]/g, '') // strip accents
     .replace(/^(the|el|la|los|las|un|una|unos|unas|a|an)\s+/i, '') // strip articles
+    .replace(/\bsimsons\b/g, 'simpson')
+    .replace(/\bsimpsons\b/g, 'simpson')
     .replace(/[^a-z0-9\s]/g, '')
     .replace(/\s+/g, ' ')
     .trim()
+}
+
+function canonicalSearchQuery(s) {
+  return String(s || '').replace(/\bsimsons\b/gi, 'simpson')
 }
 
 // Check if two titles are similar enough to be the same movie/show.
@@ -442,6 +448,37 @@ export function isTitleMatch(itemName, targetName) {
 // scoring el picker/UI muestra títulos que no tienen relación.
 // Se compara por palabras completas, no substring (" preacher " NO contiene
 // " reacher ").
+// Distancia pequeña para tolerar erratas de una letra en nombres propios
+// ("simsons" → "simpson") sin convertirlo en matching difuso amplio.
+function editDistanceWithin(a, b, max = 1) {
+  if (!a || !b || Math.abs(a.length - b.length) > max) return false
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i)
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i]
+    let rowMin = cur[0]
+    for (let j = 1; j <= b.length; j++) {
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1))
+      rowMin = Math.min(rowMin, cur[j])
+    }
+    if (rowMin > max) return false
+    prev = cur
+  }
+  return prev[b.length] <= max
+}
+
+function closeTitleToken(a, b) {
+  if (a === b) return true
+  // Solo palabras suficientemente largas: en tokens cortos una letra cambia
+  // completamente el título ("dune"/"lune").
+  if (a.length < 5 || b.length < 5 || !editDistanceWithin(a, b, 1)) return false
+  // Un token que es prefijo/sufijo exacto del otro no es una errata: es una
+  // palabra distinta que lo contiene ("preacher" contiene "reacher").
+  const short = a.length <= b.length ? a : b
+  const long = a.length <= b.length ? b : a
+  if (short !== long && (long.startsWith(short) || long.endsWith(short))) return false
+  return true
+}
+
 export function titleRelevance(query, title) {
   const q = normalizeTitle(query)
   const t = normalizeTitle(title)
@@ -457,17 +494,20 @@ export function titleRelevance(query, title) {
   const qTok = new Set(q.split(' '))
   const tTok = new Set(t.split(' '))
   let shared = 0
-  for (const w of qTok) if (tTok.has(w)) shared++
+  for (const w of qTok) {
+    if (tTok.has(w)) shared += 1
+    else if ([...tTok].some(tw => closeTitleToken(w, tw))) shared += 0.75
+  }
   return Math.round(50 * shared / qTok.size)
 }
 
-// Ordena los resultados por relevancia y descarta los que no comparten
-// ninguna palabra con la query — pero solo cuando existe al menos un match
-// bueno (>=60). Si ningún canal encontró nada cercano, se devuelve lo que
-// haya: preferible mostrar resultados flojos a una lista vacía.
+// Ordena los resultados por relevancia y descarta el ruido. Las webs que
+// devuelven su portada popular cuando no encuentran nada (Spy x Family para
+// "Los Simpson") NO deben aparecer como consuelo: una lista vacía es una
+// respuesta más honesta que contenido sin relación. También colapsa el mismo
+// título emitido por varios canales, que multiplicaba visualmente el ruido.
 export function rankSearchResults(query, items) {
   if (!items?.length) return items || []
-  if (items.length === 1) return items
   const scored = items.map(it => ({
     it,
     score: Math.max(
@@ -476,14 +516,20 @@ export function rankSearchResults(query, items) {
     ),
   }))
   scored.sort((a, b) => b.score - a.score)
-  const hasGood = scored.some(s => s.score >= 60)
-  const seen = new Set()
+  const seenIds = new Set()
+  const seenTitles = new Set()
   const out = []
   for (const s of scored) {
-    if (hasGood && s.score === 0) continue
-    const key = s.it.id || s.it.url || `${s.it.name}:${s.it.type}`
-    if (seen.has(key)) continue
-    seen.add(key)
+    // <30 = ninguna palabra útil o coincidencia demasiado débil. Con una
+    // errata de una letra en una sola palabra relevante el score queda ~38,
+    // así que la tolerancia sigue cubierta.
+    if (s.score < 30) continue
+    const idKey = s.it.id || s.it.url || `${s.it.name}:${s.it.type}`
+    if (seenIds.has(idKey)) continue
+    seenIds.add(idKey)
+    const titleKey = `${normalizeTitle(s.it.name || s.it.title)}:${s.it.type || ''}`
+    if (!titleKey.startsWith(':') && seenTitles.has(titleKey)) continue
+    seenTitles.add(titleKey)
     out.push(s.it)
   }
   return out
@@ -753,7 +799,36 @@ const SEARCH_CACHE_TTL = 5 * 60 * 1000
 
 // Canales centrados en anime/dorama: excluidos de búsquedas movie/series
 // pero no de las genéricas. Ámbito de módulo — la usa search() y getStreams().
-const isAnimeCentric = (ch) => ch.types.length > 0 && ch.types.every(t => t === CONTENT_TYPES.ANIME || t === CONTENT_TYPES.DORAMA)
+// OJO: los portales de anime declaran también SERIES/MOVIE porque publican
+// películas y series de animación japonesa; fiarse solo de `types` los
+// clasificaba como generalistas y colaban ruido anime en Los Simpson/Family
+// Guy. La lista explícita refleja el foco editorial real del sitio.
+const ANIME_CENTRIC_CHANNEL_IDS = new Set([
+  'animegratis', 'animeflvone', 'animeyt', 'monoschinos', 'animeav1',
+  'tioanime', 'latanime', 'jkanime', 'estrenosanime', 'veranimes',
+  'animed23', 'seriesdonghua', 'mundodonghua',
+])
+const isAnimeCentric = (ch) => ANIME_CENTRIC_CHANNEL_IDS.has(ch.id)
+  || (ch.types.length > 0 && ch.types.every(t => t === CONTENT_TYPES.ANIME || t === CONTENT_TYPES.DORAMA))
+
+// TMDB no tiene un género "anime" separado: usa Animation tanto para anime
+// japonés como para Los Simpson, Padre de familia, Disney o Pixar. La
+// animación solo reclasifica una ficha como anime cuando hay evidencia de
+// origen japonés/asiático o una etiqueta explícita de anime. Sin esta
+// distinción las búsquedas de series occidentales se enviaban a los portales
+// de anime y los canales españoles devolvían 0 enlaces en castellano.
+export function isAnimeContent({ genres, originCountry, originalLanguage } = {}) {
+  const genreStr = Array.isArray(genres) ? genres.join(' ').toLowerCase() : String(genres || '').toLowerCase()
+  const explicitAnime = /\banime\b|animaci[oó]n japonesa|japanese animation|donghua/.test(genreStr)
+  if (explicitAnime) return true
+  const isAnimation = /animación|animation|animacion/.test(genreStr)
+    || (Array.isArray(genres) && genres.some(g => Number(g) === 16))
+  if (!isAnimation) return false
+  const originStr = Array.isArray(originCountry) ? originCountry.join(' ').toUpperCase() : String(originCountry || '').toUpperCase()
+  const isAsianOrigin = /(^|\W)(JP|KR|CN)(\W|$)/.test(originStr)
+  const isJapaneseLang = originalLanguage === 'ja' || originalLanguage === 'japanese'
+  return isAsianOrigin || isJapaneseLang
+}
 
 function getCachedSearch(key) {
   const entry = searchCache.get(key)
@@ -1346,19 +1421,18 @@ export const plurtaskoFactory = (config) => {
         // Para dorama: TMDB no tiene género "dorama" — se detecta por país de
         // origen (JP/KR/CN/TH) + género Drama, excluyendo Animación (que es anime).
         const genreStr = Array.isArray(genres) ? genres.join(' ').toLowerCase() : ''
-        const isAnime = /anime|animación|animation|animacion/.test(genreStr)
+        const isAnime = isAnimeContent({ genres, originCountry, originalLanguage })
         // País de origen: JP=Japón, KR=Corea, CN=China, TH=Tailandia, TW=Taiwán
         const originStr = Array.isArray(originCountry) ? originCountry.join(' ').toUpperCase() : (originCountry || '').toUpperCase()
         const isAsianOrigin = /JP|KR|CN|TH|TW|HK/.test(originStr)
-        const isJapaneseLang = originalLanguage === 'ja' || originalLanguage === 'japanese'
         // Dorama: serie asiática (JP/KR/CN) de género Drama, que NO sea anime
         const isDorama = !isAnime && isAsianOrigin && /drama/.test(genreStr)
-        // Anime también se detecta por idioma japonés + animación
-        const isAnimeByOrigin = isJapaneseLang && /animación|animation|animacion/.test(genreStr)
 
-        // Determinar el tipo efectivo de búsqueda
+        // Determinar el tipo efectivo de búsqueda. El tipo explícito ANIME del
+        // catálogo se conserva; la reclasificación solo aplica a series/movies
+        // con evidencia japonesa/asiática — nunca por Animation a secas.
         let effectiveType = type
-        if (isAnime || isAnimeByOrigin) effectiveType = CONTENT_TYPES.ANIME
+        if (isAnime) effectiveType = CONTENT_TYPES.ANIME
         else if (isDorama) effectiveType = CONTENT_TYPES.DORAMA
 
         console.log(`[Plurtasko] Searching "${name}" type=${type} genres=[${genres?.join(',') || ''}] origin=[${originStr || ''}] lang=${originalLanguage || ''} → effectiveType=${effectiveType}`)
@@ -1406,21 +1480,30 @@ export const plurtaskoFactory = (config) => {
         let allStreams = []
         const runStreamChannel = async (ch, chSignal) => {
           try {
+            // Tipo compatible con ESTE canal. En una búsqueda anime los
+            // portales específicos reciben 'anime', pero los generalistas de
+            // respaldo no entienden ese tipo y filtraban todo a [] — hay que
+            // pedirles 'series'/'movie' (el type original de la ficha). Lo
+            // mismo protege doramas en canales que solo declaran SERIES.
+            const channelType = ch.types.includes(effectiveType)
+              ? effectiveType
+              : (ch.types.includes(type) ? type : undefined)
+
             // Intentar búsqueda con el nombre localizado (effectiveType: los
             // géneros TMDB pueden reclasificar series→anime/dorama).
-            let items = await ch.search({ query: name, type: effectiveType, originalName, signal: chSignal })
+            let items = await ch.search({ query: name, type: channelType, originalName, signal: chSignal })
 
             // Si no hay resultados y el nombre empieza con artículo,
             // reintentar sin el artículo (ej: "The Matrix" -> "Matrix")
             if ((!items || items.length === 0) && strippedName !== name) {
-              items = await ch.search({ query: strippedName, type: effectiveType, originalName, signal: chSignal })
+              items = await ch.search({ query: strippedName, type: channelType, originalName, signal: chSignal })
             }
 
             // Si todavía no hay resultados y tenemos el título original,
             // reintentar con el título original (ej: "Cadena perpetua" -> "The Shawshank Redemption")
             if ((!items || items.length === 0) && originalName && originalName !== name) {
               console.log(`[Plurtasko] Channel ${ch.id}: no results for "${name}", retrying with original "${originalName}"`)
-              items = await ch.search({ query: originalName, type: effectiveType, originalName: name, signal: chSignal })
+              items = await ch.search({ query: originalName, type: channelType, originalName: name, signal: chSignal })
             }
 
             // Si todavía no hay resultados y tenemos el título en inglés,
@@ -1428,7 +1511,7 @@ export const plurtaskoFactory = (config) => {
             // Muchos providers de dorama/anime indexan por el título en inglés.
             if ((!items || items.length === 0) && englishName && englishName !== name && englishName !== originalName) {
               console.log(`[Plurtasko] Channel ${ch.id}: no results for "${name}", retrying with english "${englishName}"`)
-              items = await ch.search({ query: englishName, type: effectiveType, originalName: name, signal: chSignal })
+              items = await ch.search({ query: englishName, type: channelType, originalName: name, signal: chSignal })
             }
 
             if (!items || items.length === 0) return
@@ -1730,7 +1813,9 @@ export const plurtaskoFactory = (config) => {
                 const episodes = meta?.episodes || []
                 // Si se especificó season/episode, buscar el episodio correcto
                 // (con mapeo absoluto para anime). Si no, usar el primero.
-                let targetEpisode = episodes[0]
+                // Con S/E explícito NO se usa episodes[0] como consuelo: eso
+                // servía el capítulo 1 disfrazado del episodio pedido.
+                let targetEpisode = season != null ? null : episodes[0]
                 if (season != null && episodes.length > 0) {
                   let ep = episodes.find(e => Number(e.season) === season && Number(e.episode) === episode)
                   // Página específica de temporada: episodios relativos (ver
@@ -1781,8 +1866,8 @@ export const plurtaskoFactory = (config) => {
                   .replace(/\s+/g, ' ').trim()
                 const langVariantOf = s => {
                   const l = ` ${(s || '').toLowerCase()} `
-                  if (/castellano|español|espanol/.test(l)) return 'Esp'
-                  if (/latino/.test(l)) return 'Lat'
+                  if (/castellano|español|espanol|spanish|\besp\b|\bes[-_]es\b/.test(l)) return 'Esp'
+                  if (/latino|\blat\b/.test(l)) return 'Lat'
                   return ''
                 }
                 const baseKey = stripLangSuffix(match.name) || stripLangSuffix(match.title)
@@ -1790,7 +1875,7 @@ export const plurtaskoFactory = (config) => {
                   const variants = items
                     .filter(it => it !== match && !idRejected.has(it) &&
                       langVariantOf(it.name) && stripLangSuffix(it.name) === baseKey)
-                    .slice(0, 2)
+                    .slice(0, 4)
                   for (const variant of variants) {
                     try {
                       let vStreams = null
@@ -1988,12 +2073,13 @@ export const plurtaskoFactory = (config) => {
     },
 
     async search({ query, type, signal, genres }) {
+      query = canonicalSearchQuery(query)
       try {
         // Detectar anime/dorama por géneros.
         // Nota: search() no recibe originCountry (viene de la UI de búsqueda,
         // no de Details), así que solo podemos usar géneros aquí.
         const genreStr = Array.isArray(genres) ? genres.join(' ').toLowerCase() : ''
-        const isAnime = type === CONTENT_TYPES.ANIME || /anime|animación|animation|animacion/.test(genreStr)
+        const isAnime = type === CONTENT_TYPES.ANIME || isAnimeContent({ genres })
         // Dorama por tipo explícito o género: TMDB no tiene género "dorama",
         // pero la UI puede pasarlo como type o como género extra.
         const isDorama = type === CONTENT_TYPES.DORAMA || /dorama|korean|corean|japanese|japon|chinese|chin|asiatic|asian/.test(genreStr)

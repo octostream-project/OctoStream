@@ -119,20 +119,25 @@ export async function torrentBytesToMagnet(bytes) {
 // trackers — sin ellos el motor P2P depende solo de DHT y tarda en encontrar
 // peers, sobre todo en torrents poco sembrados.
 const DEFAULT_TRACKERS = [
+  // HTTP(S) primero: Android/Electron envían el P2P por SOCKS5 sin
+  // UDP-ASSOCIATE, así que los trackers udp:// no descubren peers en la
+  // configuración actual. Estos endpoints respondieron en vivo (400/403 sin
+  // parámetros = tracker activo) y sí atraviesan CONNECT/SOCKS-TCP.
+  'https://tracker.opentrackr.org:443/announce',
+  'http://tracker.qu.ax:6969/announce',
+  'http://tracker.dler.org:6969/announce',
+  'http://tracker.dler.com:6969/announce',
+  'http://tracker2.dler.org:80/announce',
+  'http://tracker.openbittorrent.com:80/announce',
+  // UDP queda como complemento para clientes/modos directos futuros.
   'udp://tracker.opentrackr.org:1337/announce',
   'udp://open.stealth.si:80/announce',
   'udp://tracker.torrent.eu.org:451/announce',
   'udp://open.demonii.com:1337/announce',
   'udp://tracker.qu.ax:6969/announce',
   'udp://tracker.theoks.net:6969/announce',
-  'udp://tracker.ducks.party:1984/announce',
   'udp://explodie.org:6969/announce',
   'udp://tracker.bittor.pw:1337/announce',
-  'udp://tracker-udp.gbitt.info:80/announce',
-  'udp://tracker.0x7c0.com:6969/announce',
-  'http://tracker.dler.org:6969/announce',
-  'udp://tracker.farted.net:6969/announce',
-  'udp://tracker.peerfect.org:6969/announce',
 ]
 
 // Añade los trackers por defecto a un magnet que traiga pocos o ninguno.

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { CONTENT_TYPES } from '../../base.js'
-import { CHANNELS, plurtaskoFactory, titleRelevance, rankSearchResults, titleSeasonMarker, extractPageYear, dedupeTorrentStreams } from './index.js'
+import { CHANNELS, plurtaskoFactory, titleRelevance, rankSearchResults, titleSeasonMarker, extractPageYear, dedupeTorrentStreams, isAnimeContent } from './index.js'
 
 // fetchHtml se mockea a nivel de módulo: la verificación por año descarga
 // la página del resultado y los tests no deben tocar la red. Por defecto
@@ -363,19 +363,39 @@ describe('titleRelevance / rankSearchResults (búsqueda exacta)', () => {
     expect(out).toHaveLength(2)
   })
 
-  it('conserva resultados flojos cuando ninguno es bueno (mejor algo que vacío)', () => {
+  it('devuelve vacío cuando ningún resultado tiene relación (no ruido de portada)', () => {
     const items = [{ id: 'a:1', name: 'Cualquier cosa', type: 'movie' }]
-    expect(rankSearchResults('Sin nada que ver', items)).toHaveLength(1)
+    expect(rankSearchResults('Sin nada que ver', items)).toHaveLength(0)
   })
 
-  it('deduplica por id/url conservando fuentes distintas del mismo título', () => {
+  it('tolera una errata sin confundir palabras contenidas en otras', () => {
+    expect(titleRelevance('Los simsons', 'Los Simpson')).toBeGreaterThanOrEqual(30)
+    expect(titleRelevance('Reacher', 'Preacher - 1ª Temporada')).toBe(0)
+    const noisy = [
+      { id: 'a:spy', name: 'Spy x Family', type: 'series' },
+      { id: 'a:simpson', name: 'Los Simpson', type: 'series' },
+    ]
+    const out = rankSearchResults('los simsons', noisy)
+    expect(out.map(i => i.name)).toEqual(['Los Simpson'])
+  })
+
+  it('deduplica por id/url y colapsa el mismo título emitido por varios canales', () => {
     const items = [
       { id: 'jk:https://x/naruto', name: 'Naruto', type: 'series' },
       { id: 'jk:https://x/naruto', name: 'Naruto', type: 'series' },
       { id: 'flv:https://y/naruto', name: 'Naruto', type: 'series' },
     ]
     const out = rankSearchResults('Naruto', items)
-    expect(out).toHaveLength(2)
+    expect(out).toHaveLength(1)
+  })
+})
+
+describe('isAnimeContent (series de animación occidental)', () => {
+  it('no clasifica Los Simpson/Padre de familia como anime aunque sean JP+animación', () => {
+    expect(isAnimeContent({ genres: [16], originCountry: ['JP'] })).toBe(true)
+    expect(isAnimeContent({ genres: ['16'], originCountry: ['JP'] })).toBe(true)
+    expect(isAnimeContent({ genres: [16], originCountry: ['US'] })).toBe(false)
+    expect(isAnimeContent({ genres: [], originCountry: [] })).toBe(false)
   })
 })
 

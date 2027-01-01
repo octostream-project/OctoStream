@@ -164,8 +164,9 @@ export const verpeliculasultra = {
     const body = `do=search&subaction=search&story=${encodeURIComponent(query)}`
     const html = await postHtml(`${HOST}/index.php?do=search`, body, signal, { Referer: `${HOST}/` }).catch(() => '')
     const items = parseCards(html)
-    // DLE puede devolver matches por descripción — filtro blando.
-    const filtered = items.filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
-    return filtered.length ? filtered : items
+    // DLE puede devolver matches por descripción — filtro por título. Sin
+    // fallback al listado completo: un vacío permite probar aliases en vez
+    // de mostrar contenido no relacionado.
+    return items.filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
   },
 }

@@ -262,7 +262,10 @@ export const tioanime = {
       const isMovie = fullUrl.includes('-movie-')
 
       if (type === CONTENT_TYPES.MOVIE && !isMovie) continue
-      if (type === CONTENT_TYPES.SERIES && isMovie) continue
+      // Todo el contenido episódico del sitio es anime; una búsqueda de
+      // series/doramas no debe recibirlo aunque el catálogo lo etiquete como
+      // episodios (ruido tipo Spy x Family para Los Simpson).
+      if ((type === CONTENT_TYPES.SERIES || type === CONTENT_TYPES.DORAMA) && !isMovie) continue
 
       items.push({
         id: `tioanime:${fullUrl}`,
@@ -275,9 +278,9 @@ export const tioanime = {
       })
     }
     // /directorio?q= devuelve el listado completo sin filtrar por query —
-    // podar ruido. Fallback a todo si el sitio sí filtró pero con otro
-    // idioma/alias (título japonés vs query en inglés).
-    const filtered = items.filter(it => matchesQueryLoose(query, it.title))
-    return filtered.length ? filtered : items
+    // podar ruido. NO hay fallback al catálogo completo: un resultado vacío
+    // permite probar el título original/inglés en vez de servir portadas
+    // populares de otro anime.
+    return items.filter(it => matchesQueryLoose(query, it.title))
   },
 }

@@ -202,9 +202,9 @@ export const magistv24 = {
     const html = await fetchHtml(`${HOST}?s=${encodeURIComponent(query)}`, signal).catch(() => '')
     const items = parseCards(html).filter(it => !type || it.type === type)
     // Mismo ruido de WordPress que pelispedia (11/18 en auditoría): filtrar
-    // por título; si el filtro vacía, devolver todo por si acaso.
-    const filtered = items.filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
-    return filtered.length ? filtered : items
+    // por título. Sin fallback al listado completo — ese fallback era la
+    // fuente de resultados populares sin relación con la búsqueda.
+    return items.filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
   },
 }
 

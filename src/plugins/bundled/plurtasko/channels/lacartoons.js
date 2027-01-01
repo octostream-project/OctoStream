@@ -88,10 +88,10 @@ export const lacartoons = {
     const html = cleanHtml(await fetchHtml(
       `${HOST}/?Titulo=${encodeURIComponent(query)}`, signal, DESKTOP_HEADERS))
     const items = this._parseCards(html)
-    const filtered = items.filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
-    // La búsqueda del sitio ya filtra por título; el filtro laxo es sólo
-    // higiene — si vaciara resultados legítimos, se devuelven sin filtrar.
-    return filtered.length ? filtered : items
+    // La búsqueda del sitio ya filtra por título y el filtro laxo es higiene
+    // anti-relacionados. Si vacía, la respuesta honesta es [] — devolver la
+    // portada completa convertía cualquier búsqueda sin resultados en ruido.
+    return items.filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
   },
 
   async getMeta({ id, signal }) {

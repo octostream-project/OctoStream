@@ -417,9 +417,9 @@ export const jkanime = {
       })
     }
     // /buscar/ devuelve resultados relacionados sin filtrar por query —
-    // podar ruido. Fallback a todo si el sitio filtró en otro idioma/alias.
-    const filtered = items.filter(it => matchesQueryLoose(query, it.title))
-    return filtered.length ? filtered : items
+    // podar ruido. NO hay fallback al catálogo completo: un resultado vacío
+    // permite probar el título original/inglés en vez de servir otro anime.
+    return items.filter(it => matchesQueryLoose(query, it.title))
   },
 
   // Últimos episodios publicados: portada de jkanime.net, tarjetas

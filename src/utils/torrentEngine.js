@@ -7,16 +7,22 @@
 // addListener('torrentProgress', cb).
 
 import { isAndroidNative, isElectron } from './platform.js'
+import { withDefaultTrackers } from './torrentFile.js'
+
+// Punto único de entrada de magnets: los indexers suelen traer 0-2 trackers
+// y el P2P tunelado no puede usar DHT/UDP. Enriquecer aquí cubre play,
+// picker, scrape, descargas y cualquier plugin — no solo Plurtasko.
+const withTrackers = (o) => o?.url ? { ...o, url: withDefaultTrackers(o.url) } : o
 
 export async function getTorrentEngine() {
   if (isElectron() && window.octostream?.torrent) {
     const t = window.octostream.torrent
     return {
-      start: (o) => t.start(o),
+      start: (o) => t.start(withTrackers(o)),
       // WebTorrent no expone tracker-scrape — sin seeds en desktop por ahora.
       scrape: () => Promise.resolve(null),
-      listFiles: (o) => t.listFiles(o),
-      download: (o) => t.download(o),
+      listFiles: (o) => t.listFiles(withTrackers(o)),
+      download: (o) => t.download(withTrackers(o)),
       downloadHttp: (o) => t.downloadHttp(o),
       listDownloads: () => t.listDownloads(),
       deleteDownload: (o) => t.deleteDownload(o),
@@ -46,10 +52,10 @@ export async function getTorrentEngine() {
     // plano: las arrow functions no son thenables.
     const t = TorrentEngine
     return {
-      start: (o) => t.start(o),
-      scrape: (o) => t.scrape(o),
-      listFiles: (o) => t.listFiles(o),
-      download: (o) => t.download(o),
+      start: (o) => t.start(withTrackers(o)),
+      scrape: (o) => t.scrape(withTrackers(o)),
+      listFiles: (o) => t.listFiles(withTrackers(o)),
+      download: (o) => t.download(withTrackers(o)),
       downloadHttp: (o) => t.downloadHttp(o),
       listDownloads: () => t.listDownloads(),
       deleteDownload: (o) => t.deleteDownload(o),

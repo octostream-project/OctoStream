@@ -229,9 +229,9 @@ export const pelispediais = {
   async search({ query, type, signal }) {
     const html = await fetchHtml(`${HOST}?s=${encodeURIComponent(query)}`, signal).catch(() => '')
     const items = parseCards(html).filter(it => !type || it.type === type)
-    // El ?s= de WordPress matchea por contenido — filtrar por título;
-    // si el filtro vacía, devolver todo por si el título difiere mucho.
-    const filtered = items.filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
-    return filtered.length ? filtered : items
+    // El ?s= de WordPress matchea por contenido — filtrar por título. Si
+    // vacía se devuelve [] para que el agregador pruebe el título original;
+    // devolver todo convertía búsquedas sin resultados en ruido.
+    return items.filter(it => matchesQueryLoose(query, it.name) || matchesQueryLoose(query, it.title))
   },
 }

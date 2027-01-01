@@ -126,10 +126,17 @@ public class TorrentEnginePlugin extends Plugin {
     private String cachedTiUrl;
     private long cachedTiAt;
 
-    private synchronized TorrentInfo fetchTorrentInfo(String url, SessionManager sm) throws Exception {
-        if (cachedTi != null && url.equals(cachedTiUrl)
-                && System.currentTimeMillis() - cachedTiAt < TI_CACHE_MS) {
-            return cachedTi;
+    private TorrentInfo fetchTorrentInfo(String url, SessionManager sm) throws Exception {
+        // El lock solo protege la pequeña caché. Antes era `synchronized` en
+        // todo el método y un scrape lento de la lista (hasta 90s dentro de
+        // fetchMagnet) bloqueaba el start/listFiles del torrent que el usuario
+        // acababa de pulsar. Es preferible una petición duplicada ocasional
+        // del mismo magnet a serializar todo el motor.
+        synchronized (this) {
+            if (cachedTi != null && url.equals(cachedTiUrl)
+                    && System.currentTimeMillis() - cachedTiAt < TI_CACHE_MS) {
+                return cachedTi;
+            }
         }
         TorrentInfo ti;
         if (url.startsWith("magnet:")) {
@@ -160,9 +167,11 @@ public class TorrentEnginePlugin extends Plugin {
         } else {
             ti = TorrentInfo.bdecode(downloadTorrentFile(url));
         }
-        cachedTi = ti;
-        cachedTiUrl = url;
-        cachedTiAt = System.currentTimeMillis();
+        synchronized (this) {
+            cachedTi = ti;
+            cachedTiUrl = url;
+            cachedTiAt = System.currentTimeMillis();
+        }
         return ti;
     }
 
@@ -259,6 +268,11 @@ public class TorrentEnginePlugin extends Plugin {
             sp.setBoolean(settings_pack.bool_types.proxy_tracker_connections.swigValue(), true);
             sp.setBoolean(settings_pack.bool_types.proxy_hostnames.swigValue(), true);
             sp.setBoolean(settings_pack.bool_types.anonymous_mode.swigValue(), true);
+            // Con DHT/UDP fuera del túnel, el descubrimiento depende de los
+            // pocos trackers HTTP(S) alcanzables: anunciar a todos a la vez,
+            // no solo al primero de cada tier, acorta el primer peer útil.
+            sp.setBoolean(settings_pack.bool_types.announce_to_all_trackers.swigValue(), true);
+            sp.setBoolean(settings_pack.bool_types.announce_to_all_tiers.swigValue(), true);
             session.start(new SessionParams(sp));
             // Si el SettingsPack no aplicó (listenEndpoints vacío), forzar el
             // rebinding directo sobre la sesión viva.

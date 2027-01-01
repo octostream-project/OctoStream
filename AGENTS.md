@@ -60,6 +60,25 @@ OctoStream: media center multiplataforma (web, Electron, Android) con sistema de
 
 ## Mejoras aplicadas recientemente
 
+- Auditoría Plurtasko Los Simpson/Padre de familia/torrents (dic/2026):
+  - Nunca reintroducir el patrón `filtered.length ? filtered : items` en canales:
+    cuando una búsqueda remota devuelve relacionados/portada, ese fallback convierte
+    "sin resultados" en ruido (Spy x Family para Los Simpson). Devolver `[]` deja
+    que el agregador pruebe título original/inglés.
+  - TMDB género 16 es Animation, no "anime". Solo reclasificar como anime si hay
+    origen JP/KR/CN o idioma japonés; Los Simpson/Padre de familia son series
+    occidentales aunque sean animación. `rankSearchResults` debe preferir vacío
+    antes que resultados sin relación y la corrección de erratas no debe aceptar
+    tokens que sean prefijo/sufijo exacto de otra palabra (`reacher`/`preacher`).
+  - Los magnets se enriquecen centralmente en `src/utils/torrentEngine.js` con
+    trackers HTTP(S) verificados antes que UDP: el P2P tunelado por SOCKS5 no
+    tiene DHT/UDP útil. No devolver trackers muertos a `DEFAULT_TRACKERS` sin
+    sondearlos; DNS NXDOMAIN/timeout cuentan como muertos.
+  - `fetchTorrentInfo` no debe ser `synchronized` durante `fetchMagnet`: un scrape
+    lento bloqueaba el torrent que el usuario acababa de pulsar. El read timeout
+    de ExoPlayer para loopback torrent debe cubrir la espera de la primera pieza
+    (75s); para orígenes remotos sigue siendo 30s.
+
 - Android TV / YouTube en ExoPlayer (dic/2026):
   - Las acciones de tarjetas YouTube (favorito, Mi lista, playlist, descargar)
     se ocultan en Android TV porque los botones superpuestos eran inalcanzables
