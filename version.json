@@ -1,18 +1,18 @@
 {
-  "versionCode": 21400,
-  "versionName": "2.14",
+  "versionCode": 21500,
+  "versionName": "2.15",
   "minCode": 0,
-  "apkUrl": "https://github.com/octostream-project/OctoStream/releases/download/v2.14/octostream-2.14-arm64-v8a.apk",
-  "sha256": "369691914191475d5e55896da93b3079fd2c4dcce2b73cda1911af5129fbfd12",
-  "notes": "Deportes y TDT corregidos, reproducción directa sin embeds visibles, mejoras de zapping, Android TV, Plurtasko y torrents.",
+  "apkUrl": "https://github.com/octostream-project/OctoStream/releases/download/v2.15/octostream-2.15-arm64-v8a.apk",
+  "sha256": "44b84ef6839058ce20a5e571c4d722fa466fb3cfe8255cf82eb418f5daa1d81e",
+  "notes": "Plurtasko con búsqueda exacta y episodios corregidos, subtítulos IA en YouTube reparados, acciones YouTube integradas en ExoPlayer y mejoras Android TV.",
   "apkUrls": {
-    "arm64-v8a": "https://github.com/octostream-project/OctoStream/releases/download/v2.14/octostream-2.14-arm64-v8a.apk",
-    "armeabi-v7a": "https://github.com/octostream-project/OctoStream/releases/download/v2.14/octostream-2.14-armeabi-v7a.apk",
-    "x86_64": "https://github.com/octostream-project/OctoStream/releases/download/v2.14/octostream-2.14-x86_64.apk"
+    "arm64-v8a": "https://github.com/octostream-project/OctoStream/releases/download/v2.15/octostream-2.15-arm64-v8a.apk",
+    "armeabi-v7a": "https://github.com/octostream-project/OctoStream/releases/download/v2.15/octostream-2.15-armeabi-v7a.apk",
+    "x86_64": "https://github.com/octostream-project/OctoStream/releases/download/v2.15/octostream-2.15-x86_64.apk"
   },
   "sha256s": {
-    "arm64-v8a": "369691914191475d5e55896da93b3079fd2c4dcce2b73cda1911af5129fbfd12",
-    "armeabi-v7a": "49b6abb52aa4ff1ab71c569b33124f60eb9d158a813ca3ad3516721549c2b92f",
-    "x86_64": "3f44c025f6620b1c3923058a3ecd21630b7715fdccdd59121aab8a6d62f311c8"
+    "arm64-v8a": "44b84ef6839058ce20a5e571c4d722fa466fb3cfe8255cf82eb418f5daa1d81e",
+    "armeabi-v7a": "382cefcb84534f1dfa33bb631e016be6988def29bb45e8a87cc0625f254461a5",
+    "x86_64": "e27c27c112efbc0a35f5ef647a7bfcce6a205c208180265911187909fad65e04"
   }
 }
