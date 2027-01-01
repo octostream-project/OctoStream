@@ -10558,7 +10558,12 @@ public class ExoPlayerPlugin extends Plugin {
     private void startAiAudioTap(long startPosMs, int chunkSec, boolean video) {
         stopAiAudioTap();
         aiVideoEnabled = video;
-        if (lastDataSourceFactory == null || getContext() == null) return;
+        if (lastDataSourceFactory == null || getContext() == null) {
+            JSObject e = new JSObject();
+            e.put("message", "fuente de audio no disponible");
+            notifyListeners("aiAudioError", e);
+            return;
+        }
         aiEmitExecutor = Executors.newSingleThreadExecutor();
         final PcmChunker chunker = new PcmChunker(chunkSec, (startMs, endMs, wav) -> {
             ExecutorService ex = aiEmitExecutor;
@@ -10603,11 +10608,19 @@ public class ExoPlayerPlugin extends Plugin {
                     .build();
         } catch (Exception e) {
             aiPcmChunker = null;
+            JSObject err = new JSObject();
+            err.put("message", e.getMessage() != null ? scrubMsgUrls(e.getMessage()) : "no se pudo crear el tap de audio");
+            notifyListeners("aiAudioError", err);
             return;
         }
         tap.setTrackSelectionParameters(tap.getTrackSelectionParameters().buildUpon()
                 .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, !video)
                 .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                // El OCR no necesita la calidad de visionado. Sin techo, un
+                // YouTube/DASH 1080p+ creaba un segundo decoder pesado junto
+                // al principal; muchos TV boxes agotan sus instancias HW y
+                // el tap entero moría antes de transcribir el audio.
+                .setMaxVideoSize(854, 480)
                 .build());
         tap.setVolume(0f);
         if (video) startAiFrameCapture(tap);

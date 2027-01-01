@@ -4,7 +4,7 @@
 import { ExoPlayer } from '@octostream/exo-player'
 import { isAndroidNative, isElectron } from './platform.js'
 import { sanitizeHttpUrl } from './sanitizeUrl.js'
-import { initAiSubs, disposeAiSubs, maybeAutoSubs } from './aiSubs.js'
+import { initAiSubs, disposeAiSubs, maybeAutoSubs, setAiSubsPlaybackContext } from './aiSubs.js'
 import { pushSubStyle } from './subStyle.js'
 import { isWarpPlaneHeld } from './warpStatus.js'
 import { getItemSync, setItemSync, removeItemSync } from './storage.js'
@@ -212,6 +212,11 @@ export async function playStream(options, onStateChange) {
     youtubeActions: options.youtubeActions || null,
   }).then(r => {
     pushSubStyle()
+    // Registrar las pistas del proveedor para la petición manual "Subs IA".
+    // El evento nativo no puede transportar el array; sin este contexto un
+    // vídeo de YouTube con CC/autogenerados se transcribía por audio en vez
+    // de traducir sus subtítulos reales.
+    setAiSubsPlaybackContext(options)
     // Audio no-español → subtítulos en español automáticos (OpenSubtitles
     // → traducción → transcripción IA). El propio maybeAutoSubs decide.
     maybeAutoSubs(options)

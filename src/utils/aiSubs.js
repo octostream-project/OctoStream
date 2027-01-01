@@ -32,7 +32,29 @@ const VISION_CUE_MS = 3500 // cuánto dura el cue de un fotograma detectado
 
 let listenersReady = false
 let active = null // { abort, cues:{times,texts}, queue:Promise, transcribing }
+let playbackContext = null // última reproducción nativa: url/subtítulos del proveedor
 let lastOsdAt = 0
+
+// VideoPlayer/exoPlayer registran aquí los subtítulos que el proveedor ya
+// resolvió (YouTube timedtext, pistas de plugins…). El evento nativo
+// aiSubsRequested solo lleva imdb/url/posición; sin este contexto la IA no
+// podía traducir las pistas de YouTube y siempre caía al tap de audio.
+export function setAiSubsPlaybackContext(options = {}) {
+  playbackContext = {
+    url: String(options.url || ''),
+    mode: String(options.mode || ''),
+    mediaId: String(options.mediaId || ''),
+    lang: String(options.lang || ''),
+    title: String(options.title || ''),
+    subtitles: Array.isArray(options.subtitles)
+      ? options.subtitles.filter(s => s && s.url).map(s => ({ ...s }))
+      : [],
+  }
+}
+
+export function clearAiSubsPlaybackContext() {
+  playbackContext = null
+}
 
 function osd(text) {
   const now = Date.now()
@@ -73,12 +95,125 @@ function mediaKey(meta) {
   if (meta?.imdbId) {
     return `${meta.imdbId}:${meta.season || 0}:${meta.episode || 0}`
   }
+  // YouTube/series entregan un id estable en el contexto JS aunque la URL
+  // firmada de googlevideo/debrid rote en cada sesión.
+  if (playbackContext?.mediaId) {
+    return `${playbackContext.mediaId}:${meta?.season || 0}:${meta?.episode || 0}`
+  }
   // Solo URIs estables: las URLs de torrent firmadas rotan entre sesiones.
   const u = String(meta?.url || '')
   return /^(content|file):\/\//.test(u) ? `file:${u}` : null
 }
 
-// ---------- parseo SRT / WebVTT → {times:[[a,b]], texts:[]} ----------
+// ---------- parseo SRT / WebVTT / YouTube XML → {times:[[a,b]], texts:[]} ----------
+
+function decodeXmlEntities(text) {
+  return String(text || '').replace(/&(#x?[0-9a-f]+|\w+);/gi, (all, ent) => {
+    const named = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' }
+    if (named[ent.toLowerCase()]) return named[ent.toLowerCase()]
+    if (ent[0] === '#') {
+      const hex = ent[1]?.toLowerCase() === 'x'
+      const n = parseInt(ent.slice(hex ? 2 : 1), hex ? 16 : 10)
+      if (Number.isFinite(n) && n >= 0 && n <= 0x10ffff) {
+        try { return String.fromCodePoint(n) } catch { return all }
+      }
+    }
+    return all
+  })
+}
+
+function xmlAttrs(src) {
+  const out = {}
+  const re = /([\w:.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g
+  let m
+  while ((m = re.exec(src))) out[m[1].toLowerCase()] = decodeXmlEntities(m[2] ?? m[3] ?? '')
+  return out
+}
+
+function xmlTextBody(xml) {
+  return decodeXmlEntities(String(xml || '')
+    .replace(/<br\b[^>]*\/?\s*>/gi, '\n')
+    .replace(/<[^>]+>/g, ''))
+    .split('\n')
+    .map(l => l.replace(/\s+/g, ' ').trim())
+    .filter(Boolean)
+    .join('\n')
+    .trim()
+}
+
+// TTML admite 00:00:01.250, 1.25s y 1250ms; YouTube srv1 usa segundos
+// pelados en start/dur y srv2/srv3 milisegundos pelados en t/d.
+function xmlTimeMs(value, numericScale = 1) {
+  const v = String(value || '').trim()
+  if (!v) return null
+  let m = v.match(/^(\d+(?:\.\d+)?)ms$/)
+  if (m) return Math.round(parseFloat(m[1]))
+  m = v.match(/^(\d+(?:\.\d+)?)s$/)
+  if (m) return Math.round(parseFloat(m[1]) * 1000)
+  m = v.match(/^(?:(\d+):)?(\d{1,2}):(\d{2})(?:[.,](\d{1,3}))?$/)
+  if (m) {
+    return (+m[1] || 0) * 3600000 + (+m[2]) * 60000 + (+m[3]) * 1000 + (+(m[4] || '0').padEnd(3, '0'))
+  }
+  if (/^\d+(?:\.\d+)?$/.test(v)) return Math.round(parseFloat(v) * numericScale)
+  return null
+}
+
+function pushCue(out, start, end, text) {
+  const body = xmlTextBody(text)
+  if (start == null || end == null || end <= start || !body) return
+  out.times.push([start, end])
+  out.texts.push(body)
+}
+
+// Formatos XML/JSON habituales de YouTube timedtext: srv1 (<text start/dur>,
+// segundos), srv2 (<text t/d>, ms), srv3 (<p t/d>, ms), TTML (<p begin/end>)
+// y json3. El reproductor ya soporta TTML; esta ruta es para traducir esas
+// pistas sin depender del tap de audio.
+function parseStructuredSubtitleText(clean) {
+  const out = { times: [], texts: [] }
+  const trimmed = clean.trim()
+  if (!trimmed) return out
+
+  if (trimmed.startsWith('{')) {
+    try {
+      const json = JSON.parse(trimmed)
+      for (const ev of json?.events || []) {
+        const start = Number(ev?.tStartMs)
+        const dur = Number(ev?.dDurationMs)
+        const text = (ev?.segs || []).map(s => s?.utf8 || '').join('')
+        if (Number.isFinite(start) && Number.isFinite(dur)) pushCue(out, start, start + dur, text)
+      }
+    } catch { /* no era json3 */ }
+  }
+
+  for (const m of clean.matchAll(/<text\b([^>]*)>([\s\S]*?)<\/text\s*>/gi)) {
+    const a = xmlAttrs(m[1])
+    const start = a.start != null ? xmlTimeMs(a.start, 1000) : xmlTimeMs(a.t, 1)
+    const dur = a.dur != null ? xmlTimeMs(a.dur, 1000) : xmlTimeMs(a.d, 1)
+    if (start != null && dur != null) pushCue(out, start, start + dur, m[2])
+  }
+
+  for (const m of clean.matchAll(/<(?:[\w.-]+:)?p\b([^>]*)>([\s\S]*?)<\/(?:[\w.-]+:)?p\s*>/gi)) {
+    const a = xmlAttrs(m[1])
+    let start = a.begin != null ? xmlTimeMs(a.begin, 1) : xmlTimeMs(a.t, 1)
+    let end = a.end != null ? xmlTimeMs(a.end, 1) : null
+    const dur = a.dur != null ? xmlTimeMs(a.dur, 1) : xmlTimeMs(a.d, 1)
+    if (end == null && start != null && dur != null) end = start + dur
+    if (start != null && end != null) pushCue(out, start, end, m[2])
+  }
+
+  // Dedupe de copias de sombra/karaoke y orden temporal.
+  const seen = new Set()
+  const order = out.times.map((_, i) => i)
+    .filter(i => {
+      const key = `${out.times[i][0]}|${out.times[i][1]}|${out.texts[i]}`
+      if (seen.has(key)) return false
+      seen.add(key)
+      return true
+    })
+    .sort((a, b) => out.times[a][0] - out.times[b][0])
+  return { times: order.map(i => out.times[i]), texts: order.map(i => out.texts[i]) }
+}
 
 function subTimeToMs(t) {
   // HH:MM:SS.mmm (SRT/VTT) o MM:SS.mmm (VTT corto).
@@ -105,7 +240,11 @@ export function parseSubtitleText(text) {
     times.push([start, end])
     texts.push(body)
   }
-  return { times, texts }
+  if (times.length) return { times, texts }
+  // YouTube no sirve SRT/VTT en muchas pistas: fmt=ttml/srv1/srv2/srv3 o
+  // json3. Sin este fallback la vía IA ignoraba los subtítulos nativos del
+  // vídeo y caía siempre a la transcripción lenta/frágil del audio.
+  return parseStructuredSubtitleText(clean)
 }
 
 // ---------- traducción con duck.ai chat ----------
@@ -267,31 +406,27 @@ function langRank(lang) {
   return 2
 }
 
-async function tryExistingSubtitle(meta, signal) {
-  const isSeries = meta.season > 0 && meta.episode > 0
-  const id = isSeries ? `${meta.imdbId}:${meta.season}:${meta.episode}` : meta.imdbId
-  const data = await httpGetJson(
-    `${OPENSUBS_STREMIO}/subtitles/${isSeries ? 'series' : 'movie'}/${id}.json`, {}, signal)
-  const subs = (data.subtitles || [])
-    .filter(s => s?.url)
-    .sort((a, b) => langRank(a.lang) - langRank(b.lang))
-  if (!subs.length) return false
+function isSpanishLang(lang) {
+  const l = String(lang || '').toLowerCase().replace('_', '-')
+  return l === 'es' || l.startsWith('es-') || l === 'spa' || l === 'esp' || l === 'cas' || l === 'cast'
+}
 
-  const chosen = subs[0]
-  osdNow('Subs IA: descargando subtítulo…')
-  const text = await httpGetText(chosen.url, {}, signal)
-  const cues = parseSubtitleText(text)
-  if (!cues.times.length) return false
+function isEnglishLang(lang) {
+  const l = String(lang || '').toLowerCase().replace('_', '-')
+  return l === 'en' || l.startsWith('en-') || l === 'eng'
+}
 
-  const lang = (chosen.lang || '').toLowerCase()
-  if (langRank(lang) === 0) {
+// Aplica una pista ya existente: si viene en español se pinta directa; si no,
+// se pinta el original al instante y se sustituye por lotes traducidos.
+async function applyCuesTranslated(cues, lang, signal) {
+  if (isSpanishLang(lang)) {
     await ExoPlayer.setExternalCues(cues)
     if (active) active.cues = cues
     osdNow('Subtítulos en español aplicados')
     return true
   }
 
-  osdNow(`Subs IA: traduciendo ${cues.texts.length} líneas (${lang.toUpperCase()}→ES)…`)
+  osdNow(`Subs IA: traduciendo ${cues.texts.length} líneas (${String(lang || 'auto').toUpperCase()}→ES)…`)
   // Aplicación progresiva: se pinta el original al instante y cada lote
   // traducido lo sustituye en pantalla — antes esperaba a las ~50 llamadas
   // del final y parecía que nunca llegaban los subtítulos.
@@ -310,6 +445,120 @@ async function tryExistingSubtitle(meta, signal) {
   if (active) active.cues = { times: cues.times, texts: translated }
   osdNow('Subtítulos IA en español aplicados')
   return true
+}
+
+// timedtext de YouTube puede convertirse a VTT cambiando fmt; sirve como
+// segundo intento cuando la pista TTML/srv3 original tiene una variante que
+// el parser local no entiende.
+function youtubeTimedtextVariant(url, params) {
+  try {
+    const u = new URL(url)
+    if (!/(^|\.)youtube(-nocookie)?\.com$/i.test(u.hostname) || !u.pathname.includes('/api/timedtext')) return null
+    // Manipular la query en crudo: URLSearchParams re-codifica todos los
+    // parámetros y puede invalidar URLs timedtext firmadas.
+    let out = String(url)
+    for (const [k, v] of Object.entries(params)) {
+      const encoded = encodeURIComponent(v)
+      const re = new RegExp(`([?&]${k}=)[^&]*`, 'i')
+      if (re.test(out)) out = out.replace(re, `$1${encoded}`)
+      else out += `${out.includes('?') ? '&' : '?'}${k}=${encoded}`
+    }
+    return out
+  } catch { return null }
+}
+
+function youtubeVttVariant(url) {
+  return youtubeTimedtextVariant(url, { fmt: 'vtt' })
+}
+
+function youtubeSpanishVariant(url) {
+  return youtubeTimedtextVariant(url, { tlang: 'es' })
+}
+
+async function fetchSubtitleCues(sub, signal, bypassVpn = false) {
+  const first = await httpGetText(sub.url, {}, signal, bypassVpn)
+  let cues = parseSubtitleText(first)
+  if (cues.times.length) return cues
+  const vttUrl = youtubeVttVariant(sub.url)
+  if (vttUrl && vttUrl !== sub.url) {
+    const text = await httpGetText(vttUrl, {}, signal, bypassVpn)
+    cues = parseSubtitleText(text)
+  }
+  return cues
+}
+
+function providerTrackLang(sub) {
+  return sub?.lang || sub?.language || ''
+}
+
+function providerTrackRank(sub) {
+  const auto = sub?.autoGenerated === true ? 1 : 0
+  const lang = providerTrackLang(sub)
+  if (isSpanishLang(lang)) return auto
+  if (isEnglishLang(lang)) return 2 + auto
+  return 4 + auto
+}
+
+// Pistas que el proveedor ya entregó con el stream. En YouTube son la vía
+// correcta para "Subtítulos IA": el audio no hace falta transcribirlo si el
+// propio vídeo tiene CC/autogenerados traducibles.
+async function tryProvidedSubtitles(subtitles, signal) {
+  const candidates = (Array.isArray(subtitles) ? subtitles : [])
+    .filter(s => s?.url && /^https?:\/\//i.test(s.url))
+    .sort((a, b) => providerTrackRank(a) - providerTrackRank(b))
+  for (const chosen of candidates) {
+    try {
+      const chosenLang = providerTrackLang(chosen)
+      osdNow(`Subs IA: descargando ${chosen.label || chosen.name || 'subtítulo'}…`)
+      // YouTube resuelve/reproduce googlevideo por la IP física en Android;
+      // las timedtext acompañan esa misma sesión. Sacarlas por WARP podía
+      // invalidar la firma exactamente igual que el vídeo.
+      const sameEgress = playbackContext?.mode === 'youtube'
+      const cues = await fetchSubtitleCues(chosen, signal, sameEgress)
+      if (!cues.times.length) continue
+
+      // YouTube timedtext admite auto-traducción con tlang=es. Es la vía más
+      // rápida y no depende del anti-bot de duck.ai; si el servidor la
+      // ignora y devuelve el mismo texto, se usa la traducción propia abajo.
+      const esUrl = !isSpanishLang(chosenLang) ? youtubeSpanishVariant(chosen.url) : null
+      if (esUrl) {
+        try {
+          const esCues = await fetchSubtitleCues({ ...chosen, url: esUrl }, signal, sameEgress)
+          const sample = arr => arr.slice(0, 12).join('\n')
+          if (esCues.times.length &&
+              normVision(sample(esCues.texts)) !== normVision(sample(cues.texts))) {
+            return await applyCuesTranslated(esCues, 'es', signal)
+          }
+        } catch (e) {
+          if (e?.name === 'AbortError') throw e
+        }
+      }
+      return await applyCuesTranslated(cues, chosenLang, signal)
+    } catch (e) {
+      if (e?.name === 'AbortError') throw e
+      console.warn('[aiSubs] pista proveedor:', e?.message || e)
+    }
+  }
+  return false
+}
+
+async function tryExistingSubtitle(meta, signal) {
+  const isSeries = meta.season > 0 && meta.episode > 0
+  const id = isSeries ? `${meta.imdbId}:${meta.season}:${meta.episode}` : meta.imdbId
+  const data = await httpGetJson(
+    `${OPENSUBS_STREMIO}/subtitles/${isSeries ? 'series' : 'movie'}/${id}.json`, {}, signal)
+  const subs = (data.subtitles || [])
+    .filter(s => s?.url)
+    .sort((a, b) => langRank(a.lang) - langRank(b.lang))
+  if (!subs.length) return false
+
+  const chosen = subs[0]
+  osdNow('Subs IA: descargando subtítulo…')
+  const text = await httpGetText(chosen.url, {}, signal)
+  const cues = parseSubtitleText(text)
+  if (!cues.times.length) return false
+
+  return applyCuesTranslated(cues, chosen.lang || '', signal)
 }
 
 // ---------- vía 3: transcribir el audio (tap nativo + dictado) ----------
@@ -362,6 +611,7 @@ async function processChunk(s, ev) {
     }
   }
   if (!src || active !== s) return
+  s.dictateErrors = 0
   // Traducir por la misma cadena que los subs existentes: duck.ai →
   // Lingva → gtx → original. Antes iba solo por duckChat y cualquier
   // fallo dejaba el texto en inglés.
@@ -409,6 +659,18 @@ function onAudioChunk(ev) {
       if (e?.name === 'AbortError' && active === s) {
         active = null
         ExoPlayer.stopAiAudio().catch(() => {})
+        return
+      }
+      if (active !== s) return
+      s.dictateErrors = (s.dictateErrors || 0) + 1
+      const msg = String(e?.message || 'error')
+      // Un fallo de dictado ya ha pasado los reintentos internos. Antes el
+      // catch solo lo logueaba: el tap seguía consumiendo CPU/red y el
+      // usuario esperaba subtítulos que no iban a llegar nunca.
+      const fatal = /WARP_NOT_CONNECTED|Dictation HTTP|challenge duck\.ai/i.test(msg) || s.dictateErrors >= 2
+      if (fatal) {
+        osdNow(`Subs IA: dictado no disponible (${msg.slice(0, 42)})`)
+        disposeAiSubs()
       }
     })
 }
@@ -516,16 +778,35 @@ async function onRequest(meta) {
       // La sesión muere al terminar la traducción: los cues ya quedaron
       // aplicados al overlay y no hay nada más que procesar.
       if (await tryExistingSubtitle(meta, active.abort.signal)) {
-        if (key && active.cues.times.length) cacheWrite(key, active.cues)
+        if (key && active?.cues?.times?.length) cacheWrite(key, active.cues)
+        active = null
+        return
+      }
+    }
+    // YouTube y algunos plugins ya entregan pistas CC/autogeneradas con el
+    // stream. Traducir esas pistas es rápido y exacto; antes se ignoraban
+    // porque el evento nativo no las transporta y la IA caía al tap de
+    // audio (lento, y en YouTube/DASH propenso a fallar al decodificar el
+    // vídeo dos veces para el OCR).
+    if (playbackContext?.subtitles?.length) {
+      if (await tryProvidedSubtitles(playbackContext.subtitles, active.abort.signal)) {
+        if (key && active?.cues?.times?.length) cacheWrite(key, active.cues)
         active = null
         return
       }
     }
     active.transcribing = true
-    osdNow('Subs IA: transcribiendo audio + OCR…')
+    // En YouTube el stream casi siempre es DASH adaptativo y el vídeo ya
+    // está siendo decodificado por el player principal. Activar OCR creaba
+    // un segundo decoder pesado solo para leer rótulos: en TV boxes eso
+    // agota codecs HW o duplica el ancho de banda y la transcripción nunca
+    // llega. Priorizar los subtítulos hablados; el OCR queda para fuentes
+    // progresivas/HLS donde el coste es asumible y se reintenta sin vídeo.
+    const captureVideo = playbackContext?.mode !== 'youtube'
+    osdNow(captureVideo ? 'Subs IA: transcribiendo audio + OCR…' : 'Subs IA: transcribiendo audio…')
     // video: el tap también captura fotogramas para leer carteles/rótulos
     // quemados en la imagen (mensajes de móvil, titulares…).
-    await ExoPlayer.startAiAudio({ chunkSec: DICTATE_CHUNK_SEC, video: true })
+    await ExoPlayer.startAiAudio({ chunkSec: DICTATE_CHUNK_SEC, video: captureVideo })
   } catch (e) {
     console.warn('[aiSubs]', e?.message || e)
     osdNow(`Subs IA: ${String(e?.message || 'error').slice(0, 60)}`)
@@ -542,11 +823,16 @@ function onAudioError(ev) {
   // desde la posición actual del vídeo suele recuperarlo.
   if (active.transcribing && !active.retried) {
     active.retried = true
-    osdNow('Subs IA: error de audio, reintentando…')
+    osdNow('Subs IA: reintentando solo con audio…')
     active.queue = active.queue.then(async () => {
       if (!active?.transcribing) return
       try {
-        await ExoPlayer.startAiAudio({ chunkSec: DICTATE_CHUNK_SEC, video: true })
+        // El primer intento captura vídeo para OCR. En YouTube/DASH eso
+        // crea un segundo decoder de vídeo junto al principal y muchos TV
+        // boxes quedan sin instancias hardware → el tap entero moría y no
+        // salía ni la transcripción de audio. La recuperación sacrifica el
+        // OCR, no los subtítulos hablados.
+        await ExoPlayer.startAiAudio({ chunkSec: DICTATE_CHUNK_SEC, video: false })
       } catch {
         osdNow(`Subs IA: audio no accesible (${msg})`)
         disposeAiSubs()

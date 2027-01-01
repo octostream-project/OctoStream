@@ -1312,6 +1312,9 @@ function VideoPlayerInner({ mode = 'vod', stream, title, onClose, onEnded, meta,
         // IMDB + temporada/episodio para el botón "Buscar en OpenSubtitles"
         // del menú de subtítulos nativo (addon Stremio, sin API key).
         imdbId: meta?.imdbId || '',
+        // Id estable del medio (p.ej. yt:<videoId>) para que los subs IA
+        // puedan cachearse aunque la URL firmada de reproducción rote.
+        mediaId: meta?.id || '',
         season: meta?.season ?? 0,
         episode: meta?.episode ?? 0,
         // Subtítulos del propio proveedor (YouTube: TTML/VTT side-loaded,

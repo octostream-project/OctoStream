@@ -55,6 +55,44 @@ largo
     expect(times[0][0]).toBe(3723250)
     expect(times[0][1]).toBe(3725000)
   })
+
+  it('parsea YouTube srv1 con start/dur en segundos y entidades XML', () => {
+    const xml = `<?xml version="1.0"?><transcript>
+<text start="0.12" dur="1.59">Hola &amp; adiós</text>
+<text start="1.71" dur="3.39">segunda línea</text>
+</transcript>`
+    const { times, texts } = parseSubtitleText(xml)
+    expect(times).toEqual([[120, 1710], [1710, 5100]])
+    expect(texts[0]).toBe('Hola & adiós')
+  })
+
+  it('parsea YouTube srv3 con p t/d en milisegundos y saltos br', () => {
+    const xml = `<timedtext format="3"><body>
+<p t="120" d="1590">uno<br/>dos</p>
+<p t="1710" d="3390"><s p="1">tres</s></p>
+</body></timedtext>`
+    const { times, texts } = parseSubtitleText(xml)
+    expect(times).toEqual([[120, 1710], [1710, 5100]])
+    expect(texts).toEqual(['uno\ndos', 'tres'])
+  })
+
+  it('parsea TTML con begin/end de reloj', () => {
+    const xml = `<tt xmlns="http://www.w3.org/ns/ttml"><body><div>
+<p begin="00:00:01.250" end="00:00:03.000">Hola <span>mundo</span></p>
+</div></body></tt>`
+    const { times, texts } = parseSubtitleText(xml)
+    expect(times).toEqual([[1250, 3000]])
+    expect(texts).toEqual(['Hola mundo'])
+  })
+
+  it('parsea json3 de YouTube', () => {
+    const json = JSON.stringify({ events: [
+      { tStartMs: 120, dDurationMs: 1590, segs: [{ utf8: 'hola' }, { utf8: '\nmundo' }] },
+    ] })
+    const { times, texts } = parseSubtitleText(json)
+    expect(times).toEqual([[120, 1710]])
+    expect(texts).toEqual(['hola\nmundo'])
+  })
 })
 
 describe('chunkToCues', () => {

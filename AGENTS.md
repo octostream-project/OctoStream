@@ -2133,14 +2133,24 @@ alfaresolver*.py estan ofuscados en base64, usar los .py individuales).
 - Considerar `AbortController` para cancelar peticiones de plugins y HTTP.
 - Code-splitting adicional de iconos `lucide-react` (importar solo los usados).
 
-- Subtítulos IA (duck.ai): el menú nativo de subtítulos tiene "Subtítulos IA…"
-  que emite `aiSubsRequested{imdbId,season,episode}` → `src/utils/aiSubs.js`
-  decide: sub español en OpenSubtitles/Stremio → aplicar; otro idioma → traducir
-  con duck.ai chat; sin sub → `startAiAudio` (ExoPlayer headless x4 con
-  TeeAudioProcessor → WAVs 20 s vía `aiAudioChunk` → dictado duck.ai → cues
-  progresivos por `setExternalCues`). `src/utils/duckAi.js` implementa el
-  challenge VQD (eval del JS anti-bot en el DOM real), dictation y chat con
-  reintento ante 418/429. En directo no se ofrece.
+- Subtítulos IA (duck.ai/YouTube): el menú nativo de subtítulos tiene
+  "Subtítulos IA…" que emite `aiSubsRequested{imdbId,season,episode}` →
+  `src/utils/aiSubs.js` decide: sub español en OpenSubtitles/Stremio → aplicar;
+  otro idioma → traducir; pistas CC/autogeneradas del proveedor → descargarlas
+  y traducirlas antes de transcribir audio. En YouTube esto es la vía principal:
+  `setAiSubsPlaybackContext` conserva las timedtext porque el evento nativo no
+  transporta el array; se parsean VTT/SRT/srv1/srv2/srv3/TTML/json3, se prueba
+  `tlang=es` del propio timedtext y la descarga usa la misma egress física del
+  vídeo (`bypassVpn`) porque la sesión puede ir ligada a IP. Sin pistas →
+  `startAiAudio` (ExoPlayer headless x4 con TeeAudioProcessor → WAVs vía
+  `aiAudioChunk` → dictado duck.ai → cues progresivos por `setExternalCues`).
+  `src/utils/duckAi.js` implementa el challenge VQD (eval del JS anti-bot en el
+  DOM real), dictation y chat con reintento ante 418/429. En directo no se ofrece.
+  No reactivar OCR de vídeo en YouTube/DASH alegremente: un segundo decoder
+  1080p+ agota codecs HW de TV boxes y mataba el tap; YouTube transcribe solo
+  audio, el tap OCR está capado a 854×480 y cualquier error reintenta sin vídeo.
+  Fallos repetidos de dictado deben mostrarse por OSD y detener la sesión, no
+  quedarse en "transcribiendo" eterno.
 
 - Auditoría plugin-a-plugin dic/2026 (7 agentes, ~40 fixes aplicados):
   - **Crashes reales**: `serieskao`/`entrepeliculasyseries` usaban `m` en
